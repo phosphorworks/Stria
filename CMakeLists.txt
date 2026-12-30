@@ -51,6 +51,7 @@ add_library(stria_core STATIC
     src/SpirvEmit.cpp
     src/EmitC.cpp
     src/ObjectFormats.cpp
+    src/Dwarf5.cpp
     src/EmitAarch64.cpp
     src/EmitWasm32.cpp
     src/EmitNative.cpp
@@ -300,6 +301,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         tests/SelfHostInstallTest.cpp
         tests/SelfHostToolingTest.cpp
         tests/NativeX86BackendTest.cpp
+        tests/NativeDwarfDebugTest.cpp
         tests/NativeTargetsTest.cpp
         tests/NativeOptimizerTest.cpp
         tests/NativePerfParityTest.cpp

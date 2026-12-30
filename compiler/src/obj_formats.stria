@@ -186,6 +186,31 @@ pub struct MachinePayload {
     arm64_rodata_fixups: Vec[Arm64RodataFixup],
 }
 
+pub struct ElfFuncSymbol {
+    name: String,
+    text_offset: u32,
+    size: u32,
+    is_global: bool,
+}
+
+pub struct ElfDebugSections {
+    debug_info: Vec[u8],
+    debug_abbrev: Vec[u8],
+    debug_line: Vec[u8],
+    debug_str: Vec[u8],
+    func_symbols: Vec[ElfFuncSymbol],
+}
+
+pub fn empty_elf_debug_sections() -> ElfDebugSections needs Alloc {
+    ElfDebugSections.{
+        debug_info: Vec.[u8].new(),
+        debug_abbrev: Vec.[u8].new(),
+        debug_line: Vec.[u8].new(),
+        debug_str: Vec.[u8].new(),
+        func_symbols: Vec.[ElfFuncSymbol].new(),
+    }
+}
+
 fn checked_align_up(v: u64, align: u64) -> Option[u64] {
     if align <= 1u64 {
         return Option.[u64].Some(v)
@@ -628,6 +653,271 @@ pub fn build_elf64_freebsd_executable(in payload: MachinePayload) -> Option[Vec[
     build_elf64_executable_for_os(payload, ELF_OSABI_FREEBSD)
 }
 
+pub fn elf64_static_text_vaddr(in payload: MachinePayload, os_abi: u8) -> Option[u64] {
+    if (os_abi != ELF_OSABI_SYSV) and (os_abi != ELF_OSABI_FREEBSD) {
+        return Option.[u64].None
+    }
+    let is_freebsd = os_abi == ELF_OSABI_FREEBSD
+    let freebsd_note_size: u64 = 24u64
+    let rodata_len = u64.from(Vec.len(payload.rodata))
+    let data_len = u64.from(Vec.len(payload.data))
+    if data_len > (0xFFFFFFFFFFFFFFFFu64 - payload.bss_size) {
+        return Option.[u64].None
+    }
+    let rw_memsz = data_len + payload.bss_size
+    let has_rodata = rodata_len > 0u64
+    let has_rw = rw_memsz > 0u64
+    var phnum: u16 = 1u16
+    if has_rodata { phnum = phnum + 1u16 }
+    if has_rw { phnum = phnum + 1u16 }
+    if is_freebsd { phnum = phnum + 1u16 }
+    let headers_end = ELF_EHDR_SIZE + (u64.from(phnum) * ELF_PHDR_SIZE)
+    let text_align_base = if is_freebsd { headers_end + freebsd_note_size } else { headers_end }
+    match checked_align_up(text_align_base, 16u64) {
+        .Some(t_off) => Option.[u64].Some(ELF_BASE_VADDR + t_off),
+        .None => Option.[u64].None,
+    }
+}
+
+fn build_elf_func_symtab(
+    in func_symbols: Vec[ElfFuncSymbol],
+    text_vaddr: u64,
+    text_shndx: u16,
+    inout out_symtab: Vec[u8],
+    inout out_strtab: Vec[u8],
+) -> u32 needs Alloc {
+    var str_w = bin.BinWriter.with_capacity(256usize)
+    bin.BinWriter.write_u8(inout str_w, 0u8)
+    var sym_w = bin.BinWriter.with_capacity((1usize + Vec.len(func_symbols)) * 24usize)
+    // Index 0 = STN_UNDEF.
+    for _ in 0usize..24usize {
+        bin.BinWriter.write_u8(inout sym_w, 0u8)
+    }
+
+    let n = Vec.len(func_symbols)
+    var first_global: u32 = 1u32
+    // ELF rule: all STB_LOCAL symbols precede STB_GLOBAL symbols.
+    for pass in 0u8..2u8 {
+        let want_global = pass == 1u8
+        let binding = if want_global { ELF_STB_GLOBAL } else { ELF_STB_LOCAL }
+        for si in 0usize..n {
+            if func_symbols[si].is_global != want_global {
+                continue
+            }
+            let name_off = u32.trunc(bin.BinWriter.len(str_w))
+            let sname = String.as_str(func_symbols[si].name)
+            for ci in 0usize..Slice.len(sname) {
+                let b = sname[ci]
+                bin.BinWriter.write_u8(inout str_w, if b == 0u8 { '?' } else { b })
+            }
+            bin.BinWriter.write_u8(inout str_w, 0u8)
+
+            bin.BinWriter.write_u32_le(inout sym_w, name_off)
+            bin.BinWriter.write_u8(inout sym_w, (binding << 4u8) | ELF_STT_FUNC)
+            bin.BinWriter.write_u8(inout sym_w, 0u8)
+            bin.BinWriter.write_u16_le(inout sym_w, text_shndx)
+            bin.BinWriter.write_u64_le(inout sym_w, text_vaddr + u64.from(func_symbols[si].text_offset))
+            bin.BinWriter.write_u64_le(inout sym_w, u64.from(func_symbols[si].size))
+            if !want_global {
+                first_global = first_global + 1u32
+            }
+        }
+    }
+
+    out_symtab = bin.BinWriter.to_vec(sym_w)
+    out_strtab = bin.BinWriter.to_vec(str_w)
+    first_global
+}
+
+pub fn build_elf64_executable_for_os_with_debug(
+    in payload: MachinePayload,
+    os_abi: u8,
+    in dbg: ElfDebugSections,
+) -> Option[Vec[u8]] needs Alloc {
+    let base_img = match build_elf64_executable_for_os(payload, os_abi) {
+        .Some(b) => move b,
+        .None => { return Option.[Vec[u8]].None }
+    }
+
+    let is_freebsd = os_abi == ELF_OSABI_FREEBSD
+    let page_size: u64 = if payload.arch == ARCH_AARCH64 { ELF_PAGE_SIZE_AARCH64 } else { ELF_PAGE_SIZE_X86_64 }
+    let freebsd_note_size: u64 = 24u64
+    let text_len = u64.from(Vec.len(payload.text))
+    let rodata_len = u64.from(Vec.len(payload.rodata))
+    let data_len = u64.from(Vec.len(payload.data))
+    let has_rodata = rodata_len > 0u64
+    let has_data = data_len > 0u64
+    let has_bss = payload.bss_size > 0u64
+    let has_rw = has_data or has_bss
+
+    var phnum: u16 = 1u16
+    if has_rodata { phnum = phnum + 1u16 }
+    if has_rw { phnum = phnum + 1u16 }
+    if is_freebsd { phnum = phnum + 1u16 }
+
+    let headers_end = ELF_EHDR_SIZE + (u64.from(phnum) * ELF_PHDR_SIZE)
+    let text_align_base = if is_freebsd { headers_end + freebsd_note_size } else { headers_end }
+    var text_file_off: u64 = 0u64
+    match checked_align_up(text_align_base, 16u64) {
+        .Some(v) => { text_file_off = v }
+        .None => { return Option.[Vec[u8]].None }
+    }
+    let text_vaddr = ELF_BASE_VADDR + text_file_off
+    let seg0_end = text_file_off + text_len
+
+    var rodata_file_off: u64 = 0u64
+    var rodata_vaddr: u64 = 0u64
+    var prev_end = seg0_end
+    if has_rodata {
+        match checked_align_up(seg0_end, page_size) {
+            .Some(v) => { rodata_file_off = v }
+            .None => { return Option.[Vec[u8]].None }
+        }
+        rodata_vaddr = ELF_BASE_VADDR + rodata_file_off
+        prev_end = rodata_file_off + rodata_len
+    }
+
+    var rw_file_off: u64 = 0u64
+    var rw_vaddr: u64 = 0u64
+    if has_rw {
+        match checked_align_up(prev_end, page_size) {
+            .Some(v) => { rw_file_off = v }
+            .None => { return Option.[Vec[u8]].None }
+        }
+        rw_vaddr = ELF_BASE_VADDR + rw_file_off
+    }
+
+    let text_shndx: u16 = 1u16
+    var next_idx: u32 = 2u32
+    if has_rodata { next_idx = next_idx + 1u32 }
+    if has_data { next_idx = next_idx + 1u32 }
+    if has_bss { next_idx = next_idx + 1u32 }
+    let _symtab_idx = next_idx
+    next_idx = next_idx + 1u32
+    let strtab_idx = next_idx
+    next_idx = next_idx + 1u32
+    next_idx = next_idx + 4u32 // .debug_info, .debug_abbrev, .debug_line, .debug_str
+    let shstrtab_idx = next_idx
+    let shnum = u16.trunc(next_idx + 1u32)
+
+    var symtab_vec = Vec.[u8].new()
+    var strtab_vec = Vec.[u8].new()
+    let first_global = build_elf_func_symtab(dbg.func_symbols, text_vaddr, text_shndx, inout symtab_vec, inout strtab_vec)
+
+    var shstr = bin.BinWriter.with_capacity(128usize)
+    bin.BinWriter.write_u8(inout shstr, 0u8)
+    let shn_text = u32.trunc(bin.BinWriter.len(shstr))
+    bin.BinWriter.write_bytes(inout shstr, ".text")
+    bin.BinWriter.write_u8(inout shstr, 0u8)
+    var shn_rodata: u32 = 0u32
+    if has_rodata {
+        shn_rodata = u32.trunc(bin.BinWriter.len(shstr))
+        bin.BinWriter.write_bytes(inout shstr, ".rodata")
+        bin.BinWriter.write_u8(inout shstr, 0u8)
+    }
+    var shn_data: u32 = 0u32
+    if has_data {
+        shn_data = u32.trunc(bin.BinWriter.len(shstr))
+        bin.BinWriter.write_bytes(inout shstr, ".data")
+        bin.BinWriter.write_u8(inout shstr, 0u8)
+    }
+    var shn_bss: u32 = 0u32
+    if has_bss {
+        shn_bss = u32.trunc(bin.BinWriter.len(shstr))
+        bin.BinWriter.write_bytes(inout shstr, ".bss")
+        bin.BinWriter.write_u8(inout shstr, 0u8)
+    }
+    let shn_symtab = u32.trunc(bin.BinWriter.len(shstr))
+    bin.BinWriter.write_bytes(inout shstr, ".symtab")
+    bin.BinWriter.write_u8(inout shstr, 0u8)
+    let shn_strtab = u32.trunc(bin.BinWriter.len(shstr))
+    bin.BinWriter.write_bytes(inout shstr, ".strtab")
+    bin.BinWriter.write_u8(inout shstr, 0u8)
+    let shn_dbg_info = u32.trunc(bin.BinWriter.len(shstr))
+    bin.BinWriter.write_bytes(inout shstr, ".debug_info")
+    bin.BinWriter.write_u8(inout shstr, 0u8)
+    let shn_dbg_abbrev = u32.trunc(bin.BinWriter.len(shstr))
+    bin.BinWriter.write_bytes(inout shstr, ".debug_abbrev")
+    bin.BinWriter.write_u8(inout shstr, 0u8)
+    let shn_dbg_line = u32.trunc(bin.BinWriter.len(shstr))
+    bin.BinWriter.write_bytes(inout shstr, ".debug_line")
+    bin.BinWriter.write_u8(inout shstr, 0u8)
+    let shn_dbg_str = u32.trunc(bin.BinWriter.len(shstr))
+    bin.BinWriter.write_bytes(inout shstr, ".debug_str")
+    bin.BinWriter.write_u8(inout shstr, 0u8)
+    let shn_shstrtab = u32.trunc(bin.BinWriter.len(shstr))
+    bin.BinWriter.write_bytes(inout shstr, ".shstrtab")
+    bin.BinWriter.write_u8(inout shstr, 0u8)
+    let shstr_vec = bin.BinWriter.to_vec(shstr)
+
+    var out = bin.BinWriter.with_capacity(
+        Vec.len(base_img) + Vec.len(symtab_vec) + Vec.len(strtab_vec) + Vec.len(dbg.debug_info) +
+        Vec.len(dbg.debug_abbrev) + Vec.len(dbg.debug_line) + Vec.len(dbg.debug_str) +
+        Vec.len(shstr_vec) + (usize.from(shnum) * 64usize) + 32usize,
+    )
+    bin.BinWriter.write_bytes(inout out, Vec.as_slice(base_img))
+
+    var symtab_off: u64 = 0u64
+    match checked_align_up(u64.from(bin.BinWriter.len(out)), 8u64) {
+        .Some(v) => { symtab_off = v }
+        .None => { return Option.[Vec[u8]].None }
+    }
+    pad_to(inout out, usize.trunc(symtab_off))
+    bin.BinWriter.write_bytes(inout out, Vec.as_slice(symtab_vec))
+
+    let strtab_off = u64.from(bin.BinWriter.len(out))
+    bin.BinWriter.write_bytes(inout out, Vec.as_slice(strtab_vec))
+
+    let dbg_info_off = u64.from(bin.BinWriter.len(out))
+    bin.BinWriter.write_bytes(inout out, Vec.as_slice(dbg.debug_info))
+
+    let dbg_abbrev_off = u64.from(bin.BinWriter.len(out))
+    bin.BinWriter.write_bytes(inout out, Vec.as_slice(dbg.debug_abbrev))
+
+    let dbg_line_off = u64.from(bin.BinWriter.len(out))
+    bin.BinWriter.write_bytes(inout out, Vec.as_slice(dbg.debug_line))
+
+    let dbg_str_off = u64.from(bin.BinWriter.len(out))
+    bin.BinWriter.write_bytes(inout out, Vec.as_slice(dbg.debug_str))
+
+    let shstr_off = u64.from(bin.BinWriter.len(out))
+    bin.BinWriter.write_bytes(inout out, Vec.as_slice(shstr_vec))
+
+    var shoff: u64 = 0u64
+    match checked_align_up(u64.from(bin.BinWriter.len(out)), 8u64) {
+        .Some(v) => { shoff = v }
+        .None => { return Option.[Vec[u8]].None }
+    }
+    pad_to(inout out, usize.trunc(shoff))
+
+    push_elf_shdr(inout out, 0u32, ELF_SHT_NULL, 0u64, 0u64, 0u64, 0u64, 0u32, 0u32, 0u64, 0u64)
+    push_elf_shdr(inout out, shn_text, ELF_SHT_PROGBITS, ELF_SHF_ALLOC | ELF_SHF_EXECINSTR, text_vaddr, text_file_off, text_len, 0u32, 0u32, 16u64, 0u64)
+    if has_rodata {
+        push_elf_shdr(inout out, shn_rodata, ELF_SHT_PROGBITS, ELF_SHF_ALLOC, rodata_vaddr, rodata_file_off, rodata_len, 0u32, 0u32, 16u64, 0u64)
+    }
+    if has_data {
+        push_elf_shdr(inout out, shn_data, ELF_SHT_PROGBITS, ELF_SHF_ALLOC | ELF_SHF_WRITE, rw_vaddr, rw_file_off, data_len, 0u32, 0u32, 8u64, 0u64)
+    }
+    if has_bss {
+        push_elf_shdr(inout out, shn_bss, ELF_SHT_NOBITS, ELF_SHF_ALLOC | ELF_SHF_WRITE, rw_vaddr + data_len, rw_file_off + data_len, payload.bss_size, 0u32, 0u32, 8u64, 0u64)
+    }
+    push_elf_shdr(inout out, shn_symtab, ELF_SHT_SYMTAB, 0u64, 0u64, symtab_off, u64.from(Vec.len(symtab_vec)), strtab_idx, first_global, 8u64, ELF_SYM_SIZE)
+    push_elf_shdr(inout out, shn_strtab, ELF_SHT_STRTAB, 0u64, 0u64, strtab_off, u64.from(Vec.len(strtab_vec)), 0u32, 0u32, 1u64, 0u64)
+    push_elf_shdr(inout out, shn_dbg_info, ELF_SHT_PROGBITS, 0u64, 0u64, dbg_info_off, u64.from(Vec.len(dbg.debug_info)), 0u32, 0u32, 1u64, 0u64)
+    push_elf_shdr(inout out, shn_dbg_abbrev, ELF_SHT_PROGBITS, 0u64, 0u64, dbg_abbrev_off, u64.from(Vec.len(dbg.debug_abbrev)), 0u32, 0u32, 1u64, 0u64)
+    push_elf_shdr(inout out, shn_dbg_line, ELF_SHT_PROGBITS, 0u64, 0u64, dbg_line_off, u64.from(Vec.len(dbg.debug_line)), 0u32, 0u32, 1u64, 0u64)
+    push_elf_shdr(inout out, shn_dbg_str, ELF_SHT_PROGBITS, 0u64, 0u64, dbg_str_off, u64.from(Vec.len(dbg.debug_str)), 0u32, 0u32, 1u64, 0u64)
+    push_elf_shdr(inout out, shn_shstrtab, ELF_SHT_STRTAB, 0u64, 0u64, shstr_off, u64.from(Vec.len(shstr_vec)), 0u32, 0u32, 1u64, 0u64)
+
+    var final_vec = bin.BinWriter.to_vec(out)
+    var out_mut = Vec.as_mut_slice(inout final_vec)
+    bin.write_u64_le(inout out_mut, 40usize, shoff)
+    bin.write_u16_le(inout out_mut, 58usize, u16.trunc(ELF_SHDR_SIZE))
+    bin.write_u16_le(inout out_mut, 60usize, shnum)
+    bin.write_u16_le(inout out_mut, 62usize, u16.trunc(shstrtab_idx))
+    Option.[Vec[u8]].Some(move final_vec)
+}
+
 fn sysv_elf_hash(s: Str) -> u32 {
     var h: u32 = 0u32
     let n = Slice.len(s)
@@ -836,9 +1126,72 @@ pub fn parse_elf64_soname(bytes: view [u8]) -> Option[String] needs Alloc {
     Option.[String].Some(String.from_str(Slice.sub(bytes, usize.trunc(start), usize.trunc(cur))))
 }
 
+pub fn elf64_dynamic_text_vaddr(in payload: MachinePayload, in dyn_info: DynamicElfInfo) -> Option[u64] {
+    if (payload.arch != ARCH_X86_64) or (!validate_arch_fixups(payload)) {
+        return Option.[u64].None
+    }
+    let sym_count = Vec.len(dyn_info.import_syms)
+    if sym_count == 0usize {
+        return Option.[u64].None
+    }
+    let rodata_len = u64.from(Vec.len(payload.rodata))
+    let page_size = ELF_PAGE_SIZE_X86_64
+    let phnum: u16 = 8u16
+    let phdr_off = ELF_EHDR_SIZE
+    let phdr_size = u64.from(phnum) * ELF_PHDR_SIZE
+    let interp_str = if !String.is_empty(dyn_info.interp_path) {
+        String.as_str(dyn_info.interp_path)
+    } else {
+        "/lib64/ld-linux-x86-64.so.2"
+    }
+    let interp_off = phdr_off + phdr_size
+    let interp_len = u64.from(Slice.len(interp_str)) + 1u64
+    var dynstr_len: u64 = 1u64
+    for li in 0usize..Vec.len(dyn_info.needed_libs) {
+        dynstr_len = dynstr_len + u64.from(Slice.len(String.as_str(dyn_info.needed_libs[li]))) + 1u64
+    }
+    if !String.is_empty(dyn_info.runpath) {
+        dynstr_len = dynstr_len + u64.from(Slice.len(String.as_str(dyn_info.runpath))) + 1u64
+    }
+    for si in 0usize..sym_count {
+        dynstr_len = dynstr_len + u64.from(Slice.len(String.as_str(dyn_info.import_syms[si]))) + 1u64
+    }
+    let nchain_u = 1usize + sym_count
+    let hash_off = match checked_align_up(interp_off + interp_len, 4u64) {
+        .Some(v) => v,
+        .None => { return Option.[u64].None }
+    }
+    let hash_size = (2u64 + u64.from(nchain_u) + u64.from(nchain_u)) * 4u64
+    let dynsym_off = match checked_align_up(hash_off + hash_size, 8u64) {
+        .Some(v) => v,
+        .None => { return Option.[u64].None }
+    }
+    let dynsym_size = u64.from(nchain_u) * ELF_SYM_SIZE
+    let dynstr_off = dynsym_off + dynsym_size
+    let rela_off = match checked_align_up(dynstr_off + dynstr_len, 8u64) {
+        .Some(v) => v,
+        .None => { return Option.[u64].None }
+    }
+    let rela_size = u64.from(sym_count) * ELF_RELA_SIZE
+    let rodata_off = match checked_align_up(rela_off + rela_size, 16u64) {
+        .Some(v) => v,
+        .None => { return Option.[u64].None }
+    }
+    let ro_end = rodata_off + rodata_len
+    match checked_align_up(ro_end, page_size) {
+        .Some(text_off) => Option.[u64].Some(ELF_BASE_VADDR + text_off),
+        .None => Option.[u64].None,
+    }
+}
+
 // Builds a dynamically linked Linux x86-64 ELF64 executable with W^X separation and Full RELRO (PT_GNU_RELRO + DF_BIND_NOW).
 // Imports symbols through .dynsym + .rela.dyn (R_X86_64_GLOB_DAT) + .got with eager binding.
-pub fn build_elf64_dynamic_executable(in payload: MachinePayload, in dyn_info: DynamicElfInfo) -> Option[Vec[u8]] needs Alloc {
+fn build_elf64_dynamic_executable_impl(
+    in payload: MachinePayload,
+    in dyn_info: DynamicElfInfo,
+    include_debug: bool,
+    in dbg: ElfDebugSections,
+) -> Option[Vec[u8]] needs Alloc {
     if (payload.arch != ARCH_X86_64) or (!validate_arch_fixups(payload)) {
         return Option.[Vec[u8]].None
     }
@@ -1064,13 +1417,81 @@ pub fn build_elf64_dynamic_executable(in payload: MachinePayload, in dyn_info: D
     let shn_bss = u32.trunc(bin.BinWriter.len(shstr))
     bin.BinWriter.write_bytes(inout shstr, ".bss")
     bin.BinWriter.write_u8(inout shstr, 0u8)
+    var shn_symtab: u32 = 0u32
+    var shn_strtab: u32 = 0u32
+    var shn_dbg_info: u32 = 0u32
+    var shn_dbg_abbrev: u32 = 0u32
+    var shn_dbg_line: u32 = 0u32
+    var shn_dbg_str: u32 = 0u32
+    if include_debug {
+        shn_symtab = u32.trunc(bin.BinWriter.len(shstr))
+        bin.BinWriter.write_bytes(inout shstr, ".symtab")
+        bin.BinWriter.write_u8(inout shstr, 0u8)
+        shn_strtab = u32.trunc(bin.BinWriter.len(shstr))
+        bin.BinWriter.write_bytes(inout shstr, ".strtab")
+        bin.BinWriter.write_u8(inout shstr, 0u8)
+        shn_dbg_info = u32.trunc(bin.BinWriter.len(shstr))
+        bin.BinWriter.write_bytes(inout shstr, ".debug_info")
+        bin.BinWriter.write_u8(inout shstr, 0u8)
+        shn_dbg_abbrev = u32.trunc(bin.BinWriter.len(shstr))
+        bin.BinWriter.write_bytes(inout shstr, ".debug_abbrev")
+        bin.BinWriter.write_u8(inout shstr, 0u8)
+        shn_dbg_line = u32.trunc(bin.BinWriter.len(shstr))
+        bin.BinWriter.write_bytes(inout shstr, ".debug_line")
+        bin.BinWriter.write_u8(inout shstr, 0u8)
+        shn_dbg_str = u32.trunc(bin.BinWriter.len(shstr))
+        bin.BinWriter.write_bytes(inout shstr, ".debug_str")
+        bin.BinWriter.write_u8(inout shstr, 0u8)
+    }
     let shn_shstrtab = u32.trunc(bin.BinWriter.len(shstr))
     bin.BinWriter.write_bytes(inout shstr, ".shstrtab")
     bin.BinWriter.write_u8(inout shstr, 0u8)
     let shstr_vec = bin.BinWriter.to_vec(shstr)
     let shstr_len = u64.from(Vec.len(shstr_vec))
 
-    let shstr_off = rw_file_off + rw_filesz
+    var symtab_vec = Vec.[u8].new()
+    var strtab_vec = Vec.[u8].new()
+    var first_global_sym: u32 = 1u32
+    var symtab_off: u64 = 0u64
+    var strtab_off: u64 = 0u64
+    var dbg_info_off: u64 = 0u64
+    var dbg_abbrev_off: u64 = 0u64
+    var dbg_line_off: u64 = 0u64
+    var dbg_str_off: u64 = 0u64
+    var after_rw_end = rw_file_off + rw_filesz
+    if include_debug {
+        first_global_sym = build_elf_func_symtab(dbg.func_symbols, text_vaddr, 7u16, inout symtab_vec, inout strtab_vec)
+        match checked_align_up(after_rw_end, 8u64) {
+            .Some(v) => { symtab_off = v }
+            .None => { return Option.[Vec[u8]].None }
+        }
+        match checked_add_u64(symtab_off, u64.from(Vec.len(symtab_vec))) {
+            .Some(v) => { strtab_off = v }
+            .None => { return Option.[Vec[u8]].None }
+        }
+        match checked_add_u64(strtab_off, u64.from(Vec.len(strtab_vec))) {
+            .Some(v) => { dbg_info_off = v }
+            .None => { return Option.[Vec[u8]].None }
+        }
+        match checked_add_u64(dbg_info_off, u64.from(Vec.len(dbg.debug_info))) {
+            .Some(v) => { dbg_abbrev_off = v }
+            .None => { return Option.[Vec[u8]].None }
+        }
+        match checked_add_u64(dbg_abbrev_off, u64.from(Vec.len(dbg.debug_abbrev))) {
+            .Some(v) => { dbg_line_off = v }
+            .None => { return Option.[Vec[u8]].None }
+        }
+        match checked_add_u64(dbg_line_off, u64.from(Vec.len(dbg.debug_line))) {
+            .Some(v) => { dbg_str_off = v }
+            .None => { return Option.[Vec[u8]].None }
+        }
+        match checked_add_u64(dbg_str_off, u64.from(Vec.len(dbg.debug_str))) {
+            .Some(v) => { after_rw_end = v }
+            .None => { return Option.[Vec[u8]].None }
+        }
+    }
+
+    let shstr_off = after_rw_end
     if shstr_len > (0xFFFFFFFFFFFFFFFFu64 - shstr_off) {
         return Option.[Vec[u8]].None
     }
@@ -1079,7 +1500,8 @@ pub fn build_elf64_dynamic_executable(in payload: MachinePayload, in dyn_info: D
         .Some(v) => { shoff = v }
         .None => { return Option.[Vec[u8]].None }
     }
-    let shnum: u16 = 13u16
+    let shnum: u16 = if include_debug { 19u16 } else { 13u16 }
+    let shstrndx: u16 = if include_debug { 18u16 } else { 12u16 }
     let shdr_table_sz = u64.from(shnum) * ELF_SHDR_SIZE
     if shdr_table_sz > (0xFFFFFFFFFFFFFFFFu64 - shoff) {
         return Option.[Vec[u8]].None
@@ -1111,7 +1533,7 @@ pub fn build_elf64_dynamic_executable(in payload: MachinePayload, in dyn_info: D
     bin.BinWriter.write_u16_le(inout out, phnum)
     bin.BinWriter.write_u16_le(inout out, u16.trunc(ELF_SHDR_SIZE))
     bin.BinWriter.write_u16_le(inout out, shnum)
-    bin.BinWriter.write_u16_le(inout out, 12u16) // .shstrtab index
+    bin.BinWriter.write_u16_le(inout out, shstrndx) // .shstrtab index
 
     // 8 Program Headers: PHDR, INTERP, RO LOAD, RX LOAD, RW LOAD, DYNAMIC, GNU_STACK, GNU_RELRO.
     push_phdr(inout out, ELF_PT_PHDR, ELF_PF_R, phdr_off, ELF_BASE_VADDR + phdr_off, phdr_size, phdr_size, 8u64)
@@ -1200,7 +1622,21 @@ pub fn build_elf64_dynamic_executable(in payload: MachinePayload, in dyn_info: D
         bin.BinWriter.write_bytes(inout out, Vec.as_slice(payload.data))
     }
 
-    // .shstrtab and 13 section headers.
+    // Optional .symtab/.strtab/.debug_* sections, then .shstrtab and section headers.
+    if include_debug {
+        pad_to(inout out, usize.trunc(symtab_off))
+        bin.BinWriter.write_bytes(inout out, Vec.as_slice(symtab_vec))
+        pad_to(inout out, usize.trunc(strtab_off))
+        bin.BinWriter.write_bytes(inout out, Vec.as_slice(strtab_vec))
+        pad_to(inout out, usize.trunc(dbg_info_off))
+        bin.BinWriter.write_bytes(inout out, Vec.as_slice(dbg.debug_info))
+        pad_to(inout out, usize.trunc(dbg_abbrev_off))
+        bin.BinWriter.write_bytes(inout out, Vec.as_slice(dbg.debug_abbrev))
+        pad_to(inout out, usize.trunc(dbg_line_off))
+        bin.BinWriter.write_bytes(inout out, Vec.as_slice(dbg.debug_line))
+        pad_to(inout out, usize.trunc(dbg_str_off))
+        bin.BinWriter.write_bytes(inout out, Vec.as_slice(dbg.debug_str))
+    }
     pad_to(inout out, usize.trunc(shstr_off))
     bin.BinWriter.write_bytes(inout out, Vec.as_slice(shstr_vec))
     pad_to(inout out, usize.trunc(shoff))
@@ -1217,9 +1653,30 @@ pub fn build_elf64_dynamic_executable(in payload: MachinePayload, in dyn_info: D
     push_elf_shdr(inout out, shn_data, ELF_SHT_PROGBITS, ELF_SHF_ALLOC | ELF_SHF_WRITE, data_vaddr, rw_file_off + data_off_in_rw, data_len, 0u32, 0u32, 64u64, 0u64)
     let bss_align: u64 = if (data_len % 64u64) == 0u64 { 64u64 } else { 1u64 }
     push_elf_shdr(inout out, shn_bss, ELF_SHT_NOBITS, ELF_SHF_ALLOC | ELF_SHF_WRITE, data_vaddr + data_len, rw_file_off + rw_filesz, payload.bss_size, 0u32, 0u32, bss_align, 0u64)
+    if include_debug {
+        push_elf_shdr(inout out, shn_symtab, ELF_SHT_SYMTAB, 0u64, 0u64, symtab_off, u64.from(Vec.len(symtab_vec)), 13u32, first_global_sym, 8u64, ELF_SYM_SIZE)
+        push_elf_shdr(inout out, shn_strtab, ELF_SHT_STRTAB, 0u64, 0u64, strtab_off, u64.from(Vec.len(strtab_vec)), 0u32, 0u32, 1u64, 0u64)
+        push_elf_shdr(inout out, shn_dbg_info, ELF_SHT_PROGBITS, 0u64, 0u64, dbg_info_off, u64.from(Vec.len(dbg.debug_info)), 0u32, 0u32, 1u64, 0u64)
+        push_elf_shdr(inout out, shn_dbg_abbrev, ELF_SHT_PROGBITS, 0u64, 0u64, dbg_abbrev_off, u64.from(Vec.len(dbg.debug_abbrev)), 0u32, 0u32, 1u64, 0u64)
+        push_elf_shdr(inout out, shn_dbg_line, ELF_SHT_PROGBITS, 0u64, 0u64, dbg_line_off, u64.from(Vec.len(dbg.debug_line)), 0u32, 0u32, 1u64, 0u64)
+        push_elf_shdr(inout out, shn_dbg_str, ELF_SHT_PROGBITS, 0u64, 0u64, dbg_str_off, u64.from(Vec.len(dbg.debug_str)), 0u32, 0u32, 1u64, 0u64)
+    }
     push_elf_shdr(inout out, shn_shstrtab, ELF_SHT_STRTAB, 0u64, 0u64, shstr_off, shstr_len, 0u32, 0u32, 1u64, 0u64)
 
     Option.[Vec[u8]].Some(bin.BinWriter.to_vec(out))
+}
+
+pub fn build_elf64_dynamic_executable(in payload: MachinePayload, in dyn_info: DynamicElfInfo) -> Option[Vec[u8]] needs Alloc {
+    let empty_dbg = empty_elf_debug_sections()
+    build_elf64_dynamic_executable_impl(payload, dyn_info, false, empty_dbg)
+}
+
+pub fn build_elf64_dynamic_executable_with_debug(
+    in payload: MachinePayload,
+    in dyn_info: DynamicElfInfo,
+    in dbg: ElfDebugSections,
+) -> Option[Vec[u8]] needs Alloc {
+    build_elf64_dynamic_executable_impl(payload, dyn_info, true, dbg)
 }
 
 pub fn build_pe32plus_executable(in payload: MachinePayload) -> Option[Vec[u8]] needs Alloc {

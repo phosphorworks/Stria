@@ -26,6 +26,7 @@ struct BuildCacheRequest
     bool emitObj = false;
     bool releaseMode = false;
     bool debugSymbols = false;
+    bool debugInfo = false;
     bool keepC = false;
     bool hasHeader = false;
     std::string headerPath;

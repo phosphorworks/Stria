@@ -7,6 +7,7 @@
 #include "Diag.h"
 #include "Lexer.h"
 #include "Sema.h"
+#include "Source.h"
 
 #include <cstdint>
 #include <expected>
@@ -33,6 +34,8 @@ struct NativeEmitOptions
 {
     NativeTarget target = NativeTarget::X86_64LinuxElf;
     bool emitObj = false;
+    bool emitDebugInfo = false;
+    const SourceManager* sources = nullptr;
     std::vector<std::string> extraLinkLibs;
     std::vector<std::string> rpaths;
     std::string dynamicLinker;

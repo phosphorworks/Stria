@@ -8,6 +8,7 @@ module emit_native_model
 import ast
 import captures
 import diag
+import dwarf5
 import intern
 import obj_formats
 import rvsdg_native
@@ -526,6 +527,11 @@ pub struct NativeEmitter {
     dest_ty: u32,
     dest_used: bool,
     xmm2_allocated: bool,
+    emit_debug_info: bool,
+    dbg_funcs: Vec[dwarf5.DwarfFuncInfo],
+    cur_dbg_lines: Vec[dwarf5.DwarfLineEntry],
+    cur_dbg_local_ids: Vec[u32],
+    cur_dbg_pending_prologue_end: bool,
     failed: bool,
 }
 
@@ -2424,6 +2430,52 @@ pub fn pop_scope_discard(inout em: NativeEmitter) {
     }
 }
 
+pub fn record_debug_line(inout em: NativeEmitter, sp: source.Span, is_stmt: bool) needs Alloc {
+    if (!em.emit_debug_info) or (em.inline_depth != 0u32) or (sp.file_id == source.INVALID_FILE) {
+        return
+    }
+    let off = u32.trunc(Vec.len(em.cb.bytes))
+    let is_pro_end = em.cur_dbg_pending_prologue_end and is_stmt
+    if is_pro_end {
+        em.cur_dbg_pending_prologue_end = false
+    }
+    let n = Vec.len(em.cur_dbg_lines)
+    if n > 0usize {
+        let prev = em.cur_dbg_lines[n - 1usize]
+        if prev.code_offset == off {
+            em.cur_dbg_lines[n - 1usize] = dwarf5.DwarfLineEntry.{
+                code_offset: prev.code_offset,
+                span: sp,
+                is_stmt: prev.is_stmt or is_stmt,
+                prologue_end: prev.prologue_end or is_pro_end,
+            }
+            return
+        }
+    }
+    Vec.push(
+        inout em.cur_dbg_lines,
+        dwarf5.DwarfLineEntry.{
+            code_offset: off,
+            span: sp,
+            is_stmt: is_stmt,
+            prologue_end: is_pro_end,
+        },
+    )
+}
+
+pub fn record_debug_local(inout em: NativeEmitter, lid: u32) needs Alloc {
+    if (!em.emit_debug_info) or (em.inline_depth != 0u32) or (lid == 0u32) {
+        return
+    }
+    let n = Vec.len(em.cur_dbg_local_ids)
+    for i in 0usize..n {
+        if em.cur_dbg_local_ids[i] == lid {
+            return
+        }
+    }
+    Vec.push(inout em.cur_dbg_local_ids, lid)
+}
+
 pub fn ensure_local_slot(inout em: NativeEmitter, in sr: sema.SemaResult, lid: u32) -> i32 needs Alloc {
     let i = usize.from(lid)
     if i >= Vec.len(em.local_slots) {
@@ -2435,6 +2487,9 @@ pub fn ensure_local_slot(inout em: NativeEmitter, in sr: sema.SemaResult, lid: u
         let al = type_align(sr.types, ty)
         let ns = alloc_slot(inout em, sz, al)
         em.local_slots[i] = ns
+        if em.emit_debug_info and (em.inline_depth == 0u32) and (i < sema.local_count(sr)) {
+            record_debug_local(inout em, lid)
+        }
     }
     em.local_slots[i]
 }
@@ -2941,6 +2996,11 @@ pub fn new_native_emitter_for_os(
         dest_ty: types.TY_ERROR,
         dest_used: false,
         xmm2_allocated: false,
+        emit_debug_info: false,
+        dbg_funcs: Vec.[dwarf5.DwarfFuncInfo].new(),
+        cur_dbg_lines: Vec.[dwarf5.DwarfLineEntry].new(),
+        cur_dbg_local_ids: Vec.[u32].new(),
+        cur_dbg_pending_prologue_end: false,
         failed: false,
     }
 

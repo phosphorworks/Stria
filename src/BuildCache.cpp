@@ -1133,6 +1133,7 @@ std::optional<std::string> computeBuildCacheKey(const Program& program, const As
     BuildCacheDetail::appendField(payload, "emit_obj", req.emitObj ? "1" : "0");
     BuildCacheDetail::appendField(payload, "release", req.releaseMode ? "1" : "0");
     BuildCacheDetail::appendField(payload, "symbols", req.debugSymbols ? "1" : "0");
+    BuildCacheDetail::appendField(payload, "debug_info", req.debugInfo ? "1" : "0");
     BuildCacheDetail::appendField(payload, "has_header", req.hasHeader ? "1" : "0");
     if (req.hasHeader) {
         BuildCacheDetail::appendField(payload, "header_path",
