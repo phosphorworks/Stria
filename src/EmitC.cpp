@@ -1299,6 +1299,19 @@ private:
                   << "#include <windows.h>\n"
                   << "#endif\n";
         }
+        if (m_sema.usesBacktrace) {
+            m_out << "#if (defined(__linux__) || defined(__FreeBSD__) || defined(__APPLE__)) && (defined(__GNUC__) || "
+                     "defined(__clang__))\n"
+                  << "#include <unwind.h>\n"
+                  << "#elif defined(__GLIBC__) || defined(__APPLE__)\n"
+                  << "#include <execinfo.h>\n"
+                  << "#elif defined(_WIN32)\n"
+                  << "#ifndef WIN32_LEAN_AND_MEAN\n"
+                  << "#define WIN32_LEAN_AND_MEAN\n"
+                  << "#endif\n"
+                  << "#include <windows.h>\n"
+                  << "#endif\n";
+        }
         if (!m_sema.types.allSimdVecTypes().empty() || !m_sema.kernels.empty()) {
             m_out << "#if defined(__SSE2__)\n"
                   << "#include <emmintrin.h>\n"
@@ -1317,6 +1330,12 @@ private:
               << "#define STRIA_COLD __attribute__((cold))\n"
               << "#define STRIA_LIKELY(x) __builtin_expect(!!(x), 1)\n"
               << "#define STRIA_UNLIKELY(x) __builtin_expect(!!(x), 0)\n"
+              << "#elif defined(_MSC_VER)\n"
+              << "#define STRIA_MAYBE_UNUSED\n"
+              << "#define STRIA_NOINLINE __declspec(noinline)\n"
+              << "#define STRIA_COLD\n"
+              << "#define STRIA_LIKELY(x) (x)\n"
+              << "#define STRIA_UNLIKELY(x) (x)\n"
               << "#else\n"
               << "#define STRIA_MAYBE_UNUSED\n"
               << "#define STRIA_NOINLINE\n"
@@ -1757,6 +1776,62 @@ private:
                    "a2, int64_t a3, int64_t a4, int64_t a5) { (void)nr; (void)a0; (void)a1; (void)a2; (void)a3; "
                    "(void)a4; (void)a5; stria_trap(\"Sys.syscall requires Linux or FreeBSD\"); }\n"
                 << "#endif\n\n";
+        }
+        if (m_sema.usesBacktrace) {
+            m_out << "#if (defined(__linux__) || defined(__FreeBSD__) || defined(__APPLE__)) && (defined(__GNUC__) || "
+                     "defined(__clang__))\n"
+                  << "typedef struct stria_bt_unwind_state {\n"
+                  << "    uint64_t* out;\n"
+                  << "    size_t limit;\n"
+                  << "    size_t skip;\n"
+                  << "    size_t count;\n"
+                  << "} stria_bt_unwind_state;\n"
+                  << "STRIA_MAYBE_UNUSED static _Unwind_Reason_Code stria_bt_unwind_cb(struct _Unwind_Context* ctx, "
+                     "void* arg) {\n"
+                  << "    stria_bt_unwind_state* st = (stria_bt_unwind_state*)arg;\n"
+                  << "    uintptr_t ip = _Unwind_GetIP(ctx);\n"
+                  << "    if (ip == 0u) { return _URC_END_OF_STACK; }\n"
+                  << "    if (st->skip > 0u) { st->skip -= 1u; return _URC_NO_REASON; }\n"
+                  << "    if (st->count < st->limit) { st->out[st->count++] = (uint64_t)ip; }\n"
+                  << "    if (st->count >= st->limit) { return _URC_END_OF_STACK; }\n"
+                  << "    return _URC_NO_REASON;\n"
+                  << "}\n"
+                  << "#endif\n"
+                  << "STRIA_MAYBE_UNUSED STRIA_NOINLINE static size_t stria_rt_capture_backtrace(uint64_t* out, "
+                     "size_t cap) {\n"
+                  << "    if (out == NULL || cap == 0u) { return 0u; }\n"
+                  << "    size_t limit = (cap > 128u) ? 128u : cap;\n"
+                  << "#if (defined(__linux__) || defined(__FreeBSD__) || defined(__APPLE__)) && (defined(__GNUC__) || "
+                     "defined(__clang__))\n"
+                  << "    stria_bt_unwind_state st = { out, limit, 2u, 0u };\n"
+                  << "    _Unwind_Backtrace(stria_bt_unwind_cb, &st);\n"
+                  << "    return st.count;\n"
+                  << "#elif defined(__GLIBC__) || defined(__APPLE__)\n"
+                  << "    void* raw[130];\n"
+                  << "    size_t want = limit + 2u;\n"
+                  << "    int n = backtrace(raw, (int)want);\n"
+                  << "    if (n <= 0) { return 0u; }\n"
+                  << "    size_t total = ((size_t)n > want) ? want : (size_t)n;\n"
+                  << "    if (total <= 2u) { return 0u; }\n"
+                  << "    size_t count = total - 2u;\n"
+                  << "    if (count > limit) { count = limit; }\n"
+                  << "    for (size_t i = 0u; i < count; ++i) {\n"
+                  << "        out[i] = (uint64_t)(uintptr_t)raw[i + 2u];\n"
+                  << "    }\n"
+                  << "    return count;\n"
+                  << "#elif defined(_WIN32)\n"
+                  << "    void* raw[128];\n"
+                  << "    USHORT n = CaptureStackBackTrace(2u, (DWORD)limit, raw, NULL);\n"
+                  << "    size_t count = ((size_t)n > limit) ? limit : (size_t)n;\n"
+                  << "    for (size_t i = 0u; i < count; ++i) {\n"
+                  << "        out[i] = (uint64_t)(uintptr_t)raw[i];\n"
+                  << "    }\n"
+                  << "    return count;\n"
+                  << "#else\n"
+                  << "    (void)limit;\n"
+                  << "    return 0u;\n"
+                  << "#endif\n"
+                  << "}\n\n";
         }
         if (m_sema.usesAtomics || m_sema.usesConcurrency) {
             m_out << "STRIA_MAYBE_UNUSED static inline void stria_spin_loop_hint(void) {\n"
@@ -6042,11 +6117,16 @@ private:
         }
     }
 
+    bool fnCallsCaptureBacktrace(uint32_t fnIdx) const
+    {
+        return std::ranges::contains(m_sema.captureBacktraceFns, fnIdx);
+    }
+
     bool shouldEmitInlineHint(uint32_t fnIdx) const
     {
         const auto& fn = m_sema.fns[fnIdx];
         if (!fn.hasBody || fn.isExternC || fn.isCppBridge || fn.isOverlayWrapper || fn.isKernel || fn.isTailCall
-            || fn.declNode == kInvalidNode || fn.declNode >= m_ast.d.size()) {
+            || fnCallsCaptureBacktrace(fnIdx) || fn.declNode == kInvalidNode || fn.declNode >= m_ast.d.size()) {
             return false;
         }
         if (m_strings.view(fn.name) == "main") {
@@ -6074,7 +6154,7 @@ private:
         } else if (isProto) {
             dst << "extern ";
         }
-        if (isExactKernel) {
+        if (isExactKernel || fnCallsCaptureBacktrace(fnIdx)) {
             dst << "STRIA_NOINLINE ";
         }
         dst << cFnReturnType(fn.returnType, fn.errorType) << " " << fnCName(fnIdx) << "(";
@@ -17934,6 +18014,17 @@ private:
             indent(out, ind);
             out << cType(m_sema.nodeTypes[arg0Expr]) << " " << dstTmp << " = " << av0 << ";\n";
             return "stria_sys_os_entropy((uint8_t*)(" + dstTmp + ".data), " + dstTmp + ".len)";
+        }
+        if (tk == TargetKind::SysCaptureBacktrace) {
+            const NodeId arg0Expr = m_ast.a[listItem(s, 0)];
+            const std::string av0 = emitExpr(arg0Expr, out, ind);
+            if (m_sema.nodeTypes[arg0Expr] == kNeverType || av0.empty()) {
+                return {};
+            }
+            const std::string dstTmp = freshTmp();
+            indent(out, ind);
+            out << cType(m_sema.nodeTypes[arg0Expr]) << " " << dstTmp << " = " << av0 << ";\n";
+            return "stria_rt_capture_backtrace((uint64_t*)(" + dstTmp + ".data), " + dstTmp + ".len)";
         }
         if (tk == TargetKind::CPtrNull) {
             return "((" + cType(static_cast<TypeId>(target)) + ")NULL)";

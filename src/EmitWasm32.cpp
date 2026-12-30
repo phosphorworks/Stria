@@ -5162,6 +5162,17 @@ private:
             return true;
         }
 
+        if (tk == TargetKind::SysCaptureBacktrace && argCount == 1U) {
+            const NodeId argExpr = m_ast.a[m_ast.listPool[argStart]];
+            uint32_t sData = 0U;
+            uint32_t sLen = 0U;
+            if (!emitSliceOrVecDataLen(m_ast.spans[id], argExpr, sData, sLen)) {
+                return false;
+            }
+            ptrConst(0U);
+            return true;
+        }
+
         if (tk == TargetKind::SliceLen || tk == TargetKind::SliceAsView || tk == TargetKind::SliceAsMut
             || tk == TargetKind::SliceSub || tk == TargetKind::SliceCopy || tk == TargetKind::SliceCopyAt
             || tk == TargetKind::SliceFill) {
