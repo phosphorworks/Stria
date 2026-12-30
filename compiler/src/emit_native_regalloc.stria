@@ -834,7 +834,9 @@ fn scan_expr_regalloc(inout rs: emit_native_model.RegScanScratch, in pool: ast.A
             }
         }
         let ty = emit_native_model.unwrap_distinct(sr.types, emit_native_model.node_ty(sr, id))
-        if (!emit_native_model.is_unit_or_never(sr.types, ty)) and (!emit_native_model.is_scalar_gp(sr.types, ty)) {
+        let is_if_reg_val = emit_native_model.is_scalar_gp(sr.types, ty) or
+            emit_native_model.is_scalar_float(sr.types, ty) or emit_native_model.is_simd_128(sr.types, ty)
+        if (!emit_native_model.is_unit_or_never(sr.types, ty)) and (!is_if_reg_val) {
             scan_record_scratch_gp(inout rs)
             if emit_native_model.type_size(sr.types, ty) > 32u64 { scan_record_call(inout rs) }
         }
@@ -941,7 +943,7 @@ fn scan_expr_regalloc(inout rs: emit_native_model.RegScanScratch, in pool: ast.A
                     let col_ref = sr.table_eaches[te_idx].cols[ci]
                     let col_idx = usize.from(col_ref.col_index)
                     let cty = sr.types.tables[tp].cols[col_idx].ty
-                    let by_ptr = col_ref.is_inout or types.is_param_passed_by_ptr(sr.types, cty, param.mode)
+                    let by_ptr = col_ref.is_inout or emit_native_model.is_native_param_by_ptr(sr.types, cty, param.mode)
                     if by_ptr and (usize.from(param.local_id) < Vec.len(rs.for_inout_local)) {
                         if rs.for_inout_local[usize.from(param.local_id)] == 0u8 {
                             Vec.push(inout rs.dirty_for_inout, param.local_id)
@@ -980,11 +982,18 @@ fn scan_expr_regalloc(inout rs: emit_native_model.RegScanScratch, in pool: ast.A
                 let arg_node = emit_native_model.list_item(pool, s, ai)
                 let ae = pool.a[usize.from(arg_node)]
                 var is_ptr_arg = (pool.flags[usize.from(arg_node)] & ast.FLAG_INOUT) != 0u32
+                var is_flat_in_tco_copy = false
+                var flat_in_tco_ty: u32 = types.TY_ERROR
                 if usize.from(ai) < pcount {
                     let param = sr.fns[fidx].params[usize.from(ai)]
                     let pty = emit_native_model.unwrap_distinct(sr.types, param.ty)
-                    if types.is_param_passed_by_ptr(sr.types, pty, param.mode) {
+                    if emit_native_model.is_native_param_by_ptr(sr.types, pty, param.mode) {
                         is_ptr_arg = true
+                        if (!will_inline) and (fidx == cur_fn) and sr.fns[fidx].is_tailcall and
+                            (!types.is_param_passed_by_ptr(sr.types, pty, param.mode)) {
+                            is_flat_in_tco_copy = true
+                            flat_in_tco_ty = pty
+                        }
                     }
                 }
                 if is_ptr_arg {
@@ -998,6 +1007,12 @@ fn scan_expr_regalloc(inout rs: emit_native_model.RegScanScratch, in pool: ast.A
                         }
                     } else {
                         scan_mark_place_addr_taken(inout rs, pool, sr, strings, inline_cands, inline_plan, cur_fn, ae)
+                        if is_flat_in_tco_copy {
+                            scan_record_scratch_gp(inout rs)
+                            if emit_native_model.type_size(sr.types, flat_in_tco_ty) > 32u64 {
+                                scan_record_call(inout rs)
+                            }
+                        }
                         let root_ae = emit_native_model.byptr_temp_root(pool, sr, ae)
                         if root_ae != ast.INVALID_NODE {
                             let rty = emit_native_model.unwrap_distinct(sr.types, emit_native_model.node_ty(sr, root_ae))
@@ -1087,8 +1102,21 @@ fn scan_expr_regalloc(inout rs: emit_native_model.RegScanScratch, in pool: ast.A
                     (usize.from(ai) < Vec.len(sr.caps[cci].methods[cmi].params)) {
                     let param = sr.caps[cci].methods[cmi].params[usize.from(ai)]
                     let pty = emit_native_model.unwrap_distinct(sr.types, param.ty)
-                    if types.is_param_passed_by_ptr(sr.types, pty, param.mode) {
+                    if emit_native_model.is_native_param_by_ptr(sr.types, pty, param.mode) {
                         is_ptr_arg = true
+                    }
+                }
+            } else if tk == sema.TGT_CLOSURE_CALL {
+                let fn_ty = emit_native_model.unwrap_distinct(sr.types, target)
+                if types.kind_of(sr.types, fn_ty) == types.TK_FN_TYPE {
+                    let fp = usize.from(types.payload_of(sr.types, fn_ty))
+                    if (usize.from(ai) < Vec.len(sr.types.fn_types[fp].param_types)) and
+                        (usize.from(ai) < Vec.len(sr.types.fn_types[fp].param_modes)) {
+                        let pty = emit_native_model.unwrap_distinct(sr.types, sr.types.fn_types[fp].param_types[usize.from(ai)])
+                        let pmode = sr.types.fn_types[fp].param_modes[usize.from(ai)]
+                        if emit_native_model.is_native_param_by_ptr(sr.types, pty, pmode) {
+                            is_ptr_arg = true
+                        }
                     }
                 }
             }
@@ -1099,7 +1127,7 @@ fn scan_expr_regalloc(inout rs: emit_native_model.RegScanScratch, in pool: ast.A
                     scan_touch_sroa_all(inout rs, emit_native_model.node_tgt(sr, ae))
                 } else {
                     scan_mark_place_addr_taken(inout rs, pool, sr, strings, inline_cands, inline_plan, cur_fn, ae)
-                    if tk == sema.TGT_CAP_CALL {
+                    if (tk == sema.TGT_CAP_CALL) or (tk == sema.TGT_CLOSURE_CALL) {
                         let root_ae = emit_native_model.byptr_temp_root(pool, sr, ae)
                         if root_ae != ast.INVALID_NODE {
                             let rty = emit_native_model.unwrap_distinct(sr.types, emit_native_model.node_ty(sr, root_ae))
@@ -1926,8 +1954,9 @@ pub fn analyze_function_regalloc(
     for pi in 0usize..pcount {
         let param = sr.fns[fidx].params[pi]
         let pty = emit_native_model.unwrap_distinct(sr.types, param.ty)
-        let by_ptr = types.is_param_passed_by_ptr(sr.types, pty, param.mode)
-        if (!by_ptr) and emit_native_model.is_aggregate(sr.types, pty) and (em.reg_scratch.sroa.local_kind[usize.from(param.local_id)] == rvsdg_native.SROA_NONE) and
+        let p_sroa = emit_native_model.sroa_kind_of(em, param.local_id)
+        let by_ptr = emit_native_model.is_callee_readonly_agg_ptr_param(sr, param.local_id, pty, param.mode, p_sroa, is_tco_fn)
+        if (!by_ptr) and emit_native_model.is_aggregate(sr.types, pty) and (p_sroa == rvsdg_native.SROA_NONE) and
             (emit_native_model.type_size(sr.types, pty) > 32u64) {
             has_large_agg_p = true
             break
@@ -1943,7 +1972,8 @@ pub fn analyze_function_regalloc(
             Vec.push(inout em.reg_scratch.dirty_params, plid)
         }
         let pty = emit_native_model.unwrap_distinct(sr.types, param.ty)
-        let by_ptr = types.is_param_passed_by_ptr(sr.types, pty, param.mode)
+        let p_sroa = emit_native_model.sroa_kind_of(em, plid)
+        let by_ptr = emit_native_model.is_callee_readonly_agg_ptr_param(sr, plid, pty, param.mode, p_sroa, is_tco_fn)
         if by_ptr {
             if (plid != 0u32) and (!is_tco_fn) and emit_native_model.is_aggregate(sr.types, pty) and (pli < local_count) {
                 em.reg_scratch.param_by_ptr_agg[pli] = 1u8
@@ -1980,7 +2010,8 @@ pub fn analyze_function_regalloc(
         if types.kind_of(sr.types, pty) == types.TK_FN_TYPE {
             em.reg_scratch.has_closures = true
         }
-        let by_ptr = types.is_param_passed_by_ptr(sr.types, pty, param.mode)
+        let p_sroa = emit_native_model.sroa_kind_of(em, param.local_id)
+        let by_ptr = emit_native_model.is_callee_readonly_agg_ptr_param(sr, param.local_id, pty, param.mode, p_sroa, is_tco_fn)
         if by_ptr and (param.local_id != 0u32) and (usize.from(param.local_id) < local_count) {
             em.reg_scratch.param_by_ptr[usize.from(param.local_id)] = 1u8
         }
@@ -2407,7 +2438,8 @@ pub fn analyze_function_regalloc(
             let param = sr.fns[fidx].params[pi]
             let li = usize.from(param.local_id)
             let pty = emit_native_model.unwrap_distinct(sr.types, param.ty)
-            let by_ptr = types.is_param_passed_by_ptr(sr.types, pty, param.mode)
+            let p_sroa = emit_native_model.sroa_kind_of(em, param.local_id)
+            let by_ptr = emit_native_model.is_callee_readonly_agg_ptr_param(sr, param.local_id, pty, param.mode, p_sroa, false)
             if (!by_ptr) and (!types.needs_drop(sr.types, pty)) and (li < local_count) and
                 (em.reg_scratch.touch_count[li] <= 1u32) and (em.reg_scratch.addr_taken[li] == 0u8) and (em.reg_scratch.local_captured[li] == 0u8) and
                 (em.local_reg[li] == emit_native_model.REG_NONE) and (em.local_xmm_reg[li] == emit_native_model.REG_NONE) and
