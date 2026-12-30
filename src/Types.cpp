@@ -1318,7 +1318,10 @@ TypeLayout layoutOfImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& acti
     case TypeKind::JoinHandle:
     case TypeKind::ArcBox:
     case TypeKind::WeakBox:
+    case TypeKind::WeakLock:
         return TypeLayout{sizeof(void*), alignof(void*), false, true};
+    case TypeKind::Atomic:
+        return layoutOfImpl(pool, pool.atomicInfo(id).elem, active);
     case TypeKind::Id:
         return TypeLayout{8, 4, false, true};
     case TypeKind::String:

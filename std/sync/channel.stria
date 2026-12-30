@@ -8,6 +8,9 @@ module std/sync/channel
 import std/mem as mem
 import std/sync/condvar as condvar
 import std/sync/futex as futex
+import std/time/duration as duration
+import std/time/instant as instant
+import std/traits as traits
 
 const I64_MAX: i64 = 9223372036854775807i64
 
@@ -867,6 +870,695 @@ pub fn oneshot[T: Send]() -> Oneshot[T] {
     Oneshot.[T].new()
 }
 
+// Errors returned by BroadcastReceiver receive operations.
+@flat
+pub enum BroadcastError {
+    Empty,
+    Lagged(u64),
+    Closed,
+}
+
+impl traits.Eq for BroadcastError {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .Empty => match b { .Empty => true, _ => false },
+            .Lagged(la) => match b { .Lagged(lb) => la == lb, _ => false },
+            .Closed => match b { .Closed => true, _ => false },
+        }
+    }
+}
+
+struct BroadcastState[T: Send + Plain] {
+    ring: Vec[Option[T]],
+    capacity: usize,
+    next_seq: u64,
+    closed: bool,
+}
+
+struct BroadcastCore[T: Send + Plain] {
+    state: WeakLock[BroadcastState[T]],
+    notify: condvar.Condvar,
+    rx_anchor: ArcBox[u8],
+}
+
+// Multi-producer handle for a bounded BroadcastChannel.
+pub struct BroadcastSender[T: Send + Plain] {
+    core: ArcBox[BroadcastCore[T]],
+    capacity: usize,
+}
+
+// Independent subscriber handle for a bounded BroadcastChannel tracking its own read cursor.
+pub struct BroadcastReceiver[T: Send + Plain] {
+    core: ArcBox[BroadcastCore[T]],
+    rx_token: Option[ArcBox[u8]],
+    cursor: u64,
+    capacity: usize,
+}
+
+// Bounded multi-producer, multi-consumer broadcast channel delivering each message to every active subscriber.
+pub struct BroadcastChannel[T: Send + Plain] {
+    core: ArcBox[BroadcastCore[T]],
+    capacity: usize,
+}
+
+@flat
+struct BroadcastReadResult[T: Plain] {
+    kind: u8,
+    val: Option[T],
+    skipped: u64,
+    next_cursor: u64,
+    snap: u32,
+}
+
+const BCAST_OK: u8 = 0u8
+const BCAST_EMPTY: u8 = 1u8
+const BCAST_LAGGED: u8 = 2u8
+const BCAST_CLOSED: u8 = 3u8
+
+fn broadcast_core_new[T: Send + Plain](capacity: usize) -> (ArcBox[BroadcastCore[T]], usize) needs Alloc {
+    let actual = if capacity == 0usize { 1usize } else { capacity }
+    var ring = Vec.[Option[T]].with_capacity(actual)
+    for _ in 0usize..actual {
+        Vec.push(inout ring, Option.[T].None)
+    }
+    let st = BroadcastState.[T].{
+        ring: move ring,
+        capacity: actual,
+        next_seq: 0u64,
+        closed: false,
+    }
+    let core = ArcBox.[BroadcastCore[T]].new(BroadcastCore.[T].{
+        state: WeakLock.[BroadcastState[T]].new(move st),
+        notify: condvar.Condvar.new(),
+        rx_anchor: ArcBox.[u8].new(0u8),
+    })
+    (move core, actual)
+}
+
+fn broadcast_core_rx_count[T: Send + Plain](in core: ArcBox[BroadcastCore[T]]) -> usize {
+    ArcBox.with_ref(in core, |in c| -> usize {
+        let sc = ArcBox.strong_count(in c.rx_anchor)
+        if sc > 0usize { sc - 1usize } else { 0usize }
+    })
+}
+
+fn broadcast_core_subscribe[T: Send + Plain](
+    in core: ArcBox[BroadcastCore[T]],
+    capacity: usize,
+) -> BroadcastReceiver[T] {
+    let start_seq = ArcBox.with_ref(in core, |in c| -> u64 {
+        var seq: u64 = 0u64
+        weak_section(c.state) {
+        } upgrade |inout st| {
+            seq = st.next_seq
+        }
+        seq
+    })
+    let tok = ArcBox.with_ref(in core, |in c| -> ArcBox[u8] {
+        ArcBox.clone(in c.rx_anchor)
+    })
+    BroadcastReceiver.[T].{
+        core: ArcBox.clone(in core),
+        rx_token: Option.[ArcBox[u8]].Some(move tok),
+        cursor: start_seq,
+        capacity: capacity,
+    }
+}
+
+fn broadcast_core_send[T: Send + Plain](in core: ArcBox[BroadcastCore[T]], val: T) -> usize fails SendError {
+    var closed_now = false
+    ArcBox.with_ref(in core, |in c| {
+        weak_section(c.state) {
+        } upgrade |inout st| {
+            if st.closed {
+                closed_now = true
+            } else {
+                let idx = usize.trunc(st.next_seq % u64.from(st.capacity))
+                st.ring[idx] = Option.[T].Some(val)
+                st.next_seq = st.next_seq + 1u64
+            }
+        }
+        if !closed_now {
+            condvar.Condvar.notify_all(in c.notify)
+        }
+    })
+    if closed_now {
+        fail SendError.Closed
+    }
+    broadcast_core_rx_count.[T](in core)
+}
+
+fn broadcast_core_close[T: Send + Plain](in core: ArcBox[BroadcastCore[T]]) {
+    ArcBox.with_ref(in core, |in c| {
+        weak_section(c.state) {
+        } upgrade |inout st| {
+            st.closed = true
+        }
+        condvar.Condvar.notify_all(in c.notify)
+    })
+}
+
+fn broadcast_core_is_closed[T: Send + Plain](in core: ArcBox[BroadcastCore[T]]) -> bool {
+    ArcBox.with_ref(in core, |in c| -> bool {
+        var res = false
+        weak_section(c.state) {
+        } upgrade |inout st| {
+            res = st.closed
+        }
+        res
+    })
+}
+
+fn broadcast_core_try_read[T: Send + Plain](
+    in core: ArcBox[BroadcastCore[T]],
+    cursor: u64,
+) -> BroadcastReadResult[T] {
+    ArcBox.with_ref(in core, |in c| -> BroadcastReadResult[T] {
+        var res = BroadcastReadResult.[T].{
+            kind: BCAST_EMPTY,
+            val: Option.[T].None,
+            skipped: 0u64,
+            next_cursor: cursor,
+            snap: 0u32,
+        }
+        weak_section(c.state) {
+        } upgrade |inout st| {
+            let cap_u64 = u64.from(st.capacity)
+            let oldest = if st.next_seq > cap_u64 { st.next_seq - cap_u64 } else { 0u64 }
+            if cursor < oldest {
+                res.kind = BCAST_LAGGED
+                res.skipped = oldest - cursor
+                res.next_cursor = oldest
+            } else if cursor < st.next_seq {
+                let idx = usize.trunc(cursor % cap_u64)
+                res.kind = BCAST_OK
+                res.val = st.ring[idx]
+                res.next_cursor = cursor + 1u64
+            } else if st.closed {
+                res.kind = BCAST_CLOSED
+            } else {
+                res.kind = BCAST_EMPTY
+                res.snap = condvar.Condvar.epoch(in c.notify)
+            }
+        }
+        res
+    })
+}
+
+impl[T: Send + Plain] BroadcastChannel[T] {
+    // Creates a bounded BroadcastChannel. Capacity 0 clamps to 1.
+    pub fn new(capacity: usize) -> Self needs Alloc {
+        let (core, actual) = broadcast_core_new.[T](capacity)
+        Self.{ core: move core, capacity: actual }
+    }
+
+    // Creates a bounded BroadcastChannel and returns an initial (BroadcastSender, BroadcastReceiver) pair.
+    pub fn channel(capacity: usize) -> (BroadcastSender[T], BroadcastReceiver[T]) needs Alloc {
+        let (core, actual) = broadcast_core_new.[T](capacity)
+        let rx = broadcast_core_subscribe.[T](in core, actual)
+        let tx = BroadcastSender.[T].{ core: move core, capacity: actual }
+        (move tx, move rx)
+    }
+
+    // Returns a clonable BroadcastSender handle attached to ch.
+    pub fn sender(in ch: Self) -> BroadcastSender[T] {
+        BroadcastSender.[T].{
+            core: ArcBox.clone(in ch.core),
+            capacity: ch.capacity,
+        }
+    }
+
+    // Subscribes a new BroadcastReceiver starting at the current channel tail.
+    pub fn subscribe(in ch: Self) -> BroadcastReceiver[T] {
+        broadcast_core_subscribe.[T](in ch.core, ch.capacity)
+    }
+
+    // Broadcasts val to all active receivers and returns the active receiver count, failing Closed when closed.
+    pub fn send(in ch: Self, val: T) -> usize fails SendError {
+        broadcast_core_send.[T](in ch.core, val)?
+    }
+
+    // Returns the number of currently active subscribers.
+    pub fn receiver_count(in ch: Self) -> usize {
+        broadcast_core_rx_count.[T](in ch.core)
+    }
+
+    // Returns the ring capacity of ch.
+    pub fn capacity(in ch: Self) -> usize {
+        ch.capacity
+    }
+
+    // Closes ch and wakes all blocked subscribers.
+    pub fn close(in ch: Self) {
+        broadcast_core_close.[T](in ch.core)
+    }
+
+    // Returns true when ch has been closed.
+    pub fn is_closed(in ch: Self) -> bool {
+        broadcast_core_is_closed.[T](in ch.core)
+    }
+}
+
+impl[T: Send + Plain] BroadcastSender[T] {
+    // Clones this sender handle so multiple producers can broadcast concurrently.
+    pub fn clone_sender(in tx: Self) -> Self {
+        Self.{
+            core: ArcBox.clone(in tx.core),
+            capacity: tx.capacity,
+        }
+    }
+
+    // Subscribes a new BroadcastReceiver starting at the current tail sequence.
+    pub fn subscribe(in tx: Self) -> BroadcastReceiver[T] {
+        broadcast_core_subscribe.[T](in tx.core, tx.capacity)
+    }
+
+    // Broadcasts val to all active receivers and returns the active receiver count, failing Closed when closed.
+    pub fn send(in tx: Self, val: T) -> usize fails SendError {
+        broadcast_core_send.[T](in tx.core, val)?
+    }
+
+    // Returns the number of currently active subscribers.
+    pub fn receiver_count(in tx: Self) -> usize {
+        broadcast_core_rx_count.[T](in tx.core)
+    }
+
+    // Returns the ring capacity of the underlying broadcast channel.
+    pub fn capacity(in tx: Self) -> usize {
+        tx.capacity
+    }
+
+    // Closes the broadcast channel and wakes all blocked subscribers.
+    pub fn close(in tx: Self) {
+        broadcast_core_close.[T](in tx.core)
+    }
+
+    // Returns true when the broadcast channel is closed.
+    pub fn is_closed(in tx: Self) -> bool {
+        broadcast_core_is_closed.[T](in tx.core)
+    }
+}
+
+impl[T: Send + Plain] BroadcastReceiver[T] {
+    // Attempts to receive the next broadcast value without blocking.
+    pub fn try_recv(inout rx: Self) -> T fails BroadcastError {
+        let res = broadcast_core_try_read.[T](in rx.core, rx.cursor)
+        rx.cursor = res.next_cursor
+        if res.kind == BCAST_OK {
+            match res.val {
+                .Some(v) => {
+                    return v
+                }
+                .None => {
+                    fail BroadcastError.Empty
+                }
+            }
+        }
+        if res.kind == BCAST_LAGGED {
+            fail BroadcastError.Lagged(res.skipped)
+        }
+        if res.kind == BCAST_CLOSED {
+            fail BroadcastError.Closed
+        }
+        fail BroadcastError.Empty
+    }
+
+    // Blocks until a value is available, lag is detected, or the channel closes.
+    pub fn recv(inout rx: Self) -> T fails BroadcastError {
+        loop {
+            let res = broadcast_core_try_read.[T](in rx.core, rx.cursor)
+            rx.cursor = res.next_cursor
+            if res.kind == BCAST_OK {
+                match res.val {
+                    .Some(v) => {
+                        return v
+                    }
+                    .None => {
+                        fail BroadcastError.Empty
+                    }
+                }
+            }
+            if res.kind == BCAST_LAGGED {
+                fail BroadcastError.Lagged(res.skipped)
+            }
+            if res.kind == BCAST_CLOSED {
+                fail BroadcastError.Closed
+            }
+            if target.os == .Wasi {
+                fail BroadcastError.Empty
+            }
+            let snap = res.snap
+            ArcBox.with_ref(in rx.core, |in c| {
+                condvar.Condvar.wait(in c.notify, snap)
+            })
+        }
+    }
+
+    // Waits up to timeout_ns nanoseconds for the next broadcast value, failing Empty on timeout.
+    pub fn recv_timeout_ns(inout rx: Self, timeout_ns: i64) -> T fails BroadcastError {
+        if timeout_ns <= 0i64 {
+            return Self.try_recv(inout rx)?
+        }
+        let now = futex.monotonic_now_ns()
+        if (now < 0i64) or (now > (I64_MAX - timeout_ns)) {
+            return Self.recv(inout rx)?
+        }
+        let deadline = now + timeout_ns
+        loop {
+            let res = broadcast_core_try_read.[T](in rx.core, rx.cursor)
+            rx.cursor = res.next_cursor
+            if res.kind == BCAST_OK {
+                match res.val {
+                    .Some(v) => {
+                        return v
+                    }
+                    .None => {
+                        fail BroadcastError.Empty
+                    }
+                }
+            }
+            if res.kind == BCAST_LAGGED {
+                fail BroadcastError.Lagged(res.skipped)
+            }
+            if res.kind == BCAST_CLOSED {
+                fail BroadcastError.Closed
+            }
+            if target.os == .Wasi {
+                fail BroadcastError.Empty
+            }
+            let snap = res.snap
+            let woken = ArcBox.with_ref(in rx.core, |in c| -> bool {
+                condvar.Condvar.wait_deadline_ns(in c.notify, snap, deadline)
+            })
+            if !woken {
+                return Self.try_recv(inout rx)?
+            }
+        }
+    }
+
+    // Waits up to dur for the next broadcast value, failing Empty on timeout.
+    pub fn recv_timeout(inout rx: Self, dur: duration.Duration) -> T fails BroadcastError {
+        let ns = duration.Duration.as_nanos(dur)
+        let capped = if ns > u64.trunc(I64_MAX) { I64_MAX } else { bitcast.[i64](ns) }
+        Self.recv_timeout_ns(inout rx, capped)?
+    }
+
+    // Creates a fresh subscriber positioned at the current tail of the same broadcast channel.
+    pub fn resubscribe(in rx: Self) -> Self {
+        broadcast_core_subscribe.[T](in rx.core, rx.capacity)
+    }
+
+    // Releases this receiver's active subscription token early, decrementing receiver_count immediately.
+    pub fn unsubscribe(inout rx: Self) {
+        rx.rx_token = Option.[ArcBox[u8]].None
+    }
+
+    // Returns the number of unread messages currently queued ahead of this receiver's cursor.
+    pub fn len(in rx: Self) -> usize {
+        let cur = rx.cursor
+        ArcBox.with_ref(in rx.core, |in c| -> usize {
+            var n: usize = 0usize
+            weak_section(c.state) {
+            } upgrade |inout st| {
+                let cap_u64 = u64.from(st.capacity)
+                let oldest = if st.next_seq > cap_u64 { st.next_seq - cap_u64 } else { 0u64 }
+                let eff = if cur < oldest { oldest } else { cur }
+                if st.next_seq > eff {
+                    n = usize.trunc(st.next_seq - eff)
+                }
+            }
+            n
+        })
+    }
+
+    // Returns true when this receiver has no unread messages waiting.
+    pub fn is_empty(in rx: Self) -> bool {
+        Self.len(in rx) == 0usize
+    }
+
+    // Returns true when the underlying broadcast channel is closed.
+    pub fn is_closed(in rx: Self) -> bool {
+        broadcast_core_is_closed.[T](in rx.core)
+    }
+}
+
+// Creates a bounded broadcast channel and returns its initial (BroadcastSender, BroadcastReceiver) pair.
+pub fn broadcast[T: Send + Plain](capacity: usize) -> (BroadcastSender[T], BroadcastReceiver[T]) needs Alloc {
+    BroadcastChannel.[T].channel(capacity)
+}
+
+// ---- Multi-channel Select ----
+
+// Non-blocking poll result returned by a single SelectOp arm.
+@flat
+pub enum SelectStatus {
+    Ready,
+    Closed,
+    Pending,
+}
+
+impl traits.Eq for SelectStatus {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .Ready => match b { .Ready => true, _ => false },
+            .Closed => match b { .Closed => true, _ => false },
+            .Pending => match b { .Pending => true, _ => false },
+        }
+    }
+}
+
+// Outcome returned by select_try, select_timeout_ns, select_timeout, and Selector.
+@flat
+pub enum SelectResult {
+    Ready(usize),
+    Closed(usize),
+    WouldBlock,
+    TimedOut,
+}
+
+impl traits.Eq for SelectResult {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .Ready(ia) => match b { .Ready(ib) => ia == ib, _ => false },
+            .Closed(ia) => match b { .Closed(ib) => ia == ib, _ => false },
+            .WouldBlock => match b { .WouldBlock => true, _ => false },
+            .TimedOut => match b { .TimedOut => true, _ => false },
+        }
+    }
+}
+
+// Operation descriptor passed to multi-channel select callbacks.
+@flat
+pub enum SelectOp {
+    Recv(usize),
+    Send(usize),
+}
+
+impl traits.Eq for SelectOp {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .Recv(ia) => match b { .Recv(ib) => ia == ib, _ => false },
+            .Send(ia) => match b { .Send(ib) => ia == ib, _ => false },
+        }
+    }
+}
+
+// Stateful fair round-robin multi-channel selector advancing its start cursor after each selection.
+@flat
+pub struct Selector {
+    cursor: usize,
+}
+
+fn poll_arms_once(
+    arm_count: usize,
+    start_idx: usize,
+    inout poll_arm: fn mut(usize) -> SelectStatus needs ..
+) -> SelectResult needs .. {
+    if arm_count == 0usize {
+        return SelectResult.WouldBlock
+    }
+    let start = start_idx % arm_count
+    var has_closed = false
+    var first_closed: usize = 0usize
+    for step in 0usize..arm_count {
+        let idx = (start + step) % arm_count
+        let st = poll_arm(idx)
+        match st {
+            .Ready => {
+                return SelectResult.Ready(idx)
+            }
+            .Closed => {
+                if !has_closed {
+                    has_closed = true
+                    first_closed = idx
+                }
+            }
+            .Pending => {},
+        }
+    }
+    if has_closed {
+        return SelectResult.Closed(first_closed)
+    }
+    SelectResult.WouldBlock
+}
+
+// Polls arm_count channel arms once in round-robin order starting at start_idx without blocking.
+pub fn select_try(
+    arm_count: usize,
+    start_idx: usize,
+    move poll_arm: fn mut(usize) -> SelectStatus needs ..
+) -> SelectResult needs .. {
+    var cb = move poll_arm
+    poll_arms_once(arm_count, start_idx, inout cb)
+}
+
+// Polls a slice of SelectOp descriptors once in round-robin order starting at start_idx.
+pub fn select_ops_try(
+    ops: view [SelectOp],
+    start_idx: usize,
+    move poll_op: fn mut(SelectOp) -> SelectStatus needs ..
+) -> SelectResult needs .. {
+    var cb = move poll_op
+    let n = Slice.len(ops)
+    select_try(n, start_idx, |idx| cb(ops[idx]))
+}
+
+// Polls arm_count channel arms in round-robin order until Ready, Closed, or timeout_ns nanoseconds elapse.
+pub fn select_timeout_ns(
+    arm_count: usize,
+    start_idx: usize,
+    timeout_ns: i64,
+    move poll_arm: fn mut(usize) -> SelectStatus needs ..
+) -> SelectResult needs .. {
+    var cb = move poll_arm
+    let first = poll_arms_once(arm_count, start_idx, inout cb)
+    match first {
+        .Ready(idx) => {
+            return SelectResult.Ready(idx)
+        }
+        .Closed(idx) => {
+            return SelectResult.Closed(idx)
+        }
+        _ => {},
+    }
+    if (timeout_ns <= 0i64) or (arm_count == 0usize) or (target.os == .Wasi) {
+        return SelectResult.TimedOut
+    }
+    let start_now = futex.monotonic_now_ns()
+    if start_now < 0i64 {
+        return SelectResult.TimedOut
+    }
+    let deadline = if start_now > (I64_MAX - timeout_ns) { I64_MAX } else { start_now + timeout_ns }
+    var iters: u32 = 0u32
+    loop {
+        let res = poll_arms_once(arm_count, start_idx, inout cb)
+        match res {
+            .Ready(idx) => {
+                return SelectResult.Ready(idx)
+            }
+            .Closed(idx) => {
+                return SelectResult.Closed(idx)
+            }
+            _ => {},
+        }
+        let now = futex.monotonic_now_ns()
+        if (now < 0i64) or (now >= deadline) {
+            return SelectResult.TimedOut
+        }
+        if iters < 0xFFFFFFFFu32 {
+            iters = iters + 1u32
+        }
+        if iters <= 16u32 {
+            futex.spin_loop_hint()
+        } else if iters <= 32u32 {
+            futex.yield_now()
+        } else {
+            let rem = deadline - now
+            let shift = if (iters - 33u32) > 5u32 { 5u32 } else { iters - 33u32 }
+            let backoff = 50000u64 << u64.from(shift)
+            let cap_backoff = if backoff > 1000000u64 { 1000000u64 } else { backoff }
+            let rem_u = u64.trunc(rem)
+            let nap = if rem_u > cap_backoff { cap_backoff } else { rem_u }
+            instant.sleep(duration.Duration.from_nanos(nap))
+        }
+    }
+}
+
+// Polls arm_count channel arms in round-robin order until Ready, Closed, or dur elapses.
+pub fn select_timeout(
+    arm_count: usize,
+    start_idx: usize,
+    dur: duration.Duration,
+    move poll_arm: fn mut(usize) -> SelectStatus needs ..
+) -> SelectResult needs .. {
+    let ns = duration.Duration.as_nanos(dur)
+    let capped = if ns > u64.trunc(I64_MAX) { I64_MAX } else { bitcast.[i64](ns) }
+    select_timeout_ns(arm_count, start_idx, capped, move poll_arm)
+}
+
+impl Selector {
+    // Creates a fair round-robin Selector starting at arm 0.
+    pub fn new() -> Self {
+        Self.{ cursor: 0usize }
+    }
+
+    // Polls arm_count arms once in fair round-robin order and advances the cursor past the chosen arm.
+    pub fn select_try(
+        inout sel: Self,
+        arm_count: usize,
+        move poll_arm: fn mut(usize) -> SelectStatus needs ..
+    ) -> SelectResult needs .. {
+        var cb = move poll_arm
+        let res = poll_arms_once(arm_count, sel.cursor, inout cb)
+        if arm_count > 0usize {
+            match res {
+                .Ready(idx) => {
+                    sel.cursor = (idx + 1usize) % arm_count
+                }
+                .Closed(idx) => {
+                    sel.cursor = (idx + 1usize) % arm_count
+                }
+                _ => {},
+            }
+        }
+        res
+    }
+
+    // Polls arm_count arms in fair round-robin order up to timeout_ns nanoseconds and advances the cursor.
+    pub fn select_timeout_ns(
+        inout sel: Self,
+        arm_count: usize,
+        timeout_ns: i64,
+        move poll_arm: fn mut(usize) -> SelectStatus needs ..
+    ) -> SelectResult needs .. {
+        let res = select_timeout_ns(arm_count, sel.cursor, timeout_ns, move poll_arm)
+        if arm_count > 0usize {
+            match res {
+                .Ready(idx) => {
+                    sel.cursor = (idx + 1usize) % arm_count
+                }
+                .Closed(idx) => {
+                    sel.cursor = (idx + 1usize) % arm_count
+                }
+                _ => {},
+            }
+        }
+        res
+    }
+
+    // Polls arm_count arms in fair round-robin order up to dur and advances the cursor.
+    pub fn select_timeout(
+        inout sel: Self,
+        arm_count: usize,
+        dur: duration.Duration,
+        move poll_arm: fn mut(usize) -> SelectStatus needs ..
+    ) -> SelectResult needs .. {
+        let ns = duration.Duration.as_nanos(dur)
+        let capped = if ns > u64.trunc(I64_MAX) { I64_MAX } else { bitcast.[i64](ns) }
+        Self.select_timeout_ns(inout sel, arm_count, capped, move poll_arm)
+    }
+}
+
 test "bounded channel transfers values and affine strings across scoped tasks" {
     let ch = Channel.[i64].bounded(4usize)
     assert(Channel.capacity(in ch) == 4usize)
@@ -1287,4 +1979,217 @@ test "unbounded channel and oneshot cross-task handoff timeout and zero leaks" {
         Oneshot.close(in o_abort)
     }
     assert(Atomic.load(saw_abort_closed, .seq_cst))
+}
+
+test "broadcast channel multi-subscriber lagging close and fair multi-channel select" {
+    // 1. BroadcastChannel fan-out, receiver_count tracking, lagging recovery, and close.
+    let (tx, rx1_init) = broadcast.[i64](2usize)
+    var rx1 = move rx1_init
+    var rx2 = BroadcastSender.subscribe(in tx)
+    assert(BroadcastSender.receiver_count(in tx) == 2usize)
+
+    let n1 = BroadcastSender.send(in tx, 10i64) catch |_| {
+        assert(false)
+        0usize
+    }
+    assert(n1 == 2usize)
+    let _ = (BroadcastSender.send(in tx, 20i64) catch |_| {
+        assert(false)
+        0usize
+    })
+    // rx1 reads both without lagging.
+    let r1a = BroadcastReceiver.try_recv(inout rx1) catch |_| {
+        assert(false)
+        0i64
+    }
+    let r1b = BroadcastReceiver.try_recv(inout rx1) catch |_| {
+        assert(false)
+        0i64
+    }
+    assert((r1a == 10i64) and (r1b == 20i64))
+
+    // Overflow ring past capacity=2 so rx2 lags by 2 messages (10 and 20 overwritten by 30 and 40).
+    let _ = (BroadcastSender.send(in tx, 30i64) catch |_| {
+        assert(false)
+        0usize
+    })
+    let _ = (BroadcastSender.send(in tx, 40i64) catch |_| {
+        assert(false)
+        0usize
+    })
+    var lagged_n: u64 = 0u64
+    let _ = (BroadcastReceiver.try_recv(inout rx2) catch |e| {
+        match e {
+            .Lagged(skipped) => { lagged_n = skipped },
+            _ => assert(false),
+        }
+        0i64
+    })
+    assert(lagged_n == 2u64)
+    let r2a = BroadcastReceiver.try_recv(inout rx2) catch |_| {
+        assert(false)
+        0i64
+    }
+    let r2b = BroadcastReceiver.try_recv(inout rx2) catch |_| {
+        assert(false)
+        0i64
+    }
+    assert((r2a == 30i64) and (r2b == 40i64))
+
+    BroadcastReceiver.unsubscribe(inout rx2)
+    assert(BroadcastSender.receiver_count(in tx) == 1usize)
+    BroadcastSender.close(in tx)
+    // rx1 drains remaining 30, 40 before seeing Closed.
+    let r1c = BroadcastReceiver.try_recv(inout rx1) catch |_| {
+        assert(false)
+        0i64
+    }
+    let r1d = BroadcastReceiver.try_recv(inout rx1) catch |_| {
+        assert(false)
+        0i64
+    }
+    assert((r1c == 30i64) and (r1d == 40i64))
+    var saw_bcast_closed = false
+    let _ = (BroadcastReceiver.try_recv(inout rx1) catch |e| {
+        match e {
+            .Closed => { saw_bcast_closed = true },
+            _ => assert(false),
+        }
+        0i64
+    })
+    assert(saw_bcast_closed)
+
+    // 2. Fair round-robin Select across bounded Channel, unbounded Channel, Oneshot, and BroadcastReceiver.
+    let ch_a = Channel.[i64].bounded(4usize)
+    let ch_b = unbounded.[i64]()
+    let o_c = oneshot.[i64]()
+    let (btx, brx_init) = broadcast.[i64](4usize)
+    var brx = move brx_init
+    let _ = (Channel.try_send(in ch_a, 100i64) catch |_| assert(false))
+    let _ = (Channel.try_send(in ch_a, 101i64) catch |_| assert(false))
+    let _ = (Channel.try_send(in ch_b, 200i64) catch |_| assert(false))
+    let _ = (Oneshot.send(in o_c, 300i64) catch |_| assert(false))
+    let _ = (BroadcastSender.send(in btx, 400i64) catch |_| {
+        assert(false)
+        0usize
+    })
+
+    var sel = Selector.new()
+    var got_vals = Vec.[i64].new()
+    for _ in 0..5 {
+        var val: i64 = 0i64
+        let res = Selector.select_try(inout sel, 4usize, |arm| {
+            if arm == 0usize {
+                var ok = true
+                var closed = false
+                let v = Channel.try_recv(in ch_a) catch |e| {
+                    ok = false
+                    match e { .Closed => { closed = true }, .Empty => {} }
+                    0i64
+                }
+                if ok {
+                    val = v
+                    return SelectStatus.Ready
+                }
+                if closed {
+                    return SelectStatus.Closed
+                }
+                return SelectStatus.Pending
+            }
+            if arm == 1usize {
+                var ok = true
+                var closed = false
+                let v = Channel.try_recv(in ch_b) catch |e| {
+                    ok = false
+                    match e { .Closed => { closed = true }, .Empty => {} }
+                    0i64
+                }
+                if ok {
+                    val = v
+                    return SelectStatus.Ready
+                }
+                if closed {
+                    return SelectStatus.Closed
+                }
+                return SelectStatus.Pending
+            }
+            if arm == 2usize {
+                var ok = true
+                var closed = false
+                let v = Oneshot.try_recv(in o_c) catch |e| {
+                    ok = false
+                    match e { .Closed => { closed = true }, _ => {} }
+                    0i64
+                }
+                if ok {
+                    val = v
+                    return SelectStatus.Ready
+                }
+                if closed {
+                    return SelectStatus.Closed
+                }
+                return SelectStatus.Pending
+            }
+            var ok = true
+            var closed = false
+            let v = BroadcastReceiver.try_recv(inout brx) catch |e| {
+                ok = false
+                match e { .Closed => { closed = true }, _ => {} }
+                0i64
+            }
+            if ok {
+                val = v
+                return SelectStatus.Ready
+            }
+            if closed {
+                return SelectStatus.Closed
+            }
+            SelectStatus.Pending
+        })
+        match res {
+            .Ready(_) => Vec.push(inout got_vals, val),
+            _ => assert(false),
+        }
+    }
+    // Fair round-robin order visits arm 0 (100), arm 1 (200), arm 2 (300), arm 3 (400), then wraps to arm 0 (101).
+    assert(Vec.len(got_vals) == 5usize)
+    assert((got_vals[0usize] == 100i64) and (got_vals[1usize] == 200i64) and (got_vals[2usize] == 300i64) and (got_vals[3usize] == 400i64) and (got_vals[4usize] == 101i64))
+
+    // 3. Cross-task blocking BroadcastReceiver.recv and select_timeout_ns.
+    let (live_tx, live_rx_init) = broadcast.[i64](4usize)
+    var live_rx = move live_rx_init
+    let ch_wake = Channel.[i64].bounded(2usize)
+    let got_cross = Atomic.[i64].new(0i64)
+    scope |sc| {
+        let _ = Scope.spawn(inout sc, par || {
+            let _ = (BroadcastSender.send(in live_tx, 55i64) catch |_| {
+                assert(false)
+                0usize
+            })
+            let _ = (Channel.send(in ch_wake, 77i64) catch |_| assert(false))
+        })
+        let bv = BroadcastReceiver.recv(inout live_rx) catch |_| {
+            assert(false)
+            0i64
+        }
+        var sv: i64 = 0i64
+        let sres = select_timeout_ns(1usize, 0usize, 500000000i64, |_arm| {
+            var ok = true
+            let v = Channel.try_recv(in ch_wake) catch |_| {
+                ok = false
+                0i64
+            }
+            if ok {
+                sv = v
+                return SelectStatus.Ready
+            }
+            SelectStatus.Pending
+        })
+        match sres {
+            .Ready(idx) => assert(idx == 0usize),
+            _ => assert(false),
+        }
+        Atomic.store(got_cross, bv + sv, .seq_cst)
+    }
+    assert(Atomic.load(got_cross, .seq_cst) == 132i64)
 }

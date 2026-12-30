@@ -1,0 +1,1090 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/fs/glob
+
+// Full POSIX and gitignore-grade glob pattern compiler, polynomial-time NFA matcher,
+// and capability-based filesystem globbing via std/fs/vfs.Fs.
+
+import std/algo as algo
+import std/fs/path as path
+import std/fs/vfs as fsvfs
+import std/mem as mem
+import std/text/utf8 as utf8
+import std/traits as traits
+
+const MAX_BRACE_DEPTH: usize = 16usize
+const MAX_INSTS: usize = 8192usize
+const MAX_WALK_DEPTH: usize = 128usize
+
+// Instruction opcodes for the compiled glob NFA.
+const OP_MATCH: u8 = 0u8
+const OP_LIT: u8 = 1u8
+const OP_ANY: u8 = 2u8
+const OP_STAR: u8 = 3u8
+const OP_GLOBSTAR: u8 = 4u8
+const OP_CLASS: u8 = 5u8
+const OP_SPLIT: u8 = 6u8
+const OP_JMP: u8 = 7u8
+
+// POSIX character class bit flags inside a compiled CharClass.
+const POSIX_ALPHA: u32 = 1u32 << 0u32
+const POSIX_DIGIT: u32 = 1u32 << 1u32
+const POSIX_ALNUM: u32 = 1u32 << 2u32
+const POSIX_SPACE: u32 = 1u32 << 3u32
+const POSIX_LOWER: u32 = 1u32 << 4u32
+const POSIX_UPPER: u32 = 1u32 << 5u32
+const POSIX_XDIGIT: u32 = 1u32 << 6u32
+const POSIX_BLANK: u32 = 1u32 << 7u32
+const POSIX_CNTRL: u32 = 1u32 << 8u32
+const POSIX_GRAPH: u32 = 1u32 << 9u32
+const POSIX_PRINT: u32 = 1u32 << 10u32
+const POSIX_PUNCT: u32 = 1u32 << 11u32
+const POSIX_WORD: u32 = 1u32 << 12u32
+const POSIX_ASCII: u32 = 1u32 << 13u32
+
+// Errors reported by Pattern.compile on malformed glob syntax.
+@flat
+pub enum GlobError {
+    UnclosedBracket,
+    EmptyCharClass,
+    InvalidCharRange,
+    UnknownPosixClass,
+    TrailingEscape,
+    UnclosedBrace,
+    UnmatchedCloseBrace,
+    NestingTooDeep,
+    PatternTooComplex,
+}
+
+impl traits.Eq for GlobError {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        glob_error_code(a) == glob_error_code(b)
+    }
+}
+
+impl traits.Display for GlobError {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        String.push_str(inout out, glob_error_message(self))
+    }
+}
+
+impl traits.Debug for GlobError {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .UnclosedBracket => String.push_str(inout out, "GlobError.UnclosedBracket"),
+            .EmptyCharClass => String.push_str(inout out, "GlobError.EmptyCharClass"),
+            .InvalidCharRange => String.push_str(inout out, "GlobError.InvalidCharRange"),
+            .UnknownPosixClass => String.push_str(inout out, "GlobError.UnknownPosixClass"),
+            .TrailingEscape => String.push_str(inout out, "GlobError.TrailingEscape"),
+            .UnclosedBrace => String.push_str(inout out, "GlobError.UnclosedBrace"),
+            .UnmatchedCloseBrace => String.push_str(inout out, "GlobError.UnmatchedCloseBrace"),
+            .NestingTooDeep => String.push_str(inout out, "GlobError.NestingTooDeep"),
+            .PatternTooComplex => String.push_str(inout out, "GlobError.PatternTooComplex"),
+        }
+    }
+}
+
+fn glob_error_code(e: GlobError) -> u32 {
+    match e {
+        .UnclosedBracket => 0u32,
+        .EmptyCharClass => 1u32,
+        .InvalidCharRange => 2u32,
+        .UnknownPosixClass => 3u32,
+        .TrailingEscape => 4u32,
+        .UnclosedBrace => 5u32,
+        .UnmatchedCloseBrace => 6u32,
+        .NestingTooDeep => 7u32,
+        .PatternTooComplex => 8u32,
+    }
+}
+
+fn glob_error_message(e: GlobError) -> Str {
+    match e {
+        .UnclosedBracket => "unclosed '[' character class in glob pattern",
+        .EmptyCharClass => "empty character class in glob pattern",
+        .InvalidCharRange => "invalid character range in glob pattern",
+        .UnknownPosixClass => "unknown POSIX character class in glob pattern",
+        .TrailingEscape => "trailing backslash escape in glob pattern",
+        .UnclosedBrace => "unclosed '{' brace group in glob pattern",
+        .UnmatchedCloseBrace => "unmatched '}' in glob pattern",
+        .NestingTooDeep => "brace group nesting exceeds maximum depth",
+        .PatternTooComplex => "compiled glob pattern exceeds instruction limit",
+    }
+}
+
+// Controls path separator, leading dot, and case sensitivity rules during matching.
+@flat
+pub struct MatchOptions {
+    case_sensitive: bool,
+    require_literal_separator: bool,
+    require_literal_leading_dot: bool,
+}
+
+impl MatchOptions {
+    // Returns default options: case-sensitive, literal '/', wildcards may match leading '.'.
+    pub fn default() -> Self {
+        Self.{
+            case_sensitive: true,
+            require_literal_separator: true,
+            require_literal_leading_dot: false,
+        }
+    }
+
+    // Returns strict Unix shell options: case-sensitive, literal '/', and literal leading '.'.
+    pub fn unix() -> Self {
+        Self.{
+            case_sensitive: true,
+            require_literal_separator: true,
+            require_literal_leading_dot: true,
+        }
+    }
+
+    // Constructs custom MatchOptions.
+    pub fn new(
+        case_sensitive: bool,
+        require_literal_separator: bool,
+        require_literal_leading_dot: bool,
+    ) -> Self {
+        Self.{
+            case_sensitive: case_sensitive,
+            require_literal_separator: require_literal_separator,
+            require_literal_leading_dot: require_literal_leading_dot,
+        }
+    }
+}
+
+impl traits.Eq for MatchOptions {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        (a.case_sensitive == b.case_sensitive) and
+            (a.require_literal_separator == b.require_literal_separator) and
+            (a.require_literal_leading_dot == b.require_literal_leading_dot)
+    }
+}
+
+@flat
+struct CharRange {
+    lo: u32,
+    hi: u32,
+}
+
+@flat
+struct CharClass {
+    negated: bool,
+    range_start: u32,
+    range_len: u32,
+    posix_mask: u32,
+}
+
+@flat
+struct Inst {
+    op: u8,
+    a: u32,
+    b: u32,
+}
+
+// Compiled glob pattern backed by a flat NFA for O(N * M) worst-case matching.
+pub struct Pattern {
+    source: String,
+    insts: Vec[Inst],
+    classes: Vec[CharClass],
+    ranges: Vec[CharRange],
+    has_globstar: bool,
+    max_seps: usize,
+}
+
+struct Compiler {
+    cps: Vec[u32],
+    pos: usize,
+    insts: Vec[Inst],
+    classes: Vec[CharClass],
+    ranges: Vec[CharRange],
+    has_globstar: bool,
+}
+
+fn decode_codepoints(s: Str) -> Vec[u32] needs Alloc {
+    let n = Slice.len(s)
+    var out = Vec.[u32].with_capacity(n)
+    var pos: usize = 0usize
+    loop {
+        if pos >= n {
+            break
+        }
+        let dec = utf8.decode_next(s, pos)
+        if dec.ok {
+            Vec.push(inout out, dec.codepoint)
+            pos = pos + dec.len
+        } else {
+            Vec.push(inout out, u32.from(s[pos]))
+            pos = pos + 1usize
+        }
+    }
+    move out
+}
+
+fn fold_ascii_lower(cp: u32) -> u32 {
+    if (cp >= 0x41u32) and (cp <= 0x5Au32) {
+        return cp + 32u32
+    }
+    cp
+}
+
+fn cp_eq(a: u32, b: u32, case_sensitive: bool) -> bool {
+    if case_sensitive {
+        return a == b
+    }
+    fold_ascii_lower(a) == fold_ascii_lower(b)
+}
+
+fn match_posix_class(cp: u32, mask: u32, case_sensitive: bool) -> bool {
+    if mask == 0u32 {
+        return false
+    }
+    let is_lower = (cp >= 0x61u32) and (cp <= 0x7Au32)
+    let is_upper = (cp >= 0x41u32) and (cp <= 0x5Au32)
+    let is_alpha = is_lower or is_upper
+    let is_digit = (cp >= 0x30u32) and (cp <= 0x39u32)
+    let is_alnum = is_alpha or is_digit
+    let is_space = (cp == 0x20u32) or (cp == 0x09u32) or (cp == 0x0Au32) or (cp == 0x0Bu32) or (cp == 0x0Cu32) or (cp == 0x0Du32)
+    let is_blank = (cp == 0x20u32) or (cp == 0x09u32)
+    let is_xdigit = is_digit or ((cp >= 0x41u32) and (cp <= 0x46u32)) or ((cp >= 0x61u32) and (cp <= 0x66u32))
+    let is_cntrl = (cp < 0x20u32) or (cp == 0x7Fu32)
+    let is_graph = (cp >= 0x21u32) and (cp <= 0x7Eu32)
+    let is_print = (cp >= 0x20u32) and (cp <= 0x7Eu32)
+    let is_punct = is_graph and (!is_alnum)
+    let is_word = is_alnum or (cp == 0x5Fu32)
+    let is_ascii = cp <= 0x7Fu32
+
+    if ((mask & POSIX_ALPHA) != 0u32) and is_alpha { return true }
+    if ((mask & POSIX_DIGIT) != 0u32) and is_digit { return true }
+    if ((mask & POSIX_ALNUM) != 0u32) and is_alnum { return true }
+    if ((mask & POSIX_SPACE) != 0u32) and is_space { return true }
+    if ((mask & POSIX_LOWER) != 0u32) and (is_lower or ((!case_sensitive) and is_upper)) { return true }
+    if ((mask & POSIX_UPPER) != 0u32) and (is_upper or ((!case_sensitive) and is_lower)) { return true }
+    if ((mask & POSIX_XDIGIT) != 0u32) and is_xdigit { return true }
+    if ((mask & POSIX_BLANK) != 0u32) and is_blank { return true }
+    if ((mask & POSIX_CNTRL) != 0u32) and is_cntrl { return true }
+    if ((mask & POSIX_GRAPH) != 0u32) and is_graph { return true }
+    if ((mask & POSIX_PRINT) != 0u32) and is_print { return true }
+    if ((mask & POSIX_PUNCT) != 0u32) and is_punct { return true }
+    if ((mask & POSIX_WORD) != 0u32) and is_word { return true }
+    if ((mask & POSIX_ASCII) != 0u32) and is_ascii { return true }
+    false
+}
+
+fn match_char_class(in pat: Pattern, cidx: usize, cp: u32, case_sensitive: bool) -> bool {
+    let cc = pat.classes[cidx]
+    var matched = match_posix_class(cp, cc.posix_mask, case_sensitive)
+    if !matched {
+        let start = usize.from(cc.range_start)
+        let end = start + usize.from(cc.range_len)
+        for i in start..end {
+            let r = pat.ranges[i]
+            if case_sensitive {
+                if (cp >= r.lo) and (cp <= r.hi) {
+                    matched = true
+                    break
+                }
+            } else {
+                let lcp = fold_ascii_lower(cp)
+                if (cp >= r.lo) and (cp <= r.hi) {
+                    matched = true
+                    break
+                }
+                if (lcp >= 0x61u32) and (lcp <= 0x7Au32) {
+                    let ucp = lcp - 32u32
+                    if ((ucp >= r.lo) and (ucp <= r.hi)) or ((lcp >= r.lo) and (lcp <= r.hi)) {
+                        matched = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if cc.negated { !matched } else { matched }
+}
+
+fn emit_inst(inout comp: Compiler, op: u8, a: u32, b: u32) -> u32 needs Alloc fails GlobError {
+    if Vec.len(comp.insts) >= MAX_INSTS {
+        fail GlobError.PatternTooComplex
+    }
+    let idx = u32.trunc(Vec.len(comp.insts))
+    Vec.push(inout comp.insts, Inst.{ op: op, a: a, b: b })
+    idx
+}
+
+fn parse_posix_name(in cps: Vec[u32], start: usize, end: usize) -> u32 needs Alloc fails GlobError {
+    let n = end - start
+    var name_buf = Vec.[u8].with_capacity(n)
+    for i in start..end {
+        let cp = cps[i]
+        if cp > 0x7Fu32 {
+            fail GlobError.UnknownPosixClass
+        }
+        Vec.push(inout name_buf, u8.trunc(cp))
+    }
+    let name: Str = Vec.as_slice(name_buf)
+    if name == "alpha" { return POSIX_ALPHA }
+    if name == "digit" { return POSIX_DIGIT }
+    if name == "alnum" { return POSIX_ALNUM }
+    if name == "space" { return POSIX_SPACE }
+    if name == "lower" { return POSIX_LOWER }
+    if name == "upper" { return POSIX_UPPER }
+    if name == "xdigit" { return POSIX_XDIGIT }
+    if name == "blank" { return POSIX_BLANK }
+    if name == "cntrl" { return POSIX_CNTRL }
+    if name == "graph" { return POSIX_GRAPH }
+    if name == "print" { return POSIX_PRINT }
+    if name == "punct" { return POSIX_PUNCT }
+    if name == "word" { return POSIX_WORD }
+    if name == "ascii" { return POSIX_ASCII }
+    fail GlobError.UnknownPosixClass
+}
+
+fn parse_char_class(inout comp: Compiler) -> u32 needs Alloc fails GlobError {
+    let total = Vec.len(comp.cps)
+    // Consume '['.
+    comp.pos = comp.pos + 1usize
+    if comp.pos >= total {
+        fail GlobError.UnclosedBracket
+    }
+    var negated = false
+    if (comp.cps[comp.pos] == u32.from('!')) or (comp.cps[comp.pos] == u32.from('^')) {
+        negated = true
+        comp.pos = comp.pos + 1usize
+    }
+    let range_start = u32.trunc(Vec.len(comp.ranges))
+    var posix_mask: u32 = 0u32
+    var item_count: usize = 0usize
+
+    loop {
+        if comp.pos >= total {
+            fail GlobError.UnclosedBracket
+        }
+        let c = comp.cps[comp.pos]
+        if (c == u32.from(']')) and (item_count > 0usize) {
+            comp.pos = comp.pos + 1usize
+            break
+        }
+        if (c == u32.from(']')) and (item_count == 0usize) {
+            // Check whether this is an empty class `[]` or literal `]` as first char `[]a]`.
+            if ((comp.pos + 1usize) >= total) {
+                fail GlobError.EmptyCharClass
+            }
+            // Look ahead for a later closing ']' inside this bracket expression. If none exists, `[]` is empty.
+            var has_later_close = false
+            var j = comp.pos + 1usize
+            loop {
+                if j >= total {
+                    break
+                }
+                let jc = comp.cps[j]
+                if jc == u32.from('\\') {
+                    j = j + 2usize
+                    continue
+                }
+                if jc == u32.from('[') {
+                    if ((j + 1usize) < total) and (comp.cps[j + 1usize] == u32.from(':')) {
+                        j = j + 2usize
+                        loop {
+                            if (j + 1usize) >= total {
+                                j = total
+                                break
+                            }
+                            if (comp.cps[j] == u32.from(':')) and (comp.cps[j + 1usize] == u32.from(']')) {
+                                j = j + 2usize
+                                break
+                            }
+                            j = j + 1usize
+                        }
+                        continue
+                    }
+                    break
+                }
+                if jc == u32.from(']') {
+                    has_later_close = true
+                    break
+                }
+                j = j + 1usize
+            }
+            if !has_later_close {
+                fail GlobError.EmptyCharClass
+            }
+        }
+        // Check for POSIX class `[:name:]`.
+        if (c == u32.from('[')) and ((comp.pos + 1usize) < total) and (comp.cps[comp.pos + 1usize] == u32.from(':')) {
+            var k = comp.pos + 2usize
+            var found_end = false
+            loop {
+                if (k + 1usize) >= total {
+                    break
+                }
+                if (comp.cps[k] == u32.from(':')) and (comp.cps[k + 1usize] == u32.from(']')) {
+                    found_end = true
+                    break
+                }
+                k = k + 1usize
+            }
+            if !found_end {
+                fail GlobError.UnclosedBracket
+            }
+            let flag = parse_posix_name(in comp.cps, comp.pos + 2usize, k)?
+            posix_mask = posix_mask | flag
+            comp.pos = k + 2usize
+            item_count = item_count + 1usize
+            continue
+        }
+        var lo = c
+        if c == u32.from('\\') {
+            comp.pos = comp.pos + 1usize
+            if comp.pos >= total {
+                fail GlobError.TrailingEscape
+            }
+            lo = comp.cps[comp.pos]
+        }
+        comp.pos = comp.pos + 1usize
+
+        // Check for range `lo-hi`.
+        if ((comp.pos + 1usize) < total) and
+            (comp.cps[comp.pos] == u32.from('-')) and
+            (comp.cps[comp.pos + 1usize] != u32.from(']'))
+        {
+            comp.pos = comp.pos + 1usize
+            var hi = comp.cps[comp.pos]
+            if hi == u32.from('\\') {
+                comp.pos = comp.pos + 1usize
+                if comp.pos >= total {
+                    fail GlobError.TrailingEscape
+                }
+                hi = comp.cps[comp.pos]
+            }
+            comp.pos = comp.pos + 1usize
+            if lo > hi {
+                fail GlobError.InvalidCharRange
+            }
+            Vec.push(inout comp.ranges, CharRange.{ lo: lo, hi: hi })
+            item_count = item_count + 1usize
+        } else {
+            Vec.push(inout comp.ranges, CharRange.{ lo: lo, hi: lo })
+            item_count = item_count + 1usize
+        }
+    }
+
+    if item_count == 0usize {
+        fail GlobError.EmptyCharClass
+    }
+    let range_len = u32.trunc(Vec.len(comp.ranges)) - range_start
+    let cidx = u32.trunc(Vec.len(comp.classes))
+    Vec.push(
+        inout comp.classes,
+        CharClass.{
+            negated: negated,
+            range_start: range_start,
+            range_len: range_len,
+            posix_mask: posix_mask,
+        },
+    )
+    emit_inst(inout comp, OP_CLASS, cidx, 0u32)?
+}
+
+fn compile_seq(inout comp: Compiler, depth: usize, in_brace: bool) -> usize needs Alloc fails GlobError {
+    let total = Vec.len(comp.cps)
+    var max_seps: usize = 0usize
+    loop {
+        if comp.pos >= total {
+            if in_brace {
+                fail GlobError.UnclosedBrace
+            }
+            break
+        }
+        let c = comp.cps[comp.pos]
+        if in_brace and ((c == u32.from(',')) or (c == u32.from('}'))) {
+            break
+        }
+        if (!in_brace) and (c == u32.from('}')) {
+            fail GlobError.UnmatchedCloseBrace
+        }
+        if c == u32.from('{') {
+            if depth >= MAX_BRACE_DEPTH {
+                fail GlobError.NestingTooDeep
+            }
+            let bseps = compile_brace(inout comp, depth + 1usize)?
+            max_seps = max_seps + bseps
+            continue
+        }
+        if c == u32.from('\\') {
+            comp.pos = comp.pos + 1usize
+            if comp.pos >= total {
+                fail GlobError.TrailingEscape
+            }
+            let esc = comp.cps[comp.pos]
+            comp.pos = comp.pos + 1usize
+            if esc == u32.from('/') {
+                max_seps = max_seps + 1usize
+            }
+            let _ = emit_inst(inout comp, OP_LIT, esc, 0u32)?
+            continue
+        }
+        if c == u32.from('[') {
+            let _ = parse_char_class(inout comp)?
+            continue
+        }
+        if c == u32.from('?') {
+            comp.pos = comp.pos + 1usize
+            let _ = emit_inst(inout comp, OP_ANY, 0u32, 0u32)?
+            continue
+        }
+        if c == u32.from('*') {
+            // Check for globstar `**` (collapsing consecutive stars).
+            var stars: usize = 0usize
+            loop {
+                if (comp.pos < total) and (comp.cps[comp.pos] == u32.from('*')) {
+                    stars = stars + 1usize
+                    comp.pos = comp.pos + 1usize
+                } else {
+                    break
+                }
+            }
+            if stars >= 2usize {
+                comp.has_globstar = true
+                if (comp.pos < total) and (comp.cps[comp.pos] == u32.from('/')) {
+                    // `**/`: matches zero or more path segments including the trailing '/'.
+                    comp.pos = comp.pos + 1usize
+                    let split_idx = emit_inst(inout comp, OP_SPLIT, 0u32, 0u32)?
+                    let gs_idx = emit_inst(inout comp, OP_GLOBSTAR, 0u32, 0u32)?
+                    let _ = emit_inst(inout comp, OP_LIT, u32.from('/'), 0u32)?
+                    let after_idx = u32.trunc(Vec.len(comp.insts))
+                    comp.insts[usize.from(split_idx)].a = after_idx
+                    comp.insts[usize.from(split_idx)].b = gs_idx
+                } else {
+                    let _ = emit_inst(inout comp, OP_GLOBSTAR, 0u32, 0u32)?
+                }
+            } else {
+                let _ = emit_inst(inout comp, OP_STAR, 0u32, 0u32)?
+            }
+            continue
+        }
+        comp.pos = comp.pos + 1usize
+        if c == u32.from('/') {
+            max_seps = max_seps + 1usize
+        }
+        let _ = emit_inst(inout comp, OP_LIT, c, 0u32)?
+    }
+    max_seps
+}
+
+fn compile_brace(inout comp: Compiler, depth: usize) -> usize needs Alloc fails GlobError {
+    // Consume '{'.
+    comp.pos = comp.pos + 1usize
+    let total = Vec.len(comp.cps)
+    var jmps = Vec.[u32].new()
+    var prev_split: u32 = 0xFFFFFFFFu32
+    var branch_idx: usize = 0usize
+    var max_branch_seps: usize = 0usize
+
+    loop {
+        let split_pos = emit_inst(inout comp, OP_SPLIT, 0u32, 0u32)?
+        let body_start = u32.trunc(Vec.len(comp.insts))
+        if prev_split != 0xFFFFFFFFu32 {
+            comp.insts[usize.from(prev_split)].b = split_pos
+        }
+        comp.insts[usize.from(split_pos)].a = body_start
+        let bseps = compile_seq(inout comp, depth, true)?
+        if bseps > max_branch_seps {
+            max_branch_seps = bseps
+        }
+        if comp.pos >= total {
+            fail GlobError.UnclosedBrace
+        }
+        let delim = comp.cps[comp.pos]
+        comp.pos = comp.pos + 1usize
+        if delim == u32.from(',') {
+            let jmp_pos = emit_inst(inout comp, OP_JMP, 0u32, 0u32)?
+            Vec.push(inout jmps, jmp_pos)
+            prev_split = split_pos
+            branch_idx = branch_idx + 1usize
+            continue
+        }
+        if delim == u32.from('}') {
+            // Last branch needs no second target on its split. Convert its split into a direct jump.
+            comp.insts[usize.from(split_pos)].op = OP_JMP
+            comp.insts[usize.from(split_pos)].a = body_start
+            comp.insts[usize.from(split_pos)].b = 0u32
+            break
+        }
+        fail GlobError.UnclosedBrace
+    }
+
+    let end_pc = u32.trunc(Vec.len(comp.insts))
+    let nj = Vec.len(jmps)
+    for i in 0usize..nj {
+        comp.insts[usize.from(jmps[i])].a = end_pc
+    }
+    let _ = branch_idx
+    max_branch_seps
+}
+
+fn add_state(
+    in pat: Pattern,
+    pc: u32,
+    inout list: Vec[u32],
+    inout visited: Vec[u32],
+    gen: u32,
+    inout stack: Vec[u32],
+) needs Alloc {
+    Vec.clear(inout stack)
+    Vec.push(inout stack, pc)
+    loop {
+        match Vec.pop(inout stack) {
+            .None => {
+                break
+            }
+            .Some(cur) => {
+                let cu = usize.from(cur)
+                if cu >= Vec.len(pat.insts) {
+                    continue
+                }
+                if visited[cu] == gen {
+                    continue
+                }
+                visited[cu] = gen
+                let inst = pat.insts[cu]
+                if inst.op == OP_JMP {
+                    Vec.push(inout stack, inst.a)
+                } else if inst.op == OP_SPLIT {
+                    Vec.push(inout stack, inst.b)
+                    Vec.push(inout stack, inst.a)
+                } else if (inst.op == OP_STAR) or (inst.op == OP_GLOBSTAR) {
+                    Vec.push(inout list, cur)
+                    Vec.push(inout stack, cur + 1u32)
+                } else {
+                    Vec.push(inout list, cur)
+                }
+            }
+        }
+    }
+}
+
+fn run_nfa(in pat: Pattern, text: Str, opts: MatchOptions) -> bool needs Alloc {
+    let cps = decode_codepoints(text)
+    let text_len = Vec.len(cps)
+    let n_insts = Vec.len(pat.insts)
+    var cur = Vec.[u32].with_capacity(n_insts)
+    var next = Vec.[u32].with_capacity(n_insts)
+    var visited = Vec.[u32].with_capacity(n_insts)
+    Vec.resize(inout visited, n_insts, 0u32)
+    var stack = Vec.[u32].with_capacity(32usize)
+    var gen: u32 = 1u32
+
+    add_state(in pat, 0u32, inout cur, inout visited, gen, inout stack)
+
+    for i in 0usize..text_len {
+        let cp = cps[i]
+        let is_sep = cp == u32.from('/')
+        let at_comp_start = (i == 0usize) or (cps[i - 1usize] == u32.from('/'))
+        let is_leading_dot = at_comp_start and (cp == u32.from('.'))
+        let block_wildcard = opts.require_literal_leading_dot and is_leading_dot
+
+        Vec.clear(inout next)
+        gen = gen +% 1u32
+        if gen == 0u32 {
+            var vs = Vec.as_mut_slice(inout visited)
+            Slice.fill(inout vs, 0u32)
+            gen = 1u32
+        }
+
+        let nc = Vec.len(cur)
+        for ci in 0usize..nc {
+            let pc = cur[ci]
+            let inst = pat.insts[usize.from(pc)]
+            if inst.op == OP_LIT {
+                if cp_eq(cp, inst.a, opts.case_sensitive) {
+                    add_state(in pat, pc + 1u32, inout next, inout visited, gen, inout stack)
+                }
+            } else if inst.op == OP_ANY {
+                if (!block_wildcard) and ((!opts.require_literal_separator) or (!is_sep)) {
+                    add_state(in pat, pc + 1u32, inout next, inout visited, gen, inout stack)
+                }
+            } else if inst.op == OP_STAR {
+                if (!block_wildcard) and ((!opts.require_literal_separator) or (!is_sep)) {
+                    add_state(in pat, pc, inout next, inout visited, gen, inout stack)
+                }
+            } else if inst.op == OP_GLOBSTAR {
+                if !block_wildcard {
+                    add_state(in pat, pc, inout next, inout visited, gen, inout stack)
+                }
+            } else if inst.op == OP_CLASS {
+                if (!block_wildcard) and ((!opts.require_literal_separator) or (!is_sep)) {
+                    if match_char_class(in pat, usize.from(inst.a), cp, opts.case_sensitive) {
+                        add_state(in pat, pc + 1u32, inout next, inout visited, gen, inout stack)
+                    }
+                }
+            }
+        }
+        let tmp = move cur
+        cur = move next
+        next = move tmp
+        if Vec.is_empty(cur) {
+            return false
+        }
+    }
+
+    let nc = Vec.len(cur)
+    for ci in 0usize..nc {
+        if pat.insts[usize.from(cur[ci])].op == OP_MATCH {
+            return true
+        }
+    }
+    false
+}
+
+impl Pattern {
+    // Compiles pattern into a validated polynomial-time glob NFA.
+    pub fn compile(pattern: Str) -> Self needs Alloc fails GlobError {
+        var comp = Compiler.{
+            cps: decode_codepoints(pattern),
+            pos: 0usize,
+            insts: Vec.[Inst].new(),
+            classes: Vec.[CharClass].new(),
+            ranges: Vec.[CharRange].new(),
+            has_globstar: false,
+        }
+        let max_seps = compile_seq(inout comp, 0usize, false)?
+        let _ = emit_inst(inout comp, OP_MATCH, 0u32, 0u32)?
+        let Compiler { insts, classes, ranges, has_globstar, .. } = move comp
+        Self.{
+            source: String.from_str(pattern),
+            insts: move insts,
+            classes: move classes,
+            ranges: move ranges,
+            has_globstar: has_globstar,
+            max_seps: max_seps,
+        }
+    }
+
+    // Returns the original pattern text.
+    pub fn as_str(in pat: Self) -> Str {
+        String.as_str(pat.source)
+    }
+
+    // Returns true when pat matches text using default MatchOptions.
+    pub fn matches(in pat: Self, text: Str) -> bool needs Alloc {
+        run_nfa(in pat, text, MatchOptions.default())
+    }
+
+    // Returns true when pat matches text using explicit MatchOptions.
+    pub fn matches_with(in pat: Self, text: Str, opts: MatchOptions) -> bool needs Alloc {
+        run_nfa(in pat, text, opts)
+    }
+}
+
+// Compiles pattern and tests whether it matches text with default MatchOptions.
+pub fn matches(pattern: Str, text: Str) -> bool needs Alloc fails GlobError {
+    let pat = Pattern.compile(pattern)?
+    Pattern.matches(in pat, text)
+}
+
+// Compiles pattern and tests whether it matches text with custom MatchOptions.
+pub fn matches_with(pattern: Str, text: Str, opts: MatchOptions) -> bool needs Alloc fails GlobError {
+    let pat = Pattern.compile(pattern)?
+    Pattern.matches_with(in pat, text, opts)
+}
+
+fn has_glob_meta(seg: Str) -> bool {
+    let n = Slice.len(seg)
+    for i in 0usize..n {
+        let b = seg[i]
+        if (b == '*') or (b == '?') or (b == '[') or (b == '{') or (b == '\\') {
+            return true
+        }
+    }
+    false
+}
+
+fn split_static_prefix(pattern: Str) -> (String, String) needs Alloc {
+    let n = Slice.len(pattern)
+    let is_abs = (n > 0usize) and (pattern[0usize] == '/')
+    var pos: usize = if is_abs { 1usize } else { 0usize }
+    var last_static_end: usize = pos
+    var has_static = false
+
+    loop {
+        if pos >= n {
+            break
+        }
+        var slash = pos
+        loop {
+            if (slash >= n) or (pattern[slash] == '/') {
+                break
+            }
+            slash = slash + 1usize
+        }
+        let seg = Slice.sub(pattern, pos, slash)
+        if has_glob_meta(seg) {
+            break
+        }
+        if slash < n {
+            last_static_end = slash
+            has_static = true
+            pos = slash + 1usize
+        } else {
+            break
+        }
+    }
+
+    if is_abs {
+        if !has_static {
+            let rel = if n > 1usize { Slice.sub(pattern, 1usize, n) } else { "" }
+            return (String.from_str("/"), String.from_str(rel))
+        }
+        let base = Slice.sub(pattern, 0usize, last_static_end)
+        let rel = if (last_static_end + 1usize) <= n { Slice.sub(pattern, last_static_end + 1usize, n) } else { "" }
+        return (String.from_str(base), String.from_str(rel))
+    }
+
+    if !has_static {
+        return (String.from_str("."), String.from_str(pattern))
+    }
+    let base = Slice.sub(pattern, 0usize, last_static_end)
+    let rel = if (last_static_end + 1usize) <= n { Slice.sub(pattern, last_static_end + 1usize, n) } else { "" }
+    (String.from_str(base), String.from_str(rel))
+}
+
+fn sort_strings(inout items: Vec[String]) needs Alloc {
+    let n = Vec.len(items)
+    if n <= 1usize {
+        return
+    }
+    var order = Vec.[usize].with_capacity(n)
+    for i in 0usize..n {
+        Vec.push(inout order, i)
+    }
+    {
+        var ord_slice = Vec.as_mut_slice(inout order)
+        algo.sort_by(inout ord_slice, |a, b| String.cmp(in items[a], in items[b]))
+    }
+    var sorted = Vec.[String].with_capacity(n)
+    for i in 0usize..n {
+        Vec.push(inout sorted, String.from_str(String.as_str(items[order[i]])))
+    }
+    items = move sorted
+}
+
+fn walk_collect_matches(
+    in pat: Pattern,
+    opts: MatchOptions,
+    dir_fs_path: Str,
+    rel_prefix: Str,
+    depth: usize,
+    inout matches_out: Vec[String],
+) needs fsvfs.Fs, Alloc fails fsvfs.FsError {
+    if depth >= MAX_WALK_DEPTH {
+        return
+    }
+    var names = fsvfs.Fs.read_dir(dir_fs_path)?
+    sort_strings(inout names)
+    let n = Vec.len(names)
+    for i in 0usize..n {
+        let name = String.as_str(names[i])
+        let full_path = path.join(dir_fs_path, name)
+        let rel_path = if Slice.len(rel_prefix) == 0usize {
+            String.from_str(name)
+        } else {
+            path.join(rel_prefix, name)
+        }
+        let rel_s = String.as_str(rel_path)
+        if Pattern.matches_with(in pat, rel_s, opts) {
+            Vec.push(inout matches_out, String.from_str(rel_s))
+        }
+        let full_s = String.as_str(full_path)
+        var is_sub_dir = false
+        let meta = fsvfs.Fs.lstat(full_s) catch |_| {
+            fsvfs.Metadata.{ kind: fsvfs.FileKind.Other, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+        }
+        match meta.kind {
+            .Directory => {
+                is_sub_dir = true
+            }
+            _ => {},
+        }
+        if is_sub_dir {
+            let max_recurse_depth = if (!pat.has_globstar) and opts.require_literal_separator {
+                pat.max_seps
+            } else {
+                MAX_WALK_DEPTH - 1usize
+            }
+            if depth < max_recurse_depth {
+                walk_collect_matches(in pat, opts, full_s, rel_s, depth + 1usize, inout matches_out)?
+            }
+        }
+    }
+}
+
+// Walks root via the Fs capability and returns sorted relative paths matching pattern.
+pub fn glob_in_with(
+    root: Str,
+    pattern: Str,
+    opts: MatchOptions,
+) -> Vec[String] needs fsvfs.Fs, Alloc fails GlobError | fsvfs.FsError {
+    let pat = Pattern.compile(pattern)?
+    var out = Vec.[String].new()
+    walk_collect_matches(in pat, opts, root, "", 0usize, inout out)?
+    sort_strings(inout out)
+    move out
+}
+
+// Walks root via the Fs capability and returns sorted relative paths matching pattern using default options.
+pub fn glob_in(root: Str, pattern: Str) -> Vec[String] needs fsvfs.Fs, Alloc fails GlobError | fsvfs.FsError {
+    glob_in_with(root, pattern, MatchOptions.default())?
+}
+
+// Resolves pattern's static directory prefix, walks via Fs, and returns sorted matching paths.
+pub fn glob_with(pattern: Str, opts: MatchOptions) -> Vec[String] needs fsvfs.Fs, Alloc fails GlobError | fsvfs.FsError {
+    let (base, rel_pat) = split_static_prefix(pattern)
+    let base_s = String.as_str(base)
+    let rel_s = String.as_str(rel_pat)
+    let rel_matches = glob_in_with(base_s, rel_s, opts)?
+    if base_s == "." {
+        return move rel_matches
+    }
+    let n = Vec.len(rel_matches)
+    var joined = Vec.[String].with_capacity(n)
+    for i in 0usize..n {
+        Vec.push(inout joined, path.join(base_s, String.as_str(rel_matches[i])))
+    }
+    move joined
+}
+
+// Resolves pattern's static directory prefix, walks via Fs, and returns sorted matching paths using default options.
+pub fn glob(pattern: Str) -> Vec[String] needs fsvfs.Fs, Alloc fails GlobError | fsvfs.FsError {
+    glob_with(pattern, MatchOptions.default())?
+}
+
+fn verify_glob_patterns() needs Alloc {
+    // 1. Basic wildcards and globstar across directory boundaries.
+    assert(matches("*.stria", "main.stria") catch |_| false)
+    assert(!(matches("*.stria", "dir/main.stria") catch |_| true))
+    assert(matches("**/*.stria", "main.stria") catch |_| false)
+    assert(matches("**/*.stria", "a/b/c/main.stria") catch |_| false)
+    assert(matches("src/**/test/*.stria", "src/test/a.stria") catch |_| false)
+    assert(matches("src/**/test/*.stria", "src/x/y/test/a.stria") catch |_| false)
+    assert(matches("foo/?ar.txt", "foo/bar.txt") catch |_| false)
+    assert(!(matches("foo/?ar.txt", "foo//ar.txt") catch |_| true))
+
+    // 2. Character classes, negation, ranges, escapes, and POSIX classes.
+    assert(matches("[a-z][0-9].log", "k7.log") catch |_| false)
+    assert(!(matches("[!a-z][0-9].log", "k7.log") catch |_| true))
+    assert(matches("[^a-z][0-9].log", "Z7.log") catch |_| false)
+    assert(matches("[[:alpha:]][[:digit:]][[:xdigit:]]", "a9F") catch |_| false)
+    assert(matches("[[:upper:]][[:lower:]][[:space:]][[:alnum:]]", "Ab 9") catch |_| false)
+    assert(matches("a\\*b\\?c", "a*b?c") catch |_| false)
+    assert(!(matches("a\\*b\\?c", "axbyc") catch |_| true))
+
+    // 3. Nested brace alternation.
+    let pat = Pattern.compile("src/{foo,{bar,baz}}/*.{stria,cpp}") catch |_| {
+        assert(false)
+        return
+    }
+    assert(Pattern.matches(in pat, "src/foo/a.stria"))
+    assert(Pattern.matches(in pat, "src/bar/b.cpp"))
+    assert(Pattern.matches(in pat, "src/baz/c.stria"))
+    assert(!Pattern.matches(in pat, "src/qux/d.stria"))
+
+    // 4. MatchOptions: case-insensitive, literal separator off, literal leading dot.
+    let ci = MatchOptions.new(false, true, false)
+    assert(matches_with("README.*", "readme.MD", ci) catch |_| false)
+    // Case-insensitive range [@-Z] must not match ASCII punctuation 0x5B..0x60 between 'Z' and 'a'.
+    assert(matches_with("[@-Z]", "@", ci) catch |_| false)
+    assert(matches_with("[@-Z]", "a", ci) catch |_| false)
+    assert(!(matches_with("[@-Z]", "[", ci) catch |_| true))
+    assert(!(matches_with("[@-Z]", "_", ci) catch |_| true))
+    let loose_sep = MatchOptions.new(true, false, false)
+    assert(matches_with("*.stria", "a/b/c.stria", loose_sep) catch |_| false)
+    let unix_opts = MatchOptions.unix()
+    assert(!(matches_with("*.stria", ".hidden.stria", unix_opts) catch |_| true))
+    assert(matches_with(".*.stria", ".hidden.stria", unix_opts) catch |_| false)
+    assert(!(matches_with("**/*.stria", "src/.git/a.stria", unix_opts) catch |_| true))
+
+    // 5. Validation errors.
+    var saw_unclosed = false
+    let _ = (Pattern.compile("[abc") catch |e| {
+        saw_unclosed = e == GlobError.UnclosedBracket
+        Pattern.compile("x") catch |_| {
+            assert(false)
+            loop {}
+        }
+    })
+    assert(saw_unclosed)
+
+    var saw_range = false
+    let _ = (Pattern.compile("[z-a]") catch |e| {
+        saw_range = e == GlobError.InvalidCharRange
+        Pattern.compile("x") catch |_| {
+            assert(false)
+            loop {}
+        }
+    })
+    assert(saw_range)
+
+    var saw_posix = false
+    let _ = (Pattern.compile("[[:bogus:]]") catch |e| {
+        saw_posix = e == GlobError.UnknownPosixClass
+        Pattern.compile("x") catch |_| {
+            assert(false)
+            loop {}
+        }
+    })
+    assert(saw_posix)
+
+    var saw_esc = false
+    let _ = (Pattern.compile("abc\\") catch |e| {
+        saw_esc = e == GlobError.TrailingEscape
+        Pattern.compile("x") catch |_| {
+            assert(false)
+            loop {}
+        }
+    })
+    assert(saw_esc)
+
+    var saw_brace = false
+    let _ = (Pattern.compile("{a,b") catch |e| {
+        saw_brace = e == GlobError.UnclosedBrace
+        Pattern.compile("x") catch |_| {
+            assert(false)
+            loop {}
+        }
+    })
+    assert(saw_brace)
+
+    // Leading ']' lookahead stops at an unescaped '[' instead of swallowing a later bracket class.
+    var saw_empty_cc = false
+    let _ = (Pattern.compile("[]foo[a-z]") catch |e| {
+        saw_empty_cc = e == GlobError.EmptyCharClass
+        Pattern.compile("x") catch |_| {
+            assert(false)
+            loop {}
+        }
+    })
+    assert(saw_empty_cc)
+    assert(matches("[]a]", "]") catch |_| false)
+    assert(matches("[][:digit:]]", "7") catch |_| false)
+    assert(matches("[][:digit:]]", "]") catch |_| false)
+
+    // 6. Polynomial-time adversarial backtracking check.
+    assert(!(matches("*a*a*a*a*a*a*a*a*a*a*b", "aaaaaaaaaaaaaaaaaaaaaaaaaaac") catch |_| true))
+}
+
+test "glob compilation matching posix classes braces options and errors" {
+    var ta = mem.TestingAllocator.with_capacity(262144usize, 4096usize)
+    with Alloc = ta {
+        verify_glob_patterns()
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
+}

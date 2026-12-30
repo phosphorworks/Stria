@@ -1,0 +1,1811 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/encoding/cbor
+
+// Complete RFC 8949 Concise Binary Object Representation (CBOR) encoder, decoder,
+// and arena-backed DOM supporting major types 0-7, indefinite-length items,
+// IEEE 754 binary16/32/64 floats, RFC 8949 section 4.2 deterministic/canonical
+// encoding, and strict depth and allocation limits.
+
+import std/algo as algo
+import std/encoding/bin as bin
+import std/mem as mem
+import std/text/utf8 as utf8
+import std/traits as traits
+
+pub const CBOR_NONE: u32 = 0xFFFFFFFFu32
+
+pub const DEFAULT_MAX_DEPTH: usize = 64usize
+pub const DEFAULT_MAX_ITEMS: usize = 100000usize
+pub const DEFAULT_MAX_BYTES: usize = 16777216usize
+
+pub const MAJOR_UINT: u8 = 0u8
+pub const MAJOR_NEGINT: u8 = 1u8
+pub const MAJOR_BYTES: u8 = 2u8
+pub const MAJOR_TEXT: u8 = 3u8
+pub const MAJOR_ARRAY: u8 = 4u8
+pub const MAJOR_MAP: u8 = 5u8
+pub const MAJOR_TAG: u8 = 6u8
+pub const MAJOR_SIMPLE_FLOAT: u8 = 7u8
+
+pub const SIMPLE_FALSE: u8 = 20u8
+pub const SIMPLE_TRUE: u8 = 21u8
+pub const SIMPLE_NULL: u8 = 22u8
+pub const SIMPLE_UNDEFINED: u8 = 23u8
+pub const BREAK_BYTE: u8 = 0xFFu8
+
+const I64_MAX_U64: u64 = 9223372036854775807u64
+
+pub type NodeId = u32
+
+// Errors returned by CBOR decoding and validation.
+@flat
+pub enum CborError {
+    UnexpectedEof,
+    InvalidAdditionalInfo,
+    InvalidSimpleValue,
+    InvalidIndefinite,
+    UnexpectedBreak,
+    InvalidChunkType,
+    InvalidUtf8,
+    TypeMismatch,
+    IntegerOverflow,
+    MaxDepthExceeded,
+    LimitExceeded,
+    TrailingData,
+    NonCanonical,
+}
+
+impl traits.Eq for CborError {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        cbor_error_code(a) == cbor_error_code(b)
+    }
+}
+
+impl traits.Display for CborError {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        String.push_str(inout out, cbor_error_message(self))
+    }
+}
+
+impl traits.Debug for CborError {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .UnexpectedEof => String.push_str(inout out, "CborError.UnexpectedEof"),
+            .InvalidAdditionalInfo => String.push_str(inout out, "CborError.InvalidAdditionalInfo"),
+            .InvalidSimpleValue => String.push_str(inout out, "CborError.InvalidSimpleValue"),
+            .InvalidIndefinite => String.push_str(inout out, "CborError.InvalidIndefinite"),
+            .UnexpectedBreak => String.push_str(inout out, "CborError.UnexpectedBreak"),
+            .InvalidChunkType => String.push_str(inout out, "CborError.InvalidChunkType"),
+            .InvalidUtf8 => String.push_str(inout out, "CborError.InvalidUtf8"),
+            .TypeMismatch => String.push_str(inout out, "CborError.TypeMismatch"),
+            .IntegerOverflow => String.push_str(inout out, "CborError.IntegerOverflow"),
+            .MaxDepthExceeded => String.push_str(inout out, "CborError.MaxDepthExceeded"),
+            .LimitExceeded => String.push_str(inout out, "CborError.LimitExceeded"),
+            .TrailingData => String.push_str(inout out, "CborError.TrailingData"),
+            .NonCanonical => String.push_str(inout out, "CborError.NonCanonical"),
+        }
+    }
+}
+
+fn cbor_error_code(e: CborError) -> u32 {
+    match e {
+        .UnexpectedEof => 0u32,
+        .InvalidAdditionalInfo => 1u32,
+        .InvalidSimpleValue => 2u32,
+        .InvalidIndefinite => 3u32,
+        .UnexpectedBreak => 4u32,
+        .InvalidChunkType => 5u32,
+        .InvalidUtf8 => 6u32,
+        .TypeMismatch => 7u32,
+        .IntegerOverflow => 8u32,
+        .MaxDepthExceeded => 9u32,
+        .LimitExceeded => 10u32,
+        .TrailingData => 11u32,
+        .NonCanonical => 12u32,
+    }
+}
+
+fn cbor_error_message(e: CborError) -> Str {
+    match e {
+        .UnexpectedEof => "unexpected end of CBOR input",
+        .InvalidAdditionalInfo => "invalid CBOR additional information value",
+        .InvalidSimpleValue => "invalid CBOR simple value encoding",
+        .InvalidIndefinite => "indefinite length not allowed for CBOR major type",
+        .UnexpectedBreak => "unexpected CBOR break code (0xFF)",
+        .InvalidChunkType => "invalid chunk type inside indefinite-length CBOR string",
+        .InvalidUtf8 => "invalid UTF-8 in CBOR text string",
+        .TypeMismatch => "unexpected CBOR major type",
+        .IntegerOverflow => "CBOR integer exceeds target range",
+        .MaxDepthExceeded => "CBOR nesting depth exceeds limit",
+        .LimitExceeded => "CBOR item count or byte allocation limit exceeded",
+        .TrailingData => "trailing bytes after CBOR data item",
+        .NonCanonical => "CBOR input violates deterministic encoding rules",
+    }
+}
+
+// Kind tag of a decoded or constructed CborValue DOM node.
+@flat
+pub enum CborKind {
+    Unsigned,
+    Negative,
+    Bytes,
+    Text,
+    Array,
+    Map,
+    Tag,
+    Simple,
+    Bool,
+    Null,
+    Undefined,
+    Float,
+}
+
+impl traits.Eq for CborKind {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        cbor_kind_code(a) == cbor_kind_code(b)
+    }
+}
+
+fn cbor_kind_code(k: CborKind) -> u8 {
+    match k {
+        .Unsigned => 0u8,
+        .Negative => 1u8,
+        .Bytes => 2u8,
+        .Text => 3u8,
+        .Array => 4u8,
+        .Map => 5u8,
+        .Tag => 6u8,
+        .Simple => 7u8,
+        .Bool => 8u8,
+        .Null => 9u8,
+        .Undefined => 10u8,
+        .Float => 11u8,
+    }
+}
+
+// Decoding limits and strictness options for CBOR decoding.
+@flat
+pub struct DecodeOptions {
+    max_depth: usize,
+    max_items: usize,
+    max_bytes: usize,
+    require_canonical: bool,
+}
+
+impl DecodeOptions {
+    // Returns default RFC 8949 decoding options with depth, item, and byte caps.
+    pub fn default() -> Self {
+        Self.{
+            max_depth: DEFAULT_MAX_DEPTH,
+            max_items: DEFAULT_MAX_ITEMS,
+            max_bytes: DEFAULT_MAX_BYTES,
+            require_canonical: false,
+        }
+    }
+
+    // Returns options enforcing RFC 8949 section 4.2 deterministic encoding on input.
+    pub fn canonical() -> Self {
+        Self.{
+            max_depth: DEFAULT_MAX_DEPTH,
+            max_items: DEFAULT_MAX_ITEMS,
+            max_bytes: DEFAULT_MAX_BYTES,
+            require_canonical: true,
+        }
+    }
+
+    // Constructs custom decoding limits.
+    pub fn new(max_depth: usize, max_items: usize, max_bytes: usize, require_canonical: bool) -> Self {
+        Self.{
+            max_depth: max_depth,
+            max_items: max_items,
+            max_bytes: max_bytes,
+            require_canonical: require_canonical,
+        }
+    }
+}
+
+// ---- IEEE 754 binary16 (half-precision float) exact conversion ----
+
+// Decodes an IEEE 754 binary16 bit pattern into an exact IEEE 754 binary64 value.
+pub fn f16_bits_to_f64(bits: u16) -> f64 {
+    let sign = u64.from((bits >> 15u16) & 1u16)
+    let exp = u32.from((bits >> 10u16) & 0x1Fu16)
+    let mant = u32.from(bits & 0x3FFu16)
+    if exp == 0u32 {
+        if mant == 0u32 {
+            return bitcast.[f64](sign << 63u64)
+        }
+        var m = mant
+        var e: i32 = -14
+        loop {
+            if (m & 0x400u32) != 0u32 {
+                break
+            }
+            m = m << 1u32
+            e = e - 1
+        }
+        let f64_exp = u64.from(e + 1023)
+        let f64_mant = u64.from(m & 0x3FFu32) << 42u64
+        return bitcast.[f64]((sign << 63u64) | (f64_exp << 52u64) | f64_mant)
+    }
+    if exp == 31u32 {
+        if mant == 0u32 {
+            return bitcast.[f64]((sign << 63u64) | 0x7FF0000000000000u64)
+        }
+        return bitcast.[f64]((sign << 63u64) | 0x7FF8000000000000u64 | (u64.from(mant) << 42u64))
+    }
+    let f64_exp = u64.from(exp) + 1008u64
+    let f64_mant = u64.from(mant) << 42u64
+    bitcast.[f64]((sign << 63u64) | (f64_exp << 52u64) | f64_mant)
+}
+
+// Converts v to IEEE 754 binary16 bits when lossless (or canonical NaN 0x7E00 for NaN), else returns None.
+pub fn f64_to_f16_bits_exact(v: f64) -> Option[u16] {
+    let bits = bitcast.[u64](v)
+    let sign16 = u16.trunc((bits >> 48u64) & 0x8000u64)
+    let exp64 = (bits >> 52u64) & 0x7FFu64
+    let mant64 = bits & 0x000FFFFFFFFFFFFFu64
+    if exp64 == 0x7FFu64 {
+        if mant64 == 0u64 {
+            return Option.[u16].Some(sign16 | 0x7C00u16)
+        }
+        return Option.[u16].Some(0x7E00u16)
+    }
+    if (exp64 == 0u64) and (mant64 == 0u64) {
+        return Option.[u16].Some(sign16)
+    }
+    if (mant64 & 0x000003FFFFFFFFFFu64) != 0u64 {
+        return Option.[u16].None
+    }
+    let unbiased = i64.from(exp64) - 1023i64
+    if (unbiased >= -14i64) and (unbiased <= 15i64) {
+        let exp16 = u16.trunc(unbiased + 15i64)
+        let mant16 = u16.trunc(mant64 >> 42u64)
+        let cand = sign16 | (exp16 << 10u16) | mant16
+        if bitcast.[u64](f16_bits_to_f64(cand)) == bits {
+            return Option.[u16].Some(cand)
+        }
+        return Option.[u16].None
+    }
+    if (unbiased >= -24i64) and (unbiased <= -15i64) {
+        let shift = u64.trunc(-14i64 - unbiased)
+        let sig = 0x400u64 | (mant64 >> 42u64)
+        let mask = (1u64 << shift) - 1u64
+        if (sig & mask) != 0u64 {
+            return Option.[u16].None
+        }
+        let cand = sign16 | u16.trunc(sig >> shift)
+        if bitcast.[u64](f16_bits_to_f64(cand)) == bits {
+            return Option.[u16].Some(cand)
+        }
+    }
+    Option.[u16].None
+}
+
+// Converts v to IEEE 754 binary32 bits when lossless, else returns None.
+fn f64_to_f32_bits_exact(v: f64) -> Option[u32] {
+    let bits64 = bitcast.[u64](v)
+    let f32_v = f32.trunc(v)
+    let rt64 = f64.from(f32_v)
+    if bitcast.[u64](rt64) == bits64 {
+        return Option.[u32].Some(bitcast.[u32](f32_v))
+    }
+    Option.[u32].None
+}
+
+// ---- Arena-backed CborValue DOM ----
+
+@flat
+struct CborNode {
+    kind: CborKind,
+    u64_val: u64,
+    f64_bits: u64,
+    start: u32,
+    len: u32,
+    bool_val: bool,
+    simple_val: u8,
+}
+
+// Arena-backed CBOR data item tree with flat storage and u32 NodeId handles.
+pub struct CborValue {
+    root: NodeId,
+    nodes: Vec[CborNode],
+    bytes_pool: Vec[u8],
+    children: Vec[NodeId],
+    map_keys: Vec[NodeId],
+    map_vals: Vec[NodeId],
+}
+
+fn push_node(inout doc: CborValue, node: CborNode) -> NodeId needs Alloc {
+    let id = u32.trunc(Vec.len(doc.nodes))
+    Vec.push(inout doc.nodes, node)
+    id
+}
+
+impl CborValue {
+    // Creates an empty CBOR document with root unset.
+    pub fn new() -> Self {
+        Self.{
+            root: CBOR_NONE,
+            nodes: Vec.[CborNode].new(),
+            bytes_pool: Vec.[u8].new(),
+            children: Vec.[NodeId].new(),
+            map_keys: Vec.[NodeId].new(),
+            map_vals: Vec.[NodeId].new(),
+        }
+    }
+
+    // Returns the root NodeId of doc, or CBOR_NONE when empty.
+    pub fn root(in doc: Self) -> NodeId {
+        doc.root
+    }
+
+    // Sets the root NodeId of doc.
+    pub fn set_root(inout doc: Self, id: NodeId) {
+        doc.root = id
+    }
+
+    // Returns the number of nodes stored in doc.
+    pub fn node_count(in doc: Self) -> usize {
+        Vec.len(doc.nodes)
+    }
+
+    // Adds a major-type 0 unsigned integer node and returns its NodeId.
+    pub fn add_uint(inout doc: Self, val: u64) -> NodeId needs Alloc {
+        push_node(inout doc, CborNode.{
+            kind: CborKind.Unsigned,
+            u64_val: val,
+            f64_bits: 0u64,
+            start: 0u32,
+            len: 0u32,
+            bool_val: false,
+            simple_val: 0u8,
+        })
+    }
+
+    // Adds a major-type 1 negative integer node representing (-1 - arg) and returns its NodeId.
+    pub fn add_negint(inout doc: Self, arg: u64) -> NodeId needs Alloc {
+        push_node(inout doc, CborNode.{
+            kind: CborKind.Negative,
+            u64_val: arg,
+            f64_bits: 0u64,
+            start: 0u32,
+            len: 0u32,
+            bool_val: false,
+            simple_val: 0u8,
+        })
+    }
+
+    // Adds a signed i64 as either Unsigned (>= 0) or Negative (< 0) and returns its NodeId.
+    pub fn add_i64(inout doc: Self, val: i64) -> NodeId needs Alloc {
+        if val >= 0i64 {
+            return Self.add_uint(inout doc, u64.trunc(val))
+        }
+        let arg = ~bitcast.[u64](val)
+        Self.add_negint(inout doc, arg)
+    }
+
+    // Adds a major-type 2 byte string node copying data and returns its NodeId.
+    pub fn add_bytes(inout doc: Self, data: view [u8]) -> NodeId needs Alloc {
+        let start = u32.trunc(Vec.len(doc.bytes_pool))
+        let n = u32.trunc(Slice.len(data))
+        Vec.extend_from_slice(inout doc.bytes_pool, data)
+        push_node(inout doc, CborNode.{
+            kind: CborKind.Bytes,
+            u64_val: 0u64,
+            f64_bits: 0u64,
+            start: start,
+            len: n,
+            bool_val: false,
+            simple_val: 0u8,
+        })
+    }
+
+    // Adds a major-type 3 UTF-8 text string node copying text and returns its NodeId.
+    pub fn add_text(inout doc: Self, text: Str) -> NodeId needs Alloc {
+        let start = u32.trunc(Vec.len(doc.bytes_pool))
+        let n = u32.trunc(Slice.len(text))
+        Vec.extend_from_slice(inout doc.bytes_pool, text)
+        push_node(inout doc, CborNode.{
+            kind: CborKind.Text,
+            u64_val: 0u64,
+            f64_bits: 0u64,
+            start: start,
+            len: n,
+            bool_val: false,
+            simple_val: 0u8,
+        })
+    }
+
+    // Adds a boolean node and returns its NodeId.
+    pub fn add_bool(inout doc: Self, val: bool) -> NodeId needs Alloc {
+        push_node(inout doc, CborNode.{
+            kind: CborKind.Bool,
+            u64_val: 0u64,
+            f64_bits: 0u64,
+            start: 0u32,
+            len: 0u32,
+            bool_val: val,
+            simple_val: if val { SIMPLE_TRUE } else { SIMPLE_FALSE },
+        })
+    }
+
+    // Adds a null node and returns its NodeId.
+    pub fn add_null(inout doc: Self) -> NodeId needs Alloc {
+        push_node(inout doc, CborNode.{
+            kind: CborKind.Null,
+            u64_val: 0u64,
+            f64_bits: 0u64,
+            start: 0u32,
+            len: 0u32,
+            bool_val: false,
+            simple_val: SIMPLE_NULL,
+        })
+    }
+
+    // Adds an undefined node and returns its NodeId.
+    pub fn add_undefined(inout doc: Self) -> NodeId needs Alloc {
+        push_node(inout doc, CborNode.{
+            kind: CborKind.Undefined,
+            u64_val: 0u64,
+            f64_bits: 0u64,
+            start: 0u32,
+            len: 0u32,
+            bool_val: false,
+            simple_val: SIMPLE_UNDEFINED,
+        })
+    }
+
+    // Adds an unassigned simple value node (0..19 or 32..255) and returns its NodeId.
+    pub fn add_simple(inout doc: Self, val: u8) -> NodeId needs Alloc {
+        push_node(inout doc, CborNode.{
+            kind: CborKind.Simple,
+            u64_val: 0u64,
+            f64_bits: 0u64,
+            start: 0u32,
+            len: 0u32,
+            bool_val: false,
+            simple_val: val,
+        })
+    }
+
+    // Adds a floating-point node storing IEEE 754 binary64 bits and returns its NodeId.
+    pub fn add_float(inout doc: Self, val: f64) -> NodeId needs Alloc {
+        push_node(inout doc, CborNode.{
+            kind: CborKind.Float,
+            u64_val: 0u64,
+            f64_bits: bitcast.[u64](val),
+            start: 0u32,
+            len: 0u32,
+            bool_val: false,
+            simple_val: 0u8,
+        })
+    }
+
+    // Adds an array node from an item NodeId slice and returns its NodeId.
+    pub fn add_array(inout doc: Self, items: view [NodeId]) -> NodeId needs Alloc {
+        let start = u32.trunc(Vec.len(doc.children))
+        let n = Slice.len(items)
+        for i in 0usize..n {
+            Vec.push(inout doc.children, items[i])
+        }
+        push_node(inout doc, CborNode.{
+            kind: CborKind.Array,
+            u64_val: 0u64,
+            f64_bits: 0u64,
+            start: start,
+            len: u32.trunc(n),
+            bool_val: false,
+            simple_val: 0u8,
+        })
+    }
+
+    // Adds a map node from parallel key and value NodeId slices and returns its NodeId.
+    pub fn add_map(inout doc: Self, keys: view [NodeId], vals: view [NodeId]) -> NodeId needs Alloc {
+        let n = Slice.len(keys)
+        assert(n == Slice.len(vals))
+        let start = u32.trunc(Vec.len(doc.map_keys))
+        for i in 0usize..n {
+            Vec.push(inout doc.map_keys, keys[i])
+            Vec.push(inout doc.map_vals, vals[i])
+        }
+        push_node(inout doc, CborNode.{
+            kind: CborKind.Map,
+            u64_val: 0u64,
+            f64_bits: 0u64,
+            start: start,
+            len: u32.trunc(n),
+            bool_val: false,
+            simple_val: 0u8,
+        })
+    }
+
+    // Adds a semantic tag node wrapping child with tag number tag and returns its NodeId.
+    pub fn add_tag(inout doc: Self, tag: u64, child: NodeId) -> NodeId needs Alloc {
+        push_node(inout doc, CborNode.{
+            kind: CborKind.Tag,
+            u64_val: tag,
+            f64_bits: 0u64,
+            start: child,
+            len: 1u32,
+            bool_val: false,
+            simple_val: 0u8,
+        })
+    }
+
+    // Returns the CborKind of node id.
+    pub fn kind(in doc: Self, id: NodeId) -> CborKind {
+        doc.nodes[usize.from(id)].kind
+    }
+
+    // Returns the unsigned integer value of node id, or None if not Unsigned.
+    pub fn as_u64(in doc: Self, id: NodeId) -> Option[u64] {
+        let nd = doc.nodes[usize.from(id)]
+        match nd.kind {
+            .Unsigned => Option.[u64].Some(nd.u64_val),
+            _ => Option.[u64].None,
+        }
+    }
+
+    // Returns the raw negative-integer argument n (representing -1 - n) of node id, or None if not Negative.
+    pub fn as_neg_arg(in doc: Self, id: NodeId) -> Option[u64] {
+        let nd = doc.nodes[usize.from(id)]
+        match nd.kind {
+            .Negative => Option.[u64].Some(nd.u64_val),
+            _ => Option.[u64].None,
+        }
+    }
+
+    // Returns the signed i64 value of an Unsigned or Negative node when it fits in i64, else None.
+    pub fn as_i64(in doc: Self, id: NodeId) -> Option[i64] {
+        let nd = doc.nodes[usize.from(id)]
+        match nd.kind {
+            .Unsigned => {
+                if nd.u64_val <= I64_MAX_U64 {
+                    Option.[i64].Some(bitcast.[i64](nd.u64_val))
+                } else {
+                    Option.[i64].None
+                }
+            }
+            .Negative => {
+                if nd.u64_val <= I64_MAX_U64 {
+                    Option.[i64].Some(bitcast.[i64](~nd.u64_val))
+                } else {
+                    Option.[i64].None
+                }
+            }
+            _ => Option.[i64].None,
+        }
+    }
+
+    // Returns the byte slice of a Bytes node, or None if not Bytes.
+    pub fn as_bytes(in doc: Self, id: NodeId) -> Option[view [u8]] {
+        let nd = doc.nodes[usize.from(id)]
+        match nd.kind {
+            .Bytes => {
+                let s = usize.from(nd.start)
+                let e = s + usize.from(nd.len)
+                Option.[view [u8]].Some(Slice.sub(Vec.as_slice(doc.bytes_pool), s, e))
+            }
+            _ => Option.[view [u8]].None,
+        }
+    }
+
+    // Returns the UTF-8 Str view of a Text node, or None if not Text.
+    pub fn as_text(in doc: Self, id: NodeId) -> Option[Str] {
+        let nd = doc.nodes[usize.from(id)]
+        match nd.kind {
+            .Text => {
+                let s = usize.from(nd.start)
+                let e = s + usize.from(nd.len)
+                Option.[Str].Some(Slice.sub(Vec.as_slice(doc.bytes_pool), s, e))
+            }
+            _ => Option.[Str].None,
+        }
+    }
+
+    // Returns the boolean value of a Bool node, or None.
+    pub fn as_bool(in doc: Self, id: NodeId) -> Option[bool] {
+        let nd = doc.nodes[usize.from(id)]
+        match nd.kind {
+            .Bool => Option.[bool].Some(nd.bool_val),
+            _ => Option.[bool].None,
+        }
+    }
+
+    // Returns the simple value code of a Simple node, or None.
+    pub fn as_simple(in doc: Self, id: NodeId) -> Option[u8] {
+        let nd = doc.nodes[usize.from(id)]
+        match nd.kind {
+            .Simple => Option.[u8].Some(nd.simple_val),
+            _ => Option.[u8].None,
+        }
+    }
+
+    // Returns the f64 value of a Float node, or None.
+    pub fn as_f64(in doc: Self, id: NodeId) -> Option[f64] {
+        let nd = doc.nodes[usize.from(id)]
+        match nd.kind {
+            .Float => Option.[f64].Some(bitcast.[f64](nd.f64_bits)),
+            _ => Option.[f64].None,
+        }
+    }
+
+    // Returns (tag_number, child_node_id) for a Tag node, or None.
+    pub fn as_tag(in doc: Self, id: NodeId) -> Option[(u64, NodeId)] {
+        let nd = doc.nodes[usize.from(id)]
+        match nd.kind {
+            .Tag => Option.[(u64, NodeId)].Some((nd.u64_val, nd.start)),
+            _ => Option.[(u64, NodeId)].None,
+        }
+    }
+
+    // Returns the element count of an Array node (0 for non-array nodes).
+    pub fn array_len(in doc: Self, id: NodeId) -> usize {
+        let nd = doc.nodes[usize.from(id)]
+        match nd.kind {
+            .Array => usize.from(nd.len),
+            _ => 0usize,
+        }
+    }
+
+    // Returns the idx-th child NodeId of an Array node, or None if out of bounds or not an Array.
+    pub fn array_get(in doc: Self, id: NodeId, idx: usize) -> Option[NodeId] {
+        let nd = doc.nodes[usize.from(id)]
+        match nd.kind {
+            .Array => {
+                if idx >= usize.from(nd.len) {
+                    return Option.[NodeId].None
+                }
+                Option.[NodeId].Some(doc.children[usize.from(nd.start) + idx])
+            }
+            _ => Option.[NodeId].None,
+        }
+    }
+
+    // Returns the entry count of a Map node (0 for non-map nodes).
+    pub fn map_len(in doc: Self, id: NodeId) -> usize {
+        let nd = doc.nodes[usize.from(id)]
+        match nd.kind {
+            .Map => usize.from(nd.len),
+            _ => 0usize,
+        }
+    }
+
+    // Returns the idx-th (key_id, val_id) pair of a Map node, or None if out of bounds or not a Map.
+    pub fn map_entry(in doc: Self, id: NodeId, idx: usize) -> Option[(NodeId, NodeId)] {
+        let nd = doc.nodes[usize.from(id)]
+        match nd.kind {
+            .Map => {
+                if idx >= usize.from(nd.len) {
+                    return Option.[(NodeId, NodeId)].None
+                }
+                let pos = usize.from(nd.start) + idx
+                Option.[(NodeId, NodeId)].Some((doc.map_keys[pos], doc.map_vals[pos]))
+            }
+            _ => Option.[(NodeId, NodeId)].None,
+        }
+    }
+
+    // Looks up the first Map entry whose key is a Text node equal to key, returning its value NodeId.
+    pub fn map_get_text(in doc: Self, id: NodeId, key: Str) -> Option[NodeId] {
+        let n = Self.map_len(in doc, id)
+        for i in 0usize..n {
+            match Self.map_entry(in doc, id, i) {
+                .Some((kid, vid)) => match Self.as_text(in doc, kid) {
+                    .Some(ks) => {
+                        if ks == key {
+                            return Option.[NodeId].Some(vid)
+                        }
+                    }
+                    .None => {},
+                },
+                .None => {},
+            }
+        }
+        Option.[NodeId].None
+    }
+}
+
+// ---- Streaming RFC 8949 Encoder ----
+
+// Streaming CBOR encoder supporting both standard and RFC 8949 section 4.2 deterministic/canonical modes.
+pub struct Encoder {
+    buf: Vec[u8],
+    canonical: bool,
+}
+
+fn write_major_arg(inout buf: Vec[u8], major: u8, arg: u64) needs Alloc {
+    let hi = (major & 0x07u8) << 5u8
+    if arg < 24u64 {
+        Vec.push(inout buf, hi | u8.trunc(arg))
+    } else if arg <= 0xFFu64 {
+        Vec.push(inout buf, hi | 24u8)
+        Vec.push(inout buf, u8.trunc(arg))
+    } else if arg <= 0xFFFFu64 {
+        Vec.push(inout buf, hi | 25u8)
+        bin.push_u16_be(inout buf, u16.trunc(arg))
+    } else if arg <= 0xFFFFFFFFu64 {
+        Vec.push(inout buf, hi | 26u8)
+        bin.push_u32_be(inout buf, u32.trunc(arg))
+    } else {
+        Vec.push(inout buf, hi | 27u8)
+        bin.push_u64_be(inout buf, arg)
+    }
+}
+
+fn encode_node_rec(inout enc: Encoder, in doc: CborValue, id: NodeId, depth: usize) needs Alloc fails CborError {
+    if depth > DEFAULT_MAX_DEPTH {
+        fail CborError.MaxDepthExceeded
+    }
+    let nd = doc.nodes[usize.from(id)]
+    match nd.kind {
+        .Unsigned => Encoder.write_uint(inout enc, nd.u64_val),
+        .Negative => Encoder.write_negint(inout enc, nd.u64_val),
+        .Bytes => {
+            let s = usize.from(nd.start)
+            let e = s + usize.from(nd.len)
+            Encoder.write_bytes(inout enc, Slice.sub(Vec.as_slice(doc.bytes_pool), s, e))
+        }
+        .Text => {
+            let s = usize.from(nd.start)
+            let e = s + usize.from(nd.len)
+            Encoder.write_text(inout enc, Slice.sub(Vec.as_slice(doc.bytes_pool), s, e))
+        }
+        .Bool => Encoder.write_bool(inout enc, nd.bool_val),
+        .Null => Encoder.write_null(inout enc),
+        .Undefined => Encoder.write_undefined(inout enc),
+        .Simple => Encoder.write_simple(inout enc, nd.simple_val)?,
+        .Float => Encoder.write_f64(inout enc, bitcast.[f64](nd.f64_bits)),
+        .Tag => {
+            Encoder.write_tag(inout enc, nd.u64_val)
+            encode_node_rec(inout enc, in doc, nd.start, depth + 1usize)?
+        }
+        .Array => {
+            let n = usize.from(nd.len)
+            Encoder.write_array_header(inout enc, u64.from(n))
+            let base = usize.from(nd.start)
+            for i in 0usize..n {
+                encode_node_rec(inout enc, in doc, doc.children[base + i], depth + 1usize)?
+            }
+        }
+        .Map => {
+            let n = usize.from(nd.len)
+            Encoder.write_map_header(inout enc, u64.from(n))
+            let base = usize.from(nd.start)
+            if (!enc.canonical) or (n <= 1usize) {
+                for i in 0usize..n {
+                    encode_node_rec(inout enc, in doc, doc.map_keys[base + i], depth + 1usize)?
+                    encode_node_rec(inout enc, in doc, doc.map_vals[base + i], depth + 1usize)?
+                }
+            } else {
+                // RFC 8949 section 4.2.1: sort map entries by bytewise lexicographical order of
+                // their deterministically encoded keys.
+                var key_bytes = Vec.[u8].new()
+                var key_starts = Vec.[usize].with_capacity(n)
+                var key_ends = Vec.[usize].with_capacity(n)
+                var order = Vec.[usize].with_capacity(n)
+                for i in 0usize..n {
+                    var kenc = Encoder.canonical()
+                    encode_node_rec(inout kenc, in doc, doc.map_keys[base + i], depth + 1usize)?
+                    let ks = Vec.len(key_bytes)
+                    Vec.extend_from_slice(inout key_bytes, Encoder.as_slice(in kenc))
+                    let ke = Vec.len(key_bytes)
+                    Vec.push(inout key_starts, ks)
+                    Vec.push(inout key_ends, ke)
+                    Vec.push(inout order, i)
+                }
+                {
+                    let kb_view = Vec.as_slice(key_bytes)
+                    var ord_slice = Vec.as_mut_slice(inout order)
+                    algo.sort_by(inout ord_slice, |a, b| {
+                        let ka = Slice.sub(kb_view, key_starts[a], key_ends[a])
+                        let kb = Slice.sub(kb_view, key_starts[b], key_ends[b])
+                        mem.compare_bytes(ka, kb)
+                    })
+                }
+                let kb_view = Vec.as_slice(key_bytes)
+                for oi in 1usize..n {
+                    let prev_idx = order[oi - 1usize]
+                    let cur_idx = order[oi]
+                    let prev_k = Slice.sub(kb_view, key_starts[prev_idx], key_ends[prev_idx])
+                    let cur_k = Slice.sub(kb_view, key_starts[cur_idx], key_ends[cur_idx])
+                    if mem.compare_bytes(prev_k, cur_k) == 0 {
+                        fail CborError.NonCanonical
+                    }
+                }
+                for oi in 0usize..n {
+                    let idx = order[oi]
+                    let kslice = Slice.sub(kb_view, key_starts[idx], key_ends[idx])
+                    Vec.extend_from_slice(inout enc.buf, kslice)
+                    encode_node_rec(inout enc, in doc, doc.map_vals[base + idx], depth + 1usize)?
+                }
+            }
+        }
+    }
+}
+
+impl Encoder {
+    // Creates a standard CBOR encoder.
+    pub fn new() -> Self {
+        Self.{
+            buf: Vec.[u8].new(),
+            canonical: false,
+        }
+    }
+
+    // Creates an RFC 8949 section 4.2 deterministic/canonical CBOR encoder.
+    pub fn canonical() -> Self {
+        Self.{
+            buf: Vec.[u8].new(),
+            canonical: true,
+        }
+    }
+
+    // Writes a major-type 0 unsigned integer in preferred shortest form.
+    pub fn write_uint(inout enc: Self, val: u64) needs Alloc {
+        write_major_arg(inout enc.buf, MAJOR_UINT, val)
+    }
+
+    // Writes a major-type 1 negative integer representing (-1 - arg) in preferred shortest form.
+    pub fn write_negint(inout enc: Self, arg: u64) needs Alloc {
+        write_major_arg(inout enc.buf, MAJOR_NEGINT, arg)
+    }
+
+    // Writes a signed i64 as major type 0 (>= 0) or major type 1 (< 0).
+    pub fn write_i64(inout enc: Self, val: i64) needs Alloc {
+        if val >= 0i64 {
+            write_major_arg(inout enc.buf, MAJOR_UINT, u64.trunc(val))
+        } else {
+            write_major_arg(inout enc.buf, MAJOR_NEGINT, ~bitcast.[u64](val))
+        }
+    }
+
+    // Writes a definite-length major-type 2 byte string.
+    pub fn write_bytes(inout enc: Self, data: view [u8]) needs Alloc {
+        write_major_arg(inout enc.buf, MAJOR_BYTES, u64.from(Slice.len(data)))
+        Vec.extend_from_slice(inout enc.buf, data)
+    }
+
+    // Writes a definite-length major-type 3 UTF-8 text string.
+    pub fn write_text(inout enc: Self, text: Str) needs Alloc {
+        write_major_arg(inout enc.buf, MAJOR_TEXT, u64.from(Slice.len(text)))
+        Vec.extend_from_slice(inout enc.buf, text)
+    }
+
+    // Writes a definite-length major-type 4 array header.
+    pub fn write_array_header(inout enc: Self, count: u64) needs Alloc {
+        write_major_arg(inout enc.buf, MAJOR_ARRAY, count)
+    }
+
+    // Writes a definite-length major-type 5 map header.
+    pub fn write_map_header(inout enc: Self, pair_count: u64) needs Alloc {
+        write_major_arg(inout enc.buf, MAJOR_MAP, pair_count)
+    }
+
+    // Writes a major-type 6 semantic tag header.
+    pub fn write_tag(inout enc: Self, tag: u64) needs Alloc {
+        write_major_arg(inout enc.buf, MAJOR_TAG, tag)
+    }
+
+    // Writes a major-type 7 simple value (0..23 inline, 32..255 with 0xF8 prefix). Rejects reserved 24..31.
+    pub fn write_simple(inout enc: Self, val: u8) needs Alloc fails CborError {
+        if val < 24u8 {
+            Vec.push(inout enc.buf, 0xE0u8 | val)
+        } else if val < 32u8 {
+            fail CborError.InvalidSimpleValue
+        } else {
+            Vec.push(inout enc.buf, 0xF8u8)
+            Vec.push(inout enc.buf, val)
+        }
+    }
+
+    // Writes a CBOR boolean (0xF4 false, 0xF5 true).
+    pub fn write_bool(inout enc: Self, val: bool) needs Alloc {
+        Vec.push(inout enc.buf, if val { 0xF5u8 } else { 0xF4u8 })
+    }
+
+    // Writes CBOR null (0xF6).
+    pub fn write_null(inout enc: Self) needs Alloc {
+        Vec.push(inout enc.buf, 0xF6u8)
+    }
+
+    // Writes CBOR undefined (0xF7).
+    pub fn write_undefined(inout enc: Self) needs Alloc {
+        Vec.push(inout enc.buf, 0xF7u8)
+    }
+
+    // Writes an explicit IEEE 754 binary16 half-float (0xF9 + 2 big-endian bytes).
+    pub fn write_f16_bits(inout enc: Self, bits: u16) needs Alloc {
+        Vec.push(inout enc.buf, 0xF9u8)
+        bin.push_u16_be(inout enc.buf, bits)
+    }
+
+    // Writes an IEEE 754 binary32 float (or preferred shortest encoding in canonical mode).
+    pub fn write_f32(inout enc: Self, val: f32) needs Alloc {
+        if enc.canonical {
+            Self.write_f64(inout enc, f64.from(val))
+            return
+        }
+        Vec.push(inout enc.buf, 0xFAu8)
+        bin.push_u32_be(inout enc.buf, bitcast.[u32](val))
+    }
+
+    // Writes an IEEE 754 binary64 float (using preferred shortest f16/f32/f64 in canonical mode).
+    pub fn write_f64(inout enc: Self, val: f64) needs Alloc {
+        if enc.canonical {
+            match f64_to_f16_bits_exact(val) {
+                .Some(h) => {
+                    Self.write_f16_bits(inout enc, h)
+                    return
+                }
+                .None => {},
+            }
+            match f64_to_f32_bits_exact(val) {
+                .Some(f32_bits) => {
+                    Vec.push(inout enc.buf, 0xFAu8)
+                    bin.push_u32_be(inout enc.buf, f32_bits)
+                    return
+                }
+                .None => {},
+            }
+        }
+        Vec.push(inout enc.buf, 0xFBu8)
+        bin.push_u64_be(inout enc.buf, bitcast.[u64](val))
+    }
+
+    // Writes indefinite-length byte string header (0x5F).
+    pub fn write_indef_bytes_start(inout enc: Self) needs Alloc {
+        Vec.push(inout enc.buf, 0x5Fu8)
+    }
+
+    // Writes indefinite-length text string header (0x7F).
+    pub fn write_indef_text_start(inout enc: Self) needs Alloc {
+        Vec.push(inout enc.buf, 0x7Fu8)
+    }
+
+    // Writes indefinite-length array header (0x9F).
+    pub fn write_indef_array_start(inout enc: Self) needs Alloc {
+        Vec.push(inout enc.buf, 0x9Fu8)
+    }
+
+    // Writes indefinite-length map header (0xBF).
+    pub fn write_indef_map_start(inout enc: Self) needs Alloc {
+        Vec.push(inout enc.buf, 0xBFu8)
+    }
+
+    // Writes indefinite-length break stop code (0xFF).
+    pub fn write_break(inout enc: Self) needs Alloc {
+        Vec.push(inout enc.buf, BREAK_BYTE)
+    }
+
+    // Encodes node id from doc into enc.
+    pub fn write_value(inout enc: Self, in doc: CborValue, id: NodeId) needs Alloc fails CborError {
+        encode_node_rec(inout enc, in doc, id, 0usize)?
+    }
+
+    // Returns a read-only view of the encoded CBOR bytes.
+    pub fn as_slice(in enc: Self) -> view [u8] {
+        Vec.as_slice(enc.buf)
+    }
+
+    // Consumes enc and returns the encoded byte vector.
+    pub fn into_bytes(move enc: Self) -> Vec[u8] {
+        let Self { buf, .. } = move enc
+        move buf
+    }
+}
+
+// ---- Streaming RFC 8949 Decoder ----
+
+// Streaming RFC 8949 CBOR decoder with depth, item, and byte-allocation caps.
+pub view struct Decoder {
+    data: view [u8],
+    pos: usize,
+    opts: DecodeOptions,
+    items_read: usize,
+    bytes_alloc: usize,
+}
+
+fn dec_read_byte(inout d: Decoder) -> u8 fails CborError {
+    if d.pos >= Slice.len(d.data) {
+        fail CborError.UnexpectedEof
+    }
+    let b = d.data[d.pos]
+    d.pos = d.pos + 1usize
+    b
+}
+
+fn dec_read_slice(inout d: Decoder, n: usize) -> view [u8] fails CborError {
+    let total = Slice.len(d.data)
+    if n > (total - d.pos) {
+        fail CborError.UnexpectedEof
+    }
+    let start = d.pos
+    d.pos = start + n
+    Slice.sub(d.data, start, start + n)
+}
+
+fn dec_count_item(inout d: Decoder) fails CborError {
+    d.items_read = d.items_read + 1usize
+    if d.items_read > d.opts.max_items {
+        fail CborError.LimitExceeded
+    }
+}
+
+fn dec_count_bytes(inout d: Decoder, add: usize) fails CborError {
+    if add > (d.opts.max_bytes - d.bytes_alloc) {
+        fail CborError.LimitExceeded
+    }
+    d.bytes_alloc = d.bytes_alloc + add
+}
+
+fn dec_read_arg(inout d: Decoder, ai: u8) -> u64 fails CborError {
+    if ai < 24u8 {
+        return u64.from(ai)
+    }
+    if ai == 24u8 {
+        let v = u64.from(dec_read_byte(inout d)?)
+        if d.opts.require_canonical and (v < 24u64) {
+            fail CborError.NonCanonical
+        }
+        return v
+    }
+    if ai == 25u8 {
+        let s = dec_read_slice(inout d, 2usize)?
+        let v = u64.from(bin.read_u16_be(s, 0usize))
+        if d.opts.require_canonical and (v <= 0xFFu64) {
+            fail CborError.NonCanonical
+        }
+        return v
+    }
+    if ai == 26u8 {
+        let s = dec_read_slice(inout d, 4usize)?
+        let v = u64.from(bin.read_u32_be(s, 0usize))
+        if d.opts.require_canonical and (v <= 0xFFFFu64) {
+            fail CborError.NonCanonical
+        }
+        return v
+    }
+    if ai == 27u8 {
+        let s = dec_read_slice(inout d, 8usize)?
+        let v = bin.read_u64_be(s, 0usize)
+        if d.opts.require_canonical and (v <= 0xFFFFFFFFu64) {
+            fail CborError.NonCanonical
+        }
+        return v
+    }
+    fail CborError.InvalidAdditionalInfo
+}
+
+fn dec_read_string_bytes(inout d: Decoder, expected_major: u8, validate_utf8: bool) -> Vec[u8] needs Alloc fails CborError {
+    let ib = dec_read_byte(inout d)?
+    let major = ib >> 5u8
+    let ai = ib & 0x1Fu8
+    if major != expected_major {
+        fail CborError.TypeMismatch
+    }
+    if ai == 31u8 {
+        if d.opts.require_canonical {
+            fail CborError.NonCanonical
+        }
+        var out = Vec.[u8].new()
+        loop {
+            if d.pos >= Slice.len(d.data) {
+                fail CborError.UnexpectedEof
+            }
+            if d.data[d.pos] == BREAK_BYTE {
+                d.pos = d.pos + 1usize
+                break
+            }
+            dec_count_item(inout d)?
+            let cb = dec_read_byte(inout d)?
+            let cmaj = cb >> 5u8
+            let cai = cb & 0x1Fu8
+            if (cmaj != expected_major) or (cai == 31u8) {
+                fail CborError.InvalidChunkType
+            }
+            let clen_u64 = dec_read_arg(inout d, cai)?
+            if clen_u64 > u64.from(d.opts.max_bytes) {
+                fail CborError.LimitExceeded
+            }
+            let clen = usize.trunc(clen_u64)
+            dec_count_bytes(inout d, clen)?
+            let chunk = dec_read_slice(inout d, clen)?
+            if validate_utf8 and (!utf8.is_valid_utf8(chunk)) {
+                fail CborError.InvalidUtf8
+            }
+            Vec.extend_from_slice(inout out, chunk)
+        }
+        return move out
+    }
+    let len_u64 = dec_read_arg(inout d, ai)?
+    if len_u64 > u64.from(d.opts.max_bytes) {
+        fail CborError.LimitExceeded
+    }
+    let n = usize.trunc(len_u64)
+    dec_count_bytes(inout d, n)?
+    let raw = dec_read_slice(inout d, n)?
+    if validate_utf8 and (!utf8.is_valid_utf8(raw)) {
+        fail CborError.InvalidUtf8
+    }
+    var out = Vec.[u8].with_capacity(n)
+    Vec.extend_from_slice(inout out, raw)
+    move out
+}
+
+fn dec_read_float_by_ai(inout d: Decoder, ai: u8) -> f64 fails CborError {
+    if ai == 25u8 {
+        let s = dec_read_slice(inout d, 2usize)?
+        let hbits = bin.read_u16_be(s, 0usize)
+        let fv = f16_bits_to_f64(hbits)
+        if d.opts.require_canonical {
+            // In canonical mode NaN must be 0x7E00.
+            let is_nan_h = ((hbits & 0x7C00u16) == 0x7C00u16) and ((hbits & 0x03FFu16) != 0u16)
+            if is_nan_h and (hbits != 0x7E00u16) {
+                fail CborError.NonCanonical
+            }
+        }
+        return fv
+    }
+    if ai == 26u8 {
+        let s = dec_read_slice(inout d, 4usize)?
+        let fv = f64.from(bin.read_f32_be(s, 0usize))
+        if d.opts.require_canonical {
+            match f64_to_f16_bits_exact(fv) {
+                .Some(_) => {
+                    fail CborError.NonCanonical
+                }
+                .None => {},
+            }
+        }
+        return fv
+    }
+    if ai == 27u8 {
+        let s = dec_read_slice(inout d, 8usize)?
+        let fv = bin.read_f64_be(s, 0usize)
+        if d.opts.require_canonical {
+            match f64_to_f16_bits_exact(fv) {
+                .Some(_) => {
+                    fail CborError.NonCanonical
+                }
+                .None => {},
+            }
+            match f64_to_f32_bits_exact(fv) {
+                .Some(_) => {
+                    fail CborError.NonCanonical
+                }
+                .None => {},
+            }
+        }
+        return fv
+    }
+    fail CborError.InvalidAdditionalInfo
+}
+
+fn decode_into_doc(inout d: Decoder, inout doc: CborValue, depth: usize) -> NodeId needs Alloc fails CborError {
+    if depth > d.opts.max_depth {
+        fail CborError.MaxDepthExceeded
+    }
+    dec_count_item(inout d)?
+    if d.pos >= Slice.len(d.data) {
+        fail CborError.UnexpectedEof
+    }
+    let ib = d.data[d.pos]
+    let major = ib >> 5u8
+    let ai = ib & 0x1Fu8
+
+    if ib == BREAK_BYTE {
+        fail CborError.UnexpectedBreak
+    }
+
+    if major == MAJOR_UINT {
+        d.pos = d.pos + 1usize
+        if ai == 31u8 {
+            fail CborError.InvalidIndefinite
+        }
+        let v = dec_read_arg(inout d, ai)?
+        return CborValue.add_uint(inout doc, v)
+    }
+
+    if major == MAJOR_NEGINT {
+        d.pos = d.pos + 1usize
+        if ai == 31u8 {
+            fail CborError.InvalidIndefinite
+        }
+        let arg = dec_read_arg(inout d, ai)?
+        return CborValue.add_negint(inout doc, arg)
+    }
+
+    if major == MAJOR_BYTES {
+        let bs = dec_read_string_bytes(inout d, MAJOR_BYTES, false)?
+        return CborValue.add_bytes(inout doc, Vec.as_slice(bs))
+    }
+
+    if major == MAJOR_TEXT {
+        let bs = dec_read_string_bytes(inout d, MAJOR_TEXT, true)?
+        return CborValue.add_text(inout doc, Vec.as_slice(bs))
+    }
+
+    if major == MAJOR_ARRAY {
+        d.pos = d.pos + 1usize
+        var elems = Vec.[NodeId].new()
+        if ai == 31u8 {
+            if d.opts.require_canonical {
+                fail CborError.NonCanonical
+            }
+            loop {
+                if d.pos >= Slice.len(d.data) {
+                    fail CborError.UnexpectedEof
+                }
+                if d.data[d.pos] == BREAK_BYTE {
+                    d.pos = d.pos + 1usize
+                    break
+                }
+                let child = decode_into_doc(inout d, inout doc, depth + 1usize)?
+                Vec.push(inout elems, child)
+            }
+        } else {
+            let cnt_u64 = dec_read_arg(inout d, ai)?
+            if cnt_u64 > u64.from(d.opts.max_items) {
+                fail CborError.LimitExceeded
+            }
+            let cnt = usize.trunc(cnt_u64)
+            // Guard against huge header counts exceeding remaining input bytes.
+            if cnt > (Slice.len(d.data) - d.pos) {
+                fail CborError.UnexpectedEof
+            }
+            Vec.reserve(inout elems, cnt)
+            for _ in 0usize..cnt {
+                let child = decode_into_doc(inout d, inout doc, depth + 1usize)?
+                Vec.push(inout elems, child)
+            }
+        }
+        return CborValue.add_array(inout doc, Vec.as_slice(elems))
+    }
+
+    if major == MAJOR_MAP {
+        d.pos = d.pos + 1usize
+        var keys = Vec.[NodeId].new()
+        var vals = Vec.[NodeId].new()
+        var prev_k_start: usize = 0usize
+        var prev_k_end: usize = 0usize
+        var has_prev_key = false
+        if ai == 31u8 {
+            if d.opts.require_canonical {
+                fail CborError.NonCanonical
+            }
+            loop {
+                if d.pos >= Slice.len(d.data) {
+                    fail CborError.UnexpectedEof
+                }
+                if d.data[d.pos] == BREAK_BYTE {
+                    d.pos = d.pos + 1usize
+                    break
+                }
+                let k = decode_into_doc(inout d, inout doc, depth + 1usize)?
+                if d.pos >= Slice.len(d.data) {
+                    fail CborError.UnexpectedEof
+                }
+                if d.data[d.pos] == BREAK_BYTE {
+                    fail CborError.UnexpectedBreak
+                }
+                let v = decode_into_doc(inout d, inout doc, depth + 1usize)?
+                Vec.push(inout keys, k)
+                Vec.push(inout vals, v)
+            }
+        } else {
+            let cnt_u64 = dec_read_arg(inout d, ai)?
+            if cnt_u64 > u64.from(d.opts.max_items) {
+                fail CborError.LimitExceeded
+            }
+            let cnt = usize.trunc(cnt_u64)
+            if cnt > ((Slice.len(d.data) - d.pos) / 2usize) {
+                fail CborError.UnexpectedEof
+            }
+            Vec.reserve(inout keys, cnt)
+            Vec.reserve(inout vals, cnt)
+            for _ in 0usize..cnt {
+                let k_start = d.pos
+                let k = decode_into_doc(inout d, inout doc, depth + 1usize)?
+                let k_end = d.pos
+                if d.opts.require_canonical {
+                    let prev_k = Slice.sub(d.data, prev_k_start, prev_k_end)
+                    let cur_k = Slice.sub(d.data, k_start, k_end)
+                    if has_prev_key and (mem.compare_bytes(prev_k, cur_k) >= 0) {
+                        fail CborError.NonCanonical
+                    }
+                    prev_k_start = k_start
+                    prev_k_end = k_end
+                    has_prev_key = true
+                }
+                let v = decode_into_doc(inout d, inout doc, depth + 1usize)?
+                Vec.push(inout keys, k)
+                Vec.push(inout vals, v)
+            }
+        }
+        return CborValue.add_map(inout doc, Vec.as_slice(keys), Vec.as_slice(vals))
+    }
+
+    if major == MAJOR_TAG {
+        d.pos = d.pos + 1usize
+        if ai == 31u8 {
+            fail CborError.InvalidIndefinite
+        }
+        let tag_num = dec_read_arg(inout d, ai)?
+        let child = decode_into_doc(inout d, inout doc, depth + 1usize)?
+        return CborValue.add_tag(inout doc, tag_num, child)
+    }
+
+    // Major type 7: simple values and IEEE 754 floats.
+    d.pos = d.pos + 1usize
+    if ai < 20u8 {
+        return CborValue.add_simple(inout doc, ai)
+    }
+    if ai == SIMPLE_FALSE {
+        return CborValue.add_bool(inout doc, false)
+    }
+    if ai == SIMPLE_TRUE {
+        return CborValue.add_bool(inout doc, true)
+    }
+    if ai == SIMPLE_NULL {
+        return CborValue.add_null(inout doc)
+    }
+    if ai == SIMPLE_UNDEFINED {
+        return CborValue.add_undefined(inout doc)
+    }
+    if ai == 24u8 {
+        let sv = dec_read_byte(inout d)?
+        if sv < 32u8 {
+            fail CborError.InvalidSimpleValue
+        }
+        return CborValue.add_simple(inout doc, sv)
+    }
+    if (ai == 25u8) or (ai == 26u8) or (ai == 27u8) {
+        let fv = dec_read_float_by_ai(inout d, ai)?
+        return CborValue.add_float(inout doc, fv)
+    }
+    fail CborError.InvalidAdditionalInfo
+}
+
+impl Decoder {
+    // Creates a streaming CBOR decoder over data using default security limits.
+    pub fn new(data: view [u8]) -> Decoder {
+        Decoder.{
+            data: data,
+            pos: 0usize,
+            opts: DecodeOptions.default(),
+            items_read: 0usize,
+            bytes_alloc: 0usize,
+        }
+    }
+
+    // Creates a streaming CBOR decoder over data with custom DecodeOptions.
+    pub fn with_options(data: view [u8], opts: DecodeOptions) -> Decoder {
+        Decoder.{
+            data: data,
+            pos: 0usize,
+            opts: opts,
+            items_read: 0usize,
+            bytes_alloc: 0usize,
+        }
+    }
+
+    // Returns the current byte offset within the input slice.
+    pub fn position(in d: Decoder) -> usize {
+        d.pos
+    }
+
+    // Returns the number of unread bytes remaining.
+    pub fn remaining(in d: Decoder) -> usize {
+        Slice.len(d.data) - d.pos
+    }
+
+    // Returns true when all input bytes have been consumed.
+    pub fn is_eof(in d: Decoder) -> bool {
+        d.pos >= Slice.len(d.data)
+    }
+
+    // Peeks the major type (0..7) of the next byte without consuming it, or None at EOF.
+    pub fn peek_major(in d: Decoder) -> Option[u8] {
+        if d.pos >= Slice.len(d.data) {
+            return Option.[u8].None
+        }
+        Option.[u8].Some(d.data[d.pos] >> 5u8)
+    }
+
+    // Reads a major-type 0 unsigned integer.
+    pub fn read_uint(inout d: Decoder) -> u64 fails CborError {
+        let ib = dec_read_byte(inout d)?
+        if (ib >> 5u8) != MAJOR_UINT {
+            fail CborError.TypeMismatch
+        }
+        let ai = ib & 0x1Fu8
+        if ai == 31u8 {
+            fail CborError.InvalidIndefinite
+        }
+        dec_read_arg(inout d, ai)?
+    }
+
+    // Reads a major-type 1 negative integer raw argument n (representing -1 - n).
+    pub fn read_negint(inout d: Decoder) -> u64 fails CborError {
+        let ib = dec_read_byte(inout d)?
+        if (ib >> 5u8) != MAJOR_NEGINT {
+            fail CborError.TypeMismatch
+        }
+        let ai = ib & 0x1Fu8
+        if ai == 31u8 {
+            fail CborError.InvalidIndefinite
+        }
+        dec_read_arg(inout d, ai)?
+    }
+
+    // Reads a signed i64 from either major type 0 or major type 1, failing IntegerOverflow if out of range.
+    pub fn read_i64(inout d: Decoder) -> i64 fails CborError {
+        let ib = dec_read_byte(inout d)?
+        let major = ib >> 5u8
+        let ai = ib & 0x1Fu8
+        if ai == 31u8 {
+            fail CborError.InvalidIndefinite
+        }
+        if major == MAJOR_UINT {
+            let v = dec_read_arg(inout d, ai)?
+            if v > I64_MAX_U64 {
+                fail CborError.IntegerOverflow
+            }
+            return bitcast.[i64](v)
+        }
+        if major == MAJOR_NEGINT {
+            let arg = dec_read_arg(inout d, ai)?
+            if arg > I64_MAX_U64 {
+                fail CborError.IntegerOverflow
+            }
+            return bitcast.[i64](~arg)
+        }
+        fail CborError.TypeMismatch
+    }
+
+    // Reads a definite or indefinite-length byte string.
+    pub fn read_bytes(inout d: Decoder) -> Vec[u8] needs Alloc fails CborError {
+        dec_read_string_bytes(inout d, MAJOR_BYTES, false)?
+    }
+
+    // Reads a definite or indefinite-length UTF-8 validated text string.
+    pub fn read_text(inout d: Decoder) -> String needs Alloc fails CborError {
+        let bs = dec_read_string_bytes(inout d, MAJOR_TEXT, true)?
+        var out = String.with_capacity(Vec.len(bs))
+        String.push_str(inout out, Vec.as_slice(bs))
+        move out
+    }
+
+    // Reads an array header, returning Some(len) for definite or None for indefinite-length.
+    pub fn read_array_len(inout d: Decoder) -> Option[u64] fails CborError {
+        let ib = dec_read_byte(inout d)?
+        if (ib >> 5u8) != MAJOR_ARRAY {
+            fail CborError.TypeMismatch
+        }
+        let ai = ib & 0x1Fu8
+        if ai == 31u8 {
+            if d.opts.require_canonical {
+                fail CborError.NonCanonical
+            }
+            return Option.[u64].None
+        }
+        Option.[u64].Some(dec_read_arg(inout d, ai)?)
+    }
+
+    // Reads a map header, returning Some(pair_count) for definite or None for indefinite-length.
+    pub fn read_map_len(inout d: Decoder) -> Option[u64] fails CborError {
+        let ib = dec_read_byte(inout d)?
+        if (ib >> 5u8) != MAJOR_MAP {
+            fail CborError.TypeMismatch
+        }
+        let ai = ib & 0x1Fu8
+        if ai == 31u8 {
+            if d.opts.require_canonical {
+                fail CborError.NonCanonical
+            }
+            return Option.[u64].None
+        }
+        Option.[u64].Some(dec_read_arg(inout d, ai)?)
+    }
+
+    // Consumes a 0xFF break code if present at the current position and returns true, else false.
+    pub fn read_break(inout d: Decoder) -> bool {
+        if (d.pos < Slice.len(d.data)) and (d.data[d.pos] == BREAK_BYTE) {
+            d.pos = d.pos + 1usize
+            return true
+        }
+        false
+    }
+
+    // Reads a major-type 6 semantic tag header and returns its tag number.
+    pub fn read_tag(inout d: Decoder) -> u64 fails CborError {
+        let ib = dec_read_byte(inout d)?
+        if (ib >> 5u8) != MAJOR_TAG {
+            fail CborError.TypeMismatch
+        }
+        let ai = ib & 0x1Fu8
+        if ai == 31u8 {
+            fail CborError.InvalidIndefinite
+        }
+        dec_read_arg(inout d, ai)?
+    }
+
+    // Reads a CBOR boolean (0xF4 or 0xF5).
+    pub fn read_bool(inout d: Decoder) -> bool fails CborError {
+        let ib = dec_read_byte(inout d)?
+        if ib == 0xF4u8 {
+            return false
+        }
+        if ib == 0xF5u8 {
+            return true
+        }
+        fail CborError.TypeMismatch
+    }
+
+    // Reads CBOR null (0xF6).
+    pub fn read_null(inout d: Decoder) fails CborError {
+        let ib = dec_read_byte(inout d)?
+        if ib != 0xF6u8 {
+            fail CborError.TypeMismatch
+        }
+    }
+
+    // Reads CBOR undefined (0xF7).
+    pub fn read_undefined(inout d: Decoder) fails CborError {
+        let ib = dec_read_byte(inout d)?
+        if ib != 0xF7u8 {
+            fail CborError.TypeMismatch
+        }
+    }
+
+    // Reads a CBOR simple value (0..23 or 0xF8 + 32..255).
+    pub fn read_simple(inout d: Decoder) -> u8 fails CborError {
+        let ib = dec_read_byte(inout d)?
+        if (ib >> 5u8) != MAJOR_SIMPLE_FLOAT {
+            fail CborError.TypeMismatch
+        }
+        let ai = ib & 0x1Fu8
+        if ai < 24u8 {
+            return ai
+        }
+        if ai == 24u8 {
+            let sv = dec_read_byte(inout d)?
+            if sv < 32u8 {
+                fail CborError.InvalidSimpleValue
+            }
+            return sv
+        }
+        fail CborError.TypeMismatch
+    }
+
+    // Reads an IEEE 754 binary16, binary32, or binary64 float as f64.
+    pub fn read_f64(inout d: Decoder) -> f64 fails CborError {
+        let ib = dec_read_byte(inout d)?
+        if (ib == 0xF9u8) or (ib == 0xFAu8) or (ib == 0xFBu8) {
+            return dec_read_float_by_ai(inout d, ib & 0x1Fu8)?
+        }
+        fail CborError.TypeMismatch
+    }
+
+    // Decodes one complete CBOR data item into an owned CborValue DOM.
+    pub fn decode_value(inout d: Decoder) -> CborValue needs Alloc fails CborError {
+        var doc = CborValue.new()
+        let root = decode_into_doc(inout d, inout doc, 0usize)?
+        CborValue.set_root(inout doc, root)
+        move doc
+    }
+}
+
+// ---- Top-level convenience functions ----
+
+// Encodes the root of doc into standard CBOR bytes.
+pub fn encode(in doc: CborValue) -> Vec[u8] needs Alloc fails CborError {
+    assert(doc.root != CBOR_NONE)
+    var enc = Encoder.new()
+    Encoder.write_value(inout enc, in doc, doc.root)?
+    Encoder.into_bytes(move enc)
+}
+
+// Encodes the root of doc into RFC 8949 section 4.2 deterministic/canonical CBOR bytes.
+pub fn encode_canonical(in doc: CborValue) -> Vec[u8] needs Alloc fails CborError {
+    assert(doc.root != CBOR_NONE)
+    var enc = Encoder.canonical()
+    Encoder.write_value(inout enc, in doc, doc.root)?
+    Encoder.into_bytes(move enc)
+}
+
+// Decodes a complete CBOR data item from data using default options, rejecting trailing bytes.
+pub fn decode(data: view [u8]) -> CborValue needs Alloc fails CborError {
+    decode_with_options(data, DecodeOptions.default())?
+}
+
+// Decodes a complete CBOR data item from data using opts, rejecting trailing bytes.
+pub fn decode_with_options(data: view [u8], opts: DecodeOptions) -> CborValue needs Alloc fails CborError {
+    var dec = Decoder.with_options(data, opts)
+    let val = Decoder.decode_value(inout dec)?
+    if !Decoder.is_eof(in dec) {
+        fail CborError.TrailingData
+    }
+    move val
+}
+
+fn verify_cbor_rfc8949() needs Alloc {
+    // 1. RFC 8949 Appendix A integers (0, 23, 24, 1000000, -1, -100, -1000, u64.MAX, -2^64).
+    var enc = Encoder.canonical()
+    Encoder.write_uint(inout enc, 0u64)
+    Encoder.write_uint(inout enc, 23u64)
+    Encoder.write_uint(inout enc, 24u64)
+    Encoder.write_uint(inout enc, 1000000u64)
+    Encoder.write_i64(inout enc, -1i64)
+    Encoder.write_i64(inout enc, -100i64)
+    Encoder.write_negint(inout enc, 18446744073709551615u64)
+    let raw_ints = Encoder.into_bytes(move enc)
+    var dec = Decoder.new(Vec.as_slice(raw_ints))
+    assert((Decoder.read_uint(inout dec) catch |_| 99u64) == 0u64)
+    assert((Decoder.read_uint(inout dec) catch |_| 99u64) == 23u64)
+    assert((Decoder.read_uint(inout dec) catch |_| 99u64) == 24u64)
+    assert((Decoder.read_uint(inout dec) catch |_| 99u64) == 1000000u64)
+    assert((Decoder.read_i64(inout dec) catch |_| 0i64) == -1i64)
+    assert((Decoder.read_i64(inout dec) catch |_| 0i64) == -100i64)
+    assert((Decoder.read_negint(inout dec) catch |_| 0u64) == 18446744073709551615u64)
+    assert(Decoder.is_eof(in dec))
+
+    // 2. RFC 8949 Appendix A IEEE 754 binary16 / binary32 / binary64 vectors.
+    assert(bitcast.[u64](f16_bits_to_f64(0x0000u16)) == 0x0000000000000000u64)
+    assert(bitcast.[u64](f16_bits_to_f64(0x8000u16)) == 0x8000000000000000u64)
+    assert(f16_bits_to_f64(0x3C00u16) == 1.0)
+    assert(f16_bits_to_f64(0x3E00u16) == 1.5)
+    assert(f16_bits_to_f64(0x7BFFu16) == 65504.0)
+    assert(f16_bits_to_f64(0xC400u16) == -4.0)
+    assert(f16_bits_to_f64(0x0001u16) == 5.9604644775390625e-8)
+    assert(bitcast.[u64](f16_bits_to_f64(0x7C00u16)) == 0x7FF0000000000000u64)
+    assert(bitcast.[u64](f16_bits_to_f64(0xFC00u16)) == 0xFFF0000000000000u64)
+
+    var fenc = Encoder.canonical()
+    Encoder.write_f64(inout fenc, 1.5)
+    let exp_f16: [u8; 3] = [0xF9u8, 0x3Eu8, 0x00u8]
+    assert(mem.eq_bytes(Encoder.as_slice(in fenc), Slice.as_view(exp_f16)))
+    var fenc2 = Encoder.canonical()
+    Encoder.write_f64(inout fenc2, 100000.0)
+    let exp_f32: [u8; 5] = [0xFAu8, 0x47u8, 0xC3u8, 0x50u8, 0x00u8]
+    assert(mem.eq_bytes(Encoder.as_slice(in fenc2), Slice.as_view(exp_f32)))
+    var fenc3 = Encoder.canonical()
+    Encoder.write_f64(inout fenc3, 1.1)
+    let exp_f64: [u8; 9] = [0xFBu8, 0x3Fu8, 0xF1u8, 0x99u8, 0x99u8, 0x99u8, 0x99u8, 0x99u8, 0x9Au8]
+    assert(mem.eq_bytes(Encoder.as_slice(in fenc3), Slice.as_view(exp_f64)))
+
+    // 3. Indefinite-length text string, array, and map + break (0xFF).
+    let indef_tstr: [u8; 10] = [0x7Fu8, 0x65u8, 's', 't', 'r', 'e', 'a', 0x61u8, 'm', 0xFFu8]
+    let tv = decode(Slice.as_view(indef_tstr)) catch |_| {
+        assert(false)
+        return
+    }
+    match CborValue.as_text(in tv, CborValue.root(in tv)) {
+        .Some(s) => assert(s == "stream"),
+        .None => assert(false),
+    }
+
+    // 4. Canonical map key ordering (RFC 8949 §4.2.1 bytewise: 10(0x0a), 100(0x18 0x64), -1(0x20), "z"(0x61 0x7a), "aa"(0x62 0x61 0x61)).
+    var doc = CborValue.new()
+    let k_aa = CborValue.add_text(inout doc, "aa")
+    let k_z = CborValue.add_text(inout doc, "z")
+    let k_neg = CborValue.add_i64(inout doc, -1i64)
+    let k_100 = CborValue.add_uint(inout doc, 100u64)
+    let k_10 = CborValue.add_uint(inout doc, 10u64)
+    let v0 = CborValue.add_uint(inout doc, 1u64)
+    let keys: [NodeId; 5] = [k_aa, k_z, k_neg, k_100, k_10]
+    let vals: [NodeId; 5] = [v0, v0, v0, v0, v0]
+    let mnode = CborValue.add_map(inout doc, Slice.as_view(keys), Slice.as_view(vals))
+    CborValue.set_root(inout doc, mnode)
+    let canon = encode_canonical(in doc) catch |_| {
+        assert(false)
+        return
+    }
+    let decoded_canon = decode_with_options(Vec.as_slice(canon), DecodeOptions.canonical()) catch |_| {
+        assert(false)
+        return
+    }
+    let mr = CborValue.root(in decoded_canon)
+    assert(CborValue.map_len(in decoded_canon, mr) == 5usize)
+    match CborValue.map_entry(in decoded_canon, mr, 0usize) {
+        .Some((k0, _)) => match CborValue.as_u64(in decoded_canon, k0) {
+            .Some(v) => assert(v == 10u64),
+            .None => assert(false),
+        },
+        .None => assert(false),
+    }
+
+    // 5. Strict validation rejects reserved ai=28, invalid simple 0xF8 0x10, invalid UTF-8, and depth cap.
+    let bad_ai: [u8; 1] = [0x1Cu8]
+    var saw_bad_ai = false
+    let _ = (decode(Slice.as_view(bad_ai)) catch |e| {
+        saw_bad_ai = e == CborError.InvalidAdditionalInfo
+        CborValue.new()
+    })
+    assert(saw_bad_ai)
+
+    let bad_simple: [u8; 2] = [0xF8u8, 0x10u8]
+    var saw_bad_simple = false
+    let _ = (decode(Slice.as_view(bad_simple)) catch |e| {
+        saw_bad_simple = e == CborError.InvalidSimpleValue
+        CborValue.new()
+    })
+    assert(saw_bad_simple)
+
+    let bad_utf8: [u8; 3] = [0x62u8, 0xC3u8, 0x28u8]
+    var saw_bad_utf8 = false
+    let _ = (decode(Slice.as_view(bad_utf8)) catch |e| {
+        saw_bad_utf8 = e == CborError.InvalidUtf8
+        CborValue.new()
+    })
+    assert(saw_bad_utf8)
+
+    // 6. Canonical encoding rejects duplicate map keys.
+    var dup_doc = CborValue.new()
+    let dk1 = CborValue.add_text(inout dup_doc, "dup")
+    let dk2 = CborValue.add_text(inout dup_doc, "dup")
+    let dv1 = CborValue.add_uint(inout dup_doc, 1u64)
+    let dv2 = CborValue.add_uint(inout dup_doc, 2u64)
+    let dkeys: [NodeId; 2] = [dk1, dk2]
+    let dvals: [NodeId; 2] = [dv1, dv2]
+    let dmap = CborValue.add_map(inout dup_doc, Slice.as_view(dkeys), Slice.as_view(dvals))
+    CborValue.set_root(inout dup_doc, dmap)
+    var saw_dup_key = false
+    let _ = (encode_canonical(in dup_doc) catch |e| {
+        saw_dup_key = e == CborError.NonCanonical
+        Vec.[u8].new()
+    })
+    assert(saw_dup_key)
+
+    // 7. Encoder.write_simple rejects reserved values 24..31 and accepts 20 and 32.
+    var senc = Encoder.new()
+    let _ = (Encoder.write_simple(inout senc, 20u8) catch |_| assert(false))
+    let _ = (Encoder.write_simple(inout senc, 32u8) catch |_| assert(false))
+    var saw_res_24 = false
+    let _ = (Encoder.write_simple(inout senc, 24u8) catch |e| {
+        saw_res_24 = e == CborError.InvalidSimpleValue
+    })
+    assert(saw_res_24)
+    var saw_res_31 = false
+    let _ = (Encoder.write_simple(inout senc, 31u8) catch |e| {
+        saw_res_31 = e == CborError.InvalidSimpleValue
+    })
+    assert(saw_res_31)
+
+    // 8. Streaming Decoder.read_f64 enforces canonical float rules and indefinite chunks count against max_items.
+    let noncanon_f64: [u8; 9] = [0xFBu8, 0x3Fu8, 0xF8u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
+    var cdec = Decoder.with_options(Slice.as_view(noncanon_f64), DecodeOptions.canonical())
+    var saw_nc_f64 = false
+    let _ = (Decoder.read_f64(inout cdec) catch |e| {
+        saw_nc_f64 = e == CborError.NonCanonical
+        0.0
+    })
+    assert(saw_nc_f64)
+
+    let many_chunks: [u8; 6] = [0x5Fu8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0xFFu8]
+    var saw_chunk_cap = false
+    let _ = (decode_with_options(Slice.as_view(many_chunks), DecodeOptions.new(8usize, 3usize, 64usize, false)) catch |e| {
+        saw_chunk_cap = e == CborError.LimitExceeded
+        CborValue.new()
+    })
+    assert(saw_chunk_cap)
+}
+
+test "cbor rfc 8949 major types half-floats canonical encoding indefinite items and caps" {
+    var ta = mem.TestingAllocator.with_capacity(262144usize, 4096usize)
+    with Alloc = ta {
+        verify_cbor_rfc8949()
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
+}

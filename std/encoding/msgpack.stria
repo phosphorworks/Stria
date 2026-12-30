@@ -1,0 +1,1636 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/encoding/msgpack
+
+// Complete MessagePack specification encoder, decoder, and arena-backed DOM.
+// Covers all format families (fixint, uint/int 8-64, nil, bool, float32/64,
+// fixstr/str8-32 UTF-8 validated, bin8-32, fixarray/array16-32, fixmap/map16-32,
+// fixext1-16/ext8-32, and 32/64/96-bit Timestamp ext -1) with strict depth and size caps.
+
+import std/encoding/bin as bin
+import std/mem as mem
+import std/text/utf8 as utf8
+import std/traits as traits
+
+pub const MSGPACK_NONE: u32 = 0xFFFFFFFFu32
+pub const TIMESTAMP_EXT_TYPE: i8 = -1i8
+
+pub const DEFAULT_MAX_DEPTH: usize = 64usize
+pub const DEFAULT_MAX_ITEMS: usize = 100000usize
+pub const DEFAULT_MAX_BYTES: usize = 16777216usize
+
+const MAX_NANOS: u32 = 999999999u32
+const I64_MAX_U64: u64 = 9223372036854775807u64
+const TS64_MAX_SECS: i64 = 17179869183i64 // (1 << 34) - 1
+
+pub type NodeId = u32
+
+// MessagePack timestamp extension (ext type -1) representing Unix seconds plus nanoseconds in [0, 999_999_999].
+@flat
+pub struct Timestamp {
+    secs: i64,
+    nanos: u32,
+}
+
+impl Timestamp {
+    // Constructs a Timestamp after validating nanos <= 999_999_999.
+    pub fn new(secs: i64, nanos: u32) -> Self fails MsgPackError {
+        if nanos > MAX_NANOS {
+            fail MsgPackError.InvalidTimestamp
+        }
+        Self.{ secs: secs, nanos: nanos }
+    }
+}
+
+impl traits.Eq for Timestamp {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        (a.secs == b.secs) and (a.nanos == b.nanos)
+    }
+}
+
+// Errors returned by MessagePack encoding and decoding operations.
+@flat
+pub enum MsgPackError {
+    UnexpectedEof,
+    InvalidFormat,
+    InvalidUtf8,
+    InvalidTimestamp,
+    TypeMismatch,
+    IntegerOverflow,
+    MaxDepthExceeded,
+    LimitExceeded,
+    TrailingData,
+}
+
+impl traits.Eq for MsgPackError {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        mp_error_code(a) == mp_error_code(b)
+    }
+}
+
+impl traits.Display for MsgPackError {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        String.push_str(inout out, mp_error_message(self))
+    }
+}
+
+impl traits.Debug for MsgPackError {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .UnexpectedEof => String.push_str(inout out, "MsgPackError.UnexpectedEof"),
+            .InvalidFormat => String.push_str(inout out, "MsgPackError.InvalidFormat"),
+            .InvalidUtf8 => String.push_str(inout out, "MsgPackError.InvalidUtf8"),
+            .InvalidTimestamp => String.push_str(inout out, "MsgPackError.InvalidTimestamp"),
+            .TypeMismatch => String.push_str(inout out, "MsgPackError.TypeMismatch"),
+            .IntegerOverflow => String.push_str(inout out, "MsgPackError.IntegerOverflow"),
+            .MaxDepthExceeded => String.push_str(inout out, "MsgPackError.MaxDepthExceeded"),
+            .LimitExceeded => String.push_str(inout out, "MsgPackError.LimitExceeded"),
+            .TrailingData => String.push_str(inout out, "MsgPackError.TrailingData"),
+        }
+    }
+}
+
+fn mp_error_code(e: MsgPackError) -> u32 {
+    match e {
+        .UnexpectedEof => 0u32,
+        .InvalidFormat => 1u32,
+        .InvalidUtf8 => 2u32,
+        .InvalidTimestamp => 3u32,
+        .TypeMismatch => 4u32,
+        .IntegerOverflow => 5u32,
+        .MaxDepthExceeded => 6u32,
+        .LimitExceeded => 7u32,
+        .TrailingData => 8u32,
+    }
+}
+
+fn mp_error_message(e: MsgPackError) -> Str {
+    match e {
+        .UnexpectedEof => "unexpected end of MessagePack input",
+        .InvalidFormat => "invalid or reserved MessagePack format byte (0xC1)",
+        .InvalidUtf8 => "invalid UTF-8 in MessagePack string",
+        .InvalidTimestamp => "invalid MessagePack timestamp extension payload",
+        .TypeMismatch => "unexpected MessagePack value type",
+        .IntegerOverflow => "MessagePack integer exceeds target range",
+        .MaxDepthExceeded => "MessagePack nesting depth exceeds limit",
+        .LimitExceeded => "MessagePack item count or byte allocation limit exceeded",
+        .TrailingData => "trailing bytes after MessagePack value",
+    }
+}
+
+// Kind tag of a decoded or constructed MsgPackValue DOM node.
+@flat
+pub enum MsgPackKind {
+    Nil,
+    Bool,
+    Int,
+    Uint,
+    Float32,
+    Float64,
+    Str,
+    Bin,
+    Array,
+    Map,
+    Ext,
+    Timestamp,
+}
+
+impl traits.Eq for MsgPackKind {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        mp_kind_code(a) == mp_kind_code(b)
+    }
+}
+
+fn mp_kind_code(k: MsgPackKind) -> u8 {
+    match k {
+        .Nil => 0u8,
+        .Bool => 1u8,
+        .Int => 2u8,
+        .Uint => 3u8,
+        .Float32 => 4u8,
+        .Float64 => 5u8,
+        .Str => 6u8,
+        .Bin => 7u8,
+        .Array => 8u8,
+        .Map => 9u8,
+        .Ext => 10u8,
+        .Timestamp => 11u8,
+    }
+}
+
+// Security caps controlling MessagePack decoding.
+@flat
+pub struct DecodeOptions {
+    max_depth: usize,
+    max_items: usize,
+    max_bytes: usize,
+}
+
+impl DecodeOptions {
+    // Returns default decoding caps (depth 64, 100k items, 16 MiB).
+    pub fn default() -> Self {
+        Self.{
+            max_depth: DEFAULT_MAX_DEPTH,
+            max_items: DEFAULT_MAX_ITEMS,
+            max_bytes: DEFAULT_MAX_BYTES,
+        }
+    }
+
+    // Constructs custom decoding caps.
+    pub fn new(max_depth: usize, max_items: usize, max_bytes: usize) -> Self {
+        Self.{
+            max_depth: max_depth,
+            max_items: max_items,
+            max_bytes: max_bytes,
+        }
+    }
+}
+
+// ---- Arena-backed MsgPackValue DOM ----
+
+@flat
+struct MsgPackNode {
+    kind: MsgPackKind,
+    u64_val: u64,
+    i64_val: i64,
+    f32_bits: u32,
+    f64_bits: u64,
+    start: u32,
+    len: u32,
+    nanos: u32,
+    ext_type: i8,
+    bool_val: bool,
+}
+
+// Arena-backed MessagePack document tree with flat pools and u32 NodeId handles.
+pub struct MsgPackValue {
+    root: NodeId,
+    nodes: Vec[MsgPackNode],
+    bytes_pool: Vec[u8],
+    children: Vec[NodeId],
+    map_keys: Vec[NodeId],
+    map_vals: Vec[NodeId],
+}
+
+fn mp_push_node(inout doc: MsgPackValue, node: MsgPackNode) -> NodeId needs Alloc {
+    let id = u32.trunc(Vec.len(doc.nodes))
+    Vec.push(inout doc.nodes, node)
+    id
+}
+
+fn empty_node(kind: MsgPackKind) -> MsgPackNode {
+    MsgPackNode.{
+        kind: kind,
+        u64_val: 0u64,
+        i64_val: 0i64,
+        f32_bits: 0u32,
+        f64_bits: 0u64,
+        start: 0u32,
+        len: 0u32,
+        nanos: 0u32,
+        ext_type: 0i8,
+        bool_val: false,
+    }
+}
+
+impl MsgPackValue {
+    // Creates an empty MessagePack document with root unset.
+    pub fn new() -> Self {
+        Self.{
+            root: MSGPACK_NONE,
+            nodes: Vec.[MsgPackNode].new(),
+            bytes_pool: Vec.[u8].new(),
+            children: Vec.[NodeId].new(),
+            map_keys: Vec.[NodeId].new(),
+            map_vals: Vec.[NodeId].new(),
+        }
+    }
+
+    // Returns the root NodeId, or MSGPACK_NONE when empty.
+    pub fn root(in doc: Self) -> NodeId {
+        doc.root
+    }
+
+    // Sets the root NodeId of doc.
+    pub fn set_root(inout doc: Self, id: NodeId) {
+        doc.root = id
+    }
+
+    // Returns total node count stored in doc.
+    pub fn node_count(in doc: Self) -> usize {
+        Vec.len(doc.nodes)
+    }
+
+    // Adds a nil node.
+    pub fn add_nil(inout doc: Self) -> NodeId needs Alloc {
+        mp_push_node(inout doc, empty_node(MsgPackKind.Nil))
+    }
+
+    // Adds a boolean node.
+    pub fn add_bool(inout doc: Self, val: bool) -> NodeId needs Alloc {
+        var nd = empty_node(MsgPackKind.Bool)
+        nd.bool_val = val
+        mp_push_node(inout doc, nd)
+    }
+
+    // Adds a signed integer node.
+    pub fn add_int(inout doc: Self, val: i64) -> NodeId needs Alloc {
+        var nd = empty_node(MsgPackKind.Int)
+        nd.i64_val = val
+        mp_push_node(inout doc, nd)
+    }
+
+    // Adds an unsigned integer node.
+    pub fn add_uint(inout doc: Self, val: u64) -> NodeId needs Alloc {
+        var nd = empty_node(MsgPackKind.Uint)
+        nd.u64_val = val
+        mp_push_node(inout doc, nd)
+    }
+
+    // Adds an IEEE 754 float32 node.
+    pub fn add_f32(inout doc: Self, val: f32) -> NodeId needs Alloc {
+        var nd = empty_node(MsgPackKind.Float32)
+        nd.f32_bits = bitcast.[u32](val)
+        mp_push_node(inout doc, nd)
+    }
+
+    // Adds an IEEE 754 float64 node.
+    pub fn add_f64(inout doc: Self, val: f64) -> NodeId needs Alloc {
+        var nd = empty_node(MsgPackKind.Float64)
+        nd.f64_bits = bitcast.[u64](val)
+        mp_push_node(inout doc, nd)
+    }
+
+    // Adds a UTF-8 string node.
+    pub fn add_str(inout doc: Self, text: Str) -> NodeId needs Alloc {
+        let start = u32.trunc(Vec.len(doc.bytes_pool))
+        let n = u32.trunc(Slice.len(text))
+        Vec.extend_from_slice(inout doc.bytes_pool, text)
+        var nd = empty_node(MsgPackKind.Str)
+        nd.start = start
+        nd.len = n
+        mp_push_node(inout doc, nd)
+    }
+
+    // Adds a binary byte-slice node.
+    pub fn add_bin(inout doc: Self, data: view [u8]) -> NodeId needs Alloc {
+        let start = u32.trunc(Vec.len(doc.bytes_pool))
+        let n = u32.trunc(Slice.len(data))
+        Vec.extend_from_slice(inout doc.bytes_pool, data)
+        var nd = empty_node(MsgPackKind.Bin)
+        nd.start = start
+        nd.len = n
+        mp_push_node(inout doc, nd)
+    }
+
+    // Adds an extension node with signed type tag ext_type and payload bytes.
+    pub fn add_ext(inout doc: Self, ext_type: i8, data: view [u8]) -> NodeId needs Alloc {
+        let start = u32.trunc(Vec.len(doc.bytes_pool))
+        let n = u32.trunc(Slice.len(data))
+        Vec.extend_from_slice(inout doc.bytes_pool, data)
+        var nd = empty_node(MsgPackKind.Ext)
+        nd.ext_type = ext_type
+        nd.start = start
+        nd.len = n
+        mp_push_node(inout doc, nd)
+    }
+
+    // Adds a MessagePack Timestamp (ext -1) node.
+    pub fn add_timestamp(inout doc: Self, ts: Timestamp) -> NodeId needs Alloc {
+        var nd = empty_node(MsgPackKind.Timestamp)
+        nd.i64_val = ts.secs
+        nd.nanos = ts.nanos
+        nd.ext_type = TIMESTAMP_EXT_TYPE
+        mp_push_node(inout doc, nd)
+    }
+
+    // Adds an array node referencing items.
+    pub fn add_array(inout doc: Self, items: view [NodeId]) -> NodeId needs Alloc {
+        let start = u32.trunc(Vec.len(doc.children))
+        let n = Slice.len(items)
+        for i in 0usize..n {
+            Vec.push(inout doc.children, items[i])
+        }
+        var nd = empty_node(MsgPackKind.Array)
+        nd.start = start
+        nd.len = u32.trunc(n)
+        mp_push_node(inout doc, nd)
+    }
+
+    // Adds a map node from parallel key and value NodeId slices.
+    pub fn add_map(inout doc: Self, keys: view [NodeId], vals: view [NodeId]) -> NodeId needs Alloc {
+        let n = Slice.len(keys)
+        assert(n == Slice.len(vals))
+        let start = u32.trunc(Vec.len(doc.map_keys))
+        for i in 0usize..n {
+            Vec.push(inout doc.map_keys, keys[i])
+            Vec.push(inout doc.map_vals, vals[i])
+        }
+        var nd = empty_node(MsgPackKind.Map)
+        nd.start = start
+        nd.len = u32.trunc(n)
+        mp_push_node(inout doc, nd)
+    }
+
+    // Returns the MsgPackKind of node id.
+    pub fn kind(in doc: Self, id: NodeId) -> MsgPackKind {
+        doc.nodes[usize.from(id)].kind
+    }
+
+    // Returns the boolean value of a Bool node, or None.
+    pub fn as_bool(in doc: Self, id: NodeId) -> Option[bool] {
+        let nd = doc.nodes[usize.from(id)]
+        match nd.kind {
+            .Bool => Option.[bool].Some(nd.bool_val),
+            _ => Option.[bool].None,
+        }
+    }
+
+    // Returns the signed i64 value of an Int or fitting Uint node, or None.
+    pub fn as_i64(in doc: Self, id: NodeId) -> Option[i64] {
+        let nd = doc.nodes[usize.from(id)]
+        match nd.kind {
+            .Int => Option.[i64].Some(nd.i64_val),
+            .Uint => {
+                if nd.u64_val <= I64_MAX_U64 {
+                    Option.[i64].Some(bitcast.[i64](nd.u64_val))
+                } else {
+                    Option.[i64].None
+                }
+            }
+            _ => Option.[i64].None,
+        }
+    }
+
+    // Returns the unsigned u64 value of a Uint or non-negative Int node, or None.
+    pub fn as_u64(in doc: Self, id: NodeId) -> Option[u64] {
+        let nd = doc.nodes[usize.from(id)]
+        match nd.kind {
+            .Uint => Option.[u64].Some(nd.u64_val),
+            .Int => {
+                if nd.i64_val >= 0i64 {
+                    Option.[u64].Some(u64.trunc(nd.i64_val))
+                } else {
+                    Option.[u64].None
+                }
+            }
+            _ => Option.[u64].None,
+        }
+    }
+
+    // Returns the f32 value of a Float32 node, or None.
+    pub fn as_f32(in doc: Self, id: NodeId) -> Option[f32] {
+        let nd = doc.nodes[usize.from(id)]
+        match nd.kind {
+            .Float32 => Option.[f32].Some(bitcast.[f32](nd.f32_bits)),
+            _ => Option.[f32].None,
+        }
+    }
+
+    // Returns the f64 value of a Float64 or Float32 node, or None.
+    pub fn as_f64(in doc: Self, id: NodeId) -> Option[f64] {
+        let nd = doc.nodes[usize.from(id)]
+        match nd.kind {
+            .Float64 => Option.[f64].Some(bitcast.[f64](nd.f64_bits)),
+            .Float32 => Option.[f64].Some(f64.from(bitcast.[f32](nd.f32_bits))),
+            _ => Option.[f64].None,
+        }
+    }
+
+    // Returns the UTF-8 Str view of a Str node, or None.
+    pub fn as_str(in doc: Self, id: NodeId) -> Option[Str] {
+        let nd = doc.nodes[usize.from(id)]
+        match nd.kind {
+            .Str => {
+                let s = usize.from(nd.start)
+                let e = s + usize.from(nd.len)
+                Option.[Str].Some(Slice.sub(Vec.as_slice(doc.bytes_pool), s, e))
+            }
+            _ => Option.[Str].None,
+        }
+    }
+
+    // Returns the byte slice of a Bin node, or None.
+    pub fn as_bin(in doc: Self, id: NodeId) -> Option[view [u8]] {
+        let nd = doc.nodes[usize.from(id)]
+        match nd.kind {
+            .Bin => {
+                let s = usize.from(nd.start)
+                let e = s + usize.from(nd.len)
+                Option.[view [u8]].Some(Slice.sub(Vec.as_slice(doc.bytes_pool), s, e))
+            }
+            _ => Option.[view [u8]].None,
+        }
+    }
+
+    // Returns (ext_type, payload) for an Ext node, or None.
+    pub fn as_ext(in doc: Self, id: NodeId) -> Option[(i8, view [u8])] {
+        let nd = doc.nodes[usize.from(id)]
+        match nd.kind {
+            .Ext => {
+                let s = usize.from(nd.start)
+                let e = s + usize.from(nd.len)
+                Option.[(i8, view [u8])].Some((nd.ext_type, Slice.sub(Vec.as_slice(doc.bytes_pool), s, e)))
+            }
+            _ => Option.[(i8, view [u8])].None,
+        }
+    }
+
+    // Returns the Timestamp of a Timestamp node, or None.
+    pub fn as_timestamp(in doc: Self, id: NodeId) -> Option[Timestamp] {
+        let nd = doc.nodes[usize.from(id)]
+        match nd.kind {
+            .Timestamp => Option.[Timestamp].Some(Timestamp.{ secs: nd.i64_val, nanos: nd.nanos }),
+            _ => Option.[Timestamp].None,
+        }
+    }
+
+    // Returns the element count of an Array node.
+    pub fn array_len(in doc: Self, id: NodeId) -> usize {
+        let nd = doc.nodes[usize.from(id)]
+        match nd.kind {
+            .Array => usize.from(nd.len),
+            _ => 0usize,
+        }
+    }
+
+    // Returns the idx-th child NodeId of an Array node, or None.
+    pub fn array_get(in doc: Self, id: NodeId, idx: usize) -> Option[NodeId] {
+        let nd = doc.nodes[usize.from(id)]
+        match nd.kind {
+            .Array => {
+                if idx >= usize.from(nd.len) {
+                    return Option.[NodeId].None
+                }
+                Option.[NodeId].Some(doc.children[usize.from(nd.start) + idx])
+            }
+            _ => Option.[NodeId].None,
+        }
+    }
+
+    // Returns the entry count of a Map node.
+    pub fn map_len(in doc: Self, id: NodeId) -> usize {
+        let nd = doc.nodes[usize.from(id)]
+        match nd.kind {
+            .Map => usize.from(nd.len),
+            _ => 0usize,
+        }
+    }
+
+    // Returns the idx-th (key_id, val_id) pair of a Map node, or None.
+    pub fn map_entry(in doc: Self, id: NodeId, idx: usize) -> Option[(NodeId, NodeId)] {
+        let nd = doc.nodes[usize.from(id)]
+        match nd.kind {
+            .Map => {
+                if idx >= usize.from(nd.len) {
+                    return Option.[(NodeId, NodeId)].None
+                }
+                let pos = usize.from(nd.start) + idx
+                Option.[(NodeId, NodeId)].Some((doc.map_keys[pos], doc.map_vals[pos]))
+            }
+            _ => Option.[(NodeId, NodeId)].None,
+        }
+    }
+
+    // Looks up the first Map entry whose key is a Str node equal to key.
+    pub fn map_get_str(in doc: Self, id: NodeId, key: Str) -> Option[NodeId] {
+        let n = Self.map_len(in doc, id)
+        for i in 0usize..n {
+            match Self.map_entry(in doc, id, i) {
+                .Some((kid, vid)) => match Self.as_str(in doc, kid) {
+                    .Some(ks) => {
+                        if ks == key {
+                            return Option.[NodeId].Some(vid)
+                        }
+                    }
+                    .None => {},
+                },
+                .None => {},
+            }
+        }
+        Option.[NodeId].None
+    }
+}
+
+// ---- Streaming MessagePack Encoder ----
+
+// Streaming MessagePack encoder emitting compact shortest-form spec encodings.
+pub struct Encoder {
+    buf: Vec[u8],
+}
+
+fn mp_encode_node_rec(inout enc: Encoder, in doc: MsgPackValue, id: NodeId, depth: usize) needs Alloc fails MsgPackError {
+    if depth > DEFAULT_MAX_DEPTH {
+        fail MsgPackError.MaxDepthExceeded
+    }
+    let nd = doc.nodes[usize.from(id)]
+    match nd.kind {
+        .Nil => Encoder.write_nil(inout enc),
+        .Bool => Encoder.write_bool(inout enc, nd.bool_val),
+        .Int => Encoder.write_i64(inout enc, nd.i64_val),
+        .Uint => Encoder.write_u64(inout enc, nd.u64_val),
+        .Float32 => Encoder.write_f32(inout enc, bitcast.[f32](nd.f32_bits)),
+        .Float64 => Encoder.write_f64(inout enc, bitcast.[f64](nd.f64_bits)),
+        .Str => {
+            let s = usize.from(nd.start)
+            let e = s + usize.from(nd.len)
+            Encoder.write_str(inout enc, Slice.sub(Vec.as_slice(doc.bytes_pool), s, e))?
+        }
+        .Bin => {
+            let s = usize.from(nd.start)
+            let e = s + usize.from(nd.len)
+            Encoder.write_bin(inout enc, Slice.sub(Vec.as_slice(doc.bytes_pool), s, e))?
+        }
+        .Ext => {
+            let s = usize.from(nd.start)
+            let e = s + usize.from(nd.len)
+            Encoder.write_ext(inout enc, nd.ext_type, Slice.sub(Vec.as_slice(doc.bytes_pool), s, e))?
+        }
+        .Timestamp => Encoder.write_timestamp(inout enc, Timestamp.{ secs: nd.i64_val, nanos: nd.nanos })?,
+        .Array => {
+            let n = usize.from(nd.len)
+            Encoder.write_array_len(inout enc, n)?
+            let base = usize.from(nd.start)
+            for i in 0usize..n {
+                mp_encode_node_rec(inout enc, in doc, doc.children[base + i], depth + 1usize)?
+            }
+        }
+        .Map => {
+            let n = usize.from(nd.len)
+            Encoder.write_map_len(inout enc, n)?
+            let base = usize.from(nd.start)
+            for i in 0usize..n {
+                mp_encode_node_rec(inout enc, in doc, doc.map_keys[base + i], depth + 1usize)?
+                mp_encode_node_rec(inout enc, in doc, doc.map_vals[base + i], depth + 1usize)?
+            }
+        }
+    }
+}
+
+impl Encoder {
+    // Creates an empty MessagePack encoder.
+    pub fn new() -> Self {
+        Self.{ buf: Vec.[u8].new() }
+    }
+
+    // Writes MessagePack nil (0xC0).
+    pub fn write_nil(inout enc: Self) needs Alloc {
+        Vec.push(inout enc.buf, 0xC0u8)
+    }
+
+    // Writes MessagePack bool (0xC2 false, 0xC3 true).
+    pub fn write_bool(inout enc: Self, val: bool) needs Alloc {
+        Vec.push(inout enc.buf, if val { 0xC3u8 } else { 0xC2u8 })
+    }
+
+    // Writes an unsigned integer using shortest format (pos fixint, uint8, uint16, uint32, or uint64).
+    pub fn write_u64(inout enc: Self, val: u64) needs Alloc {
+        if val <= 0x7Fu64 {
+            Vec.push(inout enc.buf, u8.trunc(val))
+        } else if val <= 0xFFu64 {
+            Vec.push(inout enc.buf, 0xCCu8)
+            Vec.push(inout enc.buf, u8.trunc(val))
+        } else if val <= 0xFFFFu64 {
+            Vec.push(inout enc.buf, 0xCDu8)
+            bin.push_u16_be(inout enc.buf, u16.trunc(val))
+        } else if val <= 0xFFFFFFFFu64 {
+            Vec.push(inout enc.buf, 0xCEu8)
+            bin.push_u32_be(inout enc.buf, u32.trunc(val))
+        } else {
+            Vec.push(inout enc.buf, 0xCFu8)
+            bin.push_u64_be(inout enc.buf, val)
+        }
+    }
+
+    // Writes a signed integer using shortest format (fixint, int8, int16, int32, int64, or unsigned for >= 0).
+    pub fn write_i64(inout enc: Self, val: i64) needs Alloc {
+        if val >= 0i64 {
+            Self.write_u64(inout enc, u64.trunc(val))
+            return
+        }
+        if val >= -32i64 {
+            Vec.push(inout enc.buf, bitcast.[u8](i8.trunc(val)))
+        } else if val >= -128i64 {
+            Vec.push(inout enc.buf, 0xD0u8)
+            Vec.push(inout enc.buf, bitcast.[u8](i8.trunc(val)))
+        } else if val >= -32768i64 {
+            Vec.push(inout enc.buf, 0xD1u8)
+            bin.push_i16_be(inout enc.buf, i16.trunc(val))
+        } else if val >= -2147483648i64 {
+            Vec.push(inout enc.buf, 0xD2u8)
+            bin.push_i32_be(inout enc.buf, i32.trunc(val))
+        } else {
+            Vec.push(inout enc.buf, 0xD3u8)
+            bin.push_i64_be(inout enc.buf, val)
+        }
+    }
+
+    // Writes an IEEE 754 float32 (0xCA + 4 bytes big-endian).
+    pub fn write_f32(inout enc: Self, val: f32) needs Alloc {
+        Vec.push(inout enc.buf, 0xCAu8)
+        bin.push_f32_be(inout enc.buf, val)
+    }
+
+    // Writes an IEEE 754 float64 (0xCB + 8 bytes big-endian).
+    pub fn write_f64(inout enc: Self, val: f64) needs Alloc {
+        Vec.push(inout enc.buf, 0xCBu8)
+        bin.push_f64_be(inout enc.buf, val)
+    }
+
+    // Writes a UTF-8 string using fixstr, str8, str16, or str32.
+    pub fn write_str(inout enc: Self, s: Str) needs Alloc fails MsgPackError {
+        let n = Slice.len(s)
+        if n <= 31usize {
+            Vec.push(inout enc.buf, 0xA0u8 | u8.trunc(n))
+        } else if n <= 0xFFusize {
+            Vec.push(inout enc.buf, 0xD9u8)
+            Vec.push(inout enc.buf, u8.trunc(n))
+        } else if n <= 0xFFFFusize {
+            Vec.push(inout enc.buf, 0xDAu8)
+            bin.push_u16_be(inout enc.buf, u16.trunc(n))
+        } else if u64.from(n) <= 0xFFFFFFFFu64 {
+            Vec.push(inout enc.buf, 0xDBu8)
+            bin.push_u32_be(inout enc.buf, u32.trunc(n))
+        } else {
+            fail MsgPackError.LimitExceeded
+        }
+        Vec.extend_from_slice(inout enc.buf, s)
+    }
+
+    // Writes a binary slice using bin8, bin16, or bin32.
+    pub fn write_bin(inout enc: Self, data: view [u8]) needs Alloc fails MsgPackError {
+        let n = Slice.len(data)
+        if n <= 0xFFusize {
+            Vec.push(inout enc.buf, 0xC4u8)
+            Vec.push(inout enc.buf, u8.trunc(n))
+        } else if n <= 0xFFFFusize {
+            Vec.push(inout enc.buf, 0xC5u8)
+            bin.push_u16_be(inout enc.buf, u16.trunc(n))
+        } else if u64.from(n) <= 0xFFFFFFFFu64 {
+            Vec.push(inout enc.buf, 0xC6u8)
+            bin.push_u32_be(inout enc.buf, u32.trunc(n))
+        } else {
+            fail MsgPackError.LimitExceeded
+        }
+        Vec.extend_from_slice(inout enc.buf, data)
+    }
+
+    // Writes an array header using fixarray, array16, or array32.
+    pub fn write_array_len(inout enc: Self, count: usize) needs Alloc fails MsgPackError {
+        if count <= 15usize {
+            Vec.push(inout enc.buf, 0x90u8 | u8.trunc(count))
+        } else if count <= 0xFFFFusize {
+            Vec.push(inout enc.buf, 0xDCu8)
+            bin.push_u16_be(inout enc.buf, u16.trunc(count))
+        } else if u64.from(count) <= 0xFFFFFFFFu64 {
+            Vec.push(inout enc.buf, 0xDDu8)
+            bin.push_u32_be(inout enc.buf, u32.trunc(count))
+        } else {
+            fail MsgPackError.LimitExceeded
+        }
+    }
+
+    // Writes a map header using fixmap, map16, or map32.
+    pub fn write_map_len(inout enc: Self, pair_count: usize) needs Alloc fails MsgPackError {
+        if pair_count <= 15usize {
+            Vec.push(inout enc.buf, 0x80u8 | u8.trunc(pair_count))
+        } else if pair_count <= 0xFFFFusize {
+            Vec.push(inout enc.buf, 0xDEu8)
+            bin.push_u16_be(inout enc.buf, u16.trunc(pair_count))
+        } else if u64.from(pair_count) <= 0xFFFFFFFFu64 {
+            Vec.push(inout enc.buf, 0xDFu8)
+            bin.push_u32_be(inout enc.buf, u32.trunc(pair_count))
+        } else {
+            fail MsgPackError.LimitExceeded
+        }
+    }
+
+    // Writes a MessagePack extension value using fixext1/2/4/8/16 or ext8/16/32.
+    pub fn write_ext(inout enc: Self, ext_type: i8, data: view [u8]) needs Alloc fails MsgPackError {
+        let n = Slice.len(data)
+        if n == 1usize {
+            Vec.push(inout enc.buf, 0xD4u8)
+        } else if n == 2usize {
+            Vec.push(inout enc.buf, 0xD5u8)
+        } else if n == 4usize {
+            Vec.push(inout enc.buf, 0xD6u8)
+        } else if n == 8usize {
+            Vec.push(inout enc.buf, 0xD7u8)
+        } else if n == 16usize {
+            Vec.push(inout enc.buf, 0xD8u8)
+        } else if n <= 0xFFusize {
+            Vec.push(inout enc.buf, 0xC7u8)
+            Vec.push(inout enc.buf, u8.trunc(n))
+        } else if n <= 0xFFFFusize {
+            Vec.push(inout enc.buf, 0xC8u8)
+            bin.push_u16_be(inout enc.buf, u16.trunc(n))
+        } else if u64.from(n) <= 0xFFFFFFFFu64 {
+            Vec.push(inout enc.buf, 0xC9u8)
+            bin.push_u32_be(inout enc.buf, u32.trunc(n))
+        } else {
+            fail MsgPackError.LimitExceeded
+        }
+        Vec.push(inout enc.buf, bitcast.[u8](ext_type))
+        Vec.extend_from_slice(inout enc.buf, data)
+    }
+
+    // Writes a MessagePack Timestamp (ext -1) using the canonical 32-bit, 64-bit, or 96-bit format.
+    pub fn write_timestamp(inout enc: Self, ts: Timestamp) needs Alloc fails MsgPackError {
+        if ts.nanos > MAX_NANOS {
+            fail MsgPackError.InvalidTimestamp
+        }
+        if (ts.nanos == 0u32) and (ts.secs >= 0i64) and (ts.secs <= 4294967295i64) {
+            // Timestamp 32: fixext 4 (0xD6), type -1 (0xFF), u32 BE seconds.
+            Vec.push(inout enc.buf, 0xD6u8)
+            Vec.push(inout enc.buf, 0xFFu8)
+            bin.push_u32_be(inout enc.buf, u32.trunc(ts.secs))
+            return
+        }
+        if (ts.secs >= 0i64) and (ts.secs <= TS64_MAX_SECS) {
+            // Timestamp 64: fixext 8 (0xD7), type -1 (0xFF), (nanos << 34) | secs.
+            let packed = (u64.from(ts.nanos) << 34u64) | u64.trunc(ts.secs)
+            Vec.push(inout enc.buf, 0xD7u8)
+            Vec.push(inout enc.buf, 0xFFu8)
+            bin.push_u64_be(inout enc.buf, packed)
+            return
+        }
+        // Timestamp 96: ext 8 (0xC7), len 12, type -1 (0xFF), u32 BE nanos, i64 BE secs.
+        Vec.push(inout enc.buf, 0xC7u8)
+        Vec.push(inout enc.buf, 12u8)
+        Vec.push(inout enc.buf, 0xFFu8)
+        bin.push_u32_be(inout enc.buf, ts.nanos)
+        bin.push_i64_be(inout enc.buf, ts.secs)
+    }
+
+    // Encodes node id from doc into enc.
+    pub fn write_value(inout enc: Self, in doc: MsgPackValue, id: NodeId) needs Alloc fails MsgPackError {
+        mp_encode_node_rec(inout enc, in doc, id, 0usize)?
+    }
+
+    // Returns a read-only view of the encoded MessagePack bytes.
+    pub fn as_slice(in enc: Self) -> view [u8] {
+        Vec.as_slice(enc.buf)
+    }
+
+    // Consumes enc and returns the encoded byte vector.
+    pub fn into_bytes(move enc: Self) -> Vec[u8] {
+        let Self { buf } = move enc
+        move buf
+    }
+}
+
+// ---- Streaming MessagePack Decoder ----
+
+// Streaming MessagePack decoder enforcing depth, item, UTF-8, and byte-allocation caps.
+pub view struct Decoder {
+    data: view [u8],
+    pos: usize,
+    opts: DecodeOptions,
+    items_read: usize,
+    bytes_alloc: usize,
+}
+
+fn mp_read_byte(inout d: Decoder) -> u8 fails MsgPackError {
+    if d.pos >= Slice.len(d.data) {
+        fail MsgPackError.UnexpectedEof
+    }
+    let b = d.data[d.pos]
+    d.pos = d.pos + 1usize
+    b
+}
+
+fn mp_read_slice(inout d: Decoder, n: usize) -> view [u8] fails MsgPackError {
+    let total = Slice.len(d.data)
+    if n > (total - d.pos) {
+        fail MsgPackError.UnexpectedEof
+    }
+    let start = d.pos
+    d.pos = start + n
+    Slice.sub(d.data, start, start + n)
+}
+
+fn mp_count_item(inout d: Decoder) fails MsgPackError {
+    d.items_read = d.items_read + 1usize
+    if d.items_read > d.opts.max_items {
+        fail MsgPackError.LimitExceeded
+    }
+}
+
+fn mp_count_bytes(inout d: Decoder, add: usize) fails MsgPackError {
+    if add > (d.opts.max_bytes - d.bytes_alloc) {
+        fail MsgPackError.LimitExceeded
+    }
+    d.bytes_alloc = d.bytes_alloc + add
+}
+
+fn decode_timestamp_payload(payload: view [u8]) -> Timestamp fails MsgPackError {
+    let n = Slice.len(payload)
+    if n == 4usize {
+        let secs = i64.from(bin.read_u32_be(payload, 0usize))
+        return Timestamp.{ secs: secs, nanos: 0u32 }
+    }
+    if n == 8usize {
+        let packed = bin.read_u64_be(payload, 0usize)
+        let nanos = u32.trunc(packed >> 34u64)
+        if nanos > MAX_NANOS {
+            fail MsgPackError.InvalidTimestamp
+        }
+        let secs = bitcast.[i64](packed & 0x00000003FFFFFFFFu64)
+        return Timestamp.{ secs: secs, nanos: nanos }
+    }
+    if n == 12usize {
+        let nanos = bin.read_u32_be(payload, 0usize)
+        if nanos > MAX_NANOS {
+            fail MsgPackError.InvalidTimestamp
+        }
+        let secs = bin.read_i64_be(payload, 4usize)
+        return Timestamp.{ secs: secs, nanos: nanos }
+    }
+    fail MsgPackError.InvalidTimestamp
+}
+
+fn mp_decode_ext_header(inout d: Decoder, b: u8) -> (i8, usize) fails MsgPackError {
+    var payload_len: usize = 0usize
+    if b == 0xD4u8 {
+        payload_len = 1usize
+    } else if b == 0xD5u8 {
+        payload_len = 2usize
+    } else if b == 0xD6u8 {
+        payload_len = 4usize
+    } else if b == 0xD7u8 {
+        payload_len = 8usize
+    } else if b == 0xD8u8 {
+        payload_len = 16usize
+    } else if b == 0xC7u8 {
+        payload_len = usize.from(mp_read_byte(inout d)?)
+    } else if b == 0xC8u8 {
+        let s = mp_read_slice(inout d, 2usize)?
+        payload_len = usize.from(bin.read_u16_be(s, 0usize))
+    } else if b == 0xC9u8 {
+        let s = mp_read_slice(inout d, 4usize)?
+        let len_u32 = bin.read_u32_be(s, 0usize)
+        if u64.from(len_u32) > u64.from(d.opts.max_bytes) {
+            fail MsgPackError.LimitExceeded
+        }
+        payload_len = usize.from(len_u32)
+    } else {
+        fail MsgPackError.TypeMismatch
+    }
+    let ext_type = bitcast.[i8](mp_read_byte(inout d)?)
+    (ext_type, payload_len)
+}
+
+fn mp_decode_into_doc(inout d: Decoder, inout doc: MsgPackValue, depth: usize) -> NodeId needs Alloc fails MsgPackError {
+    if depth > d.opts.max_depth {
+        fail MsgPackError.MaxDepthExceeded
+    }
+    mp_count_item(inout d)?
+    let b = mp_read_byte(inout d)?
+
+    // Positive fixint: 0x00..0x7F.
+    if b <= 0x7Fu8 {
+        return MsgPackValue.add_uint(inout doc, u64.from(b))
+    }
+    // Negative fixint: 0xE0..0xFF.
+    if b >= 0xE0u8 {
+        return MsgPackValue.add_int(inout doc, i64.from(bitcast.[i8](b)))
+    }
+    // Fixmap: 0x80..0x8F.
+    if (b >= 0x80u8) and (b <= 0x8Fu8) {
+        let cnt = usize.from(b & 0x0Fu8)
+        return mp_decode_map_body(inout d, inout doc, cnt, depth)?
+    }
+    // Fixarray: 0x90..0x9F.
+    if (b >= 0x90u8) and (b <= 0x9Fu8) {
+        let cnt = usize.from(b & 0x0Fu8)
+        return mp_decode_array_body(inout d, inout doc, cnt, depth)?
+    }
+    // Fixstr: 0xA0..0xBF.
+    if (b >= 0xA0u8) and (b <= 0xBFu8) {
+        let n = usize.from(b & 0x1Fu8)
+        mp_count_bytes(inout d, n)?
+        let raw = mp_read_slice(inout d, n)?
+        if !utf8.is_valid_utf8(raw) {
+            fail MsgPackError.InvalidUtf8
+        }
+        return MsgPackValue.add_str(inout doc, raw)
+    }
+
+    if b == 0xC0u8 {
+        return MsgPackValue.add_nil(inout doc)
+    }
+    if b == 0xC1u8 {
+        fail MsgPackError.InvalidFormat
+    }
+    if b == 0xC2u8 {
+        return MsgPackValue.add_bool(inout doc, false)
+    }
+    if b == 0xC3u8 {
+        return MsgPackValue.add_bool(inout doc, true)
+    }
+
+    // bin8 / bin16 / bin32.
+    if (b == 0xC4u8) or (b == 0xC5u8) or (b == 0xC6u8) {
+        let n = if b == 0xC4u8 {
+            usize.from(mp_read_byte(inout d)?)
+        } else if b == 0xC5u8 {
+            let s = mp_read_slice(inout d, 2usize)?
+            usize.from(bin.read_u16_be(s, 0usize))
+        } else {
+            let s = mp_read_slice(inout d, 4usize)?
+            let l32 = bin.read_u32_be(s, 0usize)
+            if u64.from(l32) > u64.from(d.opts.max_bytes) {
+                fail MsgPackError.LimitExceeded
+            }
+            usize.from(l32)
+        }
+        mp_count_bytes(inout d, n)?
+        let raw = mp_read_slice(inout d, n)?
+        return MsgPackValue.add_bin(inout doc, raw)
+    }
+
+    // ext8/16/32 and fixext1/2/4/8/16 (including Timestamp ext -1).
+    if ((b >= 0xC7u8) and (b <= 0xC9u8)) or ((b >= 0xD4u8) and (b <= 0xD8u8)) {
+        let (ext_type, plen) = mp_decode_ext_header(inout d, b)?
+        mp_count_bytes(inout d, plen)?
+        let payload = mp_read_slice(inout d, plen)?
+        if ext_type == TIMESTAMP_EXT_TYPE {
+            let ts = decode_timestamp_payload(payload)?
+            return MsgPackValue.add_timestamp(inout doc, ts)
+        }
+        return MsgPackValue.add_ext(inout doc, ext_type, payload)
+    }
+
+    if b == 0xCAu8 {
+        let s = mp_read_slice(inout d, 4usize)?
+        return MsgPackValue.add_f32(inout doc, bin.read_f32_be(s, 0usize))
+    }
+    if b == 0xCBu8 {
+        let s = mp_read_slice(inout d, 8usize)?
+        return MsgPackValue.add_f64(inout doc, bin.read_f64_be(s, 0usize))
+    }
+    if b == 0xCCu8 {
+        return MsgPackValue.add_uint(inout doc, u64.from(mp_read_byte(inout d)?))
+    }
+    if b == 0xCDu8 {
+        let s = mp_read_slice(inout d, 2usize)?
+        return MsgPackValue.add_uint(inout doc, u64.from(bin.read_u16_be(s, 0usize)))
+    }
+    if b == 0xCEu8 {
+        let s = mp_read_slice(inout d, 4usize)?
+        return MsgPackValue.add_uint(inout doc, u64.from(bin.read_u32_be(s, 0usize)))
+    }
+    if b == 0xCFu8 {
+        let s = mp_read_slice(inout d, 8usize)?
+        return MsgPackValue.add_uint(inout doc, bin.read_u64_be(s, 0usize))
+    }
+    if b == 0xD0u8 {
+        return MsgPackValue.add_int(inout doc, i64.from(bitcast.[i8](mp_read_byte(inout d)?)))
+    }
+    if b == 0xD1u8 {
+        let s = mp_read_slice(inout d, 2usize)?
+        return MsgPackValue.add_int(inout doc, i64.from(bin.read_i16_be(s, 0usize)))
+    }
+    if b == 0xD2u8 {
+        let s = mp_read_slice(inout d, 4usize)?
+        return MsgPackValue.add_int(inout doc, i64.from(bin.read_i32_be(s, 0usize)))
+    }
+    if b == 0xD3u8 {
+        let s = mp_read_slice(inout d, 8usize)?
+        return MsgPackValue.add_int(inout doc, bin.read_i64_be(s, 0usize))
+    }
+
+    // str8 / str16 / str32.
+    if (b == 0xD9u8) or (b == 0xDAu8) or (b == 0xDBu8) {
+        let n = if b == 0xD9u8 {
+            usize.from(mp_read_byte(inout d)?)
+        } else if b == 0xDAu8 {
+            let s = mp_read_slice(inout d, 2usize)?
+            usize.from(bin.read_u16_be(s, 0usize))
+        } else {
+            let s = mp_read_slice(inout d, 4usize)?
+            let l32 = bin.read_u32_be(s, 0usize)
+            if u64.from(l32) > u64.from(d.opts.max_bytes) {
+                fail MsgPackError.LimitExceeded
+            }
+            usize.from(l32)
+        }
+        mp_count_bytes(inout d, n)?
+        let raw = mp_read_slice(inout d, n)?
+        if !utf8.is_valid_utf8(raw) {
+            fail MsgPackError.InvalidUtf8
+        }
+        return MsgPackValue.add_str(inout doc, raw)
+    }
+
+    // array16 / array32.
+    if (b == 0xDCu8) or (b == 0xDDu8) {
+        let cnt = if b == 0xDCu8 {
+            let s = mp_read_slice(inout d, 2usize)?
+            usize.from(bin.read_u16_be(s, 0usize))
+        } else {
+            let s = mp_read_slice(inout d, 4usize)?
+            let c32 = bin.read_u32_be(s, 0usize)
+            if u64.from(c32) > u64.from(d.opts.max_items) {
+                fail MsgPackError.LimitExceeded
+            }
+            usize.from(c32)
+        }
+        return mp_decode_array_body(inout d, inout doc, cnt, depth)?
+    }
+
+    // map16 / map32.
+    if (b == 0xDEu8) or (b == 0xDFu8) {
+        let cnt = if b == 0xDEu8 {
+            let s = mp_read_slice(inout d, 2usize)?
+            usize.from(bin.read_u16_be(s, 0usize))
+        } else {
+            let s = mp_read_slice(inout d, 4usize)?
+            let c32 = bin.read_u32_be(s, 0usize)
+            if u64.from(c32) > u64.from(d.opts.max_items) {
+                fail MsgPackError.LimitExceeded
+            }
+            usize.from(c32)
+        }
+        return mp_decode_map_body(inout d, inout doc, cnt, depth)?
+    }
+
+    fail MsgPackError.InvalidFormat
+}
+
+fn mp_decode_array_body(
+    inout d: Decoder,
+    inout doc: MsgPackValue,
+    cnt: usize,
+    depth: usize,
+) -> NodeId needs Alloc fails MsgPackError {
+    if cnt > d.opts.max_items {
+        fail MsgPackError.LimitExceeded
+    }
+    if cnt > (Slice.len(d.data) - d.pos) {
+        fail MsgPackError.UnexpectedEof
+    }
+    var items = Vec.[NodeId].with_capacity(cnt)
+    for _ in 0usize..cnt {
+        let child = mp_decode_into_doc(inout d, inout doc, depth + 1usize)?
+        Vec.push(inout items, child)
+    }
+    MsgPackValue.add_array(inout doc, Vec.as_slice(items))
+}
+
+fn mp_decode_map_body(
+    inout d: Decoder,
+    inout doc: MsgPackValue,
+    cnt: usize,
+    depth: usize,
+) -> NodeId needs Alloc fails MsgPackError {
+    if cnt > d.opts.max_items {
+        fail MsgPackError.LimitExceeded
+    }
+    if cnt > ((Slice.len(d.data) - d.pos) / 2usize) {
+        fail MsgPackError.UnexpectedEof
+    }
+    var keys = Vec.[NodeId].with_capacity(cnt)
+    var vals = Vec.[NodeId].with_capacity(cnt)
+    for _ in 0usize..cnt {
+        let k = mp_decode_into_doc(inout d, inout doc, depth + 1usize)?
+        let v = mp_decode_into_doc(inout d, inout doc, depth + 1usize)?
+        Vec.push(inout keys, k)
+        Vec.push(inout vals, v)
+    }
+    MsgPackValue.add_map(inout doc, Vec.as_slice(keys), Vec.as_slice(vals))
+}
+
+impl Decoder {
+    // Creates a streaming MessagePack decoder over data with default caps.
+    pub fn new(data: view [u8]) -> Decoder {
+        Decoder.{
+            data: data,
+            pos: 0usize,
+            opts: DecodeOptions.default(),
+            items_read: 0usize,
+            bytes_alloc: 0usize,
+        }
+    }
+
+    // Creates a streaming MessagePack decoder over data with explicit DecodeOptions.
+    pub fn with_options(data: view [u8], opts: DecodeOptions) -> Decoder {
+        Decoder.{
+            data: data,
+            pos: 0usize,
+            opts: opts,
+            items_read: 0usize,
+            bytes_alloc: 0usize,
+        }
+    }
+
+    // Returns the current byte offset within the input slice.
+    pub fn position(in d: Decoder) -> usize {
+        d.pos
+    }
+
+    // Returns the remaining unread byte count.
+    pub fn remaining(in d: Decoder) -> usize {
+        Slice.len(d.data) - d.pos
+    }
+
+    // Returns true when all input bytes have been consumed.
+    pub fn is_eof(in d: Decoder) -> bool {
+        d.pos >= Slice.len(d.data)
+    }
+
+    // Reads a MessagePack nil (0xC0).
+    pub fn read_nil(inout d: Decoder) fails MsgPackError {
+        if mp_read_byte(inout d)? != 0xC0u8 {
+            fail MsgPackError.TypeMismatch
+        }
+    }
+
+    // Reads a MessagePack boolean.
+    pub fn read_bool(inout d: Decoder) -> bool fails MsgPackError {
+        let b = mp_read_byte(inout d)?
+        if b == 0xC2u8 {
+            return false
+        }
+        if b == 0xC3u8 {
+            return true
+        }
+        fail MsgPackError.TypeMismatch
+    }
+
+    // Reads any MessagePack integer fitting in u64.
+    pub fn read_u64(inout d: Decoder) -> u64 fails MsgPackError {
+        let b = mp_read_byte(inout d)?
+        if b <= 0x7Fu8 {
+            return u64.from(b)
+        }
+        if b == 0xCCu8 {
+            return u64.from(mp_read_byte(inout d)?)
+        }
+        if b == 0xCDu8 {
+            let s = mp_read_slice(inout d, 2usize)?
+            return u64.from(bin.read_u16_be(s, 0usize))
+        }
+        if b == 0xCEu8 {
+            let s = mp_read_slice(inout d, 4usize)?
+            return u64.from(bin.read_u32_be(s, 0usize))
+        }
+        if b == 0xCFu8 {
+            let s = mp_read_slice(inout d, 8usize)?
+            return bin.read_u64_be(s, 0usize)
+        }
+        if b == 0xD0u8 {
+            let v = i64.from(bitcast.[i8](mp_read_byte(inout d)?))
+            if v < 0i64 { fail MsgPackError.IntegerOverflow }
+            return u64.trunc(v)
+        }
+        if b == 0xD1u8 {
+            let s = mp_read_slice(inout d, 2usize)?
+            let v = i64.from(bin.read_i16_be(s, 0usize))
+            if v < 0i64 { fail MsgPackError.IntegerOverflow }
+            return u64.trunc(v)
+        }
+        if b == 0xD2u8 {
+            let s = mp_read_slice(inout d, 4usize)?
+            let v = i64.from(bin.read_i32_be(s, 0usize))
+            if v < 0i64 { fail MsgPackError.IntegerOverflow }
+            return u64.trunc(v)
+        }
+        if b == 0xD3u8 {
+            let s = mp_read_slice(inout d, 8usize)?
+            let v = bin.read_i64_be(s, 0usize)
+            if v < 0i64 { fail MsgPackError.IntegerOverflow }
+            return u64.trunc(v)
+        }
+        if b >= 0xE0u8 {
+            fail MsgPackError.IntegerOverflow
+        }
+        fail MsgPackError.TypeMismatch
+    }
+
+    // Reads any MessagePack integer fitting in i64.
+    pub fn read_i64(inout d: Decoder) -> i64 fails MsgPackError {
+        let b = mp_read_byte(inout d)?
+        if b <= 0x7Fu8 {
+            return i64.from(b)
+        }
+        if b >= 0xE0u8 {
+            return i64.from(bitcast.[i8](b))
+        }
+        if b == 0xCCu8 {
+            return i64.from(mp_read_byte(inout d)?)
+        }
+        if b == 0xCDu8 {
+            let s = mp_read_slice(inout d, 2usize)?
+            return i64.from(bin.read_u16_be(s, 0usize))
+        }
+        if b == 0xCEu8 {
+            let s = mp_read_slice(inout d, 4usize)?
+            return i64.from(bin.read_u32_be(s, 0usize))
+        }
+        if b == 0xCFu8 {
+            let s = mp_read_slice(inout d, 8usize)?
+            let u = bin.read_u64_be(s, 0usize)
+            if u > I64_MAX_U64 {
+                fail MsgPackError.IntegerOverflow
+            }
+            return bitcast.[i64](u)
+        }
+        if b == 0xD0u8 {
+            return i64.from(bitcast.[i8](mp_read_byte(inout d)?))
+        }
+        if b == 0xD1u8 {
+            let s = mp_read_slice(inout d, 2usize)?
+            return i64.from(bin.read_i16_be(s, 0usize))
+        }
+        if b == 0xD2u8 {
+            let s = mp_read_slice(inout d, 4usize)?
+            return i64.from(bin.read_i32_be(s, 0usize))
+        }
+        if b == 0xD3u8 {
+            let s = mp_read_slice(inout d, 8usize)?
+            return bin.read_i64_be(s, 0usize)
+        }
+        fail MsgPackError.TypeMismatch
+    }
+
+    // Reads a float32 or float64 as f64.
+    pub fn read_f64(inout d: Decoder) -> f64 fails MsgPackError {
+        let b = mp_read_byte(inout d)?
+        if b == 0xCAu8 {
+            let s = mp_read_slice(inout d, 4usize)?
+            return f64.from(bin.read_f32_be(s, 0usize))
+        }
+        if b == 0xCBu8 {
+            let s = mp_read_slice(inout d, 8usize)?
+            return bin.read_f64_be(s, 0usize)
+        }
+        fail MsgPackError.TypeMismatch
+    }
+
+    // Reads a UTF-8 validated MessagePack string.
+    pub fn read_str(inout d: Decoder) -> String needs Alloc fails MsgPackError {
+        let b = mp_read_byte(inout d)?
+        let n = if (b >= 0xA0u8) and (b <= 0xBFu8) {
+            usize.from(b & 0x1Fu8)
+        } else if b == 0xD9u8 {
+            usize.from(mp_read_byte(inout d)?)
+        } else if b == 0xDAu8 {
+            let s = mp_read_slice(inout d, 2usize)?
+            usize.from(bin.read_u16_be(s, 0usize))
+        } else if b == 0xDBu8 {
+            let s = mp_read_slice(inout d, 4usize)?
+            let l32 = bin.read_u32_be(s, 0usize)
+            if u64.from(l32) > u64.from(d.opts.max_bytes) {
+                fail MsgPackError.LimitExceeded
+            }
+            usize.from(l32)
+        } else {
+            fail MsgPackError.TypeMismatch
+        }
+        mp_count_bytes(inout d, n)?
+        let raw = mp_read_slice(inout d, n)?
+        if !utf8.is_valid_utf8(raw) {
+            fail MsgPackError.InvalidUtf8
+        }
+        var out = String.with_capacity(n)
+        String.push_str(inout out, raw)
+        move out
+    }
+
+    // Reads a MessagePack binary byte string.
+    pub fn read_bin(inout d: Decoder) -> Vec[u8] needs Alloc fails MsgPackError {
+        let b = mp_read_byte(inout d)?
+        let n = if b == 0xC4u8 {
+            usize.from(mp_read_byte(inout d)?)
+        } else if b == 0xC5u8 {
+            let s = mp_read_slice(inout d, 2usize)?
+            usize.from(bin.read_u16_be(s, 0usize))
+        } else if b == 0xC6u8 {
+            let s = mp_read_slice(inout d, 4usize)?
+            let l32 = bin.read_u32_be(s, 0usize)
+            if u64.from(l32) > u64.from(d.opts.max_bytes) {
+                fail MsgPackError.LimitExceeded
+            }
+            usize.from(l32)
+        } else {
+            fail MsgPackError.TypeMismatch
+        }
+        mp_count_bytes(inout d, n)?
+        let raw = mp_read_slice(inout d, n)?
+        var out = Vec.[u8].with_capacity(n)
+        Vec.extend_from_slice(inout out, raw)
+        move out
+    }
+
+    // Reads an array header and returns its element count.
+    pub fn read_array_len(inout d: Decoder) -> usize fails MsgPackError {
+        let b = mp_read_byte(inout d)?
+        if (b >= 0x90u8) and (b <= 0x9Fu8) {
+            return usize.from(b & 0x0Fu8)
+        }
+        if b == 0xDCu8 {
+            let s = mp_read_slice(inout d, 2usize)?
+            let c16 = usize.from(bin.read_u16_be(s, 0usize))
+            if c16 > d.opts.max_items {
+                fail MsgPackError.LimitExceeded
+            }
+            return c16
+        }
+        if b == 0xDDu8 {
+            let s = mp_read_slice(inout d, 4usize)?
+            let c32 = bin.read_u32_be(s, 0usize)
+            if u64.from(c32) > u64.from(d.opts.max_items) {
+                fail MsgPackError.LimitExceeded
+            }
+            return usize.from(c32)
+        }
+        fail MsgPackError.TypeMismatch
+    }
+
+    // Reads a map header and returns its entry count.
+    pub fn read_map_len(inout d: Decoder) -> usize fails MsgPackError {
+        let b = mp_read_byte(inout d)?
+        if (b >= 0x80u8) and (b <= 0x8Fu8) {
+            return usize.from(b & 0x0Fu8)
+        }
+        if b == 0xDEu8 {
+            let s = mp_read_slice(inout d, 2usize)?
+            let c16 = usize.from(bin.read_u16_be(s, 0usize))
+            if c16 > d.opts.max_items {
+                fail MsgPackError.LimitExceeded
+            }
+            return c16
+        }
+        if b == 0xDFu8 {
+            let s = mp_read_slice(inout d, 4usize)?
+            let c32 = bin.read_u32_be(s, 0usize)
+            if u64.from(c32) > u64.from(d.opts.max_items) {
+                fail MsgPackError.LimitExceeded
+            }
+            return usize.from(c32)
+        }
+        fail MsgPackError.TypeMismatch
+    }
+
+    // Reads a MessagePack Timestamp (ext -1) in 32-bit, 64-bit, or 96-bit format.
+    pub fn read_timestamp(inout d: Decoder) -> Timestamp fails MsgPackError {
+        let b = mp_read_byte(inout d)?
+        let (ext_type, plen) = mp_decode_ext_header(inout d, b)?
+        if ext_type != TIMESTAMP_EXT_TYPE {
+            fail MsgPackError.TypeMismatch
+        }
+        let payload = mp_read_slice(inout d, plen)?
+        decode_timestamp_payload(payload)?
+    }
+
+    // Reads a generic MessagePack extension value as (ext_type, payload_bytes).
+    pub fn read_ext(inout d: Decoder) -> (i8, Vec[u8]) needs Alloc fails MsgPackError {
+        let b = mp_read_byte(inout d)?
+        let (ext_type, plen) = mp_decode_ext_header(inout d, b)?
+        mp_count_bytes(inout d, plen)?
+        let payload = mp_read_slice(inout d, plen)?
+        var out = Vec.[u8].with_capacity(plen)
+        Vec.extend_from_slice(inout out, payload)
+        (ext_type, move out)
+    }
+
+    // Decodes one complete MessagePack value into an owned MsgPackValue DOM.
+    pub fn decode_value(inout d: Decoder) -> MsgPackValue needs Alloc fails MsgPackError {
+        var doc = MsgPackValue.new()
+        let root = mp_decode_into_doc(inout d, inout doc, 0usize)?
+        MsgPackValue.set_root(inout doc, root)
+        move doc
+    }
+}
+
+// ---- Top-level convenience functions ----
+
+// Encodes the root of doc into MessagePack bytes.
+pub fn encode(in doc: MsgPackValue) -> Vec[u8] needs Alloc fails MsgPackError {
+    assert(doc.root != MSGPACK_NONE)
+    var enc = Encoder.new()
+    Encoder.write_value(inout enc, in doc, doc.root)?
+    Encoder.into_bytes(move enc)
+}
+
+// Decodes a complete MessagePack value from data using default caps, rejecting trailing bytes.
+pub fn decode(data: view [u8]) -> MsgPackValue needs Alloc fails MsgPackError {
+    decode_with_options(data, DecodeOptions.default())?
+}
+
+// Decodes a complete MessagePack value from data using opts, rejecting trailing bytes.
+pub fn decode_with_options(data: view [u8], opts: DecodeOptions) -> MsgPackValue needs Alloc fails MsgPackError {
+    var dec = Decoder.with_options(data, opts)
+    let val = Decoder.decode_value(inout dec)?
+    if !Decoder.is_eof(in dec) {
+        fail MsgPackError.TrailingData
+    }
+    move val
+}
+
+fn verify_msgpack_spec() needs Alloc {
+    // 1. Streaming integers, nil, bool, floats, str, bin, ext, and all 3 Timestamp formats.
+    var enc = Encoder.new()
+    Encoder.write_nil(inout enc)
+    Encoder.write_bool(inout enc, true)
+    Encoder.write_bool(inout enc, false)
+    Encoder.write_u64(inout enc, 127u64)
+    Encoder.write_u64(inout enc, 200u64)
+    Encoder.write_u64(inout enc, 70000u64)
+    Encoder.write_u64(inout enc, 18446744073709551615u64)
+    Encoder.write_i64(inout enc, -1i64)
+    Encoder.write_i64(inout enc, -32i64)
+    Encoder.write_i64(inout enc, -100i64)
+    Encoder.write_i64(inout enc, -40000i64)
+    Encoder.write_f32(inout enc, 1.5f32)
+    Encoder.write_f64(inout enc, -3.25)
+    let _ = (Encoder.write_str(inout enc, "hello-msgpack") catch |_| assert(false))
+    let bin_data: [u8; 3] = [0xDEu8, 0xADu8, 0xBEu8]
+    let _ = (Encoder.write_bin(inout enc, Slice.as_view(bin_data)) catch |_| assert(false))
+    let ext_data: [u8; 2] = [0xAAu8, 0x55u8]
+    let _ = (Encoder.write_ext(inout enc, 42i8, Slice.as_view(ext_data)) catch |_| assert(false))
+    // Timestamp 32, 64, and 96.
+    let ts32 = Timestamp.{ secs: 1700000000i64, nanos: 0u32 }
+    let ts64 = Timestamp.{ secs: 1700000000i64, nanos: 123456789u32 }
+    let ts96 = Timestamp.{ secs: -86400i64, nanos: 999999999u32 }
+    let _ = (Encoder.write_timestamp(inout enc, ts32) catch |_| assert(false))
+    let _ = (Encoder.write_timestamp(inout enc, ts64) catch |_| assert(false))
+    let _ = (Encoder.write_timestamp(inout enc, ts96) catch |_| assert(false))
+
+    let bytes = Encoder.into_bytes(move enc)
+    var dec = Decoder.new(Vec.as_slice(bytes))
+    let _ = (Decoder.read_nil(inout dec) catch |_| assert(false))
+    assert(Decoder.read_bool(inout dec) catch |_| false)
+    assert(!(Decoder.read_bool(inout dec) catch |_| true))
+    assert((Decoder.read_u64(inout dec) catch |_| 0u64) == 127u64)
+    assert((Decoder.read_u64(inout dec) catch |_| 0u64) == 200u64)
+    assert((Decoder.read_u64(inout dec) catch |_| 0u64) == 70000u64)
+    assert((Decoder.read_u64(inout dec) catch |_| 0u64) == 18446744073709551615u64)
+    assert((Decoder.read_i64(inout dec) catch |_| 0i64) == -1i64)
+    assert((Decoder.read_i64(inout dec) catch |_| 0i64) == -32i64)
+    assert((Decoder.read_i64(inout dec) catch |_| 0i64) == -100i64)
+    assert((Decoder.read_i64(inout dec) catch |_| 0i64) == -40000i64)
+    assert((Decoder.read_f64(inout dec) catch |_| 0.0) == 1.5)
+    assert((Decoder.read_f64(inout dec) catch |_| 0.0) == -3.25)
+    let got_s = Decoder.read_str(inout dec) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(got_s) == "hello-msgpack")
+    let got_b = Decoder.read_bin(inout dec) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(mem.eq_bytes(Vec.as_slice(got_b), Slice.as_view(bin_data)))
+    let (etype, epayload) = Decoder.read_ext(inout dec) catch |_| {
+        assert(false)
+        (0i8, Vec.[u8].new())
+    }
+    assert((etype == 42i8) and mem.eq_bytes(Vec.as_slice(epayload), Slice.as_view(ext_data)))
+    let gts32 = Decoder.read_timestamp(inout dec) catch |_| {
+        assert(false)
+        Timestamp.{ secs: 0i64, nanos: 0u32 }
+    }
+    let gts64 = Decoder.read_timestamp(inout dec) catch |_| {
+        assert(false)
+        Timestamp.{ secs: 0i64, nanos: 0u32 }
+    }
+    let gts96 = Decoder.read_timestamp(inout dec) catch |_| {
+        assert(false)
+        Timestamp.{ secs: 0i64, nanos: 0u32 }
+    }
+    assert(Timestamp.eq(in gts32, in ts32))
+    assert(Timestamp.eq(in gts64, in ts64))
+    assert(Timestamp.eq(in gts96, in ts96))
+    assert(Decoder.is_eof(in dec))
+
+    // 2. DOM round-trip with nested map/array/timestamp.
+    var doc = MsgPackValue.new()
+    let k1 = MsgPackValue.add_str(inout doc, "compact")
+    let v1 = MsgPackValue.add_bool(inout doc, true)
+    let k2 = MsgPackValue.add_str(inout doc, "schema")
+    let v2 = MsgPackValue.add_uint(inout doc, 0u64)
+    let keys: [NodeId; 2] = [k1, k2]
+    let vals: [NodeId; 2] = [v1, v2]
+    let root = MsgPackValue.add_map(inout doc, Slice.as_view(keys), Slice.as_view(vals))
+    MsgPackValue.set_root(inout doc, root)
+    let encoded = encode(in doc) catch |_| {
+        assert(false)
+        return
+    }
+    // Canonical MessagePack example from spec: {"compact":true,"schema":0} = 18 bytes.
+    assert(Vec.len(encoded) == 18usize)
+    let decoded = decode(Vec.as_slice(encoded)) catch |_| {
+        assert(false)
+        return
+    }
+    match MsgPackValue.map_get_str(in decoded, MsgPackValue.root(in decoded), "compact") {
+        .Some(cid) => match MsgPackValue.as_bool(in decoded, cid) {
+            .Some(bv) => assert(bv),
+            .None => assert(false),
+        },
+        .None => assert(false),
+    }
+
+    // 3. Rejects never-used 0xC1, invalid UTF-8, and invalid Timestamp nanos.
+    let bad_c1: [u8; 1] = [0xC1u8]
+    var saw_c1 = false
+    let _ = (decode(Slice.as_view(bad_c1)) catch |e| {
+        saw_c1 = e == MsgPackError.InvalidFormat
+        MsgPackValue.new()
+    })
+    assert(saw_c1)
+
+    let bad_utf8: [u8; 3] = [0xA2u8, 0xFFu8, 0xFEu8]
+    var saw_utf8 = false
+    let _ = (decode(Slice.as_view(bad_utf8)) catch |e| {
+        saw_utf8 = e == MsgPackError.InvalidUtf8
+        MsgPackValue.new()
+    })
+    assert(saw_utf8)
+
+    // Invalid timestamp64 with nanos = 1_000_000_000 (0x3B9ACA00 << 34).
+    let bad_ts: [u8; 10] = [0xD7u8, 0xFFu8, 0xEEu8, 0x6Bu8, 0x28u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
+    var saw_ts = false
+    let _ = (decode(Slice.as_view(bad_ts)) catch |e| {
+        saw_ts = e == MsgPackError.InvalidTimestamp
+        MsgPackValue.new()
+    })
+    assert(saw_ts)
+
+    // 4. Streaming 16-bit array/map header decoding enforces max_items.
+    let arr16_hdr: [u8; 3] = [0xDCu8, 0x00u8, 0x05u8]
+    var arr16_dec = Decoder.with_options(Slice.as_view(arr16_hdr), DecodeOptions.new(8usize, 2usize, 64usize))
+    var saw_arr16_cap = false
+    let _ = (Decoder.read_array_len(inout arr16_dec) catch |e| {
+        saw_arr16_cap = e == MsgPackError.LimitExceeded
+        0usize
+    })
+    assert(saw_arr16_cap)
+
+    let map16_hdr: [u8; 3] = [0xDEu8, 0x00u8, 0x05u8]
+    var map16_dec = Decoder.with_options(Slice.as_view(map16_hdr), DecodeOptions.new(8usize, 2usize, 64usize))
+    var saw_map16_cap = false
+    let _ = (Decoder.read_map_len(inout map16_dec) catch |e| {
+        saw_map16_cap = e == MsgPackError.LimitExceeded
+        0usize
+    })
+    assert(saw_map16_cap)
+}
+
+test "msgpack full spec formats timestamps dom and error validation" {
+    var ta = mem.TestingAllocator.with_capacity(262144usize, 4096usize)
+    with Alloc = ta {
+        verify_msgpack_spec()
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
+}

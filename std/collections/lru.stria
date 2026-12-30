@@ -1,0 +1,689 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/collections/lru
+
+// O(1) amortized bounded Least Recently Used (LRU) cache backed by a compact arena
+// doubly-linked list and an open-addressed hash index. Supports Affine keys and values.
+
+import std/collections/hash_seed as hash_seed
+import std/core as core
+import std/hash/wyhash as wyhash
+import std/mem as mem
+import std/traits as traits
+
+const BUCKET_EMPTY: u8 = 0u8
+const BUCKET_OCCUPIED: u8 = 1u8
+const BUCKET_TOMBSTONE: u8 = 2u8
+const MIN_BUCKET_CAP: usize = 16usize
+const MAX_POW2_CAP: usize = (usize.MAX >> 1usize) + 1usize
+const NONE_IDX: usize = ~0usize
+
+fn next_pow2_min(n: usize, min_cap: usize) -> usize {
+    assert(n <= MAX_POW2_CAP)
+    if n <= min_cap {
+        return min_cap
+    }
+    usize.next_power_of_two(n)
+}
+
+fn max_load_for_cap(capacity: usize) -> usize {
+    ((capacity / 10usize) * 7usize) + (((capacity % 10usize) * 7usize) / 10usize)
+}
+
+fn bucket_cap_for_items(n: usize) -> usize {
+    if n == 0usize {
+        return 0usize
+    }
+    let q = n / 7usize
+    let r = n % 7usize
+    let rem_slots = (r * 10usize) / 7usize
+    assert(q <= ((usize.MAX - 1usize - rem_slots) / 10usize))
+    let min_slots = (q * 10usize) + rem_slots + 1usize
+    next_pow2_min(min_slots, MIN_BUCKET_CAP)
+}
+
+fn needs_rehash(len: usize, tombstones: usize, bucket_cap: usize) -> bool {
+    if bucket_cap == 0usize {
+        return true
+    }
+    let max_load = max_load_for_cap(bucket_cap)
+    (len + tombstones) >= max_load
+}
+
+fn next_rehash_cap(len: usize, bucket_cap: usize) -> usize {
+    if bucket_cap == 0usize {
+        return MIN_BUCKET_CAP
+    }
+    let low_load = ((bucket_cap / 10usize) * 3usize) + (((bucket_cap % 10usize) * 3usize) / 10usize)
+    if len <= low_load {
+        return bucket_cap
+    }
+    assert(bucket_cap <= (usize.MAX / 2usize))
+    bucket_cap * 2usize
+}
+
+fn swap_vec_elems[T](inout v: Vec[T], a: usize, b: usize) {
+    if a == b {
+        return
+    }
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    var s = Vec.as_mut_slice(inout v)
+    let (left, right) = Slice.split_at_mut(inout s, hi)
+    core.swap(inout left[lo], inout right[0usize])
+}
+
+// Outcome returned by LruCache.put describing insertion, replacement, eviction, or zero-capacity rejection.
+pub enum PutOutcome[K, V] {
+    Inserted,
+    Updated(V),
+    Evicted(K, V),
+    ZeroCapacity(K, V),
+}
+
+// Bounded O(1) LRU cache supporting both Plain and Affine keys and values.
+pub struct LruCache[K, V] {
+    keys: Vec[K],
+    vals: Vec[V],
+    entry_hashes: Vec[u64],
+    prev: Vec[usize],
+    next: Vec[usize],
+    head: usize,
+    tail: usize,
+    max_cap: usize,
+    buckets: Vec[usize],
+    states: Vec[u8],
+    tombstones: usize,
+    bucket_cap: usize,
+    seed: u64,
+}
+
+fn find_bucket[K: traits.Eq + traits.Hash, V](in c: LruCache[K, V], in key: K) -> Option[usize] {
+    if (c.bucket_cap == 0usize) or Vec.is_empty(c.keys) {
+        return Option.[usize].None
+    }
+    let h = wyhash.hash_u64(K.hash(in key), c.seed)
+    let mask = c.bucket_cap - 1usize
+    var b = usize.trunc(h) & mask
+    loop {
+        let st = c.states[b]
+        if st == BUCKET_EMPTY {
+            return Option.[usize].None
+        }
+        if st == BUCKET_OCCUPIED {
+            let slot = c.buckets[b]
+            if (c.entry_hashes[slot] == h) and K.eq(in c.keys[slot], in key) {
+                return Option.[usize].Some(b)
+            }
+        }
+        b = (b + 1usize) & mask
+    }
+}
+
+fn find_bucket_for_slot[K, V](in c: LruCache[K, V], slot: usize, h: u64) -> usize {
+    let mask = c.bucket_cap - 1usize
+    var b = usize.trunc(h) & mask
+    loop {
+        if (c.states[b] == BUCKET_OCCUPIED) and (c.buckets[b] == slot) {
+            return b
+        }
+        assert(c.states[b] != BUCKET_EMPTY)
+        b = (b + 1usize) & mask
+    }
+}
+
+fn rehash_table[K, V](inout c: LruCache[K, V], new_cap: usize) needs Alloc {
+    var new_states = Vec.[u8].with_capacity(new_cap)
+    var new_buckets = Vec.[usize].with_capacity(new_cap)
+    Vec.resize(inout new_states, new_cap, BUCKET_EMPTY)
+    Vec.resize(inout new_buckets, new_cap, 0usize)
+    let mask = new_cap - 1usize
+    let n = Vec.len(c.entry_hashes)
+    for slot in 0usize..n {
+        let h = c.entry_hashes[slot]
+        var b = usize.trunc(h) & mask
+        loop {
+            if new_states[b] == BUCKET_EMPTY {
+                new_states[b] = BUCKET_OCCUPIED
+                new_buckets[b] = slot
+                break
+            }
+            b = (b + 1usize) & mask
+        }
+    }
+    c.states = move new_states
+    c.buckets = move new_buckets
+    c.bucket_cap = new_cap
+    c.tombstones = 0usize
+}
+
+fn insert_bucket_slot[K, V](inout c: LruCache[K, V], slot: usize, h: u64) needs Alloc {
+    let n = Vec.len(c.keys)
+    if needs_rehash(n, c.tombstones, c.bucket_cap) {
+        let next_cap = next_rehash_cap(n, c.bucket_cap)
+        rehash_table(inout c, next_cap)
+        return
+    }
+    let mask = c.bucket_cap - 1usize
+    var b = usize.trunc(h) & mask
+    var first_tomb = c.bucket_cap
+    loop {
+        let st = c.states[b]
+        if st == BUCKET_EMPTY {
+            let dst = if first_tomb < c.bucket_cap { first_tomb } else { b }
+            if first_tomb < c.bucket_cap {
+                c.tombstones = c.tombstones - 1usize
+            }
+            c.states[dst] = BUCKET_OCCUPIED
+            c.buckets[dst] = slot
+            return
+        }
+        if (st == BUCKET_TOMBSTONE) and (first_tomb == c.bucket_cap) {
+            first_tomb = b
+        }
+        b = (b + 1usize) & mask
+    }
+}
+
+fn detach_node[K, V](inout c: LruCache[K, V], slot: usize) {
+    let p = c.prev[slot]
+    let n = c.next[slot]
+    if p == NONE_IDX {
+        c.head = n
+    } else {
+        c.next[p] = n
+    }
+    if n == NONE_IDX {
+        c.tail = p
+    } else {
+        c.prev[n] = p
+    }
+    c.prev[slot] = NONE_IDX
+    c.next[slot] = NONE_IDX
+}
+
+fn push_front_node[K, V](inout c: LruCache[K, V], slot: usize) {
+    let old_head = c.head
+    c.prev[slot] = NONE_IDX
+    c.next[slot] = old_head
+    if old_head == NONE_IDX {
+        c.tail = slot
+    } else {
+        c.prev[old_head] = slot
+    }
+    c.head = slot
+}
+
+fn promote_node[K, V](inout c: LruCache[K, V], slot: usize) {
+    if slot == c.head {
+        return
+    }
+    detach_node(inout c, slot)
+    push_front_node(inout c, slot)
+}
+
+fn remove_slot_entry[K, V](inout c: LruCache[K, V], slot: usize, bucket: usize) -> (K, V) {
+    detach_node(inout c, slot)
+    c.states[bucket] = BUCKET_TOMBSTONE
+    c.tombstones = c.tombstones + 1usize
+
+    let last = Vec.len(c.keys) - 1usize
+    if slot != last {
+        let lp = c.prev[last]
+        let ln = c.next[last]
+        let lh = c.entry_hashes[last]
+        swap_vec_elems.[K](inout c.keys, slot, last)
+        swap_vec_elems.[V](inout c.vals, slot, last)
+        c.entry_hashes[slot] = lh
+        c.prev[slot] = lp
+        c.next[slot] = ln
+        if lp == NONE_IDX {
+            c.head = slot
+        } else {
+            c.next[lp] = slot
+        }
+        if ln == NONE_IDX {
+            c.tail = slot
+        } else {
+            c.prev[ln] = slot
+        }
+        let last_bucket = find_bucket_for_slot(in c, last, lh)
+        c.buckets[last_bucket] = slot
+    }
+
+    let _ = Vec.pop(inout c.entry_hashes)
+    let _ = Vec.pop(inout c.prev)
+    let _ = Vec.pop(inout c.next)
+    let k_out = match Vec.pop(inout c.keys) {
+        .Some(k) => move k,
+        .None => {
+            assert(false)
+            loop {}
+        }
+    }
+    let v_out = match Vec.pop(inout c.vals) {
+        .Some(v) => move v,
+        .None => {
+            assert(false)
+            loop {}
+        }
+    }
+    (move k_out, move v_out)
+}
+
+impl[K, V] LruCache[K, V] {
+    // Creates an empty LRU cache with the given maximum capacity and a randomized hash seed.
+    pub fn new(capacity: usize) -> Self needs Alloc {
+        Self.with_seed(capacity, hash_seed.default_hash_seed())
+    }
+
+    // Creates an empty LRU cache with the given maximum capacity and explicit deterministic hash seed.
+    pub fn with_seed(capacity: usize, seed: u64) -> Self needs Alloc {
+        let bcap = bucket_cap_for_items(capacity)
+        var states = Vec.[u8].with_capacity(bcap)
+        var buckets = Vec.[usize].with_capacity(bcap)
+        if bcap > 0usize {
+            Vec.resize(inout states, bcap, BUCKET_EMPTY)
+            Vec.resize(inout buckets, bcap, 0usize)
+        }
+        Self.{
+            keys: Vec.[K].with_capacity(capacity),
+            vals: Vec.[V].with_capacity(capacity),
+            entry_hashes: Vec.[u64].with_capacity(capacity),
+            prev: Vec.[usize].with_capacity(capacity),
+            next: Vec.[usize].with_capacity(capacity),
+            head: NONE_IDX,
+            tail: NONE_IDX,
+            max_cap: capacity,
+            buckets: move buckets,
+            states: move states,
+            tombstones: 0usize,
+            bucket_cap: bcap,
+            seed: seed,
+        }
+    }
+
+    // Returns the number of live entries in the cache.
+    pub fn len(in c: Self) -> usize {
+        Vec.len(c.keys)
+    }
+
+    // Returns the maximum capacity of the cache.
+    pub fn capacity(in c: Self) -> usize {
+        c.max_cap
+    }
+
+    // Returns true when the cache contains no entries.
+    pub fn is_empty(in c: Self) -> bool {
+        Vec.is_empty(c.keys)
+    }
+
+    // Returns true when the cache has reached its configured capacity.
+    pub fn is_full(in c: Self) -> bool {
+        Vec.len(c.keys) >= c.max_cap
+    }
+
+    // Removes all entries while preserving the configured capacity and hash table allocation.
+    pub fn clear(inout c: Self) {
+        Vec.clear(inout c.keys)
+        Vec.clear(inout c.vals)
+        Vec.clear(inout c.entry_hashes)
+        Vec.clear(inout c.prev)
+        Vec.clear(inout c.next)
+        c.head = NONE_IDX
+        c.tail = NONE_IDX
+        if c.bucket_cap > 0usize {
+            var st_slice = Vec.as_mut_slice(inout c.states)
+            Slice.fill(inout st_slice, BUCKET_EMPTY)
+        }
+        c.tombstones = 0usize
+    }
+
+    // Removes and returns the least recently used (key, value) entry, or None when empty.
+    pub fn pop_lru(inout c: Self) -> Option[(K, V)] {
+        if c.tail == NONE_IDX {
+            return Option.[(K, V)].None
+        }
+        let slot = c.tail
+        let h = c.entry_hashes[slot]
+        let b = find_bucket_for_slot(in c, slot, h)
+        let (k, v) = remove_slot_entry(inout c, slot, b)
+        Option.[(K, V)].Some((move k, move v))
+    }
+
+    // Borrows the least recently used (key, value) pair inside f without changing recency.
+    pub fn peek_lru_with[R](in c: Self, move f: fn mut(in K, in V) -> R needs ..) -> Option[R] needs .. {
+        if c.tail == NONE_IDX {
+            return Option.[R].None
+        }
+        let slot = c.tail
+        Option.[R].Some(f(in c.keys[slot], in c.vals[slot]))
+    }
+
+    // Borrows the most recently used (key, value) pair inside f without changing recency.
+    pub fn peek_mru_with[R](in c: Self, move f: fn mut(in K, in V) -> R needs ..) -> Option[R] needs .. {
+        if c.head == NONE_IDX {
+            return Option.[R].None
+        }
+        let slot = c.head
+        Option.[R].Some(f(in c.keys[slot], in c.vals[slot]))
+    }
+
+    // Resizes the cache capacity, evicting excess least-recently-used entries in LRU-first order.
+    pub fn resize(inout c: Self, new_capacity: usize) -> Vec[(K, V)] needs Alloc {
+        c.max_cap = new_capacity
+        var evicted = Vec.[(K, V)].new()
+        loop {
+            if Vec.len(c.keys) <= new_capacity {
+                break
+            }
+            match Self.pop_lru(inout c) {
+                .Some((k, v)) => Vec.push(inout evicted, (move k, move v)),
+                .None => {
+                    break
+                }
+            }
+        }
+        if new_capacity > 0usize {
+            let target_bcap = bucket_cap_for_items(new_capacity)
+            if target_bcap > c.bucket_cap {
+                rehash_table(inout c, target_bcap)
+            }
+        }
+        move evicted
+    }
+
+    // Visits entries from most-recently-used to least-recently-used and stops early if f returns false.
+    pub fn each_mru(in c: Self, move f: fn mut(in K, in V) -> bool needs ..) needs .. {
+        var cur = c.head
+        loop {
+            if cur == NONE_IDX {
+                break
+            }
+            if !f(in c.keys[cur], in c.vals[cur]) {
+                break
+            }
+            cur = c.next[cur]
+        }
+    }
+}
+
+impl[K: traits.Eq + traits.Hash, V] LruCache[K, V] {
+    // Returns true when key is present in the cache without affecting recency.
+    pub fn contains(in c: Self, in key: K) -> bool {
+        match find_bucket.[K, V](in c, in key) {
+            .Some(_) => true,
+            .None => false,
+        }
+    }
+
+    // Looks up key, promotes it to MRU when present, and passes an immutable borrow of its value to f.
+    pub fn get_with[R](inout c: Self, in key: K, move f: fn mut(in V) -> R needs ..) -> Option[R] needs .. {
+        match find_bucket.[K, V](in c, in key) {
+            .Some(b) => {
+                let slot = c.buckets[b]
+                promote_node(inout c, slot)
+                Option.[R].Some(f(in c.vals[slot]))
+            }
+            .None => Option.[R].None,
+        }
+    }
+
+    // Looks up key without promoting it and passes an immutable borrow of its value to f.
+    pub fn peek_with[R](in c: Self, in key: K, move f: fn mut(in V) -> R needs ..) -> Option[R] needs .. {
+        match find_bucket.[K, V](in c, in key) {
+            .Some(b) => {
+                let slot = c.buckets[b]
+                Option.[R].Some(f(in c.vals[slot]))
+            }
+            .None => Option.[R].None,
+        }
+    }
+
+    // Looks up key, promotes it to MRU when present, and passes a mutable borrow of its value to f.
+    pub fn get_mut[R](inout c: Self, in key: K, move f: fn mut(inout V) -> R needs ..) -> Option[R] needs .. {
+        match find_bucket.[K, V](in c, in key) {
+            .Some(b) => {
+                let slot = c.buckets[b]
+                promote_node(inout c, slot)
+                Option.[R].Some(f(inout c.vals[slot]))
+            }
+            .None => Option.[R].None,
+        }
+    }
+
+    // Looks up key without promoting it and passes a mutable borrow of its value to f.
+    pub fn peek_mut[R](inout c: Self, in key: K, move f: fn mut(inout V) -> R needs ..) -> Option[R] needs .. {
+        match find_bucket.[K, V](in c, in key) {
+            .Some(b) => {
+                let slot = c.buckets[b]
+                Option.[R].Some(f(inout c.vals[slot]))
+            }
+            .None => Option.[R].None,
+        }
+    }
+
+    // Inserts or updates key with val as the most-recently-used entry, evicting LRU if at capacity.
+    pub fn put(inout c: Self, move key: K, move val: V) -> PutOutcome[K, V] needs Alloc {
+        if c.max_cap == 0usize {
+            return PutOutcome.[K, V].ZeroCapacity(move key, move val)
+        }
+        match find_bucket.[K, V](in c, in key) {
+            .Some(b) => {
+                let slot = c.buckets[b]
+                promote_node(inout c, slot)
+                let old_val = core.replace(inout c.vals[slot], move val)
+                return PutOutcome.[K, V].Updated(move old_val)
+            }
+            .None => {},
+        }
+        let h = wyhash.hash_u64(K.hash(in key), c.seed)
+        if Vec.len(c.keys) >= c.max_cap {
+            let lru_slot = c.tail
+            assert(lru_slot != NONE_IDX)
+            let old_h = c.entry_hashes[lru_slot]
+            let old_b = find_bucket_for_slot(in c, lru_slot, old_h)
+            c.states[old_b] = BUCKET_TOMBSTONE
+            c.tombstones = c.tombstones + 1usize
+            let old_k = core.replace(inout c.keys[lru_slot], move key)
+            let old_v = core.replace(inout c.vals[lru_slot], move val)
+            c.entry_hashes[lru_slot] = h
+            promote_node(inout c, lru_slot)
+            insert_bucket_slot(inout c, lru_slot, h)
+            return PutOutcome.[K, V].Evicted(move old_k, move old_v)
+        }
+        let slot = Vec.len(c.keys)
+        Vec.push(inout c.keys, move key)
+        Vec.push(inout c.vals, move val)
+        Vec.push(inout c.entry_hashes, h)
+        Vec.push(inout c.prev, NONE_IDX)
+        Vec.push(inout c.next, NONE_IDX)
+        push_front_node(inout c, slot)
+        insert_bucket_slot(inout c, slot, h)
+        PutOutcome.[K, V].Inserted
+    }
+
+    // Removes key from the cache and returns its value, or None if absent.
+    pub fn pop(inout c: Self, in key: K) -> Option[V] {
+        match find_bucket.[K, V](in c, in key) {
+            .Some(b) => {
+                let slot = c.buckets[b]
+                let (_k, v) = remove_slot_entry(inout c, slot, b)
+                Option.[V].Some(move v)
+            }
+            .None => Option.[V].None,
+        }
+    }
+}
+
+impl[K: traits.Eq + traits.Hash, V: Plain] LruCache[K, V] {
+    // Looks up key, promotes it to MRU when present, and returns a copy of its Plain value.
+    pub fn get(inout c: Self, in key: K) -> Option[V] {
+        match find_bucket.[K, V](in c, in key) {
+            .Some(b) => {
+                let slot = c.buckets[b]
+                promote_node(inout c, slot)
+                Option.[V].Some(c.vals[slot])
+            }
+            .None => Option.[V].None,
+        }
+    }
+
+    // Looks up key without promoting it and returns a copy of its Plain value.
+    pub fn peek(in c: Self, in key: K) -> Option[V] {
+        match find_bucket.[K, V](in c, in key) {
+            .Some(b) => {
+                let slot = c.buckets[b]
+                Option.[V].Some(c.vals[slot])
+            }
+            .None => Option.[V].None,
+        }
+    }
+}
+
+impl[K: Plain, V: Plain] LruCache[K, V] {
+    // Returns a copy of the least-recently-used (key, value) pair without changing recency.
+    pub fn peek_lru(in c: Self) -> Option[(K, V)] {
+        if c.tail == NONE_IDX {
+            return Option.[(K, V)].None
+        }
+        let slot = c.tail
+        Option.[(K, V)].Some((c.keys[slot], c.vals[slot]))
+    }
+
+    // Returns a copy of the most-recently-used (key, value) pair without changing recency.
+    pub fn peek_mru(in c: Self) -> Option[(K, V)] {
+        if c.head == NONE_IDX {
+            return Option.[(K, V)].None
+        }
+        let slot = c.head
+        Option.[(K, V)].Some((c.keys[slot], c.vals[slot]))
+    }
+}
+
+fn verify_lru_all() needs Alloc {
+    var cache = LruCache.[i32, i32].with_seed(3usize, 12345u64)
+    assert(LruCache.is_empty(in cache) and (LruCache.capacity(in cache) == 3usize))
+    match LruCache.put(inout cache, 1, 10) { .Inserted => {}, _ => assert(false) }
+    match LruCache.put(inout cache, 2, 20) { .Inserted => {}, _ => assert(false) }
+    match LruCache.put(inout cache, 3, 30) { .Inserted => {}, _ => assert(false) }
+    assert(LruCache.is_full(in cache) and (LruCache.len(in cache) == 3usize))
+
+    // peek does NOT promote key 1.
+    match LruCache.peek(in cache, 1) {
+        .Some(v) => assert(v == 10),
+        .None => assert(false),
+    }
+    match LruCache.peek_lru(in cache) {
+        .Some((k, v)) => assert((k == 1) and (v == 10)),
+        .None => assert(false),
+    }
+    match LruCache.peek_mru(in cache) {
+        .Some((k, v)) => assert((k == 3) and (v == 30)),
+        .None => assert(false),
+    }
+
+    // get promotes key 1 to MRU, leaving key 2 as LRU.
+    match LruCache.get(inout cache, 1) {
+        .Some(v) => assert(v == 10),
+        .None => assert(false),
+    }
+    match LruCache.peek_lru(in cache) {
+        .Some((k, _)) => assert(k == 2),
+        .None => assert(false),
+    }
+
+    // Inserting key 4 evicts key 2.
+    match LruCache.put(inout cache, 4, 40) {
+        .Evicted(ek, ev) => assert((ek == 2) and (ev == 20)),
+        _ => assert(false),
+    }
+    assert(!LruCache.contains(in cache, 2))
+    assert(LruCache.contains(in cache, 4))
+
+    // Update existing key 3 promotes it to MRU and returns old value.
+    match LruCache.put(inout cache, 3, 300) {
+        .Updated(old) => assert(old == 30),
+        _ => assert(false),
+    }
+    // MRU order is now: 3, 4, 1.
+    var order = Vec.[i32].new()
+    LruCache.each_mru(in cache, |in k, in _v| {
+        Vec.push(inout order, k)
+        true
+    })
+    assert((Vec.len(order) == 3usize) and (order[0usize] == 3) and (order[1usize] == 4) and (order[2usize] == 1))
+
+    // get_mut promotes key 1 and mutates in place.
+    match LruCache.get_mut.[i32](inout cache, 1, |inout v| {
+        v = v + 5
+        v
+    }) {
+        .Some(v) => assert(v == 15),
+        .None => assert(false),
+    }
+    // MRU order is now: 1, 3, 4.
+
+    // resize down to 1 evicts 4 then 3 in LRU order.
+    let evicted = LruCache.resize(inout cache, 1usize)
+    assert(Vec.len(evicted) == 2usize)
+    let (e0k, e0v) = evicted[0usize]
+    let (e1k, e1v) = evicted[1usize]
+    assert((e0k == 4) and (e0v == 40) and (e1k == 3) and (e1v == 300))
+    assert((LruCache.len(in cache) == 1usize) and (LruCache.capacity(in cache) == 1usize))
+
+    // pop and pop_lru.
+    match LruCache.pop(inout cache, 1) {
+        .Some(v) => assert(v == 15),
+        .None => assert(false),
+    }
+    assert(LruCache.is_empty(in cache))
+
+    // Affine K and V (String -> String) with eviction, pop, resize, clear, and zero leaks.
+    var scache = LruCache.[String, String].with_seed(2usize, 99u64)
+    match LruCache.put(inout scache, String.from_str("alpha"), String.from_str("one")) {
+        .Inserted => {},
+        _ => assert(false),
+    }
+    match LruCache.put(inout scache, String.from_str("beta"), String.from_str("two")) {
+        .Inserted => {},
+        _ => assert(false),
+    }
+    match LruCache.get_with.[bool](inout scache, in String.from_str("alpha"), |in v| String.as_str(v) == "one") {
+        .Some(ok) => assert(ok),
+        .None => assert(false),
+    }
+    match LruCache.put(inout scache, String.from_str("gamma"), String.from_str("three")) {
+        .Evicted(ek, ev) => assert((String.as_str(ek) == "beta") and (String.as_str(ev) == "two")),
+        _ => assert(false),
+    }
+    match LruCache.pop_lru(inout scache) {
+        .Some((lk, lv)) => assert((String.as_str(lk) == "alpha") and (String.as_str(lv) == "one")),
+        .None => assert(false),
+    }
+    LruCache.clear(inout scache)
+    assert(LruCache.is_empty(in scache))
+
+    // Zero-capacity cache rejects inserts cleanly without losing ownership.
+    var zcache = LruCache.[String, i32].with_seed(0usize, 1u64)
+    match LruCache.put(inout zcache, String.from_str("nope"), 7) {
+        .ZeroCapacity(zk, zv) => assert((String.as_str(zk) == "nope") and (zv == 7)),
+        _ => assert(false),
+    }
+}
+
+test "lru cache plain affine eviction resize and zero leaks" {
+    var ta = mem.TestingAllocator.with_capacity(262144usize, 4096usize)
+    with Alloc = ta {
+        verify_lru_all()
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
+}

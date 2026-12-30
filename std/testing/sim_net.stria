@@ -1,0 +1,1155 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/testing/sim_net
+
+// Deterministic in-memory simulated network for capability-based testing.
+// Supports virtual nodes, bidirectional and directional link rules (latency,
+// jitter via SeededRng, drop rate, duplicate rate, reorder window, bandwidth cap,
+// partition/heal), datagram sockets, reliable ordered connections with automatic
+// retransmission and reorder buffering, and virtual nanosecond clock stepping.
+
+import std/mem as mem
+import std/testing/layers as layers
+import std/traits as traits
+
+const PPM_SCALE: u64 = 1000000u64
+const NS_PER_SEC: u64 = 1000000000u64
+const MIN_CONN_RTO_NS: u64 = 10000000u64 // 10 ms default minimum retransmission timeout
+const MAX_CONN_RETRIES: u32 = 64u32
+
+const EVT_DATAGRAM: u8 = 0u8
+const EVT_CONN_DATA: u8 = 1u8
+const EVT_CONN_RETRANSMIT: u8 = 2u8
+
+// Errors reported by SimNet operations.
+@flat
+pub enum SimNetError {
+    UnknownNode,
+    NodeAlreadyExists,
+    AddressInUse,
+    UnknownSocket,
+    ConnectionNotFound,
+    ConnectionClosed,
+    InvalidConfig,
+}
+
+impl traits.Eq for SimNetError {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        sim_err_code(a) == sim_err_code(b)
+    }
+}
+
+fn sim_err_code(e: SimNetError) -> u8 {
+    match e {
+        .UnknownNode => 0u8,
+        .NodeAlreadyExists => 1u8,
+        .AddressInUse => 2u8,
+        .UnknownSocket => 3u8,
+        .ConnectionNotFound => 4u8,
+        .ConnectionClosed => 5u8,
+        .InvalidConfig => 6u8,
+    }
+}
+
+// Virtual network endpoint address identifying a node and port.
+@flat
+pub struct SimAddr {
+    node: u32,
+    port: u16,
+}
+
+impl SimAddr {
+    // Constructs a SimAddr for node and port.
+    pub fn new(node: u32, port: u16) -> Self {
+        Self.{ node: node, port: port }
+    }
+}
+
+impl traits.Eq for SimAddr {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        (a.node == b.node) and (a.port == b.port)
+    }
+}
+
+impl traits.Hash for SimAddr {
+    pub fn hash(in v: Self) -> u64 {
+        (u64.from(v.node) << 16u64) | u64.from(v.port)
+    }
+}
+
+// Link impairment parameters between two virtual nodes.
+@flat
+pub struct LinkConfig {
+    base_latency_ns: u64,
+    jitter_ns: u64,
+    drop_rate_ppm: u32,
+    dup_rate_ppm: u32,
+    reorder_window_ns: u64,
+    bandwidth_bps: u64,
+    partitioned: bool,
+}
+
+impl LinkConfig {
+    // Returns an ideal zero-latency, lossless, unlimited-bandwidth link.
+    pub fn ideal() -> Self {
+        Self.{
+            base_latency_ns: 0u64,
+            jitter_ns: 0u64,
+            drop_rate_ppm: 0u32,
+            dup_rate_ppm: 0u32,
+            reorder_window_ns: 0u64,
+            bandwidth_bps: 0u64,
+            partitioned: false,
+        }
+    }
+
+    // Returns a lossless link with fixed base_latency_ns and optional jitter_ns.
+    pub fn with_latency(base_latency_ns: u64, jitter_ns: u64) -> Self {
+        Self.{
+            base_latency_ns: base_latency_ns,
+            jitter_ns: jitter_ns,
+            drop_rate_ppm: 0u32,
+            dup_rate_ppm: 0u32,
+            reorder_window_ns: 0u64,
+            bandwidth_bps: 0u64,
+            partitioned: false,
+        }
+    }
+
+    // Constructs a fully specified LinkConfig, validating ppm rates <= 1_000_000.
+    pub fn new(
+        base_latency_ns: u64,
+        jitter_ns: u64,
+        drop_rate_ppm: u32,
+        dup_rate_ppm: u32,
+        reorder_window_ns: u64,
+        bandwidth_bps: u64,
+    ) -> Self fails SimNetError {
+        if (u64.from(drop_rate_ppm) > PPM_SCALE) or (u64.from(dup_rate_ppm) > PPM_SCALE) {
+            fail SimNetError.InvalidConfig
+        }
+        Self.{
+            base_latency_ns: base_latency_ns,
+            jitter_ns: jitter_ns,
+            drop_rate_ppm: drop_rate_ppm,
+            dup_rate_ppm: dup_rate_ppm,
+            reorder_window_ns: reorder_window_ns,
+            bandwidth_bps: bandwidth_bps,
+            partitioned: false,
+        }
+    }
+}
+
+// Delivered datagram received from a SimNet datagram socket.
+pub struct Datagram {
+    from: SimAddr,
+    to: SimAddr,
+    payload: Vec[u8],
+    sent_ns: u64,
+    delivered_ns: u64,
+}
+
+// Cumulative packet and connection telemetry counters for SimNet.
+@flat
+pub struct SimNetStats {
+    packets_sent: u64,
+    packets_delivered: u64,
+    packets_dropped: u64,
+    packets_duplicated: u64,
+    packets_reordered: u64,
+    bytes_sent: u64,
+    bytes_delivered: u64,
+    conn_messages_sent: u64,
+    conn_messages_delivered: u64,
+    conn_retransmits: u64,
+}
+
+impl SimNetStats {
+    // Returns zeroed SimNetStats.
+    pub fn zero() -> Self {
+        Self.{
+            packets_sent: 0u64,
+            packets_delivered: 0u64,
+            packets_dropped: 0u64,
+            packets_duplicated: 0u64,
+            packets_reordered: 0u64,
+            bytes_sent: 0u64,
+            bytes_delivered: 0u64,
+            conn_messages_sent: 0u64,
+            conn_messages_delivered: 0u64,
+            conn_retransmits: 0u64,
+        }
+    }
+}
+
+@flat
+struct LinkEntry {
+    from_node: u32,
+    to_node: u32,
+    cfg: LinkConfig,
+    busy_until_ns: u64,
+    send_seq: u64,
+    max_delivered_seq: u64,
+    has_delivered: bool,
+}
+
+struct DatagramSocket {
+    addr: SimAddr,
+    inbox: Vec[Datagram],
+    read_head: usize,
+}
+
+struct BufferedFrame {
+    seq: u64,
+    payload: Vec[u8],
+}
+
+struct OutboundFrame {
+    seq: u64,
+    payload: Vec[u8],
+    retries: u32,
+}
+
+struct SimConn {
+    local: SimAddr,
+    remote: SimAddr,
+    peer_id: u32,
+    closed: bool,
+    next_send_seq: u64,
+    next_recv_seq: u64,
+    outbound: Vec[OutboundFrame],
+    reorder_buf: Vec[BufferedFrame],
+    recv_bytes: Vec[u8],
+    recv_pos: usize,
+}
+
+struct ScheduledEvent {
+    deliver_ns: u64,
+    event_order: u64,
+    kind: u8,
+    from: SimAddr,
+    to: SimAddr,
+    payload: Vec[u8],
+    sent_ns: u64,
+    link_seq: u64,
+    is_dup: bool,
+    conn_id: u32,
+    conn_seq: u64,
+}
+
+// Deterministic in-memory simulated network driven by a virtual nanosecond clock and SeededRng.
+pub struct SimNet {
+    now_ns: u64,
+    rng: layers.SeededRng,
+    default_link: LinkConfig,
+    nodes: Vec[String],
+    links: Vec[LinkEntry],
+    sockets: Vec[DatagramSocket],
+    conns: Vec[SimConn],
+    events: Vec[ScheduledEvent],
+    next_event_order: u64,
+    stats: SimNetStats,
+}
+
+fn clone_bytes(src: view [u8]) -> Vec[u8] needs Alloc {
+    var out = Vec.[u8].with_capacity(Slice.len(src))
+    Vec.extend_from_slice(inout out, src)
+    move out
+}
+
+fn ensure_valid_node(in net: SimNet, node: u32) fails SimNetError {
+    if usize.from(node) >= Vec.len(net.nodes) {
+        fail SimNetError.UnknownNode
+    }
+}
+
+fn find_link_idx(in net: SimNet, from_node: u32, to_node: u32) -> Option[usize] {
+    let n = Vec.len(net.links)
+    for i in 0usize..n {
+        if (net.links[i].from_node == from_node) and (net.links[i].to_node == to_node) {
+            return Option.[usize].Some(i)
+        }
+    }
+    Option.[usize].None
+}
+
+fn get_or_create_link(inout net: SimNet, from_node: u32, to_node: u32) -> usize needs Alloc {
+    match find_link_idx(in net, from_node, to_node) {
+        .Some(idx) => {
+            return idx
+        }
+        .None => {},
+    }
+    let idx = Vec.len(net.links)
+    let entry = LinkEntry.{
+        from_node: from_node,
+        to_node: to_node,
+        cfg: net.default_link,
+        busy_until_ns: 0u64,
+        send_seq: 0u64,
+        max_delivered_seq: 0u64,
+        has_delivered: false,
+    }
+    Vec.push(inout net.links, entry)
+    idx
+}
+
+fn find_socket_by_addr(in net: SimNet, addr: SimAddr) -> Option[usize] {
+    let n = Vec.len(net.sockets)
+    for i in 0usize..n {
+        if SimAddr.eq(in net.sockets[i].addr, in addr) {
+            return Option.[usize].Some(i)
+        }
+    }
+    Option.[usize].None
+}
+
+fn compute_tx_delay_ns(payload_len: usize, bps: u64) -> u64 {
+    if (bps == 0u64) or (payload_len == 0usize) {
+        return 0u64
+    }
+    let bytes = u64.from(payload_len)
+    if bytes > (18446744073709551615u64 / NS_PER_SEC) {
+        return (bytes / bps) * NS_PER_SEC
+    }
+    let num = bytes * NS_PER_SEC
+    (num / bps) + (if (num % bps) != 0u64 { 1u64 } else { 0u64 })
+}
+
+fn compute_conn_rto(cfg: LinkConfig) -> u64 {
+    let est = (cfg.base_latency_ns * 4u64) + cfg.jitter_ns + cfg.reorder_window_ns + 1000000u64
+    if est < MIN_CONN_RTO_NS { MIN_CONN_RTO_NS } else { est }
+}
+
+fn push_event(inout net: SimNet, move ev: ScheduledEvent) needs Alloc {
+    Vec.push(inout net.events, move ev)
+}
+
+fn schedule_link_packet(
+    inout net: SimNet,
+    kind: u8,
+    from: SimAddr,
+    to: SimAddr,
+    payload: view [u8],
+    conn_id: u32,
+    conn_seq: u64,
+) -> u64 needs Alloc {
+    let lidx = get_or_create_link(inout net, from.node, to.node)
+    let cfg = net.links[lidx].cfg
+    let plen = Slice.len(payload)
+    net.stats.packets_sent = net.stats.packets_sent + 1u64
+    net.stats.bytes_sent = net.stats.bytes_sent + u64.from(plen)
+
+    if cfg.partitioned {
+        net.stats.packets_dropped = net.stats.packets_dropped + 1u64
+        return net.now_ns
+    }
+    if cfg.drop_rate_ppm > 0u32 {
+        let roll = layers.SeededRng.range_u64(inout net.rng, PPM_SCALE)
+        if roll < u64.from(cfg.drop_rate_ppm) {
+            net.stats.packets_dropped = net.stats.packets_dropped + 1u64
+            return net.now_ns
+        }
+    }
+
+    let lseq = net.links[lidx].send_seq
+    net.links[lidx].send_seq = lseq + 1u64
+
+    // Bandwidth serialization delay on the outgoing link.
+    var start_tx = net.now_ns
+    if cfg.bandwidth_bps > 0u64 {
+        if net.links[lidx].busy_until_ns > start_tx {
+            start_tx = net.links[lidx].busy_until_ns
+        }
+        let tx_dur = compute_tx_delay_ns(plen, cfg.bandwidth_bps)
+        net.links[lidx].busy_until_ns = start_tx + tx_dur
+        start_tx = start_tx + tx_dur
+    }
+
+    let jitter = if cfg.jitter_ns > 0u64 {
+        layers.SeededRng.range_u64(inout net.rng, cfg.jitter_ns + 1u64)
+    } else {
+        0u64
+    }
+    let reorder_off = if cfg.reorder_window_ns > 0u64 {
+        layers.SeededRng.range_u64(inout net.rng, cfg.reorder_window_ns + 1u64)
+    } else {
+        0u64
+    }
+    let deliver_at = start_tx + cfg.base_latency_ns + jitter + reorder_off
+    let ord = net.next_event_order
+    net.next_event_order = ord + 1u64
+
+    let ev = ScheduledEvent.{
+        deliver_ns: deliver_at,
+        event_order: ord,
+        kind: kind,
+        from: from,
+        to: to,
+        payload: clone_bytes(payload),
+        sent_ns: net.now_ns,
+        link_seq: lseq,
+        is_dup: false,
+        conn_id: conn_id,
+        conn_seq: conn_seq,
+    }
+    push_event(inout net, move ev)
+
+    if cfg.dup_rate_ppm > 0u32 {
+        let droll = layers.SeededRng.range_u64(inout net.rng, PPM_SCALE)
+        if droll < u64.from(cfg.dup_rate_ppm) {
+            net.stats.packets_duplicated = net.stats.packets_duplicated + 1u64
+            let extra = if cfg.jitter_ns > 0u64 {
+                layers.SeededRng.range_u64(inout net.rng, cfg.jitter_ns + 1u64)
+            } else {
+                1u64
+            }
+            let dord = net.next_event_order
+            net.next_event_order = dord + 1u64
+            let dev = ScheduledEvent.{
+                deliver_ns: deliver_at + extra,
+                event_order: dord,
+                kind: kind,
+                from: from,
+                to: to,
+                payload: clone_bytes(payload),
+                sent_ns: net.now_ns,
+                link_seq: lseq,
+                is_dup: true,
+                conn_id: conn_id,
+                conn_seq: conn_seq,
+            }
+            push_event(inout net, move dev)
+        }
+    }
+    start_tx
+}
+
+fn find_earliest_event_idx(in events: Vec[ScheduledEvent]) -> Option[usize] {
+    let n = Vec.len(events)
+    if n == 0usize {
+        return Option.[usize].None
+    }
+    var best: usize = 0usize
+    for i in 1usize..n {
+        let cur_t = events[i].deliver_ns
+        let best_t = events[best].deliver_ns
+        if (cur_t < best_t) or ((cur_t == best_t) and (events[i].event_order < events[best].event_order)) {
+            best = i
+        }
+    }
+    Option.[usize].Some(best)
+}
+
+fn pop_event_at(inout events: Vec[ScheduledEvent], idx: usize) -> ScheduledEvent {
+    let last = Vec.len(events) - 1usize
+    if idx != last {
+        var sl = Vec.as_mut_slice(inout events)
+        let (left, right) = Slice.split_at_mut(inout sl, last)
+        mem_swap(inout left[idx], inout right[0usize])
+    }
+    match Vec.pop(inout events) {
+        .Some(ev) => move ev,
+        .None => {
+            assert(false)
+            loop {}
+        }
+    }
+}
+
+fn mark_sender_acked(inout net: SimNet, sender_conn_id: u32, seq: u64) {
+    let sidx = usize.from(sender_conn_id)
+    if sidx >= Vec.len(net.conns) {
+        return
+    }
+    let n = Vec.len(net.conns[sidx].outbound)
+    for i in 0usize..n {
+        if net.conns[sidx].outbound[i].seq == seq {
+            let last = n - 1usize
+            if i != last {
+                var sl = Vec.as_mut_slice(inout net.conns[sidx].outbound)
+                let (left, right) = Slice.split_at_mut(inout sl, last)
+                mem_swap(inout left[i], inout right[0usize])
+            }
+            let _ = Vec.pop(inout net.conns[sidx].outbound)
+            return
+        }
+    }
+}
+
+fn deliver_conn_frame(inout net: SimNet, dst_conn_id: u32, seq: u64, move payload: Vec[u8]) needs Alloc {
+    let didx = usize.from(dst_conn_id)
+    if didx >= Vec.len(net.conns) {
+        return
+    }
+    if net.conns[didx].closed {
+        return
+    }
+    let peer_id = net.conns[didx].peer_id
+    mark_sender_acked(inout net, peer_id, seq)
+
+    if seq < net.conns[didx].next_recv_seq {
+        // Duplicate already-delivered frame: discard silently.
+        return
+    }
+    if seq == net.conns[didx].next_recv_seq {
+        Vec.extend_from_slice(inout net.conns[didx].recv_bytes, Vec.as_slice(payload))
+        net.conns[didx].next_recv_seq = seq + 1u64
+        net.stats.conn_messages_delivered = net.stats.conn_messages_delivered + 1u64
+        // Drain any consecutive buffered out-of-order frames.
+        loop {
+            let want = net.conns[didx].next_recv_seq
+            var found_idx = Vec.len(net.conns[didx].reorder_buf)
+            let rn = Vec.len(net.conns[didx].reorder_buf)
+            for i in 0usize..rn {
+                if net.conns[didx].reorder_buf[i].seq == want {
+                    found_idx = i
+                    break
+                }
+            }
+            if found_idx == rn {
+                break
+            }
+            // Swap-remove found_idx from reorder_buf and append its payload.
+            let last = rn - 1usize
+            if found_idx != last {
+                var sl = Vec.as_mut_slice(inout net.conns[didx].reorder_buf)
+                let (left, right) = Slice.split_at_mut(inout sl, last)
+                mem_swap(inout left[found_idx], inout right[0usize])
+            }
+            match Vec.pop(inout net.conns[didx].reorder_buf) {
+                .Some(bf) => {
+                    Vec.extend_from_slice(inout net.conns[didx].recv_bytes, Vec.as_slice(bf.payload))
+                    net.conns[didx].next_recv_seq = want + 1u64
+                    net.stats.conn_messages_delivered = net.stats.conn_messages_delivered + 1u64
+                }
+                .None => {
+                    break
+                }
+            }
+        }
+        return
+    }
+    // Out-of-order future frame: store in reorder buffer unless duplicate.
+    let rn = Vec.len(net.conns[didx].reorder_buf)
+    for i in 0usize..rn {
+        if net.conns[didx].reorder_buf[i].seq == seq {
+            return
+        }
+    }
+    Vec.push(inout net.conns[didx].reorder_buf, BufferedFrame.{ seq: seq, payload: move payload })
+}
+
+fn process_event(inout net: SimNet, move ev: ScheduledEvent) needs Alloc {
+    let ScheduledEvent {
+        deliver_ns,
+        event_order: _,
+        kind,
+        from,
+        to,
+        payload,
+        sent_ns,
+        link_seq,
+        is_dup,
+        conn_id,
+        conn_seq,
+    } = move ev
+
+    if deliver_ns > net.now_ns {
+        net.now_ns = deliver_ns
+    }
+
+    if kind == EVT_CONN_RETRANSMIT {
+        let sidx = usize.from(conn_id)
+        if sidx >= Vec.len(net.conns) {
+            return
+        }
+        if net.conns[sidx].closed {
+            return
+        }
+        let peer_id = net.conns[sidx].peer_id
+        let local_addr = net.conns[sidx].local
+        let remote_addr = net.conns[sidx].remote
+        let on = Vec.len(net.conns[sidx].outbound)
+        for i in 0usize..on {
+            if net.conns[sidx].outbound[i].seq == conn_seq {
+                if net.conns[sidx].outbound[i].retries >= MAX_CONN_RETRIES {
+                    return
+                }
+                net.conns[sidx].outbound[i].retries = net.conns[sidx].outbound[i].retries + 1u32
+                net.stats.conn_retransmits = net.stats.conn_retransmits + 1u64
+                let resend_copy = clone_bytes(Vec.as_slice(net.conns[sidx].outbound[i].payload))
+                let tx_done_ns = schedule_link_packet(
+                    inout net,
+                    EVT_CONN_DATA,
+                    local_addr,
+                    remote_addr,
+                    Vec.as_slice(resend_copy),
+                    peer_id,
+                    conn_seq,
+                )
+                let lidx = get_or_create_link(inout net, local_addr.node, remote_addr.node)
+                let rto = compute_conn_rto(net.links[lidx].cfg)
+                let rto_base = if tx_done_ns > net.now_ns { tx_done_ns } else { net.now_ns }
+                let rord = net.next_event_order
+                net.next_event_order = rord + 1u64
+                let rev = ScheduledEvent.{
+                    deliver_ns: rto_base + rto,
+                    event_order: rord,
+                    kind: EVT_CONN_RETRANSMIT,
+                    from: local_addr,
+                    to: remote_addr,
+                    payload: Vec.[u8].new(),
+                    sent_ns: net.now_ns,
+                    link_seq: 0u64,
+                    is_dup: false,
+                    conn_id: conn_id,
+                    conn_seq: conn_seq,
+                }
+                push_event(inout net, move rev)
+                return
+            }
+        }
+        return
+    }
+
+    // Track link reorder statistics on non-duplicate delivered packets.
+    let lidx = get_or_create_link(inout net, from.node, to.node)
+    if !is_dup {
+        if net.links[lidx].has_delivered and (link_seq < net.links[lidx].max_delivered_seq) {
+            net.stats.packets_reordered = net.stats.packets_reordered + 1u64
+        }
+        if (!net.links[lidx].has_delivered) or (link_seq > net.links[lidx].max_delivered_seq) {
+            net.links[lidx].max_delivered_seq = link_seq
+            net.links[lidx].has_delivered = true
+        }
+    }
+
+    net.stats.packets_delivered = net.stats.packets_delivered + 1u64
+    net.stats.bytes_delivered = net.stats.bytes_delivered + u64.from(Vec.len(payload))
+
+    if kind == EVT_DATAGRAM {
+        match find_socket_by_addr(in net, to) {
+            .Some(sidx) => {
+                Vec.push(
+                    inout net.sockets[sidx].inbox,
+                    Datagram.{
+                        from: from,
+                        to: to,
+                        payload: move payload,
+                        sent_ns: sent_ns,
+                        delivered_ns: deliver_ns,
+                    },
+                )
+            }
+            .None => {},
+        }
+        return
+    }
+
+    if kind == EVT_CONN_DATA {
+        deliver_conn_frame(inout net, conn_id, conn_seq, move payload)
+    }
+}
+
+impl SimNet {
+    // Creates a deterministic simulated network initialized at time 0 with seed.
+    pub fn new(seed: u64) -> Self {
+        Self.with_start_time(seed, 0u64)
+    }
+
+    // Creates a deterministic simulated network initialized at start_ns with seed.
+    pub fn with_start_time(seed: u64, start_ns: u64) -> Self {
+        Self.{
+            now_ns: start_ns,
+            rng: layers.SeededRng.new(seed),
+            default_link: LinkConfig.ideal(),
+            nodes: Vec.[String].new(),
+            links: Vec.[LinkEntry].new(),
+            sockets: Vec.[DatagramSocket].new(),
+            conns: Vec.[SimConn].new(),
+            events: Vec.[ScheduledEvent].new(),
+            next_event_order: 0u64,
+            stats: SimNetStats.zero(),
+        }
+    }
+
+    // Returns the current virtual network clock in nanoseconds.
+    pub fn now_ns(in net: Self) -> u64 {
+        net.now_ns
+    }
+
+    // Synchronizes a FakeClock to match net's current virtual nanosecond timestamp.
+    pub fn sync_clock(in net: Self, inout clk: layers.FakeClock) {
+        let clamped = if net.now_ns > 9223372036854775807u64 {
+            9223372036854775807u64
+        } else {
+            net.now_ns
+        }
+        layers.FakeClock.set_ns(inout clk, bitcast.[i64](clamped))
+    }
+
+    // Registers a new virtual node by unique name and returns its u32 node ID.
+    pub fn add_node(inout net: Self, name: Str) -> u32 needs Alloc fails SimNetError {
+        let n = Vec.len(net.nodes)
+        for i in 0usize..n {
+            if String.as_str(net.nodes[i]) == name {
+                fail SimNetError.NodeAlreadyExists
+            }
+        }
+        let id = u32.trunc(n)
+        Vec.push(inout net.nodes, String.from_str(name))
+        id
+    }
+
+    // Looks up a virtual node ID by name.
+    pub fn node_by_name(in net: Self, name: Str) -> Option[u32] {
+        let n = Vec.len(net.nodes)
+        for i in 0usize..n {
+            if String.as_str(net.nodes[i]) == name {
+                return Option.[u32].Some(u32.trunc(i))
+            }
+        }
+        Option.[u32].None
+    }
+
+    // Returns the number of registered virtual nodes.
+    pub fn node_count(in net: Self) -> usize {
+        Vec.len(net.nodes)
+    }
+
+    // Sets the default LinkConfig applied to node pairs without an explicit link rule.
+    pub fn set_default_link(inout net: Self, cfg: LinkConfig) {
+        net.default_link = cfg
+    }
+
+    // Configures a directional link from node a to node b.
+    pub fn set_directional_link(inout net: Self, a: u32, b: u32, cfg: LinkConfig) needs Alloc fails SimNetError {
+        ensure_valid_node(in net, a)?
+        ensure_valid_node(in net, b)?
+        let idx = get_or_create_link(inout net, a, b)
+        net.links[idx].cfg = cfg
+    }
+
+    // Configures symmetric bidirectional link rules between node a and node b.
+    pub fn set_link(inout net: Self, a: u32, b: u32, cfg: LinkConfig) needs Alloc fails SimNetError {
+        Self.set_directional_link(inout net, a, b, cfg)?
+        if a != b {
+            Self.set_directional_link(inout net, b, a, cfg)?
+        }
+    }
+
+    // Cuts bidirectional connectivity between node a and node b while preserving link settings.
+    pub fn partition(inout net: Self, a: u32, b: u32) needs Alloc fails SimNetError {
+        ensure_valid_node(in net, a)?
+        ensure_valid_node(in net, b)?
+        let i1 = get_or_create_link(inout net, a, b)
+        net.links[i1].cfg.partitioned = true
+        if a != b {
+            let i2 = get_or_create_link(inout net, b, a)
+            net.links[i2].cfg.partitioned = true
+        }
+    }
+
+    // Restores bidirectional connectivity between node a and node b.
+    pub fn heal(inout net: Self, a: u32, b: u32) needs Alloc fails SimNetError {
+        ensure_valid_node(in net, a)?
+        ensure_valid_node(in net, b)?
+        let i1 = get_or_create_link(inout net, a, b)
+        net.links[i1].cfg.partitioned = false
+        if a != b {
+            let i2 = get_or_create_link(inout net, b, a)
+            net.links[i2].cfg.partitioned = false
+        }
+    }
+
+    // Returns true when either direction between a and b is currently partitioned.
+    pub fn is_partitioned(in net: Self, a: u32, b: u32) -> bool {
+        let p1 = match find_link_idx(in net, a, b) {
+            .Some(idx) => net.links[idx].cfg.partitioned,
+            .None => net.default_link.partitioned,
+        }
+        let p2 = match find_link_idx(in net, b, a) {
+            .Some(idx) => net.links[idx].cfg.partitioned,
+            .None => net.default_link.partitioned,
+        }
+        p1 or p2
+    }
+
+    // ---- Datagram layer ----
+
+    // Binds a virtual datagram socket on addr and returns its socket handle.
+    pub fn bind_datagram(inout net: Self, addr: SimAddr) -> u32 needs Alloc fails SimNetError {
+        ensure_valid_node(in net, addr.node)?
+        match find_socket_by_addr(in net, addr) {
+            .Some(_) => {
+                fail SimNetError.AddressInUse
+            }
+            .None => {},
+        }
+        let id = u32.trunc(Vec.len(net.sockets))
+        Vec.push(
+            inout net.sockets,
+            DatagramSocket.{
+                addr: addr,
+                inbox: Vec.[Datagram].new(),
+                read_head: 0usize,
+            },
+        )
+        id
+    }
+
+    // Sends a datagram from bound socket sock to destination dst over the simulated link.
+    pub fn send_datagram(
+        inout net: Self,
+        sock: u32,
+        dst: SimAddr,
+        payload: view [u8],
+    ) needs Alloc fails SimNetError {
+        let sidx = usize.from(sock)
+        if sidx >= Vec.len(net.sockets) {
+            fail SimNetError.UnknownSocket
+        }
+        ensure_valid_node(in net, dst.node)?
+        let src = net.sockets[sidx].addr
+        let _ = schedule_link_packet(inout net, EVT_DATAGRAM, src, dst, payload, 0u32, 0u64)
+    }
+
+    // Receives the next delivered datagram on sock, or returns None when inbox is empty.
+    pub fn recv_datagram(inout net: Self, sock: u32) -> Option[Datagram] needs Alloc fails SimNetError {
+        let sidx = usize.from(sock)
+        if sidx >= Vec.len(net.sockets) {
+            fail SimNetError.UnknownSocket
+        }
+        let head = net.sockets[sidx].read_head
+        if head >= Vec.len(net.sockets[sidx].inbox) {
+            return Option.[Datagram].None
+        }
+        let dg = Datagram.{
+            from: net.sockets[sidx].inbox[head].from,
+            to: net.sockets[sidx].inbox[head].to,
+            payload: clone_bytes(Vec.as_slice(net.sockets[sidx].inbox[head].payload)),
+            sent_ns: net.sockets[sidx].inbox[head].sent_ns,
+            delivered_ns: net.sockets[sidx].inbox[head].delivered_ns,
+        }
+        net.sockets[sidx].read_head = head + 1usize
+        if net.sockets[sidx].read_head >= Vec.len(net.sockets[sidx].inbox) {
+            Vec.clear(inout net.sockets[sidx].inbox)
+            net.sockets[sidx].read_head = 0usize
+        }
+        Option.[Datagram].Some(move dg)
+    }
+
+    // Returns the number of delivered datagrams waiting to be read on sock.
+    pub fn pending_datagrams(in net: Self, sock: u32) -> usize {
+        let sidx = usize.from(sock)
+        if sidx >= Vec.len(net.sockets) {
+            return 0usize
+        }
+        Vec.len(net.sockets[sidx].inbox) - net.sockets[sidx].read_head
+    }
+
+    // ---- Reliable ordered connection layer ----
+
+    // Opens a bidirectional reliable ordered connection pair (client_id, server_id) between from and to.
+    pub fn connect(inout net: Self, from: SimAddr, to: SimAddr) -> (u32, u32) needs Alloc fails SimNetError {
+        ensure_valid_node(in net, from.node)?
+        ensure_valid_node(in net, to.node)?
+        let c_id = u32.trunc(Vec.len(net.conns))
+        let s_id = c_id + 1u32
+        Vec.push(
+            inout net.conns,
+            SimConn.{
+                local: from,
+                remote: to,
+                peer_id: s_id,
+                closed: false,
+                next_send_seq: 0u64,
+                next_recv_seq: 0u64,
+                outbound: Vec.[OutboundFrame].new(),
+                reorder_buf: Vec.[BufferedFrame].new(),
+                recv_bytes: Vec.[u8].new(),
+                recv_pos: 0usize,
+            },
+        )
+        Vec.push(
+            inout net.conns,
+            SimConn.{
+                local: to,
+                remote: from,
+                peer_id: c_id,
+                closed: false,
+                next_send_seq: 0u64,
+                next_recv_seq: 0u64,
+                outbound: Vec.[OutboundFrame].new(),
+                reorder_buf: Vec.[BufferedFrame].new(),
+                recv_bytes: Vec.[u8].new(),
+                recv_pos: 0usize,
+            },
+        )
+        (c_id, s_id)
+    }
+
+    // Sends reliable ordered bytes over connection conn with automatic retransmission on drop or partition.
+    pub fn conn_send(inout net: Self, conn: u32, data: view [u8]) needs Alloc fails SimNetError {
+        let cidx = usize.from(conn)
+        if cidx >= Vec.len(net.conns) {
+            fail SimNetError.ConnectionNotFound
+        }
+        if net.conns[cidx].closed {
+            fail SimNetError.ConnectionClosed
+        }
+        let seq = net.conns[cidx].next_send_seq
+        net.conns[cidx].next_send_seq = seq + 1u64
+        let local_addr = net.conns[cidx].local
+        let remote_addr = net.conns[cidx].remote
+        let peer_id = net.conns[cidx].peer_id
+        Vec.push(
+            inout net.conns[cidx].outbound,
+            OutboundFrame.{
+                seq: seq,
+                payload: clone_bytes(data),
+                retries: 0u32,
+            },
+        )
+        net.stats.conn_messages_sent = net.stats.conn_messages_sent + 1u64
+        let tx_done_ns = schedule_link_packet(inout net, EVT_CONN_DATA, local_addr, remote_addr, data, peer_id, seq)
+
+        // Schedule deterministic retransmission check.
+        let lidx = get_or_create_link(inout net, local_addr.node, remote_addr.node)
+        let rto = compute_conn_rto(net.links[lidx].cfg)
+        let rto_base = if tx_done_ns > net.now_ns { tx_done_ns } else { net.now_ns }
+        let rord = net.next_event_order
+        net.next_event_order = rord + 1u64
+        let rev = ScheduledEvent.{
+            deliver_ns: rto_base + rto,
+            event_order: rord,
+            kind: EVT_CONN_RETRANSMIT,
+            from: local_addr,
+            to: remote_addr,
+            payload: Vec.[u8].new(),
+            sent_ns: net.now_ns,
+            link_seq: 0u64,
+            is_dup: false,
+            conn_id: conn,
+            conn_seq: seq,
+        }
+        push_event(inout net, move rev)
+    }
+
+    // Drains all in-order delivered bytes currently available on conn.
+    pub fn conn_recv(inout net: Self, conn: u32) -> Vec[u8] needs Alloc fails SimNetError {
+        let cidx = usize.from(conn)
+        if cidx >= Vec.len(net.conns) {
+            fail SimNetError.ConnectionNotFound
+        }
+        let pos = net.conns[cidx].recv_pos
+        let total = Vec.len(net.conns[cidx].recv_bytes)
+        if pos >= total {
+            return Vec.[u8].new()
+        }
+        let out = clone_bytes(Slice.sub(Vec.as_slice(net.conns[cidx].recv_bytes), pos, total))
+        Vec.clear(inout net.conns[cidx].recv_bytes)
+        net.conns[cidx].recv_pos = 0usize
+        move out
+    }
+
+    // Returns the number of unread in-order bytes currently buffered on conn.
+    pub fn conn_available(in net: Self, conn: u32) -> usize {
+        let cidx = usize.from(conn)
+        if cidx >= Vec.len(net.conns) {
+            return 0usize
+        }
+        Vec.len(net.conns[cidx].recv_bytes) - net.conns[cidx].recv_pos
+    }
+
+    // Closes connection endpoint conn.
+    pub fn conn_close(inout net: Self, conn: u32) fails SimNetError {
+        let cidx = usize.from(conn)
+        if cidx >= Vec.len(net.conns) {
+            fail SimNetError.ConnectionNotFound
+        }
+        net.conns[cidx].closed = true
+    }
+
+    // Returns true when connection endpoint conn is closed.
+    pub fn conn_is_closed(in net: Self, conn: u32) -> bool {
+        let cidx = usize.from(conn)
+        if cidx >= Vec.len(net.conns) {
+            return true
+        }
+        net.conns[cidx].closed
+    }
+
+    // ---- Deterministic simulation stepping ----
+
+    // Advances to and processes the single earliest scheduled event, returning false if queue is empty.
+    pub fn step(inout net: Self) -> bool needs Alloc {
+        match find_earliest_event_idx(in net.events) {
+            .None => false,
+            .Some(idx) => {
+                let ev = pop_event_at(inout net.events, idx)
+                process_event(inout net, move ev)
+                true
+            }
+        }
+    }
+
+    // Advances the virtual clock by delta_ns, processing all events scheduled up to now_ns + delta_ns.
+    pub fn advance(inout net: Self, delta_ns: u64) -> usize needs Alloc {
+        let target = net.now_ns +| delta_ns
+        var count: usize = 0usize
+        loop {
+            match find_earliest_event_idx(in net.events) {
+                .None => {
+                    break
+                }
+                .Some(idx) => {
+                    if net.events[idx].deliver_ns > target {
+                        break
+                    }
+                    let ev = pop_event_at(inout net.events, idx)
+                    process_event(inout net, move ev)
+                    count = count + 1usize
+                }
+            }
+        }
+        net.now_ns = target
+        count
+    }
+
+    // Advances both SimNet and FakeClock in lockstep by delta_ns nanoseconds.
+    pub fn advance_with_clock(inout net: Self, delta_ns: u64, inout clk: layers.FakeClock) -> usize needs Alloc {
+        let n = Self.advance(inout net, delta_ns)
+        Self.sync_clock(in net, inout clk)
+        n
+    }
+
+    // Processes scheduled events until none remain or max_steps is reached.
+    pub fn advance_until_idle(inout net: Self, max_steps: usize) -> usize needs Alloc {
+        var steps: usize = 0usize
+        loop {
+            if steps >= max_steps {
+                break
+            }
+            if !Self.step(inout net) {
+                break
+            }
+            steps = steps + 1usize
+        }
+        steps
+    }
+
+    // Returns the number of currently scheduled in-flight events.
+    pub fn in_flight_count(in net: Self) -> usize {
+        Vec.len(net.events)
+    }
+
+    // Returns a snapshot of simulation statistics.
+    pub fn stats(in net: Self) -> SimNetStats {
+        net.stats
+    }
+
+    // Resets simulation statistics counters to zero.
+    pub fn reset_stats(inout net: Self) {
+        net.stats = SimNetStats.zero()
+    }
+}
+
+fn verify_sim_net_all() needs Alloc {
+    var net = SimNet.new(42u64)
+    var clk = layers.FakeClock.at_epoch()
+    let a = SimNet.add_node(inout net, "node-a") catch |_| {
+        assert(false)
+        0u32
+    }
+    let b = SimNet.add_node(inout net, "node-b") catch |_| {
+        assert(false)
+        0u32
+    }
+    assert(SimNet.node_count(in net) == 2usize)
+    match SimNet.node_by_name(in net, "node-b") {
+        .Some(id) => assert(id == b),
+        .None => assert(false),
+    }
+
+    // 1. Latency + jitter + bandwidth cap + deterministic FakeClock sync.
+    let cfg = LinkConfig.new(5000000u64, 1000000u64, 0u32, 0u32, 0u64, 1000000u64) catch |_| {
+        assert(false)
+        LinkConfig.ideal()
+    }
+    let _ = (SimNet.set_link(inout net, a, b, cfg) catch |_| assert(false))
+    let addr_a = SimAddr.new(a, 1000u16)
+    let addr_b = SimAddr.new(b, 2000u16)
+    let sock_a = SimNet.bind_datagram(inout net, addr_a) catch |_| {
+        assert(false)
+        0u32
+    }
+    let sock_b = SimNet.bind_datagram(inout net, addr_b) catch |_| {
+        assert(false)
+        0u32
+    }
+    let _ = (SimNet.send_datagram(inout net, sock_a, addr_b, "ping") catch |_| assert(false))
+    // Before 5ms latency, nothing delivered yet.
+    let _ = SimNet.advance_with_clock(inout net, 4000000u64, inout clk)
+    assert(SimNet.pending_datagrams(in net, sock_b) == 0usize)
+    assert(layers.FakeClock.now_ns(in clk) == 4000000i64)
+    // Advance past latency + jitter -> delivered.
+    let _ = SimNet.advance_with_clock(inout net, 5000000u64, inout clk)
+    assert(SimNet.pending_datagrams(in net, sock_b) == 1usize)
+    match SimNet.recv_datagram(inout net, sock_b) catch |_| Option.[Datagram].None {
+        .Some(dg) => assert(mem.eq_bytes(Vec.as_slice(dg.payload), "ping") and (dg.delivered_ns >= 5000000u64)),
+        .None => assert(false),
+    }
+
+    // 2. Partition drops datagrams. Heal restores delivery.
+    let _ = (SimNet.partition(inout net, a, b) catch |_| assert(false))
+    assert(SimNet.is_partitioned(in net, a, b))
+    let _ = (SimNet.send_datagram(inout net, sock_a, addr_b, "dropped") catch |_| assert(false))
+    let _ = SimNet.advance(inout net, 20000000u64)
+    assert(SimNet.pending_datagrams(in net, sock_b) == 0usize)
+    assert(SimNet.stats(in net).packets_dropped >= 1u64)
+    let _ = (SimNet.heal(inout net, a, b) catch |_| assert(false))
+    assert(!SimNet.is_partitioned(in net, a, b))
+
+    // 3. Reliable ordered connection survives 40% loss + 30% dup + heavy reordering!
+    let lossy = LinkConfig.new(2000000u64, 500000u64, 400000u32, 300000u32, 8000000u64, 0u64) catch |_| {
+        assert(false)
+        LinkConfig.ideal()
+    }
+    let _ = (SimNet.set_link(inout net, a, b, lossy) catch |_| assert(false))
+    let (ca, cb) = SimNet.connect(inout net, SimAddr.new(a, 5000u16), SimAddr.new(b, 6000u16)) catch |_| {
+        assert(false)
+        (0u32, 0u32)
+    }
+    let _ = (SimNet.conn_send(inout net, ca, "one-") catch |_| assert(false))
+    let _ = (SimNet.conn_send(inout net, ca, "two-") catch |_| assert(false))
+    let _ = (SimNet.conn_send(inout net, ca, "three-") catch |_| assert(false))
+    let _ = (SimNet.conn_send(inout net, ca, "four") catch |_| assert(false))
+    let _ = SimNet.advance_until_idle(inout net, 2000usize)
+    let received = SimNet.conn_recv(inout net, cb) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(mem.eq_bytes(Vec.as_slice(received), "one-two-three-four"))
+    let st = SimNet.stats(in net)
+    assert((st.conn_messages_sent == 4u64) and (st.conn_messages_delivered == 4u64))
+    let _ = (SimNet.conn_close(inout net, ca) catch |_| assert(false))
+    assert(SimNet.conn_is_closed(in net, ca))
+}
+
+test "sim_net deterministic latency loss dup reorder partition heal and reliable connections" {
+    var ta = mem.TestingAllocator.with_capacity(524288usize, 8192usize)
+    with Alloc = ta {
+        verify_sim_net_all()
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
+}
