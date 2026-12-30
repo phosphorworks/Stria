@@ -5433,11 +5433,13 @@ fn run_dce(
     }
 }
 
-// Builds and optimizes RVSDG for all body-bearing functions in the checked program.
-pub fn build_and_optimize(
+// Builds and optimizes RVSDG for body-bearing functions matching live_fns.
+// An empty live_fns slice selects all body-bearing functions.
+pub fn build_and_optimize_filtered(
     in pool: ast.AstPool,
     in strings: intern.StringInterner,
     in sr: sema.SemaResult,
+    live_fns: view [u8],
 ) -> RvsdgModule needs Alloc {
     var g = new_graph()
     var fns = Vec.[RvsdgFunction].new()
@@ -5453,8 +5455,13 @@ pub fn build_and_optimize(
     var total_bce: u32 = 0u32
     var total_dce: u32 = 0u32
 
+    let live_len = Slice.len(live_fns)
+    let filter_active = live_len > 0usize
     let fn_count = Vec.len(sr.fns)
     for fi in 0usize..fn_count {
+        if filter_active and ((fi >= live_len) or (live_fns[fi] == 0u8)) {
+            continue
+        }
         if (!sr.fns[fi].has_body) or (sr.fns[fi].decl_node == ast.INVALID_NODE) or
             sr.fns[fi].is_extern_c or sr.fns[fi].is_overlay_wrapper {
             continue
@@ -5497,6 +5504,16 @@ pub fn build_and_optimize(
         total_bce_eliminated: total_bce,
         total_dce_eliminated: total_dce,
     }
+}
+
+// Builds and optimizes RVSDG for all body-bearing functions in the checked program.
+pub fn build_and_optimize(
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+) -> RvsdgModule needs Alloc {
+    let empty = Vec.[u8].new()
+    build_and_optimize_filtered(pool, strings, sr, Vec.as_slice(empty))
 }
 
 // ============================================================================
@@ -5861,4 +5878,40 @@ test "rvsdg isolates branch bce facts ssa trails and per-function state" {
     assert(rm.functions[2usize].bce_eliminated == 1u32)
     assert(rm.functions[2usize].dce_eliminated >= 1u32)
     assert(rm.total_bce_eliminated == 3u32)
+}
+
+test "rvsdg build_and_optimize_filtered skips dead functions and preserves live kernels" {
+    var sm = source.new()
+    var strings = intern.new()
+    var pool = ast.new()
+    var diags = diag.new()
+    let code = "module rvsdg_filt\n@flat @layout(std430)\nstruct Push { a: f32 }\n@compute(wg = (4, 1, 1), fp = .exact)\nfn saxpy(gid: u32, p: Push, src: view [f32], dst: view mut [f32]) {\n    dst[gid] = f32.fma(p.a, src[gid], dst[gid])\n}\nfn dead_sum(buf: view [i32]) -> i32 {\n    var acc: i32 = 0\n    for i in 0usize..Slice.len(buf) {\n        acc = acc +% buf[i]\n    }\n    acc\n}\nfn live_sum(buf: view [i32]) -> i32 {\n    var acc: i32 = 0\n    for i in 0usize..Slice.len(buf) {\n        acc = acc +% buf[i]\n    }\n    acc\n}\nfn main() -> i32 {\n    let words = Shader.spirv(saxpy)\n    let arr = [1, 2, 3]\n    if Slice.len(words) > 0usize { live_sum(Slice.as_view(arr)) } else { 0 }\n}\n"
+    let prog = modules.program_from_single_source("rvsdg_filt.stria", code, false, inout sm, inout strings, inout pool, inout diags)
+    let sr = sema.check_program(inout pool, prog, inout strings, inout diags)
+    assert(!diag.has_errors(diags))
+
+    var mask = Vec.[u8].with_capacity(Vec.len(sr.fns))
+    Vec.resize(inout mask, Vec.len(sr.fns), 0u8)
+    for fi in 0usize..Vec.len(sr.fns) {
+        let nm = intern.get(strings, sr.fns[fi].name)
+        if (nm == "saxpy") or (nm == "live_sum") or (nm == "main") {
+            mask[fi] = 1u8
+        }
+    }
+
+    let rm = build_and_optimize_filtered(pool, strings, sr, Vec.as_slice(mask))
+    assert(Vec.len(rm.functions) == 3usize)
+    var saw_saxpy = false
+    var saw_live = false
+    var saw_dead = false
+    for ri in 0usize..Vec.len(rm.functions) {
+        let nm = intern.get(strings, rm.functions[ri].name)
+        if nm == "saxpy" { saw_saxpy = true }
+        if nm == "live_sum" { saw_live = true }
+        if nm == "dead_sum" { saw_dead = true }
+    }
+    assert(saw_saxpy)
+    assert(saw_live)
+    assert(!saw_dead)
+    assert(rm.total_bce_eliminated == 1u32)
 }

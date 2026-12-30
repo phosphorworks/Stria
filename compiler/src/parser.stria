@@ -42,9 +42,13 @@ struct ParserState {
     sym_ensures: u32,
     sym_cold: u32,
     sym_extern: u32,
+    sym_target: u32,
+    sym_target_os: u32,
+    sym_target_arch: u32,
+    decl_has_target_expr: bool,
 }
 
-fn parser_state_new() -> ParserState needs Alloc {
+fn parser_state_new(in strings: intern.StringInterner) -> ParserState needs Alloc {
     var scratch = Vec.[u32].with_capacity(256usize)
     var op_syms = Vec.[u32].with_capacity(112usize)
     Vec.resize(inout op_syms, 112usize, intern.INVALID_SYM)
@@ -58,6 +62,10 @@ fn parser_state_new() -> ParserState needs Alloc {
         sym_ensures: intern.INVALID_SYM,
         sym_cold: intern.INVALID_SYM,
         sym_extern: intern.INVALID_SYM,
+        sym_target: intern.lookup(strings, "target"),
+        sym_target_os: intern.lookup(strings, "TargetOs"),
+        sym_target_arch: intern.lookup(strings, "TargetArch"),
+        decl_has_target_expr: false,
     }
 }
 
@@ -791,12 +799,17 @@ fn parse_fn_decl(
         }
     }
 
+    let prev_has_target = st.decl_has_target_expr
+    st.decl_has_target_expr = false
     var body: u32 = ast.INVALID_NODE
     if require_body {
         if (!has_extern_attr) or check(st, tokens, token.TOK_LBRACE) {
             body = parse_block(inout st, tokens, sm, inout strings, inout pool, inout diags)
         }
     }
+    let fn_has_target = st.decl_has_target_expr
+    st.decl_has_target_expr = prev_has_target or fn_has_target
+    let fn_flags = if fn_has_target { flag_bits | ast.FLAG_HAS_TARGET_EXPR } else { flag_bits }
 
     let list = flush_scratch(inout st, inout pool, item_mark)
     ast.add(
@@ -804,7 +817,7 @@ fn parse_fn_decl(
         ast.NODE_FN_DECL,
         source.span_merge(start, prev_span(st, tokens)),
         name,
-        flag_bits,
+        fn_flags,
         list.start,
         list.count,
         ret_ty,
@@ -1338,13 +1351,18 @@ fn parse_const_decl(
     let _ = expect_tok(inout st, tokens, inout diags, token.TOK_COLON, "in const declaration")
     let ty = parse_type(inout st, tokens, sm, inout strings, inout pool, inout diags, false)
     let _ = expect_tok(inout st, tokens, inout diags, token.TOK_EQ, "in const declaration")
+    let prev_has_target = st.decl_has_target_expr
+    st.decl_has_target_expr = false
     let val = parse_expr(inout st, tokens, sm, inout strings, inout pool, inout diags, false)
+    let const_has_target = st.decl_has_target_expr
+    st.decl_has_target_expr = prev_has_target or const_has_target
+    let const_flags = if const_has_target { flag_bits | ast.FLAG_HAS_TARGET_EXPR } else { flag_bits }
     ast.add(
         inout pool,
         ast.NODE_CONST_DECL,
         source.span_merge(start, prev_span(st, tokens)),
         name,
-        flag_bits,
+        const_flags,
         ty,
         val,
         attrs.start,
@@ -1371,13 +1389,18 @@ fn parse_test_decl(
     } else {
         error_here(st, tokens, inout diags, "E_PARSE_EXPECTED_STRING", "expected test name string literal")
     }
+    let prev_has_target = st.decl_has_target_expr
+    st.decl_has_target_expr = false
     let body = parse_block(inout st, tokens, sm, inout strings, inout pool, inout diags)
+    let test_has_target = st.decl_has_target_expr
+    st.decl_has_target_expr = prev_has_target or test_has_target
+    let test_flags = if test_has_target { flag_bits | ast.FLAG_HAS_TARGET_EXPR } else { flag_bits }
     ast.add(
         inout pool,
         ast.NODE_TEST_DECL,
         source.span_merge(start, prev_span(st, tokens)),
         name,
-        flag_bits,
+        test_flags,
         body,
         0u32,
         attrs.start,
@@ -1554,7 +1577,12 @@ fn parse_top_decl(
         let _ = advance(inout st, tokens)
         let _ = expect_tok(inout st, tokens, inout diags, token.TOK_LPAREN, "opening 'static_assert' condition")
         st.group_depth = st.group_depth + 1u32
+        let prev_has_target = st.decl_has_target_expr
+        st.decl_has_target_expr = false
         let cond = parse_expr(inout st, tokens, sm, inout strings, inout pool, inout diags, false)
+        let sa_has_target = st.decl_has_target_expr
+        st.decl_has_target_expr = prev_has_target or sa_has_target
+        let sa_flags = if sa_has_target { ast.FLAG_HAS_TARGET_EXPR } else { 0u32 }
         st.group_depth = st.group_depth - 1u32
         let _ = expect_tok(inout st, tokens, inout diags, token.TOK_RPAREN, "closing 'static_assert' condition")
         return ast.add(
@@ -1562,7 +1590,7 @@ fn parse_top_decl(
             ast.NODE_STATIC_ASSERT_DECL,
             source.span_merge(start, prev_span(st, tokens)),
             intern.INVALID_SYM,
-            0u32,
+            sa_flags,
             cond,
             0u32,
             attrs.start,
@@ -3012,6 +3040,13 @@ fn parse_postfix_ex(
                 let ftok = advance(inout st, tokens)
                 let field = tokens.syms[usize.from(ftok)]
                 let fsp = source.span_merge(ast.span_of(pool, expr), prev_span(st, tokens))
+                if (expr != ast.INVALID_NODE) and (pool.kinds[usize.from(expr)] == ast.NODE_IDENT_EXPR) {
+                    let bsym = pool.names[usize.from(expr)]
+                    if (bsym != intern.INVALID_SYM) and
+                        ((bsym == st.sym_target) or (bsym == st.sym_target_os) or (bsym == st.sym_target_arch)) {
+                        st.decl_has_target_expr = true
+                    }
+                }
                 expr = ast.add(
                     inout pool,
                     ast.NODE_FIELD_EXPR,
@@ -3989,7 +4024,7 @@ pub fn parse_file(
         ast.reserve_additional(inout pool, est_nodes, est_lists)
     }
 
-    var st = parser_state_new()
+    var st = parser_state_new(strings)
     let start_span = cur_span(st, tokens)
     let items_mark = Vec.len(st.scratch)
 

@@ -179,61 +179,125 @@ pub fn emit_binary_op_body(
     }
 
     if (op == token.TOK_EQ_EQ) or (op == token.TOK_BANG_EQ) {
-        var cmp_l = String.from_str(lv)
-        var cmp_r = String.from_str(rv)
+        let is_distinct = types.kind_of(sr.types, lt) == types.TK_DISTINCT
+        var cmp_l_owned = String.new()
+        var cmp_r_owned = String.new()
         var cmp_ty = lt
-        loop {
-            if types.kind_of(sr.types, cmp_ty) != types.TK_DISTINCT { break }
-            cmp_l = String.fmt("({}).v", String.as_str(cmp_l))
-            cmp_r = String.fmt("({}).v", String.as_str(cmp_r))
-            cmp_ty = sr.types.distincts[usize.from(types.payload_of(sr.types, cmp_ty))].underlying
+        if is_distinct {
+            cmp_l_owned = String.from_str(lv)
+            cmp_r_owned = String.from_str(rv)
+            loop {
+                if types.kind_of(sr.types, cmp_ty) != types.TK_DISTINCT { break }
+                cmp_l_owned = String.fmt("({}).v", String.as_str(cmp_l_owned))
+                cmp_r_owned = String.fmt("({}).v", String.as_str(cmp_r_owned))
+                cmp_ty = sr.types.distincts[usize.from(types.payload_of(sr.types, cmp_ty))].underlying
+            }
         }
+        let cmp_ls = if is_distinct { String.as_str(cmp_l_owned) } else { lv }
+        let cmp_rs = if is_distinct { String.as_str(cmp_r_owned) } else { rv }
         let neg = if op == token.TOK_EQ_EQ { "" } else { "!" }
         let ck = types.kind_of(sr.types, cmp_ty)
         var eq_expr = String.new()
         var handled_eq = true
         if cmp_ty == types.TY_STR {
-            eq_expr = String.fmt("{}stria_str_eq({}, {})", neg, String.as_str(cmp_l), String.as_str(cmp_r))
+            var s = String.with_capacity(Slice.len(cmp_ls) + Slice.len(cmp_rs) + 20usize)
+            String.push_str(inout s, neg)
+            String.push_str(inout s, "stria_str_eq(")
+            String.push_str(inout s, cmp_ls)
+            String.push_str(inout s, ", ")
+            String.push_str(inout s, cmp_rs)
+            String.push_str(inout s, ")")
+            eq_expr = move s
         } else if cmp_ty == types.TY_STRING {
-            eq_expr = String.fmt("{}stria_string_eq({}, {})", neg, String.as_str(cmp_l), String.as_str(cmp_r))
+            var s = String.with_capacity(Slice.len(cmp_ls) + Slice.len(cmp_rs) + 24usize)
+            String.push_str(inout s, neg)
+            String.push_str(inout s, "stria_string_eq(")
+            String.push_str(inout s, cmp_ls)
+            String.push_str(inout s, ", ")
+            String.push_str(inout s, cmp_rs)
+            String.push_str(inout s, ")")
+            eq_expr = move s
         } else if cmp_ty == types.TY_TEMP_STR {
-            eq_expr = String.fmt("{}stria_temp_str_eq({}, {})", neg, String.as_str(cmp_l), String.as_str(cmp_r))
+            eq_expr = String.fmt("{}stria_temp_str_eq({}, {})", neg, cmp_ls, cmp_rs)
         } else if ck == types.TK_ID {
-            let l_tmp = emit_c_model.fresh_tmp(inout em)
-            let r_tmp = emit_c_model.fresh_tmp(inout em)
-            let cct = emit_c_model.c_type(sr.types, strings, cmp_ty)
+            let l_id = emit_c_model.next_tmp_id(inout em)
+            let r_id = emit_c_model.next_tmp_id(inout em)
             emit_c_model.push_indent(inout dst, ind)
-            emit_c_model.push_owned(inout dst, String.fmt("{} {} = {};\n", String.as_str(cct), String.as_str(l_tmp), String.as_str(cmp_l)))
+            emit_c_model.write_c_type(inout dst, sr.types, strings, cmp_ty)
+            String.push_str(inout dst, " ")
+            emit_c_model.write_tmp(inout dst, l_id)
+            String.push_str(inout dst, " = ")
+            String.push_str(inout dst, cmp_ls)
+            String.push_str(inout dst, ";\n")
             emit_c_model.push_indent(inout dst, ind)
-            emit_c_model.push_owned(inout dst, String.fmt("{} {} = {};\n", String.as_str(cct), String.as_str(r_tmp), String.as_str(cmp_r)))
-            eq_expr = if op == token.TOK_EQ_EQ {
-                String.fmt("({}.slot == {}.slot && {}.gen == {}.gen)", String.as_str(l_tmp), String.as_str(r_tmp), String.as_str(l_tmp), String.as_str(r_tmp))
-            } else {
-                String.fmt("({}.slot != {}.slot || {}.gen != {}.gen)", String.as_str(l_tmp), String.as_str(r_tmp), String.as_str(l_tmp), String.as_str(r_tmp))
-            }
+            emit_c_model.write_c_type(inout dst, sr.types, strings, cmp_ty)
+            String.push_str(inout dst, " ")
+            emit_c_model.write_tmp(inout dst, r_id)
+            String.push_str(inout dst, " = ")
+            String.push_str(inout dst, cmp_rs)
+            String.push_str(inout dst, ";\n")
+            var s = String.with_capacity(64usize)
+            String.push_str(inout s, "(")
+            emit_c_model.write_tmp(inout s, l_id)
+            String.push_str(inout s, if op == token.TOK_EQ_EQ { ".slot == " } else { ".slot != " })
+            emit_c_model.write_tmp(inout s, r_id)
+            String.push_str(inout s, if op == token.TOK_EQ_EQ { ".slot && " } else { ".slot || " })
+            emit_c_model.write_tmp(inout s, l_id)
+            String.push_str(inout s, if op == token.TOK_EQ_EQ { ".gen == " } else { ".gen != " })
+            emit_c_model.write_tmp(inout s, r_id)
+            String.push_str(inout s, ".gen)")
+            eq_expr = move s
         } else if (ck == types.TK_SIMD_VEC) or (ck == types.TK_STRUCT) or types.is_matrix(sr.types, cmp_ty) {
-            let cct = emit_c_model.c_type(sr.types, strings, cmp_ty)
-            eq_expr = String.fmt("{}{}_eq({}, {})", neg, String.as_str(cct), String.as_str(cmp_l), String.as_str(cmp_r))
+            var s = String.with_capacity(Slice.len(cmp_ls) + Slice.len(cmp_rs) + 40usize)
+            String.push_str(inout s, neg)
+            emit_c_model.write_c_type(inout s, sr.types, strings, cmp_ty)
+            String.push_str(inout s, "_eq(")
+            String.push_str(inout s, cmp_ls)
+            String.push_str(inout s, ", ")
+            String.push_str(inout s, cmp_rs)
+            String.push_str(inout s, ")")
+            eq_expr = move s
         } else if ck == types.TK_ENUM {
             let ep = usize.from(types.payload_of(sr.types, cmp_ty))
             if sr.types.enums[ep].is_open_extern_c {
-                eq_expr = String.fmt("((int64_t)({}) {} (int64_t)({}))", String.as_str(cmp_l), if op == token.TOK_EQ_EQ { "==" } else { "!=" }, String.as_str(cmp_r))
+                eq_expr = String.fmt("((int64_t)({}) {} (int64_t)({}))", cmp_ls, if op == token.TOK_EQ_EQ { "==" } else { "!=" }, cmp_rs)
             } else {
-                eq_expr = String.fmt("({}.tag {} {}.tag)", String.as_str(cmp_l), if op == token.TOK_EQ_EQ { "==" } else { "!=" }, String.as_str(cmp_r))
+                var s = String.with_capacity(Slice.len(cmp_ls) + Slice.len(cmp_rs) + 18usize)
+                String.push_str(inout s, "(")
+                String.push_str(inout s, cmp_ls)
+                String.push_str(inout s, if op == token.TOK_EQ_EQ { ".tag == " } else { ".tag != " })
+                String.push_str(inout s, cmp_rs)
+                String.push_str(inout s, ".tag)")
+                eq_expr = move s
             }
         } else if (ck == types.TK_CPTR) or (ck == types.TK_CFN) {
-            eq_expr = String.fmt("(({}) {} ({}))", String.as_str(cmp_l), if op == token.TOK_EQ_EQ { "==" } else { "!=" }, String.as_str(cmp_r))
+            eq_expr = String.fmt("(({}) {} ({}))", cmp_ls, if op == token.TOK_EQ_EQ { "==" } else { "!=" }, cmp_rs)
         } else if types.is_endian_int(sr.types, cmp_ty) {
             let l_tmp = emit_c_model.fresh_tmp(inout em)
             let r_tmp = emit_c_model.fresh_tmp(inout em)
-            let cct = emit_c_model.c_type(sr.types, strings, cmp_ty)
             emit_c_model.push_indent(inout dst, ind)
-            emit_c_model.push_owned(inout dst, String.fmt("{} {} = {};\n", String.as_str(cct), String.as_str(l_tmp), String.as_str(cmp_l)))
+            emit_c_model.write_c_type(inout dst, sr.types, strings, cmp_ty)
+            String.push_str(inout dst, " ")
+            String.push_str(inout dst, String.as_str(l_tmp))
+            String.push_str(inout dst, " = ")
+            String.push_str(inout dst, cmp_ls)
+            String.push_str(inout dst, ";\n")
             emit_c_model.push_indent(inout dst, ind)
-            emit_c_model.push_owned(inout dst, String.fmt("{} {} = {};\n", String.as_str(cct), String.as_str(r_tmp), String.as_str(cmp_r)))
+            emit_c_model.write_c_type(inout dst, sr.types, strings, cmp_ty)
+            String.push_str(inout dst, " ")
+            String.push_str(inout dst, String.as_str(r_tmp))
+            String.push_str(inout dst, " = ")
+            String.push_str(inout dst, cmp_rs)
+            String.push_str(inout dst, ";\n")
             eq_expr = String.fmt("(memcmp(&{}, &{}, sizeof({})) {})", String.as_str(l_tmp), String.as_str(r_tmp), String.as_str(l_tmp), if op == token.TOK_EQ_EQ { "== 0" } else { "!= 0" })
         } else if (cmp_ty != lt) or (Slice.len(lhs_drop_tmp) > 0usize) or (Slice.len(rhs_drop_tmp) > 0usize) {
-            eq_expr = String.fmt("({} {} {})", String.as_str(cmp_l), if op == token.TOK_EQ_EQ { "==" } else { "!=" }, String.as_str(cmp_r))
+            var s = String.with_capacity(Slice.len(cmp_ls) + Slice.len(cmp_rs) + 8usize)
+            String.push_str(inout s, "(")
+            String.push_str(inout s, cmp_ls)
+            String.push_str(inout s, if op == token.TOK_EQ_EQ { " == " } else { " != " })
+            String.push_str(inout s, cmp_rs)
+            String.push_str(inout s, ")")
+            eq_expr = move s
         } else {
             handled_eq = false
         }
@@ -241,7 +305,11 @@ pub fn emit_binary_op_body(
             if (Slice.len(lhs_drop_tmp) > 0usize) or (Slice.len(rhs_drop_tmp) > 0usize) {
                 let b_tmp = emit_c_model.fresh_tmp(inout em)
                 emit_c_model.push_indent(inout dst, ind)
-                emit_c_model.push_owned(inout dst, String.fmt("bool {} = {};\n", String.as_str(b_tmp), String.as_str(eq_expr)))
+                String.push_str(inout dst, "bool ")
+                String.push_str(inout dst, String.as_str(b_tmp))
+                String.push_str(inout dst, " = ")
+                String.push_str(inout dst, String.as_str(eq_expr))
+                String.push_str(inout dst, ";\n")
                 if Slice.len(rhs_drop_tmp) > 0usize {
                     emit_c_model.emit_drop_call(sr.types, inout dst, rhs_drop_tmp, rt, ind)
                 }
@@ -256,46 +324,68 @@ pub fn emit_binary_op_body(
 
     if (types.kind_of(sr.types, lt) == types.TK_ENUM) and sr.types.enums[usize.from(types.payload_of(sr.types, lt))].is_bitflags and ((op == token.TOK_AMP) or (op == token.TOK_PIPE) or (op == token.TOK_CARET)) {
         let bop = if op == token.TOK_AMP { "&" } else if op == token.TOK_PIPE { "|" } else { "^" }
-        let lct = emit_c_model.c_type(sr.types, strings, lt)
-        return String.fmt("(({})(((uint64_t)({})) {} ((uint64_t)({}))))", String.as_str(lct), lv, bop, rv)
+        var s = String.with_capacity(Slice.len(lv) + Slice.len(rv) + 56usize)
+        String.push_str(inout s, "((")
+        emit_c_model.write_c_type(inout s, sr.types, strings, lt)
+        String.push_str(inout s, ")(((uint64_t)(")
+        String.push_str(inout s, lv)
+        String.push_str(inout s, ")) ")
+        String.push_str(inout s, bop)
+        String.push_str(inout s, " ((uint64_t)(")
+        String.push_str(inout s, rv)
+        String.push_str(inout s, "))))")
+        return s
     }
 
     if types.is_int(sr.types, lt) {
         let tag = emit_c_model.type_short_tag(types.kind_of(sr.types, lt))
-        if op == token.TOK_PLUS {
+        if (op == token.TOK_PLUS) or (op == token.TOK_MINUS) or (op == token.TOK_STAR) {
             if no_ovf {
-                let ct = emit_c_model.c_type(sr.types, strings, ty)
-                return String.fmt("(({})(({}) + ({})))", String.as_str(ct), lv, rv)
+                let op_s = if op == token.TOK_PLUS { ") + (" } else if op == token.TOK_MINUS { ") - (" } else { ") * (" }
+                var s = String.with_capacity(Slice.len(lv) + Slice.len(rv) + 28usize)
+                String.push_str(inout s, "((")
+                emit_c_model.write_c_type(inout s, sr.types, strings, ty)
+                String.push_str(inout s, ")((")
+                String.push_str(inout s, lv)
+                String.push_str(inout s, op_s)
+                String.push_str(inout s, rv)
+                String.push_str(inout s, ")))")
+                return s
             }
-            return String.fmt("stria_add_{}({}, {})", tag, lv, rv)
+            let fn_pfx = if op == token.TOK_PLUS { "stria_add_" } else if op == token.TOK_MINUS { "stria_sub_" } else { "stria_mul_" }
+            var s = String.with_capacity(Slice.len(lv) + Slice.len(rv) + 24usize)
+            String.push_str(inout s, fn_pfx)
+            String.push_str(inout s, tag)
+            String.push_str(inout s, "(")
+            String.push_str(inout s, lv)
+            String.push_str(inout s, ", ")
+            String.push_str(inout s, rv)
+            String.push_str(inout s, ")")
+            return s
         }
-        if op == token.TOK_MINUS {
-            if no_ovf {
-                let ct = emit_c_model.c_type(sr.types, strings, ty)
-                return String.fmt("(({})(({}) - ({})))", String.as_str(ct), lv, rv)
-            }
-            return String.fmt("stria_sub_{}({}, {})", tag, lv, rv)
-        }
-        if op == token.TOK_STAR {
-            if no_ovf {
-                let ct = emit_c_model.c_type(sr.types, strings, ty)
-                return String.fmt("(({})(({}) * ({})))", String.as_str(ct), lv, rv)
-            }
-            return String.fmt("stria_mul_{}({}, {})", tag, lv, rv)
-        }
-        if op == token.TOK_SLASH {
+        if (op == token.TOK_SLASH) or (op == token.TOK_PERCENT) {
             if div_safe {
-                let ct = emit_c_model.c_type(sr.types, strings, ty)
-                return String.fmt("(({})(({}) / ({})))", String.as_str(ct), lv, rv)
+                let op_s = if op == token.TOK_SLASH { ") / (" } else { ") % (" }
+                var s = String.with_capacity(Slice.len(lv) + Slice.len(rv) + 28usize)
+                String.push_str(inout s, "((")
+                emit_c_model.write_c_type(inout s, sr.types, strings, ty)
+                String.push_str(inout s, ")((")
+                String.push_str(inout s, lv)
+                String.push_str(inout s, op_s)
+                String.push_str(inout s, rv)
+                String.push_str(inout s, ")))")
+                return s
             }
-            return String.fmt("stria_div_{}({}, {})", tag, lv, rv)
-        }
-        if op == token.TOK_PERCENT {
-            if div_safe {
-                let ct = emit_c_model.c_type(sr.types, strings, ty)
-                return String.fmt("(({})(({}) % ({})))", String.as_str(ct), lv, rv)
-            }
-            return String.fmt("stria_mod_{}({}, {})", tag, lv, rv)
+            let fn_pfx = if op == token.TOK_SLASH { "stria_div_" } else { "stria_mod_" }
+            var s = String.with_capacity(Slice.len(lv) + Slice.len(rv) + 24usize)
+            String.push_str(inout s, fn_pfx)
+            String.push_str(inout s, tag)
+            String.push_str(inout s, "(")
+            String.push_str(inout s, lv)
+            String.push_str(inout s, ", ")
+            String.push_str(inout s, rv)
+            String.push_str(inout s, ")")
+            return s
         }
         if op == token.TOK_PLUS_PERCENT { return String.fmt("stria_wadd_{}({}, {})", tag, lv, rv) }
         if op == token.TOK_MINUS_PERCENT { return String.fmt("stria_wsub_{}({}, {})", tag, lv, rv) }
@@ -306,26 +396,39 @@ pub fn emit_binary_op_body(
         if op == token.TOK_SHR { return String.fmt("stria_shr_{}({}, (uint64_t)({}))", tag, lv, rv) }
     }
 
-    let cop = if op == token.TOK_PLUS { "+" }
-    else if op == token.TOK_MINUS { "-" }
-    else if op == token.TOK_STAR { "*" }
-    else if op == token.TOK_SLASH { "/" }
-    else if op == token.TOK_AMP { "&" }
-    else if op == token.TOK_PIPE { "|" }
-    else if op == token.TOK_CARET { "^" }
-    else if op == token.TOK_EQ_EQ { "==" }
-    else if op == token.TOK_BANG_EQ { "!=" }
-    else if op == token.TOK_LT { "<" }
-    else if op == token.TOK_LT_EQ { "<=" }
-    else if op == token.TOK_GT { ">" }
-    else if op == token.TOK_GT_EQ { ">=" }
-    else { "+" }
+    let cop = if op == token.TOK_PLUS { " + " }
+    else if op == token.TOK_MINUS { " - " }
+    else if op == token.TOK_STAR { " * " }
+    else if op == token.TOK_SLASH { " / " }
+    else if op == token.TOK_AMP { " & " }
+    else if op == token.TOK_PIPE { " | " }
+    else if op == token.TOK_CARET { " ^ " }
+    else if op == token.TOK_EQ_EQ { " == " }
+    else if op == token.TOK_BANG_EQ { " != " }
+    else if op == token.TOK_LT { " < " }
+    else if op == token.TOK_LT_EQ { " <= " }
+    else if op == token.TOK_GT { " > " }
+    else if op == token.TOK_GT_EQ { " >= " }
+    else { " + " }
 
     if types.is_int(sr.types, ty) {
-        let ct = emit_c_model.c_type(sr.types, strings, ty)
-        return String.fmt("(({})({} {} {}))", String.as_str(ct), lv, cop, rv)
+        var s = String.with_capacity(Slice.len(lv) + Slice.len(rv) + 24usize)
+        String.push_str(inout s, "((")
+        emit_c_model.write_c_type(inout s, sr.types, strings, ty)
+        String.push_str(inout s, ")(")
+        String.push_str(inout s, lv)
+        String.push_str(inout s, cop)
+        String.push_str(inout s, rv)
+        String.push_str(inout s, "))")
+        return s
     }
-    String.fmt("({} {} {})", lv, cop, rv)
+    var s = String.with_capacity(Slice.len(lv) + Slice.len(rv) + 8usize)
+    String.push_str(inout s, "(")
+    String.push_str(inout s, lv)
+    String.push_str(inout s, cop)
+    String.push_str(inout s, rv)
+    String.push_str(inout s, ")")
+    s
 }
 
 pub fn emit_unary_op_body(
@@ -341,7 +444,11 @@ pub fn emit_unary_op_body(
             let ct = emit_c_model.c_type(sr.types, strings, ty)
             return String.fmt("{}_not({})", String.as_str(ct), v)
         }
-        return String.fmt("(!{})", v)
+        var s = String.with_capacity(Slice.len(v) + 4usize)
+        String.push_str(inout s, "(!")
+        String.push_str(inout s, v)
+        String.push_str(inout s, ")")
+        return s
     }
     if op == token.TOK_TILDE {
         let ct = emit_c_model.c_type(sr.types, strings, ty)
@@ -385,15 +492,21 @@ pub fn emit_dot_variant_body(
     ind: u32,
 ) -> String needs Alloc {
     let tk = emit_c_model.node_tk(sr, id)
-    let ct = emit_c_model.c_type(sr.types, strings, ty)
     if tk == sema.TGT_OPTION_NONE {
         let tmp = emit_c_model.fresh_tmp(inout em)
         emit_c_model.push_indent(inout dst, ind)
-        emit_c_model.push_owned(inout dst, String.fmt("{} {} = {{0}};\n", String.as_str(ct), String.as_str(tmp)))
+        emit_c_model.write_c_type(inout dst, sr.types, strings, ty)
+        String.push_str(inout dst, " ")
+        String.push_str(inout dst, String.as_str(tmp))
+        String.push_str(inout dst, " = {0};\n")
         return tmp
     }
     if tk == sema.TGT_ID_NULL {
-        return String.fmt("(({}){{ 0u, 0u }})", String.as_str(ct))
+        var s = String.with_capacity(32usize)
+        String.push_str(inout s, "((")
+        emit_c_model.write_c_type(inout s, sr.types, strings, ty)
+        String.push_str(inout s, "){ 0u, 0u })")
+        return s
     }
     if tk == sema.TGT_ENUM_VARIANT {
         let tag = emit_c_model.node_tgt(sr, id)
@@ -401,12 +514,20 @@ pub fn emit_dot_variant_body(
             let ep = usize.from(types.payload_of(sr.types, ty))
             if sr.types.enums[ep].is_open_extern_c {
                 let ev = sr.types.enums[ep].variants[usize.from(tag)].value
+                let ct = emit_c_model.c_type(sr.types, strings, ty)
                 return String.fmt("(({})({}LL))", String.as_str(ct), ev)
             }
         }
         let tmp = emit_c_model.fresh_tmp(inout em)
         emit_c_model.push_indent(inout dst, ind)
-        emit_c_model.push_owned(inout dst, String.fmt("{} {} = {{0}}; {}.tag = {}u;\n", String.as_str(ct), String.as_str(tmp), String.as_str(tmp), tag))
+        emit_c_model.write_c_type(inout dst, sr.types, strings, ty)
+        String.push_str(inout dst, " ")
+        String.push_str(inout dst, String.as_str(tmp))
+        String.push_str(inout dst, " = {0}; ")
+        String.push_str(inout dst, String.as_str(tmp))
+        String.push_str(inout dst, ".tag = ")
+        emit_c_model.append_u64_dec(inout dst, u64.from(tag))
+        String.push_str(inout dst, "u;\n")
         return tmp
     }
     String.from_str("((stria_unit){0})")
@@ -422,12 +543,19 @@ pub fn emit_tuple_init_body(
     ind: u32,
 ) -> String needs Alloc {
     let tmp = emit_c_model.fresh_tmp(inout em)
-    let ct = emit_c_model.c_type(sr.types, strings, ty)
     emit_c_model.push_indent(inout dst, ind)
-    emit_c_model.push_owned(inout dst, String.fmt("{} {} = {{0}};\n", String.as_str(ct), String.as_str(tmp)))
+    emit_c_model.write_c_type(inout dst, sr.types, strings, ty)
+    String.push_str(inout dst, " ")
+    String.push_str(inout dst, String.as_str(tmp))
+    String.push_str(inout dst, " = {0};\n")
     for i in 0usize..Vec.len(vals) {
         emit_c_model.push_indent(inout dst, ind)
-        emit_c_model.push_owned(inout dst, String.fmt("{}.f{} = {};\n", String.as_str(tmp), i, String.as_str(vals[i])))
+        String.push_str(inout dst, String.as_str(tmp))
+        String.push_str(inout dst, ".f")
+        emit_c_model.append_u64_dec(inout dst, u64.from(i))
+        String.push_str(inout dst, " = ")
+        String.push_str(inout dst, String.as_str(vals[i]))
+        String.push_str(inout dst, ";\n")
     }
     tmp
 }
@@ -442,12 +570,19 @@ pub fn emit_array_init_body(
     ind: u32,
 ) -> String needs Alloc {
     let tmp = emit_c_model.fresh_tmp(inout em)
-    let ct = emit_c_model.c_type(sr.types, strings, ty)
     emit_c_model.push_indent(inout dst, ind)
-    emit_c_model.push_owned(inout dst, String.fmt("{} {} = {{0}};\n", String.as_str(ct), String.as_str(tmp)))
+    emit_c_model.write_c_type(inout dst, sr.types, strings, ty)
+    String.push_str(inout dst, " ")
+    String.push_str(inout dst, String.as_str(tmp))
+    String.push_str(inout dst, " = {0};\n")
     for i in 0usize..Vec.len(vals) {
         emit_c_model.push_indent(inout dst, ind)
-        emit_c_model.push_owned(inout dst, String.fmt("{}.data[{}] = {};\n", String.as_str(tmp), i, String.as_str(vals[i])))
+        String.push_str(inout dst, String.as_str(tmp))
+        String.push_str(inout dst, ".data[")
+        emit_c_model.append_u64_dec(inout dst, u64.from(i))
+        String.push_str(inout dst, "] = ")
+        String.push_str(inout dst, String.as_str(vals[i]))
+        String.push_str(inout dst, ";\n")
     }
     tmp
 }
@@ -468,17 +603,32 @@ pub fn emit_struct_lit_body(
     let is_packed = (types.kind_of(sr.types, ty) == types.TK_STRUCT) and (sr.types.structs[usize.from(types.payload_of(sr.types, ty))].layout_kind == types.LAYOUT_PACKED)
     let pfx = if is_tbl_row { "c_" } else { emit_c_model.struct_field_prefix(sr.types, ty) }
     let tmp = emit_c_model.fresh_tmp(inout em)
-    let ct = emit_c_model.c_type(sr.types, strings, ty)
     emit_c_model.push_indent(inout dst, ind)
-    emit_c_model.push_owned(inout dst, String.fmt("{} {} = {{0}};\n", String.as_str(ct), String.as_str(tmp)))
+    emit_c_model.write_c_type(inout dst, sr.types, strings, ty)
+    String.push_str(inout dst, " ")
+    String.push_str(inout dst, String.as_str(tmp))
+    String.push_str(inout dst, " = {0};\n")
     for i in 0u32..c {
         let fi_node = emit_c_model.list_item(pool, s, i)
         let fnm = intern.get(strings, pool.names[usize.from(fi_node)])
         emit_c_model.push_indent(inout dst, ind)
         if is_packed or emit_c_model.is_strided_std140_field(sr.types, ty, pool.names[usize.from(fi_node)]) {
-            emit_c_model.push_owned(inout dst, String.fmt("{}_set_{}(&{}, {});\n", String.as_str(ct), fnm, String.as_str(tmp), String.as_str(vals[usize.from(i)])))
+            emit_c_model.write_c_type(inout dst, sr.types, strings, ty)
+            String.push_str(inout dst, "_set_")
+            String.push_str(inout dst, fnm)
+            String.push_str(inout dst, "(&")
+            String.push_str(inout dst, String.as_str(tmp))
+            String.push_str(inout dst, ", ")
+            String.push_str(inout dst, String.as_str(vals[usize.from(i)]))
+            String.push_str(inout dst, ");\n")
         } else {
-            emit_c_model.push_owned(inout dst, String.fmt("{}.{}{} = {};\n", String.as_str(tmp), pfx, fnm, String.as_str(vals[usize.from(i)])))
+            String.push_str(inout dst, String.as_str(tmp))
+            String.push_str(inout dst, ".")
+            String.push_str(inout dst, pfx)
+            String.push_str(inout dst, fnm)
+            String.push_str(inout dst, " = ")
+            String.push_str(inout dst, String.as_str(vals[usize.from(i)]))
+            String.push_str(inout dst, ";\n")
         }
     }
     tmp
@@ -757,9 +907,23 @@ pub fn emit_kernel_or_bce_index_expr(
         return String.fmt("(({} < {}) ? {}[{}] : (({}){{0}}))", String.as_str(i_tmp), len_expr, data_expr, String.as_str(i_tmp), String.as_str(ct))
     }
     if is_proven {
-        return String.fmt("({}[(size_t)({})])", data_expr, iv)
+        var s = String.with_capacity(Slice.len(data_expr) + Slice.len(iv) + 16usize)
+        String.push_str(inout s, "(")
+        String.push_str(inout s, data_expr)
+        String.push_str(inout s, "[(size_t)(")
+        String.push_str(inout s, iv)
+        String.push_str(inout s, ")])")
+        return s
     }
-    String.fmt("({}[stria_bounds_check({}, {})])", data_expr, iv, len_expr)
+    var s = String.with_capacity(Slice.len(data_expr) + Slice.len(iv) + Slice.len(len_expr) + 28usize)
+    String.push_str(inout s, "(")
+    String.push_str(inout s, data_expr)
+    String.push_str(inout s, "[stria_bounds_check(")
+    String.push_str(inout s, iv)
+    String.push_str(inout s, ", ")
+    String.push_str(inout s, len_expr)
+    String.push_str(inout s, ")])")
+    s
 }
 
 pub fn emit_kernel_or_bce_index_place(
@@ -789,12 +953,28 @@ pub fn emit_kernel_or_bce_index_place(
         return String.fmt("(*{})", String.as_str(p_tmp))
     }
     if is_proven {
-        return String.fmt("{}[(size_t)({})]", data_expr, iv)
+        var s = String.with_capacity(Slice.len(data_expr) + Slice.len(iv) + 14usize)
+        String.push_str(inout s, data_expr)
+        String.push_str(inout s, "[(size_t)(")
+        String.push_str(inout s, iv)
+        String.push_str(inout s, ")]")
+        return s
     }
-    let i_tmp = emit_c_model.fresh_tmp(inout em)
+    let i_id = emit_c_model.next_tmp_id(inout em)
     emit_c_model.push_indent(inout dst, ind)
-    emit_c_model.push_owned(inout dst, String.fmt("size_t {} = stria_bounds_check({}, {});\n", String.as_str(i_tmp), iv, len_expr))
-    String.fmt("{}[{}]", data_expr, String.as_str(i_tmp))
+    String.push_str(inout dst, "size_t ")
+    emit_c_model.write_tmp(inout dst, i_id)
+    String.push_str(inout dst, " = stria_bounds_check(")
+    String.push_str(inout dst, iv)
+    String.push_str(inout dst, ", ")
+    String.push_str(inout dst, len_expr)
+    String.push_str(inout dst, ");\n")
+    var s = String.with_capacity(Slice.len(data_expr) + 16usize)
+    String.push_str(inout s, data_expr)
+    String.push_str(inout s, "[")
+    emit_c_model.write_tmp(inout s, i_id)
+    String.push_str(inout s, "]")
+    s
 }
 
 // ============================================================================
@@ -832,13 +1012,26 @@ pub fn emit_cast_from_trunc(
     ty: u32,
     av: Str,
 ) -> String needs Alloc {
-    let ct = emit_c_model.c_type(sr.types, strings, ty)
     if types.is_bit_uint(sr.types, ty) {
         let bits = types.bit_uint_bits(sr.types, ty)
         let mask = if bits < 64u8 { (1u64 << u64.from(bits)) - 1u64 } else { 18446744073709551615u64 }
-        return String.fmt("(({})(((uint64_t)({})) & {}ULL))", String.as_str(ct), av, mask)
+        var s = String.with_capacity(Slice.len(av) + 48usize)
+        String.push_str(inout s, "((")
+        emit_c_model.write_c_type(inout s, sr.types, strings, ty)
+        String.push_str(inout s, ")(((uint64_t)(")
+        String.push_str(inout s, av)
+        String.push_str(inout s, ")) & ")
+        emit_c_model.append_u64_dec(inout s, mask)
+        String.push_str(inout s, "ULL))")
+        return s
     }
-    String.fmt("(({})({}))", String.as_str(ct), av)
+    var s = String.with_capacity(Slice.len(av) + 20usize)
+    String.push_str(inout s, "((")
+    emit_c_model.write_c_type(inout s, sr.types, strings, ty)
+    String.push_str(inout s, ")(")
+    String.push_str(inout s, av)
+    String.push_str(inout s, "))")
+    s
 }
 
 pub fn emit_cast_try_from(
@@ -1281,14 +1474,23 @@ pub fn emit_vec_push_or_reserve_call(
     inout dst: String,
     ind: u32,
 ) -> String needs Alloc {
-    let vct = emit_c_model.c_type(sr.types, strings, target)
     let plid = emit_c_model.promoted_local_of_node(em, pool, sr, v_node)
     emit_c_model.push_indent(inout dst, ind)
+    emit_c_model.write_c_type(inout dst, sr.types, strings, target)
     if plid != 0u32 {
-        let sbuf = emit_c_model.local_sbuf_name(sr, strings, plid)
-        emit_c_model.push_owned(inout dst, String.fmt("{}{}(&({}), {}, {});\n", String.as_str(vct), if tk == sema.TGT_VEC_PUSH { "_push_stack" } else { "_reserve_stack" }, vp, av, String.as_str(sbuf)))
+        String.push_str(inout dst, if tk == sema.TGT_VEC_PUSH { "_push_stack(&(" } else { "_reserve_stack(&(" })
+        String.push_str(inout dst, vp)
+        String.push_str(inout dst, "), ")
+        String.push_str(inout dst, av)
+        String.push_str(inout dst, ", ")
+        emit_c_model.write_local_c_name(inout dst, sr, strings, plid)
+        String.push_str(inout dst, "_sbuf);\n")
     } else {
-        emit_c_model.push_owned(inout dst, String.fmt("{}{}(&({}), {});\n", String.as_str(vct), if tk == sema.TGT_VEC_PUSH { "_push" } else { "_reserve" }, vp, av))
+        String.push_str(inout dst, if tk == sema.TGT_VEC_PUSH { "_push(&(" } else { "_reserve(&(" })
+        String.push_str(inout dst, vp)
+        String.push_str(inout dst, "), ")
+        String.push_str(inout dst, av)
+        String.push_str(inout dst, ");\n")
     }
     String.from_str("((stria_unit){0})")
 }
@@ -1306,14 +1508,27 @@ pub fn emit_vec_resize_call(
     inout dst: String,
     ind: u32,
 ) -> String needs Alloc {
-    let vct = emit_c_model.c_type(sr.types, strings, target)
     let plid = emit_c_model.promoted_local_of_node(em, pool, sr, v_node)
     emit_c_model.push_indent(inout dst, ind)
+    emit_c_model.write_c_type(inout dst, sr.types, strings, target)
     if plid != 0u32 {
-        let sbuf = emit_c_model.local_sbuf_name(sr, strings, plid)
-        emit_c_model.push_owned(inout dst, String.fmt("{}_resize_stack(&({}), {}, {}, {});\n", String.as_str(vct), vp, nv, fv, String.as_str(sbuf)))
+        String.push_str(inout dst, "_resize_stack(&(")
+        String.push_str(inout dst, vp)
+        String.push_str(inout dst, "), ")
+        String.push_str(inout dst, nv)
+        String.push_str(inout dst, ", ")
+        String.push_str(inout dst, fv)
+        String.push_str(inout dst, ", ")
+        emit_c_model.write_local_c_name(inout dst, sr, strings, plid)
+        String.push_str(inout dst, "_sbuf);\n")
     } else {
-        emit_c_model.push_owned(inout dst, String.fmt("{}_resize(&({}), {}, {});\n", String.as_str(vct), vp, nv, fv))
+        String.push_str(inout dst, "_resize(&(")
+        String.push_str(inout dst, vp)
+        String.push_str(inout dst, "), ")
+        String.push_str(inout dst, nv)
+        String.push_str(inout dst, ", ")
+        String.push_str(inout dst, fv)
+        String.push_str(inout dst, ");\n")
     }
     String.from_str("((stria_unit){0})")
 }
@@ -1331,21 +1546,37 @@ pub fn emit_vec_extend_call(
     inout dst: String,
     ind: u32,
 ) -> String needs Alloc {
-    let s_tmp = emit_c_model.fresh_tmp(inout em)
-    let sct = emit_c_model.c_type(sr.types, strings, st)
+    let s_id = emit_c_model.next_tmp_id(inout em)
     emit_c_model.push_indent(inout dst, ind)
-    emit_c_model.push_owned(inout dst, String.fmt("{} {} = {};\n", String.as_str(sct), String.as_str(s_tmp), sv))
+    emit_c_model.write_c_type(inout dst, sr.types, strings, st)
+    String.push_str(inout dst, " ")
+    emit_c_model.write_tmp(inout dst, s_id)
+    String.push_str(inout dst, " = ")
+    String.push_str(inout dst, sv)
+    String.push_str(inout dst, ";\n")
     let elem = sr.types.vecs[usize.from(types.payload_of(sr.types, target))]
-    let vct = emit_c_model.c_type(sr.types, strings, target)
-    let ect = emit_c_model.c_type(sr.types, strings, elem)
     let plid = emit_c_model.promoted_local_of_node(em, pool, sr, v_node)
     emit_c_model.push_indent(inout dst, ind)
+    emit_c_model.write_c_type(inout dst, sr.types, strings, target)
     if plid != 0u32 {
-        let sbuf = emit_c_model.local_sbuf_name(sr, strings, plid)
-        emit_c_model.push_owned(inout dst, String.fmt("{}_extend_from_ptr_stack(&({}), (const {}*){}.data, {}.len, {});\n", String.as_str(vct), vp, String.as_str(ect), String.as_str(s_tmp), String.as_str(s_tmp), String.as_str(sbuf)))
+        String.push_str(inout dst, "_extend_from_ptr_stack(&(")
     } else {
-        emit_c_model.push_owned(inout dst, String.fmt("{}_extend_from_ptr(&({}), (const {}*){}.data, {}.len);\n", String.as_str(vct), vp, String.as_str(ect), String.as_str(s_tmp), String.as_str(s_tmp)))
+        String.push_str(inout dst, "_extend_from_ptr(&(")
     }
+    String.push_str(inout dst, vp)
+    String.push_str(inout dst, "), (const ")
+    emit_c_model.write_c_type(inout dst, sr.types, strings, elem)
+    String.push_str(inout dst, "*)")
+    emit_c_model.write_tmp(inout dst, s_id)
+    String.push_str(inout dst, ".data, ")
+    emit_c_model.write_tmp(inout dst, s_id)
+    String.push_str(inout dst, ".len")
+    if plid != 0u32 {
+        String.push_str(inout dst, ", ")
+        emit_c_model.write_local_c_name(inout dst, sr, strings, plid)
+        String.push_str(inout dst, "_sbuf")
+    }
+    String.push_str(inout dst, ");\n")
     String.from_str("((stria_unit){0})")
 }
 
@@ -1360,17 +1591,32 @@ pub fn emit_string_push_str_call(
     inout dst: String,
     ind: u32,
 ) -> String needs Alloc {
-    let p_tmp = emit_c_model.fresh_tmp(inout em)
+    let p_id = emit_c_model.next_tmp_id(inout em)
     emit_c_model.push_indent(inout dst, ind)
-    emit_c_model.push_owned(inout dst, String.fmt("stria_str {} = {};\n", String.as_str(p_tmp), pv))
+    String.push_str(inout dst, "stria_str ")
+    emit_c_model.write_tmp(inout dst, p_id)
+    String.push_str(inout dst, " = ")
+    String.push_str(inout dst, pv)
+    String.push_str(inout dst, ";\n")
     let plid = emit_c_model.promoted_local_of_node(em, pool, sr, s_node)
     emit_c_model.push_indent(inout dst, ind)
     if plid != 0u32 {
-        let sbuf = emit_c_model.local_sbuf_name(sr, strings, plid)
-        emit_c_model.push_owned(inout dst, String.fmt("stria_string_push_bytes_stack(&({}), {}.data, {}.len, {});\n", sp, String.as_str(p_tmp), String.as_str(p_tmp), String.as_str(sbuf)))
+        String.push_str(inout dst, "stria_string_push_bytes_stack(&(")
     } else {
-        emit_c_model.push_owned(inout dst, String.fmt("stria_string_push_bytes(&({}), {}.data, {}.len);\n", sp, String.as_str(p_tmp), String.as_str(p_tmp)))
+        String.push_str(inout dst, "stria_string_push_bytes(&(")
     }
+    String.push_str(inout dst, sp)
+    String.push_str(inout dst, "), ")
+    emit_c_model.write_tmp(inout dst, p_id)
+    String.push_str(inout dst, ".data, ")
+    emit_c_model.write_tmp(inout dst, p_id)
+    String.push_str(inout dst, ".len")
+    if plid != 0u32 {
+        String.push_str(inout dst, ", ")
+        emit_c_model.write_local_c_name(inout dst, sr, strings, plid)
+        String.push_str(inout dst, "_sbuf")
+    }
+    String.push_str(inout dst, ");\n")
     String.from_str("((stria_unit){0})")
 }
 
@@ -1413,27 +1659,171 @@ pub fn emit_fmt_call_body(
 ) -> String needs Alloc {
     let is_fmt_to = tk == sema.TGT_FMT_TO
     let res_var = emit_c_model.fresh_tmp(inout em)
+    let res_s = String.as_str(res_var)
     var ok_var = String.new()
     var pos_var = String.new()
     if tk == sema.TGT_FMT_STRING {
         emit_c_model.push_indent(inout dst, ind)
-        emit_c_model.push_owned(inout dst, String.fmt("stria_string {} = stria_string_new();\n", String.as_str(res_var)))
+        String.push_str(inout dst, "stria_string ")
+        String.push_str(inout dst, res_s)
+        String.push_str(inout dst, " = stria_string_new();\n")
     } else if tk == sema.TGT_FMT_TEMP_STR {
         emit_c_model.push_indent(inout dst, ind)
-        emit_c_model.push_owned(inout dst, String.fmt("stria_temp_str {} = stria_temp_str_new();\n", String.as_str(res_var)))
+        String.push_str(inout dst, "stria_temp_str ")
+        String.push_str(inout dst, res_s)
+        String.push_str(inout dst, " = stria_temp_str_new();\n")
     } else {
         emit_void_opt(dst_hold, inout dst, ind)
         ok_var = emit_c_model.fresh_tmp(inout em)
         pos_var = emit_c_model.fresh_tmp(inout em)
         emit_c_model.push_indent(inout dst, ind)
-        emit_c_model.push_owned(inout dst, String.fmt("bool {} = true;\n", String.as_str(ok_var)))
+        String.push_str(inout dst, "bool ")
+        String.push_str(inout dst, String.as_str(ok_var))
+        String.push_str(inout dst, " = true;\n")
         emit_c_model.push_indent(inout dst, ind)
-        emit_c_model.push_owned(inout dst, String.fmt("size_t {} = 0u;\n", String.as_str(pos_var)))
+        String.push_str(inout dst, "size_t ")
+        String.push_str(inout dst, String.as_str(pos_var))
+        String.push_str(inout dst, " = 0u;\n")
     }
     let sc = if tk == sema.TGT_FMT_TEMP_STR { emit_c_model.get_cap_var(em, sema.CAP_SCRATCH) } else { String.new() }
     let fc = stable_vec.StableVec.elem_slice(sr.fmt_calls, fi_idx)
     let seg_n = Vec.len(fc[0usize].segments)
     for si in 0usize..seg_n {
+        if !is_fmt_to {
+            if !fc[0usize].segments[si].is_arg {
+                let lit_s = String.as_str(fc[0usize].segments[si].literal)
+                emit_c_model.push_indent(inout dst, ind)
+                if tk == sema.TGT_FMT_STRING {
+                    String.push_str(inout dst, "stria_string_push_bytes(&")
+                } else {
+                    String.push_str(inout dst, "stria_temp_str_push_bytes(")
+                    String.push_str(inout dst, String.as_str(sc))
+                    String.push_str(inout dst, ", &")
+                }
+                String.push_str(inout dst, res_s)
+                String.push_str(inout dst, ", ")
+                emit_c_model.write_c_string_literal(inout dst, lit_s)
+                String.push_str(inout dst, ", ")
+                emit_c_model.append_u64_dec(inout dst, u64.from(Slice.len(lit_s)))
+                String.push_str(inout dst, "u);\n")
+                continue
+            }
+            let aidx = usize.from(fc[0usize].segments[si].arg_idx)
+            let at = fc[0usize].arg_types[aidx]
+            let av = String.as_str(arg_vals[aidx])
+            if (at == types.TY_STR) or (at == types.TY_STRING) or (at == types.TY_TEMP_STR) {
+                emit_c_model.push_indent(inout dst, ind)
+                if tk == sema.TGT_FMT_STRING {
+                    String.push_str(inout dst, "stria_string_push_bytes(&")
+                } else {
+                    String.push_str(inout dst, "stria_temp_str_push_bytes(")
+                    String.push_str(inout dst, String.as_str(sc))
+                    String.push_str(inout dst, ", &")
+                }
+                String.push_str(inout dst, res_s)
+                String.push_str(inout dst, ", ")
+                String.push_str(inout dst, av)
+                String.push_str(inout dst, ".data, ")
+                String.push_str(inout dst, av)
+                String.push_str(inout dst, ".len);\n")
+                continue
+            }
+            if at == types.TY_CSTR {
+                let cs_id = emit_c_model.next_tmp_id(inout em)
+                emit_c_model.push_indent(inout dst, ind)
+                String.push_str(inout dst, "const char* ")
+                emit_c_model.write_tmp(inout dst, cs_id)
+                String.push_str(inout dst, " = ")
+                String.push_str(inout dst, av)
+                String.push_str(inout dst, " ? ")
+                String.push_str(inout dst, av)
+                String.push_str(inout dst, " : \"\";\n")
+                emit_c_model.push_indent(inout dst, ind)
+                if tk == sema.TGT_FMT_STRING {
+                    String.push_str(inout dst, "stria_string_push_bytes(&")
+                } else {
+                    String.push_str(inout dst, "stria_temp_str_push_bytes(")
+                    String.push_str(inout dst, String.as_str(sc))
+                    String.push_str(inout dst, ", &")
+                }
+                String.push_str(inout dst, res_s)
+                String.push_str(inout dst, ", ")
+                emit_c_model.write_tmp(inout dst, cs_id)
+                String.push_str(inout dst, ", strlen(")
+                emit_c_model.write_tmp(inout dst, cs_id)
+                String.push_str(inout dst, "));\n")
+                continue
+            }
+            if at == types.TY_BOOL {
+                emit_c_model.push_indent(inout dst, ind)
+                if tk == sema.TGT_FMT_STRING {
+                    String.push_str(inout dst, "stria_string_push_bytes(&")
+                } else {
+                    String.push_str(inout dst, "stria_temp_str_push_bytes(")
+                    String.push_str(inout dst, String.as_str(sc))
+                    String.push_str(inout dst, ", &")
+                }
+                String.push_str(inout dst, res_s)
+                String.push_str(inout dst, ", (")
+                String.push_str(inout dst, av)
+                String.push_str(inout dst, " ? \"true\" : \"false\"), (")
+                String.push_str(inout dst, av)
+                String.push_str(inout dst, " ? 4u : 5u));\n")
+                continue
+            }
+            let fmt_call_prefix = if types.is_signed_int(sr.types, at) {
+                "stria_fmt_i64((int64_t)"
+            } else if types.is_unsigned_int(sr.types, at) or types.is_bit_uint(sr.types, at) {
+                "stria_fmt_u64((uint64_t)"
+            } else if types.is_float(sr.types, at) {
+                "stria_fmt_f64((double)"
+            } else {
+                ""
+            }
+            if Slice.len(fmt_call_prefix) > 0usize {
+                let nb_id = emit_c_model.next_tmp_id(inout em)
+                let nl_id = emit_c_model.next_tmp_id(inout em)
+                emit_c_model.push_indent(inout dst, ind)
+                String.push_str(inout dst, "char ")
+                emit_c_model.write_tmp(inout dst, nb_id)
+                String.push_str(inout dst, "[64]; size_t ")
+                emit_c_model.write_tmp(inout dst, nl_id)
+                String.push_str(inout dst, " = ")
+                String.push_str(inout dst, fmt_call_prefix)
+                String.push_str(inout dst, av)
+                String.push_str(inout dst, ", ")
+                emit_c_model.write_tmp(inout dst, nb_id)
+                String.push_str(inout dst, ", sizeof(")
+                emit_c_model.write_tmp(inout dst, nb_id)
+                String.push_str(inout dst, "));\n")
+                emit_c_model.push_indent(inout dst, ind)
+                if tk == sema.TGT_FMT_STRING {
+                    String.push_str(inout dst, "stria_string_push_bytes(&")
+                } else {
+                    String.push_str(inout dst, "stria_temp_str_push_bytes(")
+                    String.push_str(inout dst, String.as_str(sc))
+                    String.push_str(inout dst, ", &")
+                }
+                String.push_str(inout dst, res_s)
+                String.push_str(inout dst, ", ")
+                emit_c_model.write_tmp(inout dst, nb_id)
+                String.push_str(inout dst, ", ")
+                emit_c_model.write_tmp(inout dst, nl_id)
+                String.push_str(inout dst, ");\n")
+                continue
+            }
+            emit_c_model.push_indent(inout dst, ind)
+            if tk == sema.TGT_FMT_STRING {
+                String.push_str(inout dst, "stria_string_push_bytes(&")
+            } else {
+                String.push_str(inout dst, "stria_temp_str_push_bytes(")
+                String.push_str(inout dst, String.as_str(sc))
+                String.push_str(inout dst, ", &")
+            }
+            String.push_str(inout dst, res_s)
+            String.push_str(inout dst, ", , );\n")
+            continue
+        }
         var ptr_e = String.new()
         var len_e = String.new()
         if !fc[0usize].segments[si].is_arg {
@@ -1479,17 +1869,9 @@ pub fn emit_fmt_call_body(
                 len_e = move nl
             }
         }
-        if tk == sema.TGT_FMT_STRING {
-            emit_c_model.push_indent(inout dst, ind)
-            emit_c_model.push_owned(inout dst, String.fmt("stria_string_push_bytes(&{}, {}, {});\n", String.as_str(res_var), String.as_str(ptr_e), String.as_str(len_e)))
-        } else if tk == sema.TGT_FMT_TEMP_STR {
-            emit_c_model.push_indent(inout dst, ind)
-            emit_c_model.push_owned(inout dst, String.fmt("stria_temp_str_push_bytes({}, &{}, {}, {});\n", String.as_str(sc), String.as_str(res_var), String.as_str(ptr_e), String.as_str(len_e)))
-        } else {
-            let n_tmp = emit_c_model.fresh_tmp(inout em)
-            emit_c_model.push_indent(inout dst, ind)
-            emit_c_model.push_owned(inout dst, String.fmt("if ({}) {{ size_t {} = {}; if ({} > ({} - {})) {{ {} = false; }} else if ({} > 0u) {{ memcpy({} + {}, {}, {}); {} += {}; }} }}\n", String.as_str(ok_var), String.as_str(n_tmp), String.as_str(len_e), String.as_str(n_tmp), dst_len, String.as_str(pos_var), String.as_str(ok_var), String.as_str(n_tmp), dst_data, String.as_str(pos_var), String.as_str(ptr_e), String.as_str(n_tmp), String.as_str(pos_var), String.as_str(n_tmp)))
-        }
+        let n_tmp = emit_c_model.fresh_tmp(inout em)
+        emit_c_model.push_indent(inout dst, ind)
+        emit_c_model.push_owned(inout dst, String.fmt("if ({}) {{ size_t {} = {}; if ({} > ({} - {})) {{ {} = false; }} else if ({} > 0u) {{ memcpy({} + {}, {}, {}); {} += {}; }} }}\n", String.as_str(ok_var), String.as_str(n_tmp), String.as_str(len_e), String.as_str(n_tmp), dst_len, String.as_str(pos_var), String.as_str(ok_var), String.as_str(n_tmp), dst_data, String.as_str(pos_var), String.as_str(ptr_e), String.as_str(n_tmp), String.as_str(pos_var), String.as_str(n_tmp)))
     }
     var di = Vec.len(drop_names)
     loop {
@@ -1498,9 +1880,17 @@ pub fn emit_fmt_call_body(
         emit_c_model.emit_drop_call(sr.types, inout dst, String.as_str(drop_names[di]), drop_tys[di], ind)
     }
     if is_fmt_to {
-        let ct = emit_c_model.c_type(sr.types, strings, ty)
         emit_c_model.push_indent(inout dst, ind)
-        emit_c_model.push_owned(inout dst, String.fmt("{} {} = {{ {}, {} ? {} : 0u }};\n", String.as_str(ct), String.as_str(res_var), String.as_str(ok_var), String.as_str(ok_var), String.as_str(pos_var)))
+        emit_c_model.write_c_type(inout dst, sr.types, strings, ty)
+        String.push_str(inout dst, " ")
+        String.push_str(inout dst, res_s)
+        String.push_str(inout dst, " = { ")
+        String.push_str(inout dst, String.as_str(ok_var))
+        String.push_str(inout dst, ", ")
+        String.push_str(inout dst, String.as_str(ok_var))
+        String.push_str(inout dst, " ? ")
+        String.push_str(inout dst, String.as_str(pos_var))
+        String.push_str(inout dst, " : 0u };\n")
     }
     res_var
 }
@@ -1742,9 +2132,13 @@ pub fn emit_call_finish(
 ) -> String needs Alloc {
     if err_ty != types.TY_ERROR {
         let tmp = emit_c_model.fresh_tmp(inout em)
-        let rct = emit_c_model.result_c_type(ret_ty, err_ty)
         emit_c_model.push_indent(inout dst, ind)
-        emit_c_model.push_owned(inout dst, String.fmt("{} {} = {};\n", String.as_str(rct), String.as_str(tmp), call_s))
+        emit_c_model.write_result_c_type(inout dst, ret_ty, err_ty)
+        String.push_str(inout dst, " ")
+        String.push_str(inout dst, String.as_str(tmp))
+        String.push_str(inout dst, " = ")
+        String.push_str(inout dst, call_s)
+        String.push_str(inout dst, ";\n")
         var di = Vec.len(post_names)
         loop {
             if di == 0usize { break }
@@ -1755,7 +2149,8 @@ pub fn emit_call_finish(
     }
     if (ret_ty == types.TY_UNIT) or (ret_ty == types.TY_NEVER) {
         emit_c_model.push_indent(inout dst, ind)
-        emit_c_model.push_owned(inout dst, String.fmt("{};\n", call_s))
+        String.push_str(inout dst, call_s)
+        String.push_str(inout dst, ";\n")
         var di = Vec.len(post_names)
         loop {
             if di == 0usize { break }
@@ -1765,9 +2160,13 @@ pub fn emit_call_finish(
         return String.from_str("((stria_unit){0})")
     }
     let tmp = emit_c_model.fresh_tmp(inout em)
-    let rct = emit_c_model.c_type(sr.types, strings, ret_ty)
     emit_c_model.push_indent(inout dst, ind)
-    emit_c_model.push_owned(inout dst, String.fmt("{} {} = {};\n", String.as_str(rct), String.as_str(tmp), call_s))
+    emit_c_model.write_c_type(inout dst, sr.types, strings, ret_ty)
+    String.push_str(inout dst, " ")
+    String.push_str(inout dst, String.as_str(tmp))
+    String.push_str(inout dst, " = ")
+    String.push_str(inout dst, call_s)
+    String.push_str(inout dst, ";\n")
     var di = Vec.len(post_names)
     loop {
         if di == 0usize { break }

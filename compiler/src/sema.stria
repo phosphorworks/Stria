@@ -1621,7 +1621,7 @@ fn check_ident_expr(
         sema_model.set_node_ty(inout ck, expr, types.TY_ERROR)
         return types.TY_ERROR
     }
-    let bty = sema_model.resolve_builtin_type_name(inout ck, name_str)
+    let bty = sema_model.resolve_builtin_type_sym(inout ck, sym, strings)
     if bty != types.TY_ERROR {
         sema_model.set_node(inout ck, expr, bty, sema_model.TGT_TYPE_NAME, bty)
         return bty
@@ -3359,7 +3359,7 @@ fn check_field_expr(
                     return nct
                 }
             }
-            let prim_bty = sema_model.resolve_builtin_type_name(inout ck, bstr)
+            let prim_bty = sema_model.resolve_builtin_type_sym(inout ck, bsym, strings)
             if prim_bty != types.TY_ERROR {
                 let nct = sema_model.numeric_const_type(ck.out[0usize].types, prim_bty, fstr)
                 if nct != types.TY_ERROR {
@@ -5146,7 +5146,7 @@ fn check_call_expr(
                     } else {
                         match sema_model.lookup_named_type_in_mod(ck, ck.cur_mod, bsym, sp, strings, inout diags) {
                             .Some(nt) => { target_ty = nt }
-                            .None => { target_ty = sema_model.resolve_builtin_type_name(inout ck, intern.get(strings, bsym)) }
+                            .None => { target_ty = sema_model.resolve_builtin_type_sym(inout ck, bsym, strings) }
                         }
                     }
                     if target_ty != types.TY_ERROR {
@@ -5818,7 +5818,7 @@ fn check_call_expr(
             }
 
             // Explicit numeric casts / float math / SIMD type ops (e.g. `u64.from(x)`, `f32.to_i32_sat(x)`, `u8x16.splat(x)`).
-            let bty = sema_model.resolve_builtin_type_name(inout ck, bname)
+            let bty = sema_model.resolve_builtin_type_sym(inout ck, bsym, strings)
             if (bty != types.TY_ERROR) and is_builtin_type_op(ck.out[0usize].types, bty, mname) {
                 return check_builtin_type_op(inout ck, pool, prog, expr, bty, mname, arg_start, arg_count, sp, inout strings, inout diags)
             }
@@ -15159,6 +15159,7 @@ fn prune_target_branches_for_fn(
     in ck: sema_model.Checker,
     in prog: modules.Program,
     in const_tevals: Vec[TargetEvalVal],
+    in mod_can_ref_target_const: Vec[u8],
     fn_idx: u32,
     in strings: intern.StringInterner,
     inout diags: diag.DiagBag,
@@ -15171,6 +15172,13 @@ fn prune_target_branches_for_fn(
     if decl == ast.INVALID_NODE {
         return
     }
+    let fmod = ck.out[0usize].fns[fi].module_id
+    let fmod_u = usize.from(fmod)
+    let has_target_expr = (pool.flags[usize.from(decl)] & ast.FLAG_HAS_TARGET_EXPR) != 0u32
+    let mod_has_const = (fmod_u < Vec.len(mod_can_ref_target_const)) and (mod_can_ref_target_const[fmod_u] != 0u8)
+    if (!has_target_expr) and (!mod_has_const) {
+        return
+    }
     var shadowed = Vec.[u32].new()
     let pn = Vec.len(ck.out[0usize].fns[fi].params)
     for pi in 0usize..pn {
@@ -15180,7 +15188,7 @@ fn prune_target_branches_for_fn(
         }
     }
     let body_node = pool.extra[usize.from(decl)]
-    prune_target_branches(inout pool, ck, prog, const_tevals, body_node, ck.out[0usize].fns[fi].module_id, inout shadowed, strings, inout diags)
+    prune_target_branches(inout pool, ck, prog, const_tevals, body_node, fmod, inout shadowed, strings, inout diags)
 }
 
 pub fn check_program(
@@ -15265,6 +15273,8 @@ pub fn check_program(
     for _ in 0usize..const_count {
         Vec.push(inout const_tevals, empty_teval())
     }
+    var mod_has_target_const = Vec.[u8].with_capacity(mod_count)
+    Vec.resize(inout mod_has_target_const, mod_count, 0u8)
     for ci in 0usize..const_count {
         if !ck.out[0usize].consts[ci].is_synthetic {
             let cdecl = ck.out[0usize].consts[ci].decl_node
@@ -15274,8 +15284,30 @@ pub fn check_program(
             var vc = Vec.[u32].new()
             Vec.push(inout vc, u32.trunc(ci))
             let tv = eval_target_const_for_prune(pool, ck, prog, const_tevals, cinit, cmod, empty_sh, inout vc, false, TEVAL_NONE, strings, inout diags)
-            if tv.used_target and (tv.kind != TEVAL_NONE) and (tv.kind != TEVAL_ERROR) {
-                const_tevals[ci] = tv
+            if (tv.used_target and (tv.kind != TEVAL_NONE)) or
+                (tv.kind == TEVAL_TARGET_OS) or (tv.kind == TEVAL_TARGET_ARCH) {
+                if usize.from(cmod) < mod_count {
+                    mod_has_target_const[usize.from(cmod)] = 1u8
+                }
+                if tv.used_target and (tv.kind != TEVAL_ERROR) {
+                    const_tevals[ci] = tv
+                }
+            }
+        }
+    }
+    var mod_can_ref_target_const = Vec.[u8].with_capacity(mod_count)
+    Vec.resize(inout mod_can_ref_target_const, mod_count, 0u8)
+    for mi in 0usize..mod_count {
+        if mod_has_target_const[mi] != 0u8 {
+            mod_can_ref_target_const[mi] = 1u8
+            continue
+        }
+        let imp_n = Vec.len(prog.modules[mi].imports)
+        for ii in 0usize..imp_n {
+            let tmod = usize.from(prog.modules[mi].imports[ii].target_mod)
+            if (tmod < mod_count) and (mod_has_target_const[tmod] != 0u8) {
+                mod_can_ref_target_const[mi] = 1u8
+                break
             }
         }
     }
@@ -15285,9 +15317,13 @@ pub fn check_program(
         if !ck.out[0usize].consts[ci].is_synthetic {
             let cdecl = ck.out[0usize].consts[ci].decl_node
             let cmod = ck.out[0usize].consts[ci].module_id
-            let cinit = pool.b[usize.from(cdecl)]
-            var sh = Vec.[u32].new()
-            prune_target_branches(inout pool, ck, prog, const_tevals, cinit, cmod, inout sh, strings, inout diags)
+            let cmod_u = usize.from(cmod)
+            if ((pool.flags[usize.from(cdecl)] & ast.FLAG_HAS_TARGET_EXPR) != 0u32) or
+                ((cmod_u < mod_count) and (mod_can_ref_target_const[cmod_u] != 0u8)) {
+                let cinit = pool.b[usize.from(cdecl)]
+                var sh = Vec.[u32].new()
+                prune_target_branches(inout pool, ck, prog, const_tevals, cinit, cmod, inout sh, strings, inout diags)
+            }
         }
         sema_ownership.reset_fn_local_state(inout ck)
         let _ = sema_decls.eval_const_decl(inout ck, pool, prog, u32.trunc(ci), inout strings, inout diags)
@@ -15303,9 +15339,11 @@ pub fn check_program(
                 if !target_info.eval_decl_target_attrs(pool, strings, decl, prog.target, false, inout diags) {
                     continue
                 }
-                let sa_cond = pool.a[usize.from(decl)]
-                var sh = Vec.[u32].new()
-                prune_target_branches(inout pool, ck, prog, const_tevals, sa_cond, u32.trunc(mi), inout sh, strings, inout diags)
+                if ((pool.flags[usize.from(decl)] & ast.FLAG_HAS_TARGET_EXPR) != 0u32) or (mod_can_ref_target_const[mi] != 0u8) {
+                    let sa_cond = pool.a[usize.from(decl)]
+                    var sh = Vec.[u32].new()
+                    prune_target_branches(inout pool, ck, prog, const_tevals, sa_cond, u32.trunc(mi), inout sh, strings, inout diags)
+                }
                 sema_ownership.reset_fn_local_state(inout ck)
                 sema_decls.check_static_assert(inout ck, pool, prog, pool.a[usize.from(decl)], ast.span_of(pool, decl), inout strings, inout diags)
             }
@@ -15317,16 +15355,20 @@ pub fn check_program(
     for fi in 0usize..non_gen_fns {
         let prev_self = ck.self_type
         ck.self_type = lookup_fn_self_type(ck, u32.trunc(fi))
-        prune_target_branches_for_fn(inout pool, ck, prog, const_tevals, u32.trunc(fi), strings, inout diags)
+        prune_target_branches_for_fn(inout pool, ck, prog, const_tevals, mod_can_ref_target_const, u32.trunc(fi), strings, inout diags)
         check_fn_body(inout ck, pool, prog, u32.trunc(fi), inout strings, inout diags)
         ck.self_type = prev_self
     }
     for ti in 0usize..Vec.len(ck.out[0usize].tests) {
         let tdecl = ck.out[0usize].tests[ti].decl_node
         let tmod = ck.out[0usize].tests[ti].module_id
-        let tbody = pool.a[usize.from(tdecl)]
-        var sh = Vec.[u32].new()
-        prune_target_branches(inout pool, ck, prog, const_tevals, tbody, tmod, inout sh, strings, inout diags)
+        let tmod_u = usize.from(tmod)
+        if ((pool.flags[usize.from(tdecl)] & ast.FLAG_HAS_TARGET_EXPR) != 0u32) or
+            ((tmod_u < mod_count) and (mod_can_ref_target_const[tmod_u] != 0u8)) {
+            let tbody = pool.a[usize.from(tdecl)]
+            var sh = Vec.[u32].new()
+            prune_target_branches(inout pool, ck, prog, const_tevals, tbody, tmod, inout sh, strings, inout diags)
+        }
         check_test_body(inout ck, pool, prog, ti, inout strings, inout diags)
     }
 
@@ -15363,7 +15405,7 @@ pub fn check_program(
             Vec.push(inout ck.gen_gp_nodes, ggp)
             Vec.push(inout ck.gen_gp_mods, gmod)
         }
-        prune_target_branches_for_fn(inout pool, ck, prog, const_tevals, fn_idx, strings, inout diags)
+        prune_target_branches_for_fn(inout pool, ck, prog, const_tevals, mod_can_ref_target_const, fn_idx, strings, inout diags)
         check_fn_body(inout ck, pool, prog, fn_idx, inout strings, inout diags)
         ck.self_type = prev_self
         ck.inst_depth = prev_depth
@@ -15454,4 +15496,41 @@ test "sema accepts valid structs tables consts generics and catches errors" {
     assert(check_snippet_has_code("module b\nfn f() -> u8 { 256u8 }\n", true, "E_SEMA_INT_RANGE"))
     assert(check_snippet_has_code("module b\nfn f() -> i8 { -129i8 }\n", true, "E_SEMA_INT_RANGE"))
     assert(check_snippet_has_code("module b\ntype A = B\ntype B = A\nfn f() {}\n", true, "E_SEMA_CYCLIC_TYPE"))
+}
+
+test "sema target branch pruning handles target files and skips non-target files" {
+    // Prunes untaken branch referencing an undefined symbol when target.os is constant.
+    assert(check_snippet_ok("module t\nfn pick() -> i32 {\n    if target.os == TargetOs.Wasi {\n        missing_wasi_fn()\n    } else {\n        1\n    }\n}\n", true))
+    // Prunes untaken branch when target.arch evaluates as a compile-time constant.
+    assert(check_snippet_ok("module t\nfn arch_pick() -> i32 {\n    if target.arch == TargetArch.Wasm32 {\n        missing_wasm_fn()\n    } else {\n        1\n    }\n}\n", true))
+    // Prunes untaken branch when a module constant from target.os controls the condition.
+    assert(check_snippet_ok("module t\nconst IS_WASI: bool = target.os == TargetOs.Wasi\nfn pick_const() -> i32 {\n    if IS_WASI {\n        missing_wasi_fn()\n    } else {\n        1\n    }\n}\n", true))
+    // Prunes untaken branches inside static_assert and test declarations.
+    assert(check_snippet_ok("module t\nstatic_assert(if target.os == TargetOs.Wasi { false } else { true })\ntest \"target prune in test decl\" {\n    if target.os == TargetOs.Wasi {\n        missing_wasi_fn()\n    }\n}\n", true))
+    // Propagates target constants across module imports so importing functions prune dead branches.
+    var ov_paths = Vec.[String].new()
+    var ov_texts = Vec.[String].new()
+    Vec.push(inout ov_paths, String.from_str("/__stria_virtual_target_prune/main.stria"))
+    Vec.push(inout ov_texts, String.from_str("module main\nimport cfg\nfn main() -> i32 {\n    if cfg.IS_WASI {\n        missing_wasi_fn()\n    } else {\n        1\n    }\n}\n"))
+    Vec.push(inout ov_paths, String.from_str("/__stria_virtual_target_prune/cfg.stria"))
+    Vec.push(inout ov_texts, String.from_str("module cfg\npub const IS_WASI: bool = target.os == TargetOs.Wasi\n"))
+    var ov_sm = source.new()
+    var ov_strings = intern.new()
+    var ov_pool = ast.new()
+    var ov_diags = diag.new()
+    let ov_prog = modules.load_program_with_overlays(
+        "/__stria_virtual_target_prune/main.stria",
+        Vec.as_slice(ov_paths),
+        Vec.as_slice(ov_texts),
+        inout ov_sm,
+        inout ov_strings,
+        inout ov_pool,
+        inout ov_diags,
+    )
+    assert(!diag.has_errors(ov_diags))
+    let _ = check_program(inout ov_pool, ov_prog, inout ov_strings, inout ov_diags)
+    assert(!diag.has_errors(ov_diags))
+    // Skips pruning cleanly in files with no target expressions or with a regular local named target.
+    assert(check_snippet_ok("module nt\nfn plain(target: i32) -> i32 {\n    if target == 0 { 1 } else { 2 }\n}\n", true))
+    assert(check_snippet_has_code("module nt\nfn bad(flag: bool) -> i32 {\n    if flag { missing_fn() } else { 1 }\n}\n", true, "E_SEMA_UNKNOWN_FN"))
 }
