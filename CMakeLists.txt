@@ -163,7 +163,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux"
             $<TARGET_FILE:stria-bootstrap>
             emit-c "${STRIA_SELFHOST_STAGE_COMPILER}"
             -o "${STRIA_SELFHOST_BUILD_DIR}/gen1.c"
-        COMMAND ${STRIA_SELFHOST_CC_CMD} -std=c11 -O2
+        COMMAND ${STRIA_SELFHOST_CC_CMD} -std=c11 -O0
             "${STRIA_SELFHOST_BUILD_DIR}/gen1.c"
             -o "${STRIA_SELFHOST_BUILD_DIR}/stria_gen1"
             ${STRIA_SELFHOST_C_LINK_FLAGS}
@@ -202,7 +202,7 @@ else()
             $<TARGET_FILE:stria-bootstrap>
             emit-c "${STRIA_SELFHOST_STAGE_COMPILER}"
             -o "${STRIA_SELFHOST_BUILD_DIR}/gen1.c"
-        COMMAND ${STRIA_SELFHOST_CC_CMD} -std=c11 -O2
+        COMMAND ${STRIA_SELFHOST_CC_CMD} -std=c11 -O0
             "${STRIA_SELFHOST_BUILD_DIR}/gen1.c"
             -o "${STRIA_SELFHOST_BUILD_DIR}/stria_gen1${CMAKE_EXECUTABLE_SUFFIX}"
             ${STRIA_SELFHOST_C_LINK_FLAGS}
@@ -268,6 +268,7 @@ install(FILES
 
 if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     find_package(GTest REQUIRED)
+    find_package(Threads REQUIRED)
     include(GoogleTest)
 
     add_executable(stria_tests
@@ -370,7 +371,10 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         STRIA_INSTALL_CMAKEDIR="${STRIA_INSTALL_CMAKEDIR}"
         STRIA_TEST_CACHE_DIR="${CMAKE_CURRENT_BINARY_DIR}/test_selfhost_cache"
     )
-    target_link_libraries(stria_tests PRIVATE stria_core stria_warnings GTest::gtest)
+    target_link_libraries(stria_tests PRIVATE stria_core stria_warnings GTest::gtest Threads::Threads)
     add_dependencies(stria_tests stria-bootstrap stria_selfhost)
     gtest_discover_tests(stria_tests)
+    set_property(DIRECTORY APPEND PROPERTY TEST_INCLUDE_FILES
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/SetTestCosts.cmake"
+    )
 endif()

@@ -129,7 +129,6 @@ fn main() -> i32 needs Alloc {
 TEST(StdCrossOsNetProcSysTest, AllElevenModulesCheckAcrossSixTargetsWithBootstrapAndSelfHost)
 {
     const std::string stdDir = stdDirStr();
-    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", stdDir);
 
     struct CompilerEntry
     {
@@ -145,25 +144,34 @@ TEST(StdCrossOsNetProcSysTest, AllElevenModulesCheckAcrossSixTargetsWithBootstra
     compilers.push_back({"selfhost-native", selfHost->native.string()});
 #endif
 
-    for (const auto& compiler : compilers) {
-        SCOPED_TRACE(compiler.label);
-        for (const char* relPath : kCrossOsModules) {
-            const std::string fullPath = (std::filesystem::path(stdDir) / relPath).string();
-            for (const char* triple : kAllTargets) {
-                SCOPED_TRACE(std::string(relPath) + " @ " + triple);
-                const ProcResult res = runCommand({
-                    compiler.bin,
-                    "check",
-                    "--no-cache",
-                    "--json",
-                    "--target",
-                    triple,
-                    fullPath,
-                });
-                EXPECT_EQ(res.exitCode, 0) << res.stdoutText << "\n" << res.stderrText;
-                EXPECT_NE(res.stdoutText.find("\"ok\":true"), std::string::npos) << res.stdoutText;
-                EXPECT_NE(res.stdoutText.find("\"diagnostics\":[]"), std::string::npos) << res.stdoutText;
-            }
+    std::vector<std::string> mods;
+    for (const char* relPath : kCrossOsModules) {
+        mods.emplace_back(relPath);
+    }
+    std::vector<std::string> targets;
+    for (const char* triple : kAllTargets) {
+        targets.emplace_back(triple);
+    }
+
+    std::vector<StriaSelfHost::MatrixCheckOutcome> outcomes(compilers.size());
+    StriaTest::runInParallel(
+        compilers.size(),
+        [&](size_t ci) {
+            outcomes[ci] = StriaSelfHost::checkStdModuleMatrix(compilers[ci].bin, stdDir, mods, targets, {}, 3U);
+        },
+        2U);
+
+    for (size_t ci = 0; ci < compilers.size(); ++ci) {
+        SCOPED_TRACE(compilers[ci].label);
+        for (const auto& missing : outcomes[ci].missingModules) {
+            ADD_FAILURE() << "missing std module: " << missing;
+        }
+        ASSERT_EQ(outcomes[ci].targets.size(), targets.size());
+        for (const auto& tc : outcomes[ci].targets) {
+            SCOPED_TRACE(tc.target);
+            EXPECT_EQ(tc.result.exitCode, 0) << tc.result.stdoutText << "\n" << tc.result.stderrText;
+            EXPECT_NE(tc.result.stdoutText.find("\"ok\":true"), std::string::npos) << tc.result.stdoutText;
+            EXPECT_NE(tc.result.stdoutText.find("\"diagnostics\":[]"), std::string::npos) << tc.result.stdoutText;
         }
     }
 }

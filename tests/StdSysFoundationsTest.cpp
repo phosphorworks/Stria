@@ -65,49 +65,57 @@ void compileAndRunStrictC11WithOomModes(const std::filesystem::path& cPath, cons
     const auto compilers = StriaTest::detectCCompilers();
     ASSERT_FALSE(compilers.empty()) << "no C compiler found in PATH";
 
-    for (size_t i = 0; i < compilers.size(); ++i) {
-        SCOPED_TRACE(compilers[i]);
-        const auto outBin = workDir / (binPrefix + "_" + std::to_string(i));
-        std::vector<std::string> ccArgs = {
-            compilers[i],
-            "-std=c11",
-            "-Wall",
-            "-Wextra",
-            "-Wpedantic",
-            "-Werror",
-            StriaSelfHost::kSanitizerAwareOptFlag,
-            "-pthread",
-        };
-        StriaSelfHost::addActiveSanitizerFlags(ccArgs);
-        ccArgs.push_back(cPath.string());
-        ccArgs.emplace_back("-o");
-        ccArgs.push_back(outBin.string());
-        ccArgs.emplace_back("-lm");
+    struct OomCompilerResult
+    {
+        StriaSelfHost::MultiCompilerC11Result base;
+        std::vector<ProcResult> oomRuns;
+    };
+    const auto baseRuns =
+        StriaSelfHost::buildAndRunStrictC11Parallel(cPath, workDir, binPrefix, compilers, {"-pthread"});
+    std::vector<OomCompilerResult> results(baseRuns.size());
+    for (size_t i = 0; i < baseRuns.size(); ++i) {
+        results[i].base = baseRuns[i];
+    }
+    if (!oomModes.empty()) {
+        StriaTest::runInParallel(
+            results.size(),
+            [&](size_t i) {
+                if (!results[i].base.built) {
+                    return;
+                }
+                results[i].oomRuns.resize(oomModes.size());
+                for (size_t mi = 0; mi < oomModes.size(); ++mi) {
+                    results[i].oomRuns[mi] = runCommand({results[i].base.binPath.string(), oomModes[mi]});
+                }
+            },
+            2U);
+    }
 
-        const ProcResult ccRes = runCommand(ccArgs);
-        EXPECT_EQ(ccRes.exitCode, 0) << compilers[i] << ":\n" << ccRes.stderrText;
-        if (ccRes.exitCode != 0) {
+    for (const auto& res : results) {
+        const auto& cc = res.base.compiler;
+        SCOPED_TRACE(cc);
+        EXPECT_TRUE(res.base.built) << cc << ":\n" << res.base.buildErr;
+        if (!res.base.built) {
             continue;
         }
-        const ProcResult ccRun = runCommand({outBin.string()});
-        EXPECT_EQ(ccRun.exitCode, 0) << compilers[i] << ":\n" << ccRun.stderrText;
-        EXPECT_TRUE(ccRun.stderrText.empty()) << compilers[i] << ":\n" << ccRun.stderrText;
-        EXPECT_EQ(ccRun.stdoutText, expectedStdout) << compilers[i];
+        EXPECT_EQ(res.base.runRes.exitCode, 0) << cc << ":\n" << res.base.runRes.stderrText;
+        EXPECT_TRUE(res.base.runRes.stderrText.empty()) << cc << ":\n" << res.base.runRes.stderrText;
+        EXPECT_EQ(res.base.runRes.stdoutText, expectedStdout) << cc;
 
-        for (const auto& mode : oomModes) {
+        for (size_t mi = 0; mi < res.oomRuns.size(); ++mi) {
+            const auto& mode = oomModes[mi];
+            const auto& oomRun = res.oomRuns[mi];
             SCOPED_TRACE(mode);
-            const ProcResult oomRun = runCommand({outBin.string(), mode});
-            EXPECT_NE(oomRun.exitCode, 0) << compilers[i] << " mode=" << mode << " must trap on OOM";
-            EXPECT_TRUE(oomRun.stdoutText.empty()) << compilers[i] << " mode=" << mode << " stdout:\n"
-                                                   << oomRun.stdoutText;
+            EXPECT_NE(oomRun.exitCode, 0) << cc << " mode=" << mode << " must trap on OOM";
+            EXPECT_TRUE(oomRun.stdoutText.empty()) << cc << " mode=" << mode << " stdout:\n" << oomRun.stdoutText;
             EXPECT_NE(oomRun.stderrText.find("stria trap: out of memory"), std::string::npos)
-                << compilers[i] << " mode=" << mode << " stderr:\n"
+                << cc << " mode=" << mode << " stderr:\n"
                 << oomRun.stderrText;
             EXPECT_EQ(oomRun.stderrText.find("AddressSanitizer"), std::string::npos)
-                << compilers[i] << " mode=" << mode << " stderr:\n"
+                << cc << " mode=" << mode << " stderr:\n"
                 << oomRun.stderrText;
             EXPECT_EQ(oomRun.stderrText.find("runtime error:"), std::string::npos)
-                << compilers[i] << " mode=" << mode << " stderr:\n"
+                << cc << " mode=" << mode << " stderr:\n"
                 << oomRun.stderrText;
         }
     }
@@ -121,40 +129,14 @@ void compileAndRunStrictC11(const std::filesystem::path& cPath, const std::files
 
 TEST(StdSysFoundationsTest, NewStdSysModulesPassStriaTest)
 {
-#if defined(__linux__) && defined(__x86_64__)
-    const auto selfHost = StriaTest::ensureSelfHostNative();
-    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
-    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
-    const auto& stdDir = selfHost->stdDir;
-#else
-    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
-    const auto stdDir = std::filesystem::path(STRIA_SOURCE_DIR) / "std";
-#endif
     const auto tmpRoot = StriaTest::makeUniqueTempDir("stria_td");
     ASSERT_FALSE(tmpRoot.empty());
     const StriaTest::TempDirGuard tmpGuard(tmpRoot);
-    const ScopedSetEnv setTmp("TMPDIR", tmpGuard.path().string());
 
-    const char* portableModules[] = {
+    std::vector<std::string> modules = {
         "mem.stria",           "fs/path.stria",  "fs/vfs.stria",      "os/memfs.stria",   "testing/layers.stria",
         "time/duration.stria", "net/addr.stria", "sync/atomic.stria", "sync/mutex.stria",
     };
-    for (const char* mod : portableModules) {
-        SCOPED_TRACE(mod);
-        const std::string modFilter = moduleFilterForRelPath(mod);
-#if defined(__linux__) && defined(__x86_64__)
-        const ProcResult res = StriaSelfHost::runStdModuleInlineTests(selfHost->native, stdDir / mod, modFilter);
-#else
-        const ProcResult res =
-            runCommand({STRIA_BIN_PATH, "test", (stdDir / mod).string(), "--filter", modFilter, "--no-tests=error"});
-#endif
-        EXPECT_EQ(res.exitCode, 0) << "stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
-        EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
-        EXPECT_NE(res.stdoutText.find("PASS " + modFilter), std::string::npos) << res.stdoutText;
-        EXPECT_NE(res.stdoutText.find("test result: ok."), std::string::npos) << res.stdoutText;
-        EXPECT_NE(res.stdoutText.find("0 failed"), std::string::npos) << res.stdoutText;
-    }
-
 #if defined(__linux__) && defined(__x86_64__)
     const char* linuxModules[] = {
         "os/linux.stria",
@@ -184,16 +166,27 @@ TEST(StdSysFoundationsTest, NewStdSysModulesPassStriaTest)
         "testing/temp_dir.stria",
     };
     for (const char* mod : linuxModules) {
+        modules.emplace_back(mod);
+    }
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const ProcResult res =
+        StriaSelfHost::runStdModuleBatchInlineTests(selfHost->native.string(), selfHost->stdDir, modules,
+                                                    {"--backend=native"}, {{"TMPDIR", tmpGuard.path().string()}}, true);
+#else
+    const auto stdDir = std::filesystem::path(STRIA_SOURCE_DIR) / "std";
+    const ProcResult res = StriaSelfHost::runStdModuleBatchInlineTests(STRIA_BIN_PATH, stdDir, modules, {},
+                                                                       {{"TMPDIR", tmpGuard.path().string()}});
+#endif
+    ASSERT_EQ(res.exitCode, 0) << "stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
+    EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
+    EXPECT_NE(res.stdoutText.find("test result: ok."), std::string::npos) << res.stdoutText;
+    EXPECT_NE(res.stdoutText.find("0 failed"), std::string::npos) << res.stdoutText;
+    for (const auto& mod : modules) {
         SCOPED_TRACE(mod);
         const std::string modFilter = moduleFilterForRelPath(mod);
-        const ProcResult res = StriaSelfHost::runStdModuleInlineTests(selfHost->native, stdDir / mod, modFilter);
-        EXPECT_EQ(res.exitCode, 0) << "stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
-        EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
         EXPECT_NE(res.stdoutText.find("PASS " + modFilter), std::string::npos) << res.stdoutText;
-        EXPECT_NE(res.stdoutText.find("test result: ok."), std::string::npos) << res.stdoutText;
-        EXPECT_NE(res.stdoutText.find("0 failed"), std::string::npos) << res.stdoutText;
     }
-#endif
 }
 
 #if defined(__linux__) && defined(__x86_64__)
@@ -487,12 +480,10 @@ fn main() needs Alloc, Tasks {
 
 TEST(StdSysFoundationsTest, SelfHostNativeTypechecksAllNewStdSysModules)
 {
-    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
-
     const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
 
-    const char* modules[] = {
+    const std::vector<std::string> modules = {
         "mem.stria",
         "os/linux.stria",
         "os/memfs.stria",
@@ -528,15 +519,12 @@ TEST(StdSysFoundationsTest, SelfHostNativeTypechecksAllNewStdSysModules)
         "testing/layers.stria",
         "testing/temp_dir.stria",
     };
-    for (const char* mod : modules) {
-        SCOPED_TRACE(mod);
-        const auto modPath = selfHost->stdDir / mod;
-        const ProcResult res = runCommand({selfHost->native.string(), "check", "--json", modPath.string()});
-        EXPECT_EQ(res.exitCode, 0) << mod << " stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
-        EXPECT_TRUE(res.stderrText.empty()) << mod << " stderr:\n" << res.stderrText;
-        EXPECT_NE(res.stdoutText.find("\"ok\":true"), std::string::npos) << mod << ":\n" << res.stdoutText;
-        EXPECT_NE(res.stdoutText.find("\"diagnostics\":[]"), std::string::npos) << mod << ":\n" << res.stdoutText;
-    }
+    const ProcResult res =
+        StriaSelfHost::checkStdModuleBatchHost(selfHost->native.string(), selfHost->stdDir, modules, false);
+    EXPECT_EQ(res.exitCode, 0) << "stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
+    EXPECT_TRUE(res.stderrText.empty()) << "stderr:\n" << res.stderrText;
+    EXPECT_NE(res.stdoutText.find("\"ok\":true"), std::string::npos) << res.stdoutText;
+    EXPECT_NE(res.stdoutText.find("\"diagnostics\":[]"), std::string::npos) << res.stdoutText;
 }
 
 TEST(StdSysFoundationsTest, PageArenaSlabAllocatorAndMadviseTrimC11AndNative)

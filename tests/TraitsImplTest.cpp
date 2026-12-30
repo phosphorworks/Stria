@@ -28,26 +28,16 @@ void compileAndRunStrictC11(const std::filesystem::path& cPath, const std::files
     const auto compilers = StriaTest::detectCCompilers();
     ASSERT_FALSE(compilers.empty()) << "no C compiler found in PATH";
 
-    for (size_t i = 0; i < compilers.size(); ++i) {
-        const auto outBin = workDir / (binPrefix + "_" + std::to_string(i));
-        std::vector<std::string> ccArgs = {
-            compilers[i], "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-O1",
-        };
-        StriaSelfHost::addActiveSanitizerFlags(ccArgs);
-        ccArgs.push_back(cPath.string());
-        ccArgs.emplace_back("-o");
-        ccArgs.push_back(outBin.string());
-        ccArgs.emplace_back("-lm");
-
-        const ProcResult ccRes = runCommand(ccArgs);
-        EXPECT_EQ(ccRes.exitCode, 0) << compilers[i] << ":\n" << ccRes.stderrText;
-        if (ccRes.exitCode != 0) {
+    const auto runs = StriaSelfHost::buildAndRunStrictC11Parallel(cPath, workDir, binPrefix, compilers);
+    for (const auto& r : runs) {
+        SCOPED_TRACE(r.compiler);
+        EXPECT_TRUE(r.built) << r.compiler << ":\n" << r.buildErr;
+        if (!r.built) {
             continue;
         }
-        const ProcResult ccRun = runCommand({outBin.string()});
-        EXPECT_EQ(ccRun.exitCode, 0) << compilers[i] << ":\n" << ccRun.stderrText;
-        EXPECT_TRUE(ccRun.stderrText.empty()) << compilers[i] << ":\n" << ccRun.stderrText;
-        EXPECT_EQ(ccRun.stdoutText, expectedStdout) << compilers[i];
+        EXPECT_EQ(r.runRes.exitCode, 0) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_TRUE(r.runRes.stderrText.empty()) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_EQ(r.runRes.stdoutText, expectedStdout) << r.compiler;
     }
 }
 
@@ -1432,9 +1422,8 @@ fn main() -> i32 { 0 }
 
 TEST(TraitsImplTest, StdTraitsUnitTestsPass)
 {
-    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
     const auto stdDir = std::filesystem::path(STRIA_SOURCE_DIR) / "std";
-    const char* stdModules[] = {
+    const std::vector<std::string> stdModules = {
         "traits.stria",
         "collections/hash_map.stria",
         "collections/hash_set.stria",
@@ -1452,23 +1441,14 @@ TEST(TraitsImplTest, StdTraitsUnitTestsPass)
         "bigint.stria",
         "url.stria",
     };
-    for (const char* mod : stdModules) {
-        SCOPED_TRACE(mod);
-        std::string stem(mod);
-        if (stem.size() > 6 && stem.compare(stem.size() - 6, 6, ".stria") == 0) {
-            stem.resize(stem.size() - 6);
-        }
-        const std::string modFilter = "std/" + stem + "::";
-        const ProcResult res =
-            runCommand({STRIA_BIN_PATH, "test", (stdDir / mod).string(), "--filter", modFilter, "--no-tests=error"});
-        EXPECT_EQ(res.exitCode, 0) << "stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
-        if (res.exitCode != 0) {
-            continue;
-        }
-        EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
-        EXPECT_NE(res.stdoutText.find("PASS " + modFilter), std::string::npos) << res.stdoutText;
-        EXPECT_NE(res.stdoutText.find("test result: ok."), std::string::npos) << res.stdoutText;
-        EXPECT_NE(res.stdoutText.find("0 failed"), std::string::npos) << res.stdoutText;
+    const ProcResult res = StriaSelfHost::runStdModuleBatchInlineTests(STRIA_BIN_PATH, stdDir, stdModules);
+    ASSERT_EQ(res.exitCode, 0) << "stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
+    EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
+    EXPECT_NE(res.stdoutText.find("test result: ok."), std::string::npos) << res.stdoutText;
+    EXPECT_NE(res.stdoutText.find("0 failed"), std::string::npos) << res.stdoutText;
+    for (const auto& mod : stdModules) {
+        const std::string modFilter = StriaSelfHost::stdModuleFilter(mod);
+        EXPECT_NE(res.stdoutText.find("PASS " + modFilter), std::string::npos) << mod << "\n" << res.stdoutText;
     }
 }
 

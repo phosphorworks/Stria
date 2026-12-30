@@ -17,47 +17,22 @@ namespace StdCompressUuidDetail {
 using StriaTest::ProcResult;
 using StriaTest::runCommand;
 
-std::string moduleFilterForRelPath(std::string_view relPath)
-{
-    constexpr std::string_view kSuffix = ".stria";
-    if (relPath.size() > kSuffix.size() && relPath.ends_with(kSuffix)) {
-        relPath.remove_suffix(kSuffix.size());
-    }
-    return "std/" + std::string(relPath) + "::";
-}
-
 void compileAndRunStrictC11(const std::filesystem::path& cPath, const std::filesystem::path& workDir,
                             std::string_view expectedStdout, const std::string& binPrefix)
 {
     const auto compilers = StriaTest::detectCCompilers();
     ASSERT_FALSE(compilers.empty()) << "no C compiler found in PATH";
 
-    for (size_t i = 0; i < compilers.size(); ++i) {
-        const auto outBin = workDir / (binPrefix + "_" + std::to_string(i));
-        std::vector<std::string> ccArgs = {
-            compilers[i],
-            "-std=c11",
-            "-Wall",
-            "-Wextra",
-            "-Wpedantic",
-            "-Werror",
-            StriaSelfHost::kSanitizerAwareOptFlag,
-        };
-        StriaSelfHost::addActiveSanitizerFlags(ccArgs);
-        ccArgs.push_back(cPath.string());
-        ccArgs.emplace_back("-o");
-        ccArgs.push_back(outBin.string());
-        ccArgs.emplace_back("-lm");
-
-        const ProcResult ccRes = runCommand(ccArgs);
-        EXPECT_EQ(ccRes.exitCode, 0) << compilers[i] << ":\n" << ccRes.stderrText;
-        if (ccRes.exitCode != 0) {
+    const auto runs = StriaSelfHost::buildAndRunStrictC11Parallel(cPath, workDir, binPrefix, compilers);
+    for (const auto& r : runs) {
+        SCOPED_TRACE(r.compiler);
+        EXPECT_TRUE(r.built) << r.compiler << ":\n" << r.buildErr;
+        if (!r.built) {
             continue;
         }
-        const ProcResult ccRun = runCommand({outBin.string()});
-        EXPECT_EQ(ccRun.exitCode, 0) << compilers[i] << ":\n" << ccRun.stderrText;
-        EXPECT_TRUE(ccRun.stderrText.empty()) << compilers[i] << ":\n" << ccRun.stderrText;
-        EXPECT_EQ(ccRun.stdoutText, expectedStdout) << compilers[i];
+        EXPECT_EQ(r.runRes.exitCode, 0) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_TRUE(r.runRes.stderrText.empty()) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_EQ(r.runRes.stdoutText, expectedStdout) << r.compiler;
     }
 }
 
@@ -82,51 +57,28 @@ std::vector<std::string> splitLines(std::string_view text)
 
 TEST(StdCompressUuidTest, NewModulesPassFilteredStriaTest)
 {
-#if defined(__linux__) && defined(__x86_64__)
-    const auto selfHost = StriaTest::ensureSelfHostNative();
-    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
-    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
-    const auto& stdDir = selfHost->stdDir;
-#else
-    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
-    const auto stdDir = std::filesystem::path(STRIA_SOURCE_DIR) / "std";
-#endif
-
-    const char* portableModules[] = {
+    std::vector<std::string> mods = {
         "compress/deflate.stria", "compress/gzip.stria", "compress/zstd.stria", "compress.stria",
         "encoding/leb128.stria",  "archive/tar.stria",   "archive/zip.stria",   "archive.stria",
     };
-    for (const char* mod : portableModules) {
-        SCOPED_TRACE(mod);
-        const std::string modFilter = moduleFilterForRelPath(mod);
 #if defined(__linux__) && defined(__x86_64__)
-        const ProcResult res = StriaSelfHost::runStdModuleInlineTests(selfHost->native, stdDir / mod, modFilter);
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    mods.emplace_back("uuid.stria");
+    const ProcResult res = StriaSelfHost::runStdModuleBatchInlineTests(selfHost->native.string(), selfHost->stdDir,
+                                                                       mods, {"--backend=native"}, {}, true);
 #else
-        const ProcResult res =
-            runCommand({STRIA_BIN_PATH, "test", (stdDir / mod).string(), "--filter", modFilter, "--no-tests=error"});
+    const auto stdDir = std::filesystem::path(STRIA_SOURCE_DIR) / "std";
+    const ProcResult res = StriaSelfHost::runStdModuleBatchInlineTests(STRIA_BIN_PATH, stdDir, mods);
 #endif
-        EXPECT_EQ(res.exitCode, 0) << "stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
-        EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
-        EXPECT_NE(res.stdoutText.find("PASS " + modFilter), std::string::npos) << res.stdoutText;
-        EXPECT_NE(res.stdoutText.find("test result: ok."), std::string::npos) << res.stdoutText;
-        EXPECT_NE(res.stdoutText.find("0 failed"), std::string::npos) << res.stdoutText;
+    ASSERT_EQ(res.exitCode, 0) << "stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
+    EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
+    EXPECT_NE(res.stdoutText.find("test result: ok."), std::string::npos) << res.stdoutText;
+    EXPECT_NE(res.stdoutText.find("0 failed"), std::string::npos) << res.stdoutText;
+    for (const auto& mod : mods) {
+        const std::string modFilter = StriaSelfHost::stdModuleFilter(mod);
+        EXPECT_NE(res.stdoutText.find("PASS " + modFilter), std::string::npos) << mod << "\n" << res.stdoutText;
     }
-
-#if defined(__linux__) && defined(__x86_64__)
-    const char* linuxModules[] = {
-        "uuid.stria",
-    };
-    for (const char* mod : linuxModules) {
-        SCOPED_TRACE(mod);
-        const std::string modFilter = moduleFilterForRelPath(mod);
-        const ProcResult res = StriaSelfHost::runStdModuleInlineTests(selfHost->native, stdDir / mod, modFilter);
-        EXPECT_EQ(res.exitCode, 0) << "stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
-        EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
-        EXPECT_NE(res.stdoutText.find("PASS " + modFilter), std::string::npos) << res.stdoutText;
-        EXPECT_NE(res.stdoutText.find("test result: ok."), std::string::npos) << res.stdoutText;
-        EXPECT_NE(res.stdoutText.find("0 failed"), std::string::npos) << res.stdoutText;
-    }
-#endif
 }
 
 TEST(StdCompressUuidTest, CombinedCompositionRunsCleanlyUnderStrictC11)
@@ -819,45 +771,92 @@ fn main() -> i32 needs Alloc {
 }
 )"));
 
-    // 1. Bootstrap C11 backend under strict -Wall -Wextra -Wpedantic -Werror.
     const auto bootCPath = guard.path() / "comparchleb_boot.c";
+#if defined(__linux__) && defined(__x86_64__)
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const auto selfCPath = guard.path() / "comparchleb_self.c";
+    const auto nativeBin = guard.path() / "comparchleb_native";
+
+    ProcResult bootEmit;
+    ProcResult selfEmit;
+    ProcResult nativeBuild;
+    ProcResult nativeRun;
+
+    StriaTest::runInParallel(
+        3U,
+        [&](size_t lane) {
+            if (lane == 0U) {
+                bootEmit = runCommand({STRIA_BIN_PATH, "emit-c", guard.path().string(), "-o", bootCPath.string()});
+            } else if (lane == 1U) {
+                selfEmit =
+                    runCommand({selfHost->native.string(), "emit-c", guard.path().string(), "-o", selfCPath.string()});
+            } else {
+                nativeBuild = StriaTest::runCommandWithEnv({selfHost->native.string(), "build", guard.path().string(),
+                                                            "--backend=native", "-o", nativeBin.string()},
+                                                           {{"PATH", ""}});
+                if (nativeBuild.exitCode == 0) {
+                    nativeRun = runCommand({nativeBin.string()});
+                }
+            }
+        },
+        3U);
+
+    ASSERT_EQ(bootEmit.exitCode, 0) << "stdout:\n" << bootEmit.stdoutText << "\nstderr:\n" << bootEmit.stderrText;
+    EXPECT_TRUE(bootEmit.stderrText.empty()) << bootEmit.stderrText;
+    ASSERT_EQ(selfEmit.exitCode, 0) << "stdout:\n" << selfEmit.stdoutText << "\nstderr:\n" << selfEmit.stderrText;
+    EXPECT_TRUE(selfEmit.stderrText.empty()) << selfEmit.stderrText;
+
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty()) << "no C compiler found in PATH";
+    std::vector<StriaSelfHost::MultiCompilerC11Result> bootRuns;
+    std::vector<StriaSelfHost::MultiCompilerC11Result> selfRuns;
+    StriaTest::runInParallel(
+        2U,
+        [&](size_t lane) {
+            if (lane == 0U) {
+                bootRuns =
+                    StriaSelfHost::buildAndRunStrictC11Parallel(bootCPath, guard.path(), "comparchleb_boot", compilers);
+            } else {
+                selfRuns =
+                    StriaSelfHost::buildAndRunStrictC11Parallel(selfCPath, guard.path(), "comparchleb_self", compilers);
+            }
+        },
+        2U);
+    for (const auto& r : bootRuns) {
+        SCOPED_TRACE("boot " + r.compiler);
+        EXPECT_TRUE(r.built) << r.compiler << ":\n" << r.buildErr;
+        if (!r.built) {
+            continue;
+        }
+        EXPECT_EQ(r.runRes.exitCode, 0) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_TRUE(r.runRes.stderrText.empty()) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_EQ(r.runRes.stdoutText, "compress-archive-leb128-ok\n") << r.compiler;
+    }
+    for (const auto& r : selfRuns) {
+        SCOPED_TRACE("self " + r.compiler);
+        EXPECT_TRUE(r.built) << r.compiler << ":\n" << r.buildErr;
+        if (!r.built) {
+            continue;
+        }
+        EXPECT_EQ(r.runRes.exitCode, 0) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_TRUE(r.runRes.stderrText.empty()) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_EQ(r.runRes.stdoutText, "compress-archive-leb128-ok\n") << r.compiler;
+    }
+
+    ASSERT_EQ(nativeBuild.exitCode, 0) << "stdout:\n"
+                                       << nativeBuild.stdoutText << "\nstderr:\n"
+                                       << nativeBuild.stderrText;
+    EXPECT_TRUE(nativeBuild.stderrText.empty()) << nativeBuild.stderrText;
+    EXPECT_EQ(nativeRun.exitCode, 0) << nativeRun.stderrText;
+    EXPECT_TRUE(nativeRun.stderrText.empty()) << nativeRun.stderrText;
+    EXPECT_EQ(nativeRun.stdoutText, "compress-archive-leb128-ok\n");
+#else
+    // 1. Bootstrap C11 backend under strict -Wall -Wextra -Wpedantic -Werror.
     const ProcResult bootEmit = runCommand({STRIA_BIN_PATH, "emit-c", guard.path().string(), "-o", bootCPath.string()});
     ASSERT_EQ(bootEmit.exitCode, 0) << "stdout:\n" << bootEmit.stdoutText << "\nstderr:\n" << bootEmit.stderrText;
     EXPECT_TRUE(bootEmit.stderrText.empty()) << bootEmit.stderrText;
     compileAndRunStrictC11(bootCPath, guard.path(), "compress-archive-leb128-ok\n", "comparchleb_boot");
-
-#if defined(__linux__) && defined(__x86_64__)
-    // 2. Self-hosted C11 backend under strict -Wall -Wextra -Wpedantic -Werror.
-    const auto selfHost = StriaTest::ensureSelfHostNative();
-    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
-    const auto selfCPath = guard.path() / "comparchleb_self.c";
-    const ProcResult selfEmit =
-        runCommand({selfHost->native.string(), "emit-c", guard.path().string(), "-o", selfCPath.string()});
-    ASSERT_EQ(selfEmit.exitCode, 0) << "stdout:\n" << selfEmit.stdoutText << "\nstderr:\n" << selfEmit.stderrText;
-    EXPECT_TRUE(selfEmit.stderrText.empty()) << selfEmit.stderrText;
-    compileAndRunStrictC11(selfCPath, guard.path(), "compress-archive-leb128-ok\n", "comparchleb_self");
-
-    // 3. Self-hosted native x86-64 ELF64 backend with PATH="".
-    const auto nativeBin = guard.path() / "comparchleb_native";
-    {
-        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
-        const ProcResult nativeBuild = runCommand({
-            selfHost->native.string(),
-            "build",
-            guard.path().string(),
-            "--backend=native",
-            "-o",
-            nativeBin.string(),
-        });
-        ASSERT_EQ(nativeBuild.exitCode, 0) << "stdout:\n"
-                                           << nativeBuild.stdoutText << "\nstderr:\n"
-                                           << nativeBuild.stderrText;
-        EXPECT_TRUE(nativeBuild.stderrText.empty()) << nativeBuild.stderrText;
-    }
-    const ProcResult nativeRun = runCommand({nativeBin.string()});
-    EXPECT_EQ(nativeRun.exitCode, 0) << nativeRun.stderrText;
-    EXPECT_TRUE(nativeRun.stderrText.empty()) << nativeRun.stderrText;
-    EXPECT_EQ(nativeRun.stdoutText, "compress-archive-leb128-ok\n");
 #endif
 }
 

@@ -13,7 +13,6 @@
 
 namespace StdSpecTarHttpDnsCryptoDetail {
 
-using StriaSelfHost::buildStandaloneProgram;
 using StriaTest::ProcResult;
 using StriaTest::runCommand;
 
@@ -1622,27 +1621,19 @@ fn main() needs Alloc {
 
 TEST(StdSpecTarHttpDnsCryptoTest, AllEightModulesCheckAcrossSixTargetsWithBootstrap)
 {
-    const std::string stdDir = stdDirStr();
-    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", stdDir);
+    const auto stdDir = std::filesystem::path(STRIA_SOURCE_DIR) / "std";
+    const std::vector<std::string> mods(std::begin(kSpecModules), std::end(kSpecModules));
+    const std::vector<std::string> targets(std::begin(kAllSixTargetTriples), std::end(kAllSixTargetTriples));
 
-    for (const char* mod : kSpecModules) {
-        const std::string fullPath = (std::filesystem::path(stdDir) / mod).string();
-        for (const char* triple : kAllSixTargetTriples) {
-            SCOPED_TRACE(std::string("bootstrap check ") + mod + " @ " + triple);
-            const ProcResult res = runCommand({
-                std::string(STRIA_BOOTSTRAP_BIN_PATH),
-                "check",
-                "--no-cache",
-                "--json",
-                "--target",
-                triple,
-                fullPath,
-            });
-            EXPECT_EQ(res.exitCode, 0) << "stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
-            EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
-            EXPECT_NE(res.stdoutText.find("\"ok\":true"), std::string::npos) << res.stdoutText;
-            EXPECT_NE(res.stdoutText.find("\"diagnostics\":[]"), std::string::npos) << res.stdoutText;
-        }
+    const auto outcome = StriaSelfHost::checkStdModuleMatrix(STRIA_BOOTSTRAP_BIN_PATH, stdDir, mods, targets);
+    ASSERT_TRUE(outcome.missingModules.empty()) << outcome.missingModules.front();
+    ASSERT_EQ(outcome.targets.size(), targets.size());
+    for (const auto& t : outcome.targets) {
+        SCOPED_TRACE("bootstrap check @ " + t.target);
+        EXPECT_EQ(t.result.exitCode, 0) << "stdout:\n" << t.result.stdoutText << "\nstderr:\n" << t.result.stderrText;
+        EXPECT_TRUE(t.result.stderrText.empty()) << t.result.stderrText;
+        EXPECT_NE(t.result.stdoutText.find("\"ok\":true"), std::string::npos) << t.result.stdoutText;
+        EXPECT_NE(t.result.stdoutText.find("\"diagnostics\":[]"), std::string::npos) << t.result.stdoutText;
     }
 }
 
@@ -1669,19 +1660,16 @@ TEST(StdSpecTarHttpDnsCryptoTest, CombinedSpecProgramBootstrapStrictC11)
 
     const auto compilers = StriaTest::detectCCompilers();
     ASSERT_FALSE(compilers.empty()) << "no C compiler found in PATH";
-    for (size_t i = 0; i < compilers.size(); ++i) {
-        SCOPED_TRACE(compilers[i]);
-        const auto binPath = guard.path() / ("spec_boot_cc_" + std::to_string(i));
-        std::string buildErr;
-        const bool built = buildStandaloneProgram(cPath, compilers[i], binPath, buildErr);
-        EXPECT_TRUE(built) << compilers[i] << ":\n" << buildErr;
-        if (!built) {
+    const auto runs = StriaSelfHost::buildAndRunStrictC11Parallel(cPath, guard.path(), "spec_boot_cc", compilers);
+    for (const auto& r : runs) {
+        SCOPED_TRACE(r.compiler);
+        EXPECT_TRUE(r.built) << r.compiler << ":\n" << r.buildErr;
+        if (!r.built) {
             continue;
         }
-        const ProcResult execRes = runCommand({binPath.string()});
-        EXPECT_EQ(execRes.exitCode, 0) << compilers[i] << ":\n" << execRes.stderrText;
-        EXPECT_TRUE(execRes.stderrText.empty()) << compilers[i] << ":\n" << execRes.stderrText;
-        EXPECT_EQ(execRes.stdoutText, "spec-tar-http-dns-crypto-ok\n") << compilers[i];
+        EXPECT_EQ(r.runRes.exitCode, 0) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_TRUE(r.runRes.stderrText.empty()) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_EQ(r.runRes.stdoutText, "spec-tar-http-dns-crypto-ok\n") << r.compiler;
     }
 }
 
@@ -1694,116 +1682,121 @@ TEST(StdSpecTarHttpDnsCryptoTest, SelfHostNativeCrossTargetsDnsTcpFallbackAndElf
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
 
     const std::string stdDir = stdDirStr();
-    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", stdDir);
     const auto dir = StriaTest::makeUniqueTempDir("stria_spec_tar_http_dns_crypto_native");
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
 
     // 1. Self-hosted native checks all 8 modules across all 6 target triples.
-    for (const char* mod : kSpecModules) {
-        const std::string fullPath = (std::filesystem::path(stdDir) / mod).string();
-        for (const char* triple : kAllSixTargetTriples) {
-            SCOPED_TRACE(std::string("selfhost check ") + mod + " @ " + triple);
-            const ProcResult res = runCommand({
-                selfHost->native.string(),
-                "check",
-                "--no-cache",
-                "--json",
-                "--target",
-                triple,
-                fullPath,
-            });
-            EXPECT_EQ(res.exitCode, 0) << "stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
-            EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
-            EXPECT_NE(res.stdoutText.find("\"ok\":true"), std::string::npos) << res.stdoutText;
-            EXPECT_NE(res.stdoutText.find("\"diagnostics\":[]"), std::string::npos) << res.stdoutText;
-        }
+    const std::vector<std::string> mods(std::begin(kSpecModules), std::end(kSpecModules));
+    const std::vector<std::string> targets(std::begin(kAllSixTargetTriples), std::end(kAllSixTargetTriples));
+    const auto outcome =
+        StriaSelfHost::checkStdModuleMatrix(selfHost->native.string(), std::filesystem::path(stdDir), mods, targets);
+    ASSERT_TRUE(outcome.missingModules.empty()) << outcome.missingModules.front();
+    ASSERT_EQ(outcome.targets.size(), targets.size());
+    for (const auto& t : outcome.targets) {
+        SCOPED_TRACE("selfhost check @ " + t.target);
+        EXPECT_EQ(t.result.exitCode, 0) << "stdout:\n" << t.result.stdoutText << "\nstderr:\n" << t.result.stderrText;
+        EXPECT_TRUE(t.result.stderrText.empty()) << t.result.stderrText;
+        EXPECT_NE(t.result.stdoutText.find("\"ok\":true"), std::string::npos) << t.result.stdoutText;
+        EXPECT_NE(t.result.stdoutText.find("\"diagnostics\":[]"), std::string::npos) << t.result.stdoutText;
     }
 
-    // 2. Self-hosted C11 emit, strict C11 compile, and execution for combined spec program.
+    // 2-4. Run combined spec (C11 + native) and loopback DNS fallback (C11 + native) in parallel.
     const auto mainPath = guard.path() / "main.stria";
     ASSERT_TRUE(StriaTest::writeTextFile(mainPath, kCombinedSpecProgram));
+    const auto dnsPath = guard.path() / "dns_fallback.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(dnsPath, kLinuxDnsTcpFallbackProgram));
+
     const auto selfCPath = guard.path() / "spec_selfhost.c";
-    const ProcResult emitSelfC = runCommand({
-        selfHost->native.string(),
-        "emit-c",
-        mainPath.string(),
-        "-o",
-        selfCPath.string(),
-    });
+    const auto selfCBin = guard.path() / "spec_selfhost_c11";
+    const auto nativeBin = guard.path() / "spec_selfhost_native";
+    const auto dnsCPath = guard.path() / "dns_fallback.c";
+    const auto dnsCBin = guard.path() / "dns_fallback_c11";
+    const auto dnsNativeBin = guard.path() / "dns_fallback_native";
+
+    ProcResult emitSelfC;
+    bool selfCBuilt = false;
+    std::string selfBuildErr;
+    ProcResult runSelfC;
+
+    ProcResult buildNative;
+    ProcResult runNative;
+
+    ProcResult emitDnsC;
+    bool dnsCBuilt = false;
+    std::string dnsBuildErr;
+    ProcResult runDnsC;
+
+    ProcResult buildDnsNative;
+    ProcResult runDnsNative;
+
+    StriaTest::runInParallel(
+        4U,
+        [&](size_t lane) {
+            if (lane == 0U) {
+                emitSelfC = StriaTest::runCommandWithEnv(
+                    {selfHost->native.string(), "emit-c", mainPath.string(), "-o", selfCPath.string()},
+                    {{"STRIA_STD_DIR", stdDir}});
+                if (emitSelfC.exitCode == 0) {
+                    selfCBuilt = StriaSelfHost::buildStandaloneProgram(selfCPath, compilers[0], selfCBin, selfBuildErr);
+                    if (selfCBuilt) {
+                        runSelfC = runCommand({selfCBin.string()});
+                    }
+                }
+            } else if (lane == 1U) {
+                buildNative = StriaTest::runCommandWithEnv({selfHost->native.string(), "build-native", "--no-cache",
+                                                            mainPath.string(), "-o", nativeBin.string()},
+                                                           {{"STRIA_STD_DIR", stdDir}, {"PATH", ""}});
+                if (buildNative.exitCode == 0) {
+                    runNative = runCommand({nativeBin.string()});
+                }
+            } else if (lane == 2U) {
+                emitDnsC = StriaTest::runCommandWithEnv(
+                    {selfHost->native.string(), "emit-c", dnsPath.string(), "-o", dnsCPath.string()},
+                    {{"STRIA_STD_DIR", stdDir}});
+                if (emitDnsC.exitCode == 0) {
+                    dnsCBuilt = StriaSelfHost::buildStandaloneProgram(dnsCPath, compilers[0], dnsCBin, dnsBuildErr);
+                    if (dnsCBuilt) {
+                        runDnsC = runCommand({dnsCBin.string()});
+                    }
+                }
+            } else {
+                buildDnsNative = StriaTest::runCommandWithEnv({selfHost->native.string(), "build-native", "--no-cache",
+                                                               dnsPath.string(), "-o", dnsNativeBin.string()},
+                                                              {{"STRIA_STD_DIR", stdDir}, {"PATH", ""}});
+                if (buildDnsNative.exitCode == 0) {
+                    runDnsNative = runCommand({dnsNativeBin.string()});
+                }
+            }
+        },
+        4U);
+
     ASSERT_EQ(emitSelfC.exitCode, 0) << "stdout:\n" << emitSelfC.stdoutText << "\nstderr:\n" << emitSelfC.stderrText;
     EXPECT_TRUE(emitSelfC.stderrText.empty()) << emitSelfC.stderrText;
-
-    const auto selfCBin = guard.path() / "spec_selfhost_c11";
-    std::string buildErr;
-    ASSERT_TRUE(buildStandaloneProgram(selfCPath, compilers[0], selfCBin, buildErr)) << buildErr;
-    const ProcResult runSelfC = runCommand({selfCBin.string()});
+    ASSERT_TRUE(selfCBuilt) << selfBuildErr;
     ASSERT_EQ(runSelfC.exitCode, 0) << runSelfC.stderrText;
     EXPECT_TRUE(runSelfC.stderrText.empty()) << runSelfC.stderrText;
     EXPECT_EQ(runSelfC.stdoutText, "spec-tar-http-dns-crypto-ok\n");
 
-    // 3. Self-hosted native ELF64 build with PATH="" and execution for combined spec program.
-    const auto nativeBin = guard.path() / "spec_selfhost_native";
-    {
-        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
-        const ProcResult buildNative = runCommand({
-            selfHost->native.string(),
-            "build-native",
-            "--no-cache",
-            mainPath.string(),
-            "-o",
-            nativeBin.string(),
-        });
-        ASSERT_EQ(buildNative.exitCode, 0) << "stdout:\n"
-                                           << buildNative.stdoutText << "\nstderr:\n"
-                                           << buildNative.stderrText;
-        EXPECT_TRUE(buildNative.stderrText.empty()) << buildNative.stderrText;
-    }
-    const ProcResult runNative = runCommand({nativeBin.string()});
+    ASSERT_EQ(buildNative.exitCode, 0) << "stdout:\n"
+                                       << buildNative.stdoutText << "\nstderr:\n"
+                                       << buildNative.stderrText;
+    EXPECT_TRUE(buildNative.stderrText.empty()) << buildNative.stderrText;
     ASSERT_EQ(runNative.exitCode, 0) << runNative.stderrText;
     EXPECT_TRUE(runNative.stderrText.empty()) << runNative.stderrText;
     EXPECT_EQ(runNative.stdoutText, "spec-tar-http-dns-crypto-ok\n");
 
-    // 4. Loopback DNS UDP TC->TCP fallback, direct TCP, and IPv6 ::1 DNS test in C11 and native ELF64.
-    const auto dnsPath = guard.path() / "dns_fallback.stria";
-    ASSERT_TRUE(StriaTest::writeTextFile(dnsPath, kLinuxDnsTcpFallbackProgram));
-
-    const auto dnsCPath = guard.path() / "dns_fallback.c";
-    const ProcResult emitDnsC = runCommand({
-        selfHost->native.string(),
-        "emit-c",
-        dnsPath.string(),
-        "-o",
-        dnsCPath.string(),
-    });
     ASSERT_EQ(emitDnsC.exitCode, 0) << "stdout:\n" << emitDnsC.stdoutText << "\nstderr:\n" << emitDnsC.stderrText;
     EXPECT_TRUE(emitDnsC.stderrText.empty()) << emitDnsC.stderrText;
-
-    const auto dnsCBin = guard.path() / "dns_fallback_c11";
-    buildErr.clear();
-    ASSERT_TRUE(buildStandaloneProgram(dnsCPath, compilers[0], dnsCBin, buildErr)) << buildErr;
-    const ProcResult runDnsC = runCommand({dnsCBin.string()});
+    ASSERT_TRUE(dnsCBuilt) << dnsBuildErr;
     ASSERT_EQ(runDnsC.exitCode, 0) << runDnsC.stderrText;
     EXPECT_TRUE(runDnsC.stderrText.empty()) << runDnsC.stderrText;
     EXPECT_EQ(runDnsC.stdoutText, "dns-tcp-fallback-ok\n");
 
-    const auto dnsNativeBin = guard.path() / "dns_fallback_native";
-    {
-        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
-        const ProcResult buildDnsNative = runCommand({
-            selfHost->native.string(),
-            "build-native",
-            "--no-cache",
-            dnsPath.string(),
-            "-o",
-            dnsNativeBin.string(),
-        });
-        ASSERT_EQ(buildDnsNative.exitCode, 0) << "stdout:\n"
-                                              << buildDnsNative.stdoutText << "\nstderr:\n"
-                                              << buildDnsNative.stderrText;
-        EXPECT_TRUE(buildDnsNative.stderrText.empty()) << buildDnsNative.stderrText;
-    }
-    const ProcResult runDnsNative = runCommand({dnsNativeBin.string()});
+    ASSERT_EQ(buildDnsNative.exitCode, 0) << "stdout:\n"
+                                          << buildDnsNative.stdoutText << "\nstderr:\n"
+                                          << buildDnsNative.stderrText;
+    EXPECT_TRUE(buildDnsNative.stderrText.empty()) << buildDnsNative.stderrText;
     ASSERT_EQ(runDnsNative.exitCode, 0) << runDnsNative.stderrText;
     EXPECT_TRUE(runDnsNative.stderrText.empty()) << runDnsNative.stderrText;
     EXPECT_EQ(runDnsNative.stdoutText, "dns-tcp-fallback-ok\n");

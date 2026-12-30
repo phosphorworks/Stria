@@ -110,7 +110,7 @@ TEST(SelfHostBootstrapTest, InlineUnitTestsPassCleanly)
 TEST(SelfHostBootstrapTest, FixedPointSelfCompilationMatchesByteForByte)
 {
     const std::filesystem::path sourceRoot(STRIA_SOURCE_DIR);
-    const StriaTest::ScopedSetEnv pinStdDir("STRIA_STD_DIR", (sourceRoot / "std").string());
+    const std::string stdDirStr = (sourceRoot / "std").string();
     const auto dir = StriaTest::makeUniqueTempDir("stria_selfhost_fixedpoint");
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
@@ -122,46 +122,71 @@ TEST(SelfHostBootstrapTest, FixedPointSelfCompilationMatchesByteForByte)
     const auto compilers = StriaTest::detectCCompilers();
     ASSERT_FALSE(compilers.empty());
 
-    std::string refGen1Bytes;
-    for (size_t i = 0; i < compilers.size(); ++i) {
-        const std::string& cc = compilers[i];
-        const auto selfHost = StriaTest::ensureSelfHostGen2(cc);
-        if (!selfHost.has_value()) {
-            ADD_FAILURE() << "self-host bootstrap failed with " << cc << ":\n" << selfHost.error();
-            continue;
-        }
-        const std::filesystem::path& gen1C = selfHost->gen1C;
-        const std::filesystem::path& gen2Bin = selfHost->gen2;
-
-        const auto gen2C = guard.path() / ("gen2_" + std::to_string(i) + ".c");
-        const ProcResult gen2Emit = runCommand({gen2Bin.string(), "emit-c", projDir.string(), "-o", gen2C.string()});
-        EXPECT_EQ(gen2Emit.exitCode, 0) << cc << " gen2 emit-c stderr:\n" << gen2Emit.stderrText;
-        EXPECT_TRUE(gen2Emit.stderrText.empty()) << cc << " gen2 emit-c stderr:\n" << gen2Emit.stderrText;
-        if (gen2Emit.exitCode != 0) {
-            continue;
-        }
-
+    struct CompilerRunResult
+    {
+        std::string cc;
+        std::expected<StriaTest::SelfHostBinaries, std::string> selfHost = std::unexpected(std::string{});
+        ProcResult gen2Emit;
+        bool readOk = false;
         std::string gen1Bytes;
         std::string gen2Bytes;
-        if (!readFileBytes(gen1C, gen1Bytes) || !readFileBytes(gen2C, gen2Bytes)) {
-            ADD_FAILURE() << cc << " failed to read gen1.c or gen2.c";
+        ProcResult checkRes;
+    };
+    std::vector<CompilerRunResult> results(compilers.size());
+    const std::vector<StriaTest::EnvOverride> env = {
+        {"STRIA_STD_DIR", stdDirStr},
+    };
+
+    StriaTest::runInParallel(
+        compilers.size(),
+        [&](size_t i) {
+            auto& out = results[i];
+            out.cc = compilers[i];
+            out.selfHost = StriaTest::ensureSelfHostGen2(out.cc);
+            if (!out.selfHost.has_value()) {
+                return;
+            }
+            const auto gen2C = guard.path() / ("gen2_" + std::to_string(i) + ".c");
+            out.gen2Emit = StriaTest::runCommandWithEnv(
+                {out.selfHost->gen2.string(), "emit-c", projDir.string(), "-o", gen2C.string()}, env);
+            if (out.gen2Emit.exitCode != 0) {
+                return;
+            }
+            out.readOk = readFileBytes(out.selfHost->gen1C, out.gen1Bytes) && readFileBytes(gen2C, out.gen2Bytes);
+            out.checkRes =
+                StriaTest::runCommandWithEnv({out.selfHost->gen2.string(), "check", "--json", projDir.string()}, env);
+        },
+        2U);
+
+    std::string refGen1Bytes;
+    for (const auto& out : results) {
+        if (!out.selfHost.has_value()) {
+            ADD_FAILURE() << "self-host bootstrap failed with " << out.cc << ":\n" << out.selfHost.error();
             continue;
         }
-        EXPECT_GT(gen1Bytes.size(), 10000U);
-        EXPECT_EQ(gen1Bytes.size(), gen2Bytes.size()) << cc << " fixed-point size mismatch";
-        EXPECT_EQ(gen1Bytes, gen2Bytes) << cc << " fixed-point byte content mismatch";
+        EXPECT_EQ(out.gen2Emit.exitCode, 0) << out.cc << " gen2 emit-c stderr:\n" << out.gen2Emit.stderrText;
+        EXPECT_TRUE(out.gen2Emit.stderrText.empty()) << out.cc << " gen2 emit-c stderr:\n" << out.gen2Emit.stderrText;
+        if (out.gen2Emit.exitCode != 0) {
+            continue;
+        }
+        if (!out.readOk) {
+            ADD_FAILURE() << out.cc << " failed to read gen1.c or gen2.c";
+            continue;
+        }
+        EXPECT_GT(out.gen1Bytes.size(), 10000U);
+        EXPECT_EQ(out.gen1Bytes.size(), out.gen2Bytes.size()) << out.cc << " fixed-point size mismatch";
+        EXPECT_EQ(out.gen1Bytes, out.gen2Bytes) << out.cc << " fixed-point byte content mismatch";
 
         if (refGen1Bytes.empty()) {
-            refGen1Bytes = gen1Bytes;
+            refGen1Bytes = out.gen1Bytes;
         } else {
-            EXPECT_EQ(refGen1Bytes, gen1Bytes) << "compiler output differs across host C compilers for " << cc;
+            EXPECT_EQ(refGen1Bytes, out.gen1Bytes) << "compiler output differs across host C compilers for " << out.cc;
         }
 
-        const ProcResult checkRes = runCommand({gen2Bin.string(), "check", "--json", projDir.string()});
-        EXPECT_EQ(checkRes.exitCode, 0) << cc << " gen2 check stderr:\n" << checkRes.stderrText;
-        EXPECT_TRUE(checkRes.stderrText.empty()) << cc << " gen2 check stderr:\n" << checkRes.stderrText;
-        EXPECT_NE(checkRes.stdoutText.find("\"ok\":true"), std::string::npos) << checkRes.stdoutText;
-        EXPECT_NE(checkRes.stdoutText.find("\"diagnostics\":[]"), std::string::npos) << checkRes.stdoutText;
+        EXPECT_EQ(out.checkRes.exitCode, 0) << out.cc << " gen2 check stderr:\n" << out.checkRes.stderrText;
+        EXPECT_TRUE(out.checkRes.stderrText.empty()) << out.cc << " gen2 check stderr:\n" << out.checkRes.stderrText;
+        EXPECT_NE(out.checkRes.stdoutText.find("\"ok\":true"), std::string::npos) << out.checkRes.stdoutText;
+        EXPECT_NE(out.checkRes.stdoutText.find("\"diagnostics\":[]"), std::string::npos) << out.checkRes.stdoutText;
     }
 }
 

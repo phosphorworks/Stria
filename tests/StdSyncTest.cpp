@@ -23,81 +23,98 @@ void compileAndRunStrictC11(const std::filesystem::path& cPath, const std::files
     const auto compilers = StriaTest::detectCCompilers();
     ASSERT_FALSE(compilers.empty()) << "no C compiler found in PATH";
 
-    for (size_t i = 0; i < compilers.size(); ++i) {
-        SCOPED_TRACE(compilers[i]);
-        const auto outBin = workDir / (binPrefix + "_" + std::to_string(i));
-        std::vector<std::string> ccArgs = {
-            compilers[i], "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-O1", "-pthread",
-        };
-        StriaSelfHost::addActiveSanitizerFlags(ccArgs);
-        ccArgs.push_back(cPath.string());
-        ccArgs.emplace_back("-o");
-        ccArgs.push_back(outBin.string());
-        ccArgs.emplace_back("-lm");
-
-        const ProcResult ccRes = runCommand(ccArgs);
-        EXPECT_EQ(ccRes.exitCode, 0) << compilers[i] << ":\n" << ccRes.stderrText;
-        if (ccRes.exitCode != 0) {
+    const auto runs = StriaSelfHost::buildAndRunStrictC11Parallel(cPath, workDir, binPrefix, compilers, {"-pthread"});
+    for (const auto& r : runs) {
+        SCOPED_TRACE(r.compiler);
+        EXPECT_TRUE(r.built) << r.compiler << ":\n" << r.buildErr;
+        if (!r.built) {
             continue;
         }
-        const ProcResult ccRun = runCommand({outBin.string()});
-        EXPECT_EQ(ccRun.exitCode, 0) << compilers[i] << ":\n" << ccRun.stderrText;
-        EXPECT_TRUE(ccRun.stderrText.empty()) << compilers[i] << ":\n" << ccRun.stderrText;
-        EXPECT_EQ(ccRun.stdoutText, expectedStdout) << compilers[i];
+        EXPECT_EQ(r.runRes.exitCode, 0) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_TRUE(r.runRes.stderrText.empty()) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_EQ(r.runRes.stdoutText, expectedStdout) << r.compiler;
     }
 }
 
-void expectSemaRejectionBothCompilers(std::string_view src, std::string_view expectedCode, const char* label)
+struct SemaRejectionCase
 {
-    SCOPED_TRACE(label);
-    const auto stdDir = std::filesystem::path(STRIA_SOURCE_DIR) / "std";
-    const ScopedSetEnv setStd("STRIA_STD_DIR", stdDir.string());
+    std::string_view src;
+    std::string_view expectedCode;
+    const char* label;
+};
 
-    const auto dir = StriaTest::makeUniqueTempDir("stria_sync_neg");
+void expectSemaRejectionsBothCompilers(const std::vector<SemaRejectionCase>& cases)
+{
+    const auto stdDir = std::filesystem::path(STRIA_SOURCE_DIR) / "std";
+    const auto dir = StriaTest::makeUniqueTempDir("stria_sync_neg_batch");
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
 
-    const auto srcPath = guard.path() / "neg.stria";
-    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, src));
-
-    const std::string needle = "\"code\":\"" + std::string(expectedCode) + "\"";
-
-    // 1. Bootstrap C++ compiler check.
-    {
-        SCOPED_TRACE("bootstrap-check");
-        const ProcResult bootRes = runCommand({STRIA_BOOTSTRAP_BIN_PATH, "check", "--json", srcPath.string()});
-        EXPECT_NE(bootRes.exitCode, 0) << "expected failure for " << label << "\nstdout:\n"
-                                       << bootRes.stdoutText << "\nstderr:\n"
-                                       << bootRes.stderrText;
-        EXPECT_NE(bootRes.stdoutText.find(needle), std::string::npos)
-            << "missing " << expectedCode << " in bootstrap JSON:\n"
-            << bootRes.stdoutText << "\nstderr:\n"
-            << bootRes.stderrText;
+    std::vector<std::filesystem::path> srcPaths(cases.size());
+    for (size_t i = 0; i < cases.size(); ++i) {
+        srcPaths[i] = guard.path() / ("neg_" + std::to_string(i) + ".stria");
+        ASSERT_TRUE(StriaTest::writeTextFile(srcPaths[i], cases[i].src)) << cases[i].label;
     }
 
 #if defined(__linux__) && defined(__x86_64__)
-    // 2. Self-hosted compiler check.
     const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
-    {
-        SCOPED_TRACE("selfhost-check");
-        const ProcResult shRes = runCommand({selfHost->native.string(), "check", "--json", srcPath.string()});
-        EXPECT_NE(shRes.exitCode, 0) << "expected failure for " << label << "\nstdout:\n"
-                                     << shRes.stdoutText << "\nstderr:\n"
-                                     << shRes.stderrText;
-        EXPECT_NE(shRes.stdoutText.find(needle), std::string::npos)
-            << "missing " << expectedCode << " in self-hosted JSON:\n"
-            << shRes.stdoutText << "\nstderr:\n"
-            << shRes.stderrText;
-    }
 #endif
+
+    const std::vector<StriaTest::EnvOverride> env = {
+        {"STRIA_STD_DIR", stdDir.string()},
+    };
+    struct CaseOutcome
+    {
+        ProcResult bootRes;
+        ProcResult shRes;
+    };
+    std::vector<CaseOutcome> outcomes(cases.size());
+    StriaTest::runInParallel(
+        cases.size(),
+        [&](size_t i) {
+            outcomes[i].bootRes =
+                StriaTest::runCommandWithEnv({STRIA_BOOTSTRAP_BIN_PATH, "check", "--json", srcPaths[i].string()}, env);
+#if defined(__linux__) && defined(__x86_64__)
+            outcomes[i].shRes =
+                StriaTest::runCommandWithEnv({selfHost->native.string(), "check", "--json", srcPaths[i].string()}, env);
+#endif
+        },
+        4U);
+
+    for (size_t i = 0; i < cases.size(); ++i) {
+        SCOPED_TRACE(cases[i].label);
+        const std::string needle = "\"code\":\"" + std::string(cases[i].expectedCode) + "\"";
+        {
+            SCOPED_TRACE("bootstrap-check");
+            const auto& bootRes = outcomes[i].bootRes;
+            EXPECT_NE(bootRes.exitCode, 0) << "expected failure for " << cases[i].label << "\nstdout:\n"
+                                           << bootRes.stdoutText << "\nstderr:\n"
+                                           << bootRes.stderrText;
+            EXPECT_NE(bootRes.stdoutText.find(needle), std::string::npos)
+                << "missing " << cases[i].expectedCode << " in bootstrap JSON:\n"
+                << bootRes.stdoutText << "\nstderr:\n"
+                << bootRes.stderrText;
+        }
+#if defined(__linux__) && defined(__x86_64__)
+        {
+            SCOPED_TRACE("selfhost-check");
+            const auto& shRes = outcomes[i].shRes;
+            EXPECT_NE(shRes.exitCode, 0) << "expected failure for " << cases[i].label << "\nstdout:\n"
+                                         << shRes.stdoutText << "\nstderr:\n"
+                                         << shRes.stderrText;
+            EXPECT_NE(shRes.stdoutText.find(needle), std::string::npos)
+                << "missing " << cases[i].expectedCode << " in self-hosted JSON:\n"
+                << shRes.stdoutText << "\nstderr:\n"
+                << shRes.stderrText;
+        }
+#endif
+    }
 }
 
 void verifyProgramAcrossC11Backends(std::string_view src, std::string_view expectedStdout, const char* prefix)
 {
     const auto stdDir = std::filesystem::path(STRIA_SOURCE_DIR) / "std";
-    const ScopedSetEnv setStd("STRIA_STD_DIR", stdDir.string());
-
     const auto dir = StriaTest::makeUniqueTempDir(prefix);
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
@@ -105,36 +122,80 @@ void verifyProgramAcrossC11Backends(std::string_view src, std::string_view expec
     const auto srcPath = guard.path() / "main.stria";
     ASSERT_TRUE(StriaTest::writeTextFile(srcPath, src));
 
-    {
-        SCOPED_TRACE("bootstrap-c11");
-        const auto cPath = guard.path() / "bootstrap.c";
-        const ProcResult emitRes =
-            runCommand({STRIA_BOOTSTRAP_BIN_PATH, "emit-c", srcPath.string(), "-o", cPath.string()});
-        ASSERT_EQ(emitRes.exitCode, 0) << "stderr:\n" << emitRes.stderrText;
-        EXPECT_TRUE(emitRes.stderrText.empty()) << emitRes.stderrText;
-        compileAndRunStrictC11(cPath, guard.path(), expectedStdout, "boot_c11");
-    }
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty()) << "no C compiler found in PATH";
+    const std::vector<StriaTest::EnvOverride> env = {
+        {"STRIA_STD_DIR", stdDir.string()},
+    };
 
 #if defined(__linux__) && defined(__x86_64__)
     const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
-    {
-        SCOPED_TRACE("selfhost-c11");
-        const auto cPath = guard.path() / "selfhost.c";
-        const ProcResult emitRes =
-            runCommand({selfHost->native.string(), "emit-c", srcPath.string(), "-o", cPath.string()});
-        ASSERT_EQ(emitRes.exitCode, 0) << "stderr:\n" << emitRes.stderrText;
-        EXPECT_TRUE(emitRes.stderrText.empty()) << emitRes.stderrText;
-        compileAndRunStrictC11(cPath, guard.path(), expectedStdout, "sh_c11");
+    ProcResult bootEmit;
+    std::vector<StriaSelfHost::MultiCompilerC11Result> bootRuns;
+    ProcResult shEmit;
+    std::vector<StriaSelfHost::MultiCompilerC11Result> shRuns;
+    StriaTest::runInParallel(
+        2U,
+        [&](size_t lane) {
+            if (lane == 0U) {
+                const auto cPath = guard.path() / "bootstrap.c";
+                bootEmit = StriaTest::runCommandWithEnv(
+                    {STRIA_BOOTSTRAP_BIN_PATH, "emit-c", srcPath.string(), "-o", cPath.string()}, env);
+                if (bootEmit.exitCode == 0) {
+                    bootRuns = StriaSelfHost::buildAndRunStrictC11Parallel(cPath, guard.path(), "boot_c11", compilers,
+                                                                           {"-pthread"});
+                }
+            } else {
+                const auto cPath = guard.path() / "selfhost.c";
+                shEmit = StriaTest::runCommandWithEnv(
+                    {selfHost->native.string(), "emit-c", srcPath.string(), "-o", cPath.string()}, env);
+                if (shEmit.exitCode == 0) {
+                    shRuns = StriaSelfHost::buildAndRunStrictC11Parallel(cPath, guard.path(), "sh_c11", compilers,
+                                                                         {"-pthread"});
+                }
+            }
+        },
+        2U);
+
+    ASSERT_EQ(bootEmit.exitCode, 0) << "stderr:\n" << bootEmit.stderrText;
+    EXPECT_TRUE(bootEmit.stderrText.empty()) << bootEmit.stderrText;
+    for (const auto& r : bootRuns) {
+        SCOPED_TRACE("bootstrap-c11-" + r.compiler);
+        EXPECT_TRUE(r.built) << r.compiler << ":\n" << r.buildErr;
+        if (!r.built) {
+            continue;
+        }
+        EXPECT_EQ(r.runRes.exitCode, 0) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_TRUE(r.runRes.stderrText.empty()) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_EQ(r.runRes.stdoutText, expectedStdout) << r.compiler;
     }
+
+    ASSERT_EQ(shEmit.exitCode, 0) << "stderr:\n" << shEmit.stderrText;
+    EXPECT_TRUE(shEmit.stderrText.empty()) << shEmit.stderrText;
+    for (const auto& r : shRuns) {
+        SCOPED_TRACE("selfhost-c11-" + r.compiler);
+        EXPECT_TRUE(r.built) << r.compiler << ":\n" << r.buildErr;
+        if (!r.built) {
+            continue;
+        }
+        EXPECT_EQ(r.runRes.exitCode, 0) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_TRUE(r.runRes.stderrText.empty()) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_EQ(r.runRes.stdoutText, expectedStdout) << r.compiler;
+    }
+#else
+    const auto cPath = guard.path() / "bootstrap.c";
+    const ProcResult emitRes =
+        StriaTest::runCommandWithEnv({STRIA_BOOTSTRAP_BIN_PATH, "emit-c", srcPath.string(), "-o", cPath.string()}, env);
+    ASSERT_EQ(emitRes.exitCode, 0) << "stderr:\n" << emitRes.stderrText;
+    EXPECT_TRUE(emitRes.stderrText.empty()) << emitRes.stderrText;
+    compileAndRunStrictC11(cPath, guard.path(), expectedStdout, "boot_c11");
 #endif
 }
 
 void verifyProgramAcrossBackends(std::string_view src, std::string_view expectedStdout, const char* prefix)
 {
     const auto stdDir = std::filesystem::path(STRIA_SOURCE_DIR) / "std";
-    const ScopedSetEnv setStd("STRIA_STD_DIR", stdDir.string());
-
     const auto dir = StriaTest::makeUniqueTempDir(prefix);
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
@@ -142,51 +203,96 @@ void verifyProgramAcrossBackends(std::string_view src, std::string_view expected
     const auto srcPath = guard.path() / "main.stria";
     ASSERT_TRUE(StriaTest::writeTextFile(srcPath, src));
 
-    // 1. Bootstrap C11 backend.
-    {
-        SCOPED_TRACE("bootstrap-c11");
-        const auto cPath = guard.path() / "bootstrap.c";
-        const ProcResult emitRes =
-            runCommand({STRIA_BOOTSTRAP_BIN_PATH, "emit-c", srcPath.string(), "-o", cPath.string()});
-        ASSERT_EQ(emitRes.exitCode, 0) << "stderr:\n" << emitRes.stderrText;
-        EXPECT_TRUE(emitRes.stderrText.empty()) << emitRes.stderrText;
-        compileAndRunStrictC11(cPath, guard.path(), expectedStdout, "boot_c11");
-    }
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty()) << "no C compiler found in PATH";
+    const std::vector<StriaTest::EnvOverride> env = {
+        {"STRIA_STD_DIR", stdDir.string()},
+    };
 
 #if defined(__linux__) && defined(__x86_64__)
     const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const std::vector<StriaTest::EnvOverride> nativeEnv = {
+        {"STRIA_STD_DIR", stdDir.string()},
+        {"PATH", std::string{}},
+        {"STRIA_NO_CACHE", "1"},
+    };
 
-    // 2. Self-hosted C11 backend.
-    {
-        SCOPED_TRACE("selfhost-c11");
-        const auto cPath = guard.path() / "selfhost.c";
-        const ProcResult emitRes =
-            runCommand({selfHost->native.string(), "emit-c", srcPath.string(), "-o", cPath.string()});
-        ASSERT_EQ(emitRes.exitCode, 0) << "stderr:\n" << emitRes.stderrText;
-        EXPECT_TRUE(emitRes.stderrText.empty()) << emitRes.stderrText;
-        compileAndRunStrictC11(cPath, guard.path(), expectedStdout, "sh_c11");
-    }
+    ProcResult bootEmit;
+    std::vector<StriaSelfHost::MultiCompilerC11Result> bootRuns;
+    ProcResult shEmit;
+    std::vector<StriaSelfHost::MultiCompilerC11Result> shRuns;
+    ProcResult buildRes;
+    ProcResult runRes;
 
-    // 3. Self-hosted zero-libc native Linux x86-64 backend with empty PATH.
-    {
-        SCOPED_TRACE("selfhost-native-x86_64");
-        const auto nativeBin = guard.path() / "prog_native";
-        ProcResult buildRes;
-        {
-            const ScopedSetEnv emptyPath("PATH", "");
-            const ScopedSetEnv noCache("STRIA_NO_CACHE", "1");
-            buildRes =
-                runCommand({selfHost->native.string(), "build-native", srcPath.string(), "-o", nativeBin.string()});
+    StriaTest::runInParallel(
+        3U,
+        [&](size_t lane) {
+            if (lane == 0U) {
+                const auto cPath = guard.path() / "bootstrap.c";
+                bootEmit = StriaTest::runCommandWithEnv(
+                    {STRIA_BOOTSTRAP_BIN_PATH, "emit-c", srcPath.string(), "-o", cPath.string()}, env);
+                if (bootEmit.exitCode == 0) {
+                    bootRuns = StriaSelfHost::buildAndRunStrictC11Parallel(cPath, guard.path(), "boot_c11", compilers,
+                                                                           {"-pthread"});
+                }
+            } else if (lane == 1U) {
+                const auto cPath = guard.path() / "selfhost.c";
+                shEmit = StriaTest::runCommandWithEnv(
+                    {selfHost->native.string(), "emit-c", srcPath.string(), "-o", cPath.string()}, env);
+                if (shEmit.exitCode == 0) {
+                    shRuns = StriaSelfHost::buildAndRunStrictC11Parallel(cPath, guard.path(), "sh_c11", compilers,
+                                                                         {"-pthread"});
+                }
+            } else {
+                const auto nativeBin = guard.path() / "prog_native";
+                buildRes = StriaTest::runCommandWithEnv(
+                    {selfHost->native.string(), "build-native", srcPath.string(), "-o", nativeBin.string()}, nativeEnv);
+                if (buildRes.exitCode == 0) {
+                    runRes = runCommand({nativeBin.string()});
+                }
+            }
+        },
+        3U);
+
+    ASSERT_EQ(bootEmit.exitCode, 0) << "stderr:\n" << bootEmit.stderrText;
+    EXPECT_TRUE(bootEmit.stderrText.empty()) << bootEmit.stderrText;
+    for (const auto& r : bootRuns) {
+        SCOPED_TRACE("bootstrap-c11-" + r.compiler);
+        EXPECT_TRUE(r.built) << r.compiler << ":\n" << r.buildErr;
+        if (!r.built) {
+            continue;
         }
-        ASSERT_EQ(buildRes.exitCode, 0) << "stdout:\n" << buildRes.stdoutText << "\nstderr:\n" << buildRes.stderrText;
-        EXPECT_TRUE(buildRes.stderrText.empty()) << buildRes.stderrText;
-
-        const ProcResult runRes = runCommand({nativeBin.string()});
-        ASSERT_EQ(runRes.exitCode, 0) << "stderr:\n" << runRes.stderrText;
-        EXPECT_TRUE(runRes.stderrText.empty()) << runRes.stderrText;
-        EXPECT_EQ(runRes.stdoutText, expectedStdout);
+        EXPECT_EQ(r.runRes.exitCode, 0) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_TRUE(r.runRes.stderrText.empty()) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_EQ(r.runRes.stdoutText, expectedStdout) << r.compiler;
     }
+
+    ASSERT_EQ(shEmit.exitCode, 0) << "stderr:\n" << shEmit.stderrText;
+    EXPECT_TRUE(shEmit.stderrText.empty()) << shEmit.stderrText;
+    for (const auto& r : shRuns) {
+        SCOPED_TRACE("selfhost-c11-" + r.compiler);
+        EXPECT_TRUE(r.built) << r.compiler << ":\n" << r.buildErr;
+        if (!r.built) {
+            continue;
+        }
+        EXPECT_EQ(r.runRes.exitCode, 0) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_TRUE(r.runRes.stderrText.empty()) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_EQ(r.runRes.stdoutText, expectedStdout) << r.compiler;
+    }
+
+    ASSERT_EQ(buildRes.exitCode, 0) << "stdout:\n" << buildRes.stdoutText << "\nstderr:\n" << buildRes.stderrText;
+    EXPECT_TRUE(buildRes.stderrText.empty()) << buildRes.stderrText;
+    ASSERT_EQ(runRes.exitCode, 0) << "stderr:\n" << runRes.stderrText;
+    EXPECT_TRUE(runRes.stderrText.empty()) << runRes.stderrText;
+    EXPECT_EQ(runRes.stdoutText, expectedStdout);
+#else
+    const auto cPath = guard.path() / "bootstrap.c";
+    const ProcResult emitRes =
+        StriaTest::runCommandWithEnv({STRIA_BOOTSTRAP_BIN_PATH, "emit-c", srcPath.string(), "-o", cPath.string()}, env);
+    ASSERT_EQ(emitRes.exitCode, 0) << "stderr:\n" << emitRes.stderrText;
+    EXPECT_TRUE(emitRes.stderrText.empty()) << emitRes.stderrText;
+    compileAndRunStrictC11(cPath, guard.path(), expectedStdout, "boot_c11");
 #endif
 }
 
@@ -310,57 +416,60 @@ fn main() {
 
 TEST(StdSyncTest, AtomicFenceAndBitwiseSemaRejections)
 {
-    expectSemaRejectionBothCompilers(R"(
+    expectSemaRejectionsBothCompilers({
+        {R"(
 module bad_fence
 fn main() {
     Atomic.fence(.relaxed)
 }
 )",
-                                     "E_SEMA_ATOMIC_ORDERING", "bad_fence");
-    expectSemaRejectionBothCompilers(R"(
+         "E_SEMA_ATOMIC_ORDERING", "bad_fence"},
+        {R"(
 module bad_cfence
 fn main() {
     Atomic.compiler_fence(.relaxed)
 }
 )",
-                                     "E_SEMA_ATOMIC_ORDERING", "bad_cfence");
-    expectSemaRejectionBothCompilers(R"(
+         "E_SEMA_ATOMIC_ORDERING", "bad_cfence"},
+        {R"(
 module bad_bool_and
 fn main() {
     let b = Atomic.new(false)
     let _ = Atomic.fetch_and(in b, true, .seq_cst)
 }
 )",
-                                     "E_SEMA_ATOMIC_INVALID", "bad_bool_and");
-    expectSemaRejectionBothCompilers(R"(
+         "E_SEMA_ATOMIC_INVALID", "bad_bool_and"},
+        {R"(
 module bad_weak_cas_ord
 fn main() {
     let a = Atomic.new(0u32)
     let _ = Atomic.compare_exchange_weak(in a, 0u32, 1u32, .relaxed, .seq_cst)
 }
 )",
-                                     "E_SEMA_ATOMIC_ORDERING", "bad_weak_cas_ord");
+         "E_SEMA_ATOMIC_ORDERING", "bad_weak_cas_ord"},
+    });
 }
 
 TEST(StdSyncTest, ThreadSpawnAndArcSemaRejectionsBothCompilers)
 {
-    expectSemaRejectionBothCompilers(R"(
+    expectSemaRejectionsBothCompilers({
+        {R"(
 module missing_threads_cap
 fn main() {
     let h = Thread.spawn(own || -> i32 { 1 })
     let _ = JoinHandle.join(move h)
 }
 )",
-                                     "E_SEMA_MISSING_CAP", "missing_threads_cap");
-    expectSemaRejectionBothCompilers(R"(
+         "E_SEMA_MISSING_CAP", "missing_threads_cap"},
+        {R"(
 module non_own_closure
 fn main() needs Threads {
     let h = Thread.spawn(|| -> i32 { 1 })
     let _ = JoinHandle.join(move h)
 }
 )",
-                                     "E_SEMA_TYPE_MISMATCH", "non_own_closure");
-    expectSemaRejectionBothCompilers(R"(
+         "E_SEMA_TYPE_MISMATCH", "non_own_closure"},
+        {R"(
 module view_capture_rejected
 fn run(xs: view [i32]) needs Threads {
     let h = Thread.spawn(own || -> usize { Slice.len(xs) })
@@ -371,8 +480,8 @@ fn main() needs Threads {
     run(Slice.as_view(a))
 }
 )",
-                                     "E_SEMA_VIEW_ESCAPE", "view_capture_rejected");
-    expectSemaRejectionBothCompilers(R"(
+         "E_SEMA_VIEW_ESCAPE", "view_capture_rejected"},
+        {R"(
 module move_borrow_param_rejected
 fn bad(in s: String) needs Threads {
     let h = Thread.spawn(own || -> usize { String.len(s) })
@@ -383,8 +492,8 @@ fn main() needs Alloc, Threads {
     bad(in s)
 }
 )",
-                                     "E_SEMA_MOVE_FROM_BORROW", "move_borrow_param_rejected");
-    expectSemaRejectionBothCompilers(R"(
+         "E_SEMA_MOVE_FROM_BORROW", "move_borrow_param_rejected"},
+        {R"(
 module non_send_capture_rejected
 @thread_confined
 struct LocalOnly { x: i32 }
@@ -394,8 +503,8 @@ fn main() needs Threads {
     let _ = JoinHandle.join(move h)
 }
 )",
-                                     "E_SEMA_NOT_SEND", "non_send_capture_rejected");
-    expectSemaRejectionBothCompilers(R"(
+         "E_SEMA_NOT_SEND", "non_send_capture_rejected"},
+        {R"(
 module linear_capture_rejected
 linear struct Token { id: i32 }
 fn consume(move t: Token) -> i32 {
@@ -408,8 +517,8 @@ fn main() needs Threads {
     let _ = JoinHandle.join(move h)
 }
 )",
-                                     "E_SEMA_CLOSURE_LINEAR_CAPTURE", "linear_capture_rejected");
-    expectSemaRejectionBothCompilers(R"(
+         "E_SEMA_CLOSURE_LINEAR_CAPTURE", "linear_capture_rejected"},
+        {R"(
 module pinned_borrow_capture_rejected
 fn main() needs Alloc, Threads {
     var xs = Vec.[i32].new()
@@ -420,8 +529,8 @@ fn main() needs Alloc, Threads {
     let _ = JoinHandle.join(move h)
 }
 )",
-                                     "E_SEMA_ALIAS_CONFLICT", "pinned_borrow_capture_rejected");
-    expectSemaRejectionBothCompilers(R"(
+         "E_SEMA_ALIAS_CONFLICT", "pinned_borrow_capture_rejected"},
+        {R"(
 module forbidden_cap_in_thread
 fn main() needs Threads, Scratch {
     let h = Thread.spawn(own || -> usize needs Scratch {
@@ -431,8 +540,8 @@ fn main() needs Threads, Scratch {
     let _ = JoinHandle.join(move h)
 }
 )",
-                                     "E_SEMA_THREAD_FORBIDDEN_CAP", "forbidden_cap_in_thread");
-    expectSemaRejectionBothCompilers(R"(
+         "E_SEMA_THREAD_FORBIDDEN_CAP", "forbidden_cap_in_thread"},
+        {R"(
 module fallible_thread_rejected
 enum Boom { Failed }
 fn main() needs Threads {
@@ -440,8 +549,8 @@ fn main() needs Threads {
     let _ = JoinHandle.join(move h)
 }
 )",
-                                     "E_SEMA_UNSUPPORTED", "fallible_thread_rejected");
-    expectSemaRejectionBothCompilers(R"(
+         "E_SEMA_UNSUPPORTED", "fallible_thread_rejected"},
+        {R"(
 module arc_rejects_not_share
 @thread_confined
 struct NotShare { x: i32 }
@@ -449,8 +558,8 @@ fn main() needs Alloc {
     let _ = ArcBox.[NotShare].new(NotShare.{ x: 1 })
 }
 )",
-                                     "E_SEMA_NOT_SEND", "arc_rejects_not_share");
-    expectSemaRejectionBothCompilers(R"(
+         "E_SEMA_NOT_SEND", "arc_rejects_not_share"},
+        {R"(
 module arc_with_ref_rejects_inout_cb
 fn main() needs Alloc {
     let a = ArcBox.[i64].new(1i64)
@@ -460,8 +569,8 @@ fn main() needs Alloc {
     })
 }
 )",
-                                     "E_SEMA_TYPE_MISMATCH", "arc_with_ref_rejects_inout_cb");
-    expectSemaRejectionBothCompilers(R"(
+         "E_SEMA_TYPE_MISMATCH", "arc_with_ref_rejects_inout_cb"},
+        {R"(
 module arc_with_mut_rejects_immutable_let
 fn main() needs Alloc {
     let a = ArcBox.[i64].new(1i64)
@@ -471,8 +580,8 @@ fn main() needs Alloc {
     })
 }
 )",
-                                     "E_SEMA_IMMUTABLE_ASSIGN", "arc_with_mut_rejects_immutable_let");
-    expectSemaRejectionBothCompilers(R"(
+         "E_SEMA_IMMUTABLE_ASSIGN", "arc_with_mut_rejects_immutable_let"},
+        {R"(
 module outer_arc_in_with_alloc_rejected
 import std/mem as mem
 fn main() needs Alloc {
@@ -483,7 +592,8 @@ fn main() needs Alloc {
     }
 }
 )",
-                                     "E_SEMA_ALLOC_ESCAPE", "outer_arc_in_with_alloc_rejected");
+         "E_SEMA_ALLOC_ESCAPE", "outer_arc_in_with_alloc_rejected"},
+    });
 }
 
 TEST(StdSyncTest, PortableThreadSpawnJoinAndDropCleanupAllBackends)
@@ -1235,28 +1345,21 @@ fn main() needs Alloc {
 TEST(StdSyncTest, StdSyncModulesPassInlineTests)
 {
     const auto stdDir = std::filesystem::path(STRIA_SOURCE_DIR) / "std";
-    const ScopedSetEnv setStd("STRIA_STD_DIR", stdDir.string());
-
-    const char* modules[] = {
+    const std::vector<std::string> modules = {
         "sync/atomic.stria",    "sync/futex.stria",   "sync/thread.stria",     "sync/arc.stria",
         "sync/mutex.stria",     "sync/rwlock.stria",  "sync/condvar.stria",    "sync/semaphore.stria",
         "sync/once_lock.stria", "sync/barrier.stria", "sync/wait_group.stria", "sync/channel.stria",
         "sync.stria",
     };
-    for (const char* mod : modules) {
+    const ProcResult res = StriaSelfHost::runStdModuleBatchInlineTests(STRIA_BOOTSTRAP_BIN_PATH, stdDir, modules);
+    ASSERT_EQ(res.exitCode, 0) << "stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
+    EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
+    EXPECT_NE(res.stdoutText.find("test result: ok."), std::string::npos) << res.stdoutText;
+    EXPECT_NE(res.stdoutText.find("0 failed"), std::string::npos) << res.stdoutText;
+    for (const auto& mod : modules) {
         SCOPED_TRACE(mod);
-        std::string filter = "std/" + std::string(mod);
-        if (filter.size() > 6 && filter.ends_with(".stria")) {
-            filter.erase(filter.size() - 6);
-        }
-        filter += "::";
-        const ProcResult res = runCommand(
-            {STRIA_BOOTSTRAP_BIN_PATH, "test", (stdDir / mod).string(), "--filter", filter, "--no-tests=error"});
-        EXPECT_EQ(res.exitCode, 0) << mod << " stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
-        EXPECT_TRUE(res.stderrText.empty()) << mod << " stderr:\n" << res.stderrText;
+        const std::string filter = StriaSelfHost::stdModuleFilter(mod);
         EXPECT_NE(res.stdoutText.find("PASS " + filter), std::string::npos) << mod << ":\n" << res.stdoutText;
-        EXPECT_NE(res.stdoutText.find("test result: ok."), std::string::npos) << mod << ":\n" << res.stdoutText;
-        EXPECT_NE(res.stdoutText.find("0 failed"), std::string::npos) << mod << ":\n" << res.stdoutText;
     }
 }
 #endif

@@ -661,41 +661,6 @@ fn main() -> i32 needs Alloc {
 }
 #endif
 
-void compileAndRunStrictC11Parity(const std::filesystem::path& cPath, const std::filesystem::path& workDir,
-                                  std::string_view expectedStdout, const std::string& binPrefix)
-{
-    const auto compilers = StriaTest::detectCCompilers();
-    ASSERT_FALSE(compilers.empty()) << "no C compiler found in PATH";
-
-    for (size_t i = 0; i < compilers.size(); ++i) {
-        const auto outBin = workDir / (binPrefix + "_" + std::to_string(i));
-        std::vector<std::string> ccArgs = {
-            compilers[i],
-            "-std=c11",
-            "-Wall",
-            "-Wextra",
-            "-Wpedantic",
-            "-Werror",
-            StriaSelfHost::kSanitizerAwareOptFlag,
-        };
-        StriaSelfHost::addActiveSanitizerFlags(ccArgs);
-        ccArgs.push_back(cPath.string());
-        ccArgs.emplace_back("-o");
-        ccArgs.push_back(outBin.string());
-        ccArgs.emplace_back("-lm");
-
-        const ProcResult ccRes = runCommand(ccArgs);
-        EXPECT_EQ(ccRes.exitCode, 0) << compilers[i] << ":\n" << ccRes.stderrText;
-        if (ccRes.exitCode != 0) {
-            continue;
-        }
-        const ProcResult ccRun = runCommand({outBin.string()});
-        EXPECT_EQ(ccRun.exitCode, 0) << compilers[i] << ":\n" << ccRun.stderrText;
-        EXPECT_TRUE(ccRun.stderrText.empty()) << compilers[i] << ":\n" << ccRun.stderrText;
-        EXPECT_EQ(ccRun.stdoutText, expectedStdout) << compilers[i];
-    }
-}
-
 TEST(StdOrderedLogPerfTest, TimeCivilLayersLogAndEncodingsThreeBackendParity)
 {
     const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
@@ -860,45 +825,105 @@ fn main() -> i32 needs Alloc {
 }
 )"));
 
-    // 1. Bootstrap C11 backend under strict -Wall -Wextra -Wpedantic -Werror.
     const auto bootCPath = guard.path() / "timelayersenc_boot.c";
-    const ProcResult bootEmit = runCommand({STRIA_BIN_PATH, "emit-c", guard.path().string(), "-o", bootCPath.string()});
-    ASSERT_EQ(bootEmit.exitCode, 0) << "stdout:\n" << bootEmit.stdoutText << "\nstderr:\n" << bootEmit.stderrText;
-    EXPECT_TRUE(bootEmit.stderrText.empty()) << bootEmit.stderrText;
-    compileAndRunStrictC11Parity(bootCPath, guard.path(), "time-layers-enc-ok\n", "timelayersenc_boot");
-
 #if defined(__linux__) && defined(__x86_64__)
-    // 2. Self-hosted C11 backend under strict -Wall -Wextra -Wpedantic -Werror.
     const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
     const auto selfCPath = guard.path() / "timelayersenc_self.c";
-    const ProcResult selfEmit =
-        runCommand({selfHost->native.string(), "emit-c", guard.path().string(), "-o", selfCPath.string()});
+    const auto nativeBin = guard.path() / "timelayersenc_native";
+
+    ProcResult bootEmit;
+    ProcResult selfEmit;
+    ProcResult nativeBuild;
+    ProcResult nativeRun;
+
+    StriaTest::runInParallel(
+        3U,
+        [&](size_t lane) {
+            if (lane == 0U) {
+                bootEmit = runCommand({STRIA_BIN_PATH, "emit-c", guard.path().string(), "-o", bootCPath.string()});
+            } else if (lane == 1U) {
+                selfEmit =
+                    runCommand({selfHost->native.string(), "emit-c", guard.path().string(), "-o", selfCPath.string()});
+            } else {
+                nativeBuild = StriaTest::runCommandWithEnv({selfHost->native.string(), "build", guard.path().string(),
+                                                            "--backend=native", "-o", nativeBin.string()},
+                                                           {{"PATH", ""}});
+                if (nativeBuild.exitCode == 0) {
+                    nativeRun = runCommand({nativeBin.string()});
+                }
+            }
+        },
+        3U);
+
+    ASSERT_EQ(bootEmit.exitCode, 0) << "stdout:\n" << bootEmit.stdoutText << "\nstderr:\n" << bootEmit.stderrText;
+    EXPECT_TRUE(bootEmit.stderrText.empty()) << bootEmit.stderrText;
     ASSERT_EQ(selfEmit.exitCode, 0) << "stdout:\n" << selfEmit.stdoutText << "\nstderr:\n" << selfEmit.stderrText;
     EXPECT_TRUE(selfEmit.stderrText.empty()) << selfEmit.stderrText;
-    compileAndRunStrictC11Parity(selfCPath, guard.path(), "time-layers-enc-ok\n", "timelayersenc_self");
 
-    // 3. Self-hosted native x86-64 ELF64 backend with PATH="".
-    const auto nativeBin = guard.path() / "timelayersenc_native";
-    {
-        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
-        const ProcResult nativeBuild = runCommand({
-            selfHost->native.string(),
-            "build",
-            guard.path().string(),
-            "--backend=native",
-            "-o",
-            nativeBin.string(),
-        });
-        ASSERT_EQ(nativeBuild.exitCode, 0) << "stdout:\n"
-                                           << nativeBuild.stdoutText << "\nstderr:\n"
-                                           << nativeBuild.stderrText;
-        EXPECT_TRUE(nativeBuild.stderrText.empty()) << nativeBuild.stderrText;
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty()) << "no C compiler found in PATH";
+    std::vector<StriaSelfHost::MultiCompilerC11Result> bootRuns;
+    std::vector<StriaSelfHost::MultiCompilerC11Result> selfRuns;
+    StriaTest::runInParallel(
+        2U,
+        [&](size_t lane) {
+            if (lane == 0U) {
+                bootRuns = StriaSelfHost::buildAndRunStrictC11Parallel(bootCPath, guard.path(), "timelayersenc_boot",
+                                                                       compilers);
+            } else {
+                selfRuns = StriaSelfHost::buildAndRunStrictC11Parallel(selfCPath, guard.path(), "timelayersenc_self",
+                                                                       compilers);
+            }
+        },
+        2U);
+    for (const auto& r : bootRuns) {
+        SCOPED_TRACE("boot " + r.compiler);
+        EXPECT_TRUE(r.built) << r.compiler << ":\n" << r.buildErr;
+        if (!r.built) {
+            continue;
+        }
+        EXPECT_EQ(r.runRes.exitCode, 0) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_TRUE(r.runRes.stderrText.empty()) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_EQ(r.runRes.stdoutText, "time-layers-enc-ok\n") << r.compiler;
     }
-    const ProcResult nativeRun = runCommand({nativeBin.string()});
+    for (const auto& r : selfRuns) {
+        SCOPED_TRACE("self " + r.compiler);
+        EXPECT_TRUE(r.built) << r.compiler << ":\n" << r.buildErr;
+        if (!r.built) {
+            continue;
+        }
+        EXPECT_EQ(r.runRes.exitCode, 0) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_TRUE(r.runRes.stderrText.empty()) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_EQ(r.runRes.stdoutText, "time-layers-enc-ok\n") << r.compiler;
+    }
+
+    ASSERT_EQ(nativeBuild.exitCode, 0) << "stdout:\n"
+                                       << nativeBuild.stdoutText << "\nstderr:\n"
+                                       << nativeBuild.stderrText;
+    EXPECT_TRUE(nativeBuild.stderrText.empty()) << nativeBuild.stderrText;
     EXPECT_EQ(nativeRun.exitCode, 0) << nativeRun.stderrText;
     EXPECT_TRUE(nativeRun.stderrText.empty()) << nativeRun.stderrText;
     EXPECT_EQ(nativeRun.stdoutText, "time-layers-enc-ok\n");
+#else
+    // 1. Bootstrap C11 backend under strict -Wall -Wextra -Wpedantic -Werror.
+    const ProcResult bootEmit = runCommand({STRIA_BIN_PATH, "emit-c", guard.path().string(), "-o", bootCPath.string()});
+    ASSERT_EQ(bootEmit.exitCode, 0) << "stdout:\n" << bootEmit.stdoutText << "\nstderr:\n" << bootEmit.stderrText;
+    EXPECT_TRUE(bootEmit.stderrText.empty()) << bootEmit.stderrText;
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty()) << "no C compiler found in PATH";
+    const auto bootRuns =
+        StriaSelfHost::buildAndRunStrictC11Parallel(bootCPath, guard.path(), "timelayersenc_boot", compilers);
+    for (const auto& r : bootRuns) {
+        SCOPED_TRACE(r.compiler);
+        EXPECT_TRUE(r.built) << r.compiler << ":\n" << r.buildErr;
+        if (!r.built) {
+            continue;
+        }
+        EXPECT_EQ(r.runRes.exitCode, 0) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_TRUE(r.runRes.stderrText.empty()) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_EQ(r.runRes.stdoutText, "time-layers-enc-ok\n") << r.compiler;
+    }
 #endif
 }
 

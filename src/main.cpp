@@ -2698,7 +2698,7 @@ int main(int argc, char** argv)
             }
         }
 
-        const bool useFastOpt = (incremental || cacheStats) && !releaseMode;
+        const bool useFastOpt = (incremental || cacheStats || isRun) && !releaseMode;
         Stria::BuildCacheRequest cacheReq;
         cacheReq.command = std::string(cmd);
         cacheReq.backend = "c";
@@ -2863,7 +2863,7 @@ int main(int argc, char** argv)
                 return 1;
             }
 
-            const char* optFlag = useFastOpt ? "-O1" : "-O2";
+            const char* optFlag = (isRun && !releaseMode) ? "-O0" : (useFastOpt ? "-O1" : "-O2");
             if (!compileAndLinkProgram(cc, cPath, binPath, tmpDir, buildInfo, err, emitKind, cDebugSymbols, optFlag)) {
                 if (!err.empty()) {
                     std::cerr << "stria " << cmd << ": " << err << '\n';
@@ -3386,7 +3386,7 @@ int main(int argc, char** argv)
         }
 
         const NativeBuildInfo buildInfo = NativeBuildInfo::fromSema(sema);
-        if (!compileAndLinkProgram(cc, cPath, binPath, tmpDir, buildInfo, err, EmitKind::Exe, symbols, "-O1")) {
+        if (!compileAndLinkProgram(cc, cPath, binPath, tmpDir, buildInfo, err, EmitKind::Exe, symbols, "-O0")) {
             if (!err.empty()) {
                 std::cerr << "stria test: " << err << '\n';
             }

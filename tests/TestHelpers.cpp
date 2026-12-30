@@ -33,26 +33,37 @@
 
 namespace StriaTestDetail {
 
-class Fnv1a128
+class CacheKeyHasher128
 {
 public:
     void update(const void* data, size_t len)
     {
         const auto* bytes = static_cast<const uint8_t*>(data);
-        for (size_t i = 0; i < len; ++i) {
-            m_lo ^= static_cast<uint64_t>(bytes[i]);
-            // Multiply the 128-bit state by the FNV-1a 128-bit prime (2^88 + 0x13b) modulo 2^128.
-            constexpr uint64_t kPrimeLo = 0x13bULL;
-            const uint64_t loLow = m_lo & 0xFFFFFFFFULL;
-            const uint64_t loHigh = m_lo >> 32U;
-            const uint64_t t0 = loLow * kPrimeLo;
-            const uint64_t t1 = (loHigh * kPrimeLo) + (t0 >> 32U);
-            const uint64_t carry = t1 >> 32U;
-            const uint64_t newLo = (t1 << 32U) | (t0 & 0xFFFFFFFFULL);
-            const uint64_t newHi = (m_hi * kPrimeLo) + carry + (m_lo << 24U);
-            m_lo = newLo;
-            m_hi = newHi;
+        size_t i = 0U;
+        while (i + 8U <= len) {
+            uint64_t word = 0U;
+            std::memcpy(&word, bytes + i, sizeof(word));
+            mixWord(word);
+            i += 8U;
         }
+        if (i < len) {
+            uint64_t tail = 0U;
+            for (size_t shift = 0U; i < len; ++i, shift += 8U) {
+                tail |= static_cast<uint64_t>(bytes[i]) << shift;
+            }
+            mixWord(tail ^ (static_cast<uint64_t>(len & 7U) << 56U));
+        }
+    }
+
+    void mixWord(uint64_t word)
+    {
+        m_lo ^= word;
+        m_lo *= 0x9e3779b97f4a7c15ULL;
+        m_lo ^= (m_lo >> 32U);
+        m_hi ^= (word + m_lo);
+        m_hi *= 0xbf58476d1ce4e5b9ULL;
+        m_hi ^= (m_hi >> 31U);
+        m_lo ^= (m_hi >> 29U);
     }
 
     void updateU64(uint64_t value)
@@ -313,7 +324,7 @@ std::string resolveExecutablePath(std::string_view exe)
 std::vector<std::string> selfHostCompileFlags()
 {
     std::vector<std::string> flags = {
-        "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", StriaSelfHost::kSanitizerAwareOptFlag,
+        "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-O0",
     };
     StriaSelfHost::addActiveSanitizerFlags(flags);
     return flags;
@@ -397,11 +408,21 @@ bool collectSortedStriaFiles(const std::filesystem::path& walkDir, const std::fi
 
 std::expected<std::string, std::string> computeCacheKey(const std::filesystem::path& sourceRoot, const std::string& cc)
 {
-    Fnv1a128 hasher;
-    hasher.updateField("format", "stria-selfhost-cache-v2");
-    hasher.updateField("cc_name", cc);
-
     const std::string resolvedCc = resolveExecutablePath(cc);
+
+    static std::mutex s_keyMu;
+    static std::unordered_map<std::string, std::string> s_keyMemo;
+    const std::string memoKey = sourceRoot.string() + '\0' + cc + '\0' + resolvedCc;
+    {
+        std::lock_guard<std::mutex> lk(s_keyMu);
+        if (const auto it = s_keyMemo.find(memoKey); it != s_keyMemo.end()) {
+            return it->second;
+        }
+    }
+
+    CacheKeyHasher128 hasher;
+    hasher.updateField("format", "stria-selfhost-cache-v3");
+    hasher.updateField("cc_name", cc);
     hasher.updateField("cc_path", resolvedCc);
 
     const auto versionRes = queryCompilerVersion(cc, resolvedCc);
@@ -457,7 +478,12 @@ std::expected<std::string, std::string> computeCacheKey(const std::filesystem::p
         }
     }
 
-    return hasher.hexDigest();
+    const std::string digest = hasher.hexDigest();
+    {
+        std::lock_guard<std::mutex> lk(s_keyMu);
+        s_keyMemo.emplace(memoKey, digest);
+    }
+    return digest;
 }
 
 bool ensureStdSymlink(const std::filesystem::path& cacheDir, const std::filesystem::path& sourceStdDir,
@@ -746,7 +772,9 @@ std::expected<StriaTest::SelfHostBinaries, std::string> ensureSelfHostImpl(const
         return std::unexpected("cannot copy compiler sources: " + err);
     }
 
-    const StriaTest::ScopedSetEnv pinStdDir("STRIA_STD_DIR", sourceStdDir.string());
+    const std::vector<StriaTest::EnvOverride> stdEnv = {
+        {"STRIA_STD_DIR", sourceStdDir.string()},
+    };
 
     if (!haveGen2) {
         std::filesystem::remove(gen1CPath, ec);
@@ -754,7 +782,7 @@ std::expected<StriaTest::SelfHostBinaries, std::string> ensureSelfHostImpl(const
 
         const std::filesystem::path bootC = workDir / "bootstrap.c";
         const StriaTest::ProcResult bootEmit =
-            StriaTest::runCommand({STRIA_BIN_PATH, "emit-c", projDir.string(), "-o", bootC.string()});
+            StriaTest::runCommandWithEnv({STRIA_BIN_PATH, "emit-c", projDir.string(), "-o", bootC.string()}, stdEnv);
         if (bootEmit.exitCode != 0 || !bootEmit.stderrText.empty()) {
             return std::unexpected("bootstrap emit-c failed (exit " + std::to_string(bootEmit.exitCode) + "):\n"
                                    + bootEmit.stderrText);
@@ -774,8 +802,8 @@ std::expected<StriaTest::SelfHostBinaries, std::string> ensureSelfHostImpl(const
         const std::filesystem::path gen1CTmp = cacheDir / (".gen1." + makeUniqueTempTag() + ".c");
         std::filesystem::remove(gen1CTmp, ec);
         TempFileGuard gen1CTmpGuard(gen1CTmp);
-        const StriaTest::ProcResult gen1Emit = StriaTest::runCommand(
-            {gen1TmpGuard.path().string(), "emit-c", projDir.string(), "-o", gen1CTmpGuard.path().string()});
+        const StriaTest::ProcResult gen1Emit = StriaTest::runCommandWithEnv(
+            {gen1TmpGuard.path().string(), "emit-c", projDir.string(), "-o", gen1CTmpGuard.path().string()}, stdEnv);
         if (gen1Emit.exitCode != 0 || !gen1Emit.stderrText.empty()) {
             return std::unexpected("gen1 emit-c failed (exit " + std::to_string(gen1Emit.exitCode) + "):\n"
                                    + gen1Emit.stderrText);
@@ -823,16 +851,20 @@ std::expected<StriaTest::SelfHostBinaries, std::string> ensureSelfHostImpl(const
             std::filesystem::remove(nativeTmp, ec);
             TempFileGuard nativeTmpGuard(nativeTmp);
             {
-                const StriaTest::ScopedSetEnv emptyPath("PATH", "");
-                const StriaTest::ProcResult r1 = StriaTest::runCommand(
-                    {gen2Path.string(), "build-native", projDir.string(), "-o", native1Path.string()});
+                const std::vector<StriaTest::EnvOverride> nativeEnv = {
+                    {"STRIA_STD_DIR", sourceStdDir.string()},
+                    {"PATH", std::string{}},
+                };
+                const StriaTest::ProcResult r1 = StriaTest::runCommandWithEnv(
+                    {gen2Path.string(), "build-native", projDir.string(), "-o", native1Path.string()}, nativeEnv);
                 if (r1.exitCode != 0 || !r1.stderrText.empty()) {
                     return std::unexpected("stria_native1 build-native failed (exit " + std::to_string(r1.exitCode)
                                            + "):\n" + r1.stderrText);
                 }
 
-                const StriaTest::ProcResult r2 = StriaTest::runCommand(
-                    {native1Path.string(), "build-native", projDir.string(), "-o", nativeTmpGuard.path().string()});
+                const StriaTest::ProcResult r2 = StriaTest::runCommandWithEnv(
+                    {native1Path.string(), "build-native", projDir.string(), "-o", nativeTmpGuard.path().string()},
+                    nativeEnv);
                 if (r2.exitCode != 0 || !r2.stderrText.empty()) {
                     return std::unexpected("stria_native2 build-native failed (exit " + std::to_string(r2.exitCode)
                                            + "):\n" + r2.stderrText);

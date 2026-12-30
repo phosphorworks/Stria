@@ -14,7 +14,6 @@
 
 namespace StdCliTestingDetail {
 
-using StriaSelfHost::buildStandaloneProgram;
 using StriaTest::ProcResult;
 using StriaTest::runCommand;
 
@@ -97,32 +96,26 @@ fn main() -> i32 needs Alloc {
 
 TEST(StdCliTestingTest, InlineTestsPassForCliAndAsserts)
 {
+    std::vector<std::string> mods;
+    for (const auto& mod : kStdSubmodules) {
+        mods.emplace_back(mod.relPath);
+    }
 #if defined(__linux__) && defined(__x86_64__)
     const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
-    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
-    const auto& stdDir = selfHost->stdDir;
+    const ProcResult res = StriaSelfHost::runStdModuleBatchInlineTests(selfHost->native.string(), selfHost->stdDir,
+                                                                       mods, {"--backend=native"}, {}, true);
 #else
-    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
     const auto stdDir = std::filesystem::path(STRIA_SOURCE_DIR) / "std";
+    const ProcResult res = StriaSelfHost::runStdModuleBatchInlineTests(STRIA_BIN_PATH, stdDir, mods);
 #endif
+    ASSERT_EQ(res.exitCode, 0) << "stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
+    EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
+    EXPECT_NE(res.stdoutText.find("test result: ok."), std::string::npos) << res.stdoutText;
+    EXPECT_NE(res.stdoutText.find("0 failed"), std::string::npos) << res.stdoutText;
     for (const auto& mod : kStdSubmodules) {
-        SCOPED_TRACE(mod.relPath);
-#if defined(__linux__) && defined(__x86_64__)
-        const ProcResult res =
-            StriaSelfHost::runStdModuleInlineTests(selfHost->native, stdDir / mod.relPath, mod.testFilter);
-#else
-        const ProcResult res = runCommand(
-            {STRIA_BIN_PATH, "test", (stdDir / mod.relPath).string(), "--no-tests=error", "--filter", mod.testFilter});
-#endif
-        EXPECT_EQ(res.exitCode, 0) << "stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
-        if (res.exitCode != 0) {
-            continue;
-        }
-        EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
-        EXPECT_NE(res.stdoutText.find(std::string("PASS ") + mod.testFilter), std::string::npos) << res.stdoutText;
-        EXPECT_NE(res.stdoutText.find("test result: ok."), std::string::npos) << res.stdoutText;
-        EXPECT_NE(res.stdoutText.find("0 failed"), std::string::npos) << res.stdoutText;
+        EXPECT_NE(res.stdoutText.find(std::string("PASS ") + mod.testFilter), std::string::npos) << mod.relPath << "\n"
+                                                                                                 << res.stdoutText;
     }
 }
 
@@ -143,19 +136,16 @@ TEST(StdCliTestingTest, EndToEndUserProgramImportsCliAndAsserts)
 
     const auto compilers = StriaTest::detectCCompilers();
     ASSERT_FALSE(compilers.empty()) << "no C compiler found in PATH";
-    for (size_t i = 0; i < compilers.size(); ++i) {
-        SCOPED_TRACE(compilers[i]);
-        const auto binPath = guard.path() / ("combined_cc_" + std::to_string(i));
-        std::string buildErr;
-        const bool built = buildStandaloneProgram(cPath, compilers[i], binPath, buildErr);
-        EXPECT_TRUE(built) << compilers[i] << ":\n" << buildErr;
-        if (!built) {
+    const auto runs = StriaSelfHost::buildAndRunStrictC11Parallel(cPath, guard.path(), "combined_cc", compilers);
+    for (const auto& r : runs) {
+        SCOPED_TRACE(r.compiler);
+        EXPECT_TRUE(r.built) << r.compiler << ":\n" << r.buildErr;
+        if (!r.built) {
             continue;
         }
-        const ProcResult execRes = runCommand({binPath.string()});
-        EXPECT_EQ(execRes.exitCode, 0) << compilers[i] << ":\n" << execRes.stderrText;
-        EXPECT_TRUE(execRes.stderrText.empty()) << compilers[i] << ":\n" << execRes.stderrText;
-        EXPECT_EQ(execRes.stdoutText, "ok\n") << compilers[i];
+        EXPECT_EQ(r.runRes.exitCode, 0) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_TRUE(r.runRes.stderrText.empty()) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_EQ(r.runRes.stdoutText, "ok\n") << r.compiler;
     }
 }
 
@@ -249,47 +239,58 @@ TEST(StdCliTestingTest, SelfHostNativeChecksAndEmitsCliAndAsserts)
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
     const std::filesystem::path& selfHostBin = selfHost->native;
     const std::filesystem::path& stdDir = selfHost->stdDir;
-    std::string buildErr;
 
+    std::vector<std::string> mods;
     for (const auto& mod : kStdSubmodules) {
-        SCOPED_TRACE(mod.relPath);
-        const ProcResult checkRes =
-            runCommand({selfHostBin.string(), "check", "--json", (stdDir / mod.relPath).string()});
-        EXPECT_EQ(checkRes.exitCode, 0) << "stdout:\n" << checkRes.stdoutText << "\nstderr:\n" << checkRes.stderrText;
-        if (checkRes.exitCode != 0) {
-            continue;
-        }
-        EXPECT_TRUE(checkRes.stderrText.empty()) << checkRes.stderrText;
-        EXPECT_NE(checkRes.stdoutText.find("\"ok\":true"), std::string::npos) << checkRes.stdoutText;
-        EXPECT_NE(checkRes.stdoutText.find("\"diagnostics\":[]"), std::string::npos) << checkRes.stdoutText;
+        mods.emplace_back(mod.relPath);
     }
-
     const auto mainPath = guard.path() / "combined.stria";
     ASSERT_TRUE(StriaTest::writeTextFile(mainPath, kCombinedUserProgram));
-    const ProcResult combCheck = runCommand({selfHostBin.string(), "check", "--json", mainPath.string()});
+    const auto selfHostC = guard.path() / "combined_selfhost.c";
+
+    ProcResult batchCheckRes;
+    ProcResult combCheck;
+    ProcResult selfHostEmit;
+    StriaTest::runInParallel(
+        3U,
+        [&](size_t lane) {
+            if (lane == 0U) {
+                batchCheckRes = StriaSelfHost::checkStdModuleBatchHost(selfHostBin.string(), stdDir, mods);
+            } else if (lane == 1U) {
+                combCheck = runCommand({selfHostBin.string(), "check", "--json", mainPath.string()});
+            } else {
+                selfHostEmit =
+                    runCommand({selfHostBin.string(), "emit-c", mainPath.string(), "-o", selfHostC.string()});
+            }
+        },
+        3U);
+
+    EXPECT_EQ(batchCheckRes.exitCode, 0) << "stdout:\n"
+                                         << batchCheckRes.stdoutText << "\nstderr:\n"
+                                         << batchCheckRes.stderrText;
+    EXPECT_TRUE(batchCheckRes.stderrText.empty()) << batchCheckRes.stderrText;
+    EXPECT_NE(batchCheckRes.stdoutText.find("\"ok\":true"), std::string::npos) << batchCheckRes.stdoutText;
+    EXPECT_NE(batchCheckRes.stdoutText.find("\"diagnostics\":[]"), std::string::npos) << batchCheckRes.stdoutText;
+
     EXPECT_EQ(combCheck.exitCode, 0) << "stdout:\n" << combCheck.stdoutText << "\nstderr:\n" << combCheck.stderrText;
     EXPECT_TRUE(combCheck.stderrText.empty()) << combCheck.stderrText;
     EXPECT_NE(combCheck.stdoutText.find("\"ok\":true"), std::string::npos) << combCheck.stdoutText;
     EXPECT_NE(combCheck.stdoutText.find("\"diagnostics\":[]"), std::string::npos) << combCheck.stdoutText;
 
-    const auto selfHostC = guard.path() / "combined_selfhost.c";
-    const ProcResult selfHostEmit =
-        runCommand({selfHostBin.string(), "emit-c", mainPath.string(), "-o", selfHostC.string()});
     EXPECT_EQ(selfHostEmit.exitCode, 0) << selfHostEmit.stderrText;
     EXPECT_TRUE(selfHostEmit.stderrText.empty()) << selfHostEmit.stderrText;
     if (selfHostEmit.exitCode == 0) {
-        for (size_t i = 0; i < compilers.size(); ++i) {
-            SCOPED_TRACE(compilers[i]);
-            const auto binPath = guard.path() / ("combined_selfhost_cc_" + std::to_string(i));
-            const bool built = buildStandaloneProgram(selfHostC, compilers[i], binPath, buildErr);
-            EXPECT_TRUE(built) << compilers[i] << ":\n" << buildErr;
-            if (!built) {
+        const auto runs =
+            StriaSelfHost::buildAndRunStrictC11Parallel(selfHostC, guard.path(), "combined_selfhost_cc", compilers);
+        for (const auto& r : runs) {
+            SCOPED_TRACE(r.compiler);
+            EXPECT_TRUE(r.built) << r.compiler << ":\n" << r.buildErr;
+            if (!r.built) {
                 continue;
             }
-            const ProcResult execRes = runCommand({binPath.string()});
-            EXPECT_EQ(execRes.exitCode, 0) << compilers[i] << ":\n" << execRes.stderrText;
-            EXPECT_TRUE(execRes.stderrText.empty()) << compilers[i] << ":\n" << execRes.stderrText;
-            EXPECT_EQ(execRes.stdoutText, "ok\n") << compilers[i];
+            EXPECT_EQ(r.runRes.exitCode, 0) << r.compiler << ":\n" << r.runRes.stderrText;
+            EXPECT_TRUE(r.runRes.stderrText.empty()) << r.compiler << ":\n" << r.runRes.stderrText;
+            EXPECT_EQ(r.runRes.stdoutText, "ok\n") << r.compiler;
         }
     }
 }
@@ -466,75 +467,114 @@ TEST(StdCliTestingTest, StdCliCompleteDualCompilerParity)
 
     const auto compilers = StriaTest::detectCCompilers();
     ASSERT_FALSE(compilers.empty()) << "no C compiler found in PATH";
-    std::string buildErr;
-
-    // 1. Bootstrap C11 emission and strict C11 execution.
     const auto bootC = guard.path() / "cli_boot.c";
-    const ProcResult bootEmit = runCommand({STRIA_BIN_PATH, "emit-c", mainPath.string(), "-o", bootC.string()});
-    ASSERT_EQ(bootEmit.exitCode, 0) << bootEmit.stderrText;
-    EXPECT_TRUE(bootEmit.stderrText.empty()) << bootEmit.stderrText;
-    for (size_t i = 0; i < compilers.size(); ++i) {
-        SCOPED_TRACE(compilers[i]);
-        const auto binPath = guard.path() / ("cli_boot_cc_" + std::to_string(i));
-        const bool built = buildStandaloneProgram(bootC, compilers[i], binPath, buildErr);
-        EXPECT_TRUE(built) << compilers[i] << ":\n" << buildErr;
-        if (!built) {
-            continue;
-        }
-        const ProcResult execRes = runCommand({binPath.string()});
-        EXPECT_EQ(execRes.exitCode, 0) << compilers[i] << ":\n" << execRes.stderrText;
-        EXPECT_TRUE(execRes.stderrText.empty()) << compilers[i] << ":\n" << execRes.stderrText;
-        EXPECT_EQ(execRes.stdoutText, "cli complete parity ok\n") << compilers[i];
-    }
 
 #if defined(__linux__) && defined(__x86_64__)
     const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
-    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
-
-    // 2. Self-hosted C11 emission and strict C11 execution.
     const auto selfC = guard.path() / "cli_self.c";
-    const ProcResult selfEmit =
-        runCommand({selfHost->native.string(), "emit-c", mainPath.string(), "-o", selfC.string()});
-    ASSERT_EQ(selfEmit.exitCode, 0) << selfEmit.stdoutText << "\n" << selfEmit.stderrText;
-    EXPECT_TRUE(selfEmit.stderrText.empty()) << selfEmit.stderrText;
-    for (size_t i = 0; i < compilers.size(); ++i) {
-        SCOPED_TRACE(compilers[i]);
-        const auto binPath = guard.path() / ("cli_self_cc_" + std::to_string(i));
-        const bool built = buildStandaloneProgram(selfC, compilers[i], binPath, buildErr);
-        EXPECT_TRUE(built) << compilers[i] << ":\n" << buildErr;
-        if (!built) {
-            continue;
-        }
-        const ProcResult execRes = runCommand({binPath.string()});
-        EXPECT_EQ(execRes.exitCode, 0) << compilers[i] << ":\n" << execRes.stderrText;
-        EXPECT_TRUE(execRes.stderrText.empty()) << compilers[i] << ":\n" << execRes.stderrText;
-        EXPECT_EQ(execRes.stdoutText, "cli complete parity ok\n") << compilers[i];
+    const auto nativeBin = guard.path() / "cli_native";
+    std::vector<std::string> mods;
+    for (const auto& mod : kStdSubmodules) {
+        mods.emplace_back(mod.relPath);
     }
 
-    // 3. Self-hosted standalone native build + inline module tests with empty PATH.
-    const auto nativeBin = guard.path() / "cli_native";
-    {
-        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
-        const ProcResult buildRes =
-            runCommand({selfHost->native.string(), "build-native", mainPath.string(), "-o", nativeBin.string()});
-        ASSERT_EQ(buildRes.exitCode, 0) << buildRes.stdoutText << "\n" << buildRes.stderrText;
-        EXPECT_TRUE(buildRes.stderrText.empty()) << buildRes.stderrText;
+    ProcResult bootEmit;
+    ProcResult selfEmit;
+    ProcResult buildRes;
+    ProcResult nativeRun;
+    ProcResult modTestBatch;
 
-        const ProcResult nativeRun = runCommand({nativeBin.string()});
-        EXPECT_EQ(nativeRun.exitCode, 0) << nativeRun.stdoutText << "\n" << nativeRun.stderrText;
-        EXPECT_TRUE(nativeRun.stderrText.empty()) << nativeRun.stderrText;
-        EXPECT_EQ(nativeRun.stdoutText, "cli complete parity ok\n");
+    StriaTest::runInParallel(
+        4U,
+        [&](size_t lane) {
+            if (lane == 0U) {
+                bootEmit = runCommand({STRIA_BIN_PATH, "emit-c", mainPath.string(), "-o", bootC.string()});
+            } else if (lane == 1U) {
+                selfEmit = StriaTest::runCommandWithEnv(
+                    {selfHost->native.string(), "emit-c", mainPath.string(), "-o", selfC.string()},
+                    {{"STRIA_STD_DIR", selfHost->stdDir.string()}});
+            } else if (lane == 2U) {
+                buildRes = StriaTest::runCommandWithEnv(
+                    {selfHost->native.string(), "build-native", mainPath.string(), "-o", nativeBin.string()},
+                    {{"STRIA_STD_DIR", selfHost->stdDir.string()}, {"PATH", ""}});
+                if (buildRes.exitCode == 0) {
+                    nativeRun = StriaTest::runCommandWithEnv({nativeBin.string()}, {{"PATH", ""}});
+                }
+            } else {
+                modTestBatch = StriaSelfHost::runStdModuleBatchInlineTests(
+                    selfHost->native.string(), selfHost->stdDir, mods, {"--backend=native"}, {{"PATH", ""}}, false);
+            }
+        },
+        4U);
 
-        for (const auto& mod : kStdSubmodules) {
-            SCOPED_TRACE(mod.relPath);
-            const ProcResult modTest =
-                runCommand({selfHost->native.string(), "test", (selfHost->stdDir / mod.relPath).string(),
-                            "--no-tests=error", "--filter", mod.testFilter});
-            EXPECT_EQ(modTest.exitCode, 0) << modTest.stdoutText << "\n" << modTest.stderrText;
-            EXPECT_TRUE(modTest.stderrText.empty()) << modTest.stderrText;
-            EXPECT_NE(modTest.stdoutText.find("test result: ok."), std::string::npos) << modTest.stdoutText;
+    ASSERT_EQ(bootEmit.exitCode, 0) << bootEmit.stderrText;
+    EXPECT_TRUE(bootEmit.stderrText.empty()) << bootEmit.stderrText;
+    ASSERT_EQ(selfEmit.exitCode, 0) << selfEmit.stdoutText << "\n" << selfEmit.stderrText;
+    EXPECT_TRUE(selfEmit.stderrText.empty()) << selfEmit.stderrText;
+
+    std::vector<StriaSelfHost::MultiCompilerC11Result> bootRuns;
+    std::vector<StriaSelfHost::MultiCompilerC11Result> selfRuns;
+    StriaTest::runInParallel(
+        2U,
+        [&](size_t lane) {
+            if (lane == 0U) {
+                bootRuns = StriaSelfHost::buildAndRunStrictC11Parallel(bootC, guard.path(), "cli_boot_cc", compilers);
+            } else {
+                selfRuns = StriaSelfHost::buildAndRunStrictC11Parallel(selfC, guard.path(), "cli_self_cc", compilers);
+            }
+        },
+        2U);
+
+    for (const auto& r : bootRuns) {
+        SCOPED_TRACE("boot " + r.compiler);
+        EXPECT_TRUE(r.built) << r.compiler << ":\n" << r.buildErr;
+        if (!r.built) {
+            continue;
         }
+        EXPECT_EQ(r.runRes.exitCode, 0) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_TRUE(r.runRes.stderrText.empty()) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_EQ(r.runRes.stdoutText, "cli complete parity ok\n") << r.compiler;
+    }
+    for (const auto& r : selfRuns) {
+        SCOPED_TRACE("self " + r.compiler);
+        EXPECT_TRUE(r.built) << r.compiler << ":\n" << r.buildErr;
+        if (!r.built) {
+            continue;
+        }
+        EXPECT_EQ(r.runRes.exitCode, 0) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_TRUE(r.runRes.stderrText.empty()) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_EQ(r.runRes.stdoutText, "cli complete parity ok\n") << r.compiler;
+    }
+
+    ASSERT_EQ(buildRes.exitCode, 0) << buildRes.stdoutText << "\n" << buildRes.stderrText;
+    EXPECT_TRUE(buildRes.stderrText.empty()) << buildRes.stderrText;
+    EXPECT_EQ(nativeRun.exitCode, 0) << nativeRun.stdoutText << "\n" << nativeRun.stderrText;
+    EXPECT_TRUE(nativeRun.stderrText.empty()) << nativeRun.stderrText;
+    EXPECT_EQ(nativeRun.stdoutText, "cli complete parity ok\n");
+
+    EXPECT_EQ(modTestBatch.exitCode, 0) << modTestBatch.stdoutText << "\n" << modTestBatch.stderrText;
+    EXPECT_TRUE(modTestBatch.stderrText.empty()) << modTestBatch.stderrText;
+    EXPECT_NE(modTestBatch.stdoutText.find("test result: ok."), std::string::npos) << modTestBatch.stdoutText;
+    for (const auto& mod : kStdSubmodules) {
+        EXPECT_NE(modTestBatch.stdoutText.find(std::string("PASS ") + mod.testFilter), std::string::npos)
+            << mod.relPath << "\n"
+            << modTestBatch.stdoutText;
+    }
+#else
+    const ProcResult bootEmit = runCommand({STRIA_BIN_PATH, "emit-c", mainPath.string(), "-o", bootC.string()});
+    ASSERT_EQ(bootEmit.exitCode, 0) << bootEmit.stderrText;
+    EXPECT_TRUE(bootEmit.stderrText.empty()) << bootEmit.stderrText;
+    const auto bootRuns = StriaSelfHost::buildAndRunStrictC11Parallel(bootC, guard.path(), "cli_boot_cc", compilers);
+    for (const auto& r : bootRuns) {
+        SCOPED_TRACE(r.compiler);
+        EXPECT_TRUE(r.built) << r.compiler << ":\n" << r.buildErr;
+        if (!r.built) {
+            continue;
+        }
+        EXPECT_EQ(r.runRes.exitCode, 0) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_TRUE(r.runRes.stderrText.empty()) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_EQ(r.runRes.stdoutText, "cli complete parity ok\n") << r.compiler;
     }
 #endif
 }
