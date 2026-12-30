@@ -1315,4 +1315,81 @@ fn main() {
     (void)compileAndRunKernelC(u, "stria_kernel_distinct", /*useAsan=*/true);
 }
 
+TEST(KernelRvsdgTest, RvsdgBranchBceSsaTrailAndPerFunctionStateIsolation)
+{
+    constexpr std::string_view kSrc = R"(
+module rvsdg_isolation
+
+fn branch_no_leak(buf: view [i32], idx: usize, do_oob_else: bool) -> i32 {
+    var acc: i32 = 0
+    if idx < Slice.len(buf) {
+        let shadow = buf[idx]
+        acc = acc +% shadow
+    } else if do_oob_else {
+        let shadow = buf[idx]
+        acc = acc +% shadow
+    }
+    for i in 0usize..Slice.len(buf) {
+        let cur = buf[i]
+        acc = acc +% cur
+    }
+    if do_oob_else {
+        acc = acc +% buf[idx]
+    }
+    acc
+}
+
+fn signed_loop_no_leak(buf: view [i32], sidx: i32) -> i32 {
+    var acc: i32 = 0
+    for i in 0..4 {
+        let _ = i
+        acc = acc +% 1
+    }
+    if sidx < 4 {
+        let arr: [i32; 4] = [1, 2, 3, 4]
+        acc = acc +% arr[usize.trunc(sidx)]
+    }
+    let _ = buf
+    acc
+}
+
+fn second_fn_isolated(a: i32, b: i32, buf: view [i32]) -> i32 {
+    let dead = a +% 77
+    let x = a +% b
+    let y = b +% a
+    var acc: i32 = x +% y
+    for i in 0usize..Slice.len(buf) {
+        acc = acc +% buf[i]
+    }
+    acc
+}
+
+fn main() {
+    let data: [i32; 3] = [10, 20, 30]
+    let ok = branch_no_leak(Slice.as_view(data), 1usize, false)
+    assert(ok == 80)
+    let iso = second_fn_isolated(2, 3, Slice.as_view(data))
+    assert(iso == 70)
+    let _ = signed_loop_no_leak(Slice.as_view(data), -1)
+}
+)";
+    const auto u = checkKernelRvsdgSource(kSrc);
+    ASSERT_FALSE(u.diags.hasErrors()) << u.diags.renderHuman(u.sources);
+
+    const Stria::RvsdgModule mod = Stria::buildAndOptimizeRvsdg(u.ast, u.strings, u.sema);
+    ASSERT_EQ(mod.functions.size(), 4U);
+
+    // branch_no_leak: then-branch buf[idx] + counted-for buf[i] = 2. Else-branch and post-if buf[idx] stay unproven.
+    EXPECT_EQ(mod.functions[0].bceEliminated, 2U);
+    // signed_loop_no_leak: for-loop non_neg must not leak to signed sidx < 4 indexing arr[sidx].
+    EXPECT_EQ(mod.functions[1].bceEliminated, 0U);
+    // second_fn_isolated: per-function relative GVN/BCE/DCE still optimizes CSE, BCE, and DCE cleanly.
+    EXPECT_GE(mod.functions[2].cseEliminated, 1U);
+    EXPECT_EQ(mod.functions[2].bceEliminated, 1U);
+    EXPECT_GE(mod.functions[2].dceEliminated, 1U);
+
+    // Verify the unproven negative index in signed_loop_no_leak still traps at runtime (no leaked non_neg).
+    (void)compileAndRunKernelC(u, "stria_rvsdg_iso", /*useAsan=*/false, /*expectNonZeroExit=*/true);
+}
+
 } // namespace
