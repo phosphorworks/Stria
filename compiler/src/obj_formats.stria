@@ -187,6 +187,12 @@ pub struct ExternCallFixup {
     sym_index: u32,
 }
 
+@flat
+pub struct RodataPtrReloc {
+    patch_offset: u32,
+    target_offset: u32,
+}
+
 pub struct MachinePayload {
     arch: u8,
     text: Vec[u8],
@@ -199,6 +205,7 @@ pub struct MachinePayload {
     x86_rw_fixups: Vec[X86RwFixup],
     arm64_rodata_fixups: Vec[Arm64RodataFixup],
     arm64_rw_fixups: Vec[Arm64RodataFixup],
+    rodata_ptr_relocs: Vec[RodataPtrReloc],
     extern_import_syms: Vec[String],
     extern_import_libs: Vec[String],
     extern_call_fixups: Vec[ExternCallFixup],
@@ -456,6 +463,25 @@ fn patch_arm64_rodata(
     true
 }
 
+fn patch_rodata_ptrs(inout rodata: Vec[u8], relocs: view [RodataPtrReloc], rodata_vaddr: u64) -> bool {
+    let rlen = u64.from(Vec.len(rodata))
+    let n = Slice.len(relocs)
+    for i in 0usize..n {
+        let fx = relocs[i]
+        let poff = u64.from(fx.patch_offset)
+        let toff = u64.from(fx.target_offset)
+        if (poff > rlen) or ((rlen - poff) < 8u64) or (toff > rlen) {
+            return false
+        }
+        let target_va = rodata_vaddr + toff
+        let p = usize.from(fx.patch_offset)
+        for b in 0usize..8usize {
+            rodata[p + b] = u8.trunc((target_va >> u64.from(b * 8usize)) & 0xFFu64)
+        }
+    }
+    true
+}
+
 fn push_phdr(
     inout out: bin.BinWriter,
     p_type: u32,
@@ -659,7 +685,15 @@ pub fn build_elf64_executable_for_os(in payload: MachinePayload, os_abi: u8) -> 
     bin.BinWriter.write_bytes(inout out, Vec.as_slice(text))
     if has_rodata {
         pad_to(inout out, usize.trunc(rodata_file_off))
-        bin.BinWriter.write_bytes(inout out, Vec.as_slice(payload.rodata))
+        if Vec.len(payload.rodata_ptr_relocs) > 0usize {
+            var ro_patched = copy_bytes(Vec.as_slice(payload.rodata))
+            if !patch_rodata_ptrs(inout ro_patched, Vec.as_slice(payload.rodata_ptr_relocs), rodata_vaddr) {
+                return Option.[Vec[u8]].None
+            }
+            bin.BinWriter.write_bytes(inout out, Vec.as_slice(ro_patched))
+        } else {
+            bin.BinWriter.write_bytes(inout out, Vec.as_slice(payload.rodata))
+        }
     }
     if has_rw {
         pad_to(inout out, usize.trunc(rw_file_off))
@@ -1617,7 +1651,15 @@ fn build_elf64_dynamic_executable_impl(
     // .rodata (in PF_R segment) and .text (in separate PF_R | PF_X segment).
     pad_to(inout out, usize.trunc(rodata_off))
     if rodata_len > 0u64 {
-        bin.BinWriter.write_bytes(inout out, Vec.as_slice(payload.rodata))
+        if Vec.len(payload.rodata_ptr_relocs) > 0usize {
+            var ro_patched = copy_bytes(Vec.as_slice(payload.rodata))
+            if !patch_rodata_ptrs(inout ro_patched, Vec.as_slice(payload.rodata_ptr_relocs), rodata_vaddr) {
+                return Option.[Vec[u8]].None
+            }
+            bin.BinWriter.write_bytes(inout out, Vec.as_slice(ro_patched))
+        } else {
+            bin.BinWriter.write_bytes(inout out, Vec.as_slice(payload.rodata))
+        }
     }
     pad_to(inout out, usize.trunc(text_off))
     bin.BinWriter.write_bytes(inout out, Vec.as_slice(text))
@@ -2227,7 +2269,15 @@ pub fn build_elf64_dynamic_executable_for_os(in payload: MachinePayload, os_abi:
     bin.BinWriter.write_bytes(inout out, bin.BinWriter.as_slice(plt_bytes))
     pad_to(inout out, usize.trunc(rodata_off))
     if rodata_len > 0u64 {
-        bin.BinWriter.write_bytes(inout out, Vec.as_slice(payload.rodata))
+        if Vec.len(payload.rodata_ptr_relocs) > 0usize {
+            var ro_patched = copy_bytes(Vec.as_slice(payload.rodata))
+            if !patch_rodata_ptrs(inout ro_patched, Vec.as_slice(payload.rodata_ptr_relocs), rodata_va) {
+                return Option.[Vec[u8]].None
+            }
+            bin.BinWriter.write_bytes(inout out, Vec.as_slice(ro_patched))
+        } else {
+            bin.BinWriter.write_bytes(inout out, Vec.as_slice(payload.rodata))
+        }
     }
     pad_to(inout out, usize.trunc(dynsym_off))
     bin.BinWriter.write_bytes(inout out, bin.BinWriter.as_slice(dynsym))
@@ -2288,7 +2338,7 @@ fn pe_ascii_eq_ci(a: Str, b: Str) -> bool {
 }
 
 pub fn build_pe32plus_executable(in payload: MachinePayload) -> Option[Vec[u8]] needs Alloc {
-    if (payload.arch != ARCH_X86_64) or (!validate_arch_fixups(payload)) {
+    if (payload.arch != ARCH_X86_64) or (!validate_arch_fixups(payload)) or (Vec.len(payload.rodata_ptr_relocs) > 0usize) {
         return Option.[Vec[u8]].None
     }
     let text_len = u64.from(Vec.len(payload.text))
@@ -2794,7 +2844,7 @@ fn push_coff_symbol(
 }
 
 pub fn build_coff_object(in payload: MachinePayload) -> Option[Vec[u8]] needs Alloc {
-    if (payload.arch != ARCH_X86_64) or (!validate_arch_fixups(payload)) {
+    if (payload.arch != ARCH_X86_64) or (!validate_arch_fixups(payload)) or (Vec.len(payload.rodata_ptr_relocs) > 0usize) {
         return Option.[Vec[u8]].None
     }
     let text_len = Vec.len(payload.text)
@@ -3027,7 +3077,7 @@ pub fn build_coff_object(in payload: MachinePayload) -> Option[Vec[u8]] needs Al
 }
 
 pub fn build_macho64_executable(in payload: MachinePayload) -> Option[Vec[u8]] needs Alloc {
-    if !validate_arch_fixups(payload) {
+    if (!validate_arch_fixups(payload)) or (Vec.len(payload.rodata_ptr_relocs) > 0usize) {
         return Option.[Vec[u8]].None
     }
     let text_len = u64.from(Vec.len(payload.text))
@@ -3579,7 +3629,7 @@ pub fn build_macho64_executable(in payload: MachinePayload) -> Option[Vec[u8]] n
 }
 
 pub fn build_macho64_object(in payload: MachinePayload) -> Option[Vec[u8]] needs Alloc {
-    if !validate_arch_fixups(payload) {
+    if (!validate_arch_fixups(payload)) or (Vec.len(payload.rodata_ptr_relocs) > 0usize) {
         return Option.[Vec[u8]].None
     }
     let text_len = u64.from(Vec.len(payload.text))
@@ -5611,6 +5661,7 @@ test "obj_formats builds valid PE32+, COFF, Mach-O 64, and AArch64 ELF64 images"
         x86_rw_fixups: Vec.[X86RwFixup].new(),
         arm64_rodata_fixups: Vec.[Arm64RodataFixup].new(),
         arm64_rw_fixups: Vec.[Arm64RodataFixup].new(),
+        rodata_ptr_relocs: Vec.[RodataPtrReloc].new(),
         extern_import_syms: Vec.[String].new(),
         extern_import_libs: Vec.[String].new(),
         extern_call_fixups: Vec.[ExternCallFixup].new(),
@@ -5667,6 +5718,7 @@ test "obj_formats builds valid PE32+, COFF, Mach-O 64, and AArch64 ELF64 images"
         x86_rw_fixups: Vec.[X86RwFixup].new(),
         arm64_rodata_fixups: Vec.[Arm64RodataFixup].new(),
         arm64_rw_fixups: Vec.[Arm64RodataFixup].new(),
+        rodata_ptr_relocs: Vec.[RodataPtrReloc].new(),
         extern_import_syms: Vec.[String].new(),
         extern_import_libs: Vec.[String].new(),
         extern_call_fixups: Vec.[ExternCallFixup].new(),
@@ -5747,6 +5799,7 @@ test "obj_formats emits valid static x86-64 ELF64 headers, rodata, and rw fixups
         x86_rw_fixups: Vec.[X86RwFixup].new(),
         arm64_rodata_fixups: Vec.[Arm64RodataFixup].new(),
         arm64_rw_fixups: Vec.[Arm64RodataFixup].new(),
+        rodata_ptr_relocs: Vec.[RodataPtrReloc].new(),
         extern_import_syms: Vec.[String].new(),
         extern_import_libs: Vec.[String].new(),
         extern_call_fixups: Vec.[ExternCallFixup].new(),
@@ -5810,6 +5863,7 @@ test "obj_formats emits valid static x86-64 ELF64 headers, rodata, and rw fixups
         x86_rw_fixups: move rw_fixups3,
         arm64_rodata_fixups: Vec.[Arm64RodataFixup].new(),
         arm64_rw_fixups: Vec.[Arm64RodataFixup].new(),
+        rodata_ptr_relocs: Vec.[RodataPtrReloc].new(),
         extern_import_syms: Vec.[String].new(),
         extern_import_libs: Vec.[String].new(),
         extern_call_fixups: Vec.[ExternCallFixup].new(),
@@ -5862,6 +5916,7 @@ test "obj_formats emits valid static x86-64 ELF64 headers, rodata, and rw fixups
         x86_rw_fixups: move rw_fixups_fb,
         arm64_rodata_fixups: Vec.[Arm64RodataFixup].new(),
         arm64_rw_fixups: Vec.[Arm64RodataFixup].new(),
+        rodata_ptr_relocs: Vec.[RodataPtrReloc].new(),
         extern_import_syms: Vec.[String].new(),
         extern_import_libs: Vec.[String].new(),
         extern_call_fixups: Vec.[ExternCallFixup].new(),
@@ -5911,6 +5966,7 @@ test "obj_formats emits valid static x86-64 ELF64 headers, rodata, and rw fixups
         x86_rw_fixups: Vec.[X86RwFixup].new(),
         arm64_rodata_fixups: Vec.[Arm64RodataFixup].new(),
         arm64_rw_fixups: Vec.[Arm64RodataFixup].new(),
+        rodata_ptr_relocs: Vec.[RodataPtrReloc].new(),
         extern_import_syms: Vec.[String].new(),
         extern_import_libs: Vec.[String].new(),
         extern_call_fixups: Vec.[ExternCallFixup].new(),
@@ -5935,6 +5991,7 @@ test "obj_formats emits valid static x86-64 ELF64 headers, rodata, and rw fixups
         x86_rw_fixups: Vec.[X86RwFixup].new(),
         arm64_rodata_fixups: Vec.[Arm64RodataFixup].new(),
         arm64_rw_fixups: Vec.[Arm64RodataFixup].new(),
+        rodata_ptr_relocs: Vec.[RodataPtrReloc].new(),
         extern_import_syms: Vec.[String].new(),
         extern_import_libs: Vec.[String].new(),
         extern_call_fixups: Vec.[ExternCallFixup].new(),
@@ -5961,6 +6018,7 @@ test "obj_formats emits valid static x86-64 ELF64 headers, rodata, and rw fixups
         x86_rw_fixups: move bad_rw,
         arm64_rodata_fixups: Vec.[Arm64RodataFixup].new(),
         arm64_rw_fixups: Vec.[Arm64RodataFixup].new(),
+        rodata_ptr_relocs: Vec.[RodataPtrReloc].new(),
         extern_import_syms: Vec.[String].new(),
         extern_import_libs: Vec.[String].new(),
         extern_call_fixups: Vec.[ExternCallFixup].new(),
@@ -5988,6 +6046,7 @@ test "obj_formats emits valid static x86-64 ELF64 headers, rodata, and rw fixups
         x86_rw_fixups: move no_rw_fixups,
         arm64_rodata_fixups: Vec.[Arm64RodataFixup].new(),
         arm64_rw_fixups: Vec.[Arm64RodataFixup].new(),
+        rodata_ptr_relocs: Vec.[RodataPtrReloc].new(),
         extern_import_syms: Vec.[String].new(),
         extern_import_libs: Vec.[String].new(),
         extern_call_fixups: Vec.[ExternCallFixup].new(),
@@ -6031,6 +6090,7 @@ test "obj_formats emits valid static x86-64 ELF64 headers, rodata, and rw fixups
         x86_rw_fixups: move arm_bad_rw,
         arm64_rodata_fixups: Vec.[Arm64RodataFixup].new(),
         arm64_rw_fixups: Vec.[Arm64RodataFixup].new(),
+        rodata_ptr_relocs: Vec.[RodataPtrReloc].new(),
         extern_import_syms: Vec.[String].new(),
         extern_import_libs: Vec.[String].new(),
         extern_call_fixups: Vec.[ExternCallFixup].new(),
@@ -6056,6 +6116,7 @@ test "obj_formats emits valid static x86-64 ELF64 headers, rodata, and rw fixups
         x86_rw_fixups: Vec.[X86RwFixup].new(),
         arm64_rodata_fixups: Vec.[Arm64RodataFixup].new(),
         arm64_rw_fixups: Vec.[Arm64RodataFixup].new(),
+        rodata_ptr_relocs: Vec.[RodataPtrReloc].new(),
         extern_import_syms: Vec.[String].new(),
         extern_import_libs: Vec.[String].new(),
         extern_call_fixups: Vec.[ExternCallFixup].new(),
@@ -6089,6 +6150,7 @@ test "obj_formats emits valid static x86-64 ELF64 headers, rodata, and rw fixups
         x86_rw_fixups: Vec.[X86RwFixup].new(),
         arm64_rodata_fixups: Vec.[Arm64RodataFixup].new(),
         arm64_rw_fixups: Vec.[Arm64RodataFixup].new(),
+        rodata_ptr_relocs: Vec.[RodataPtrReloc].new(),
         extern_import_syms: Vec.[String].new(),
         extern_import_libs: Vec.[String].new(),
         extern_call_fixups: Vec.[ExternCallFixup].new(),

@@ -2779,6 +2779,10 @@ private:
                                        kRvsdgFlagPure);
             }
         }
+        if (tk == TargetKind::BuiltinHasAttr) {
+            const uint64_t bv = (m_sema.nodeTargets[id] != 0U) ? 1ULL : 0ULL;
+            return m_graph.addNode(region, RvsdgOp::ConstBool, kBoolType, sp, id, {}, bv, 0, 0, kRvsdgFlagPure);
+        }
 
         if (tk == TargetKind::GpuBarrier) {
             const RvsdgNodeId bn = m_graph.addNode(region, RvsdgOp::GpuBarrier, kUnitType, sp, id, {m_state});

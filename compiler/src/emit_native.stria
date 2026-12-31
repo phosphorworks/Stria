@@ -10049,6 +10049,30 @@ fn emit_call_expr_inner(
         x86_64.mov_ri64(inout em.cb, x86_64.RAX, sr.const_builtin_u64s[usize.from(target)])
         return true
     }
+    if tk == sema.TGT_BUILTIN_HAS_ATTR {
+        x86_64.mov_ri64(inout em.cb, x86_64.RAX, u64.from(target))
+        return true
+    }
+    if tk == sema.TGT_BUILTIN_REFLECT_SLICE {
+        let (ok, ro_off, cnt) = emit_native_data.get_or_emit_reflect_slice_rodata(inout em, sr, usize.from(target))
+        if !ok {
+            diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, id), "cannot emit native static reflection table")
+            return false
+        }
+        let slot = emit_native_model.alloc_slot(inout em, 16u64, 8u64)
+        if cnt == 0u64 {
+            x86_64.xor_rr32(inout em.cb, x86_64.RCX, x86_64.RCX)
+            x86_64.mov_mr64(inout em.cb, x86_64.RBP, slot, x86_64.RCX)
+            x86_64.mov_mr64(inout em.cb, x86_64.RBP, slot + 8, x86_64.RCX)
+        } else {
+            x86_64.lea_rip_rodata(inout em.cb, x86_64.RCX, ro_off)
+            x86_64.mov_mr64(inout em.cb, x86_64.RBP, slot, x86_64.RCX)
+            x86_64.mov_ri64_fast(inout em.cb, x86_64.RDX, cnt)
+            x86_64.mov_mr64(inout em.cb, x86_64.RBP, slot + 8, x86_64.RDX)
+        }
+        x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, slot)
+        return true
+    }
 
     // 5. Distinct wrap/unwrap and linear struct unpack.
     if (tk == sema.TGT_DISTINCT_NEW) or (tk == sema.TGT_DISTINCT_RAW) {
@@ -20562,6 +20586,16 @@ fn emit_for_stmt(
                     emit_native_model.emit_copy_bytes(inout em, x86_64.RDI, x86_64.RAX, esz)
                 }
             }
+        } else if (pat != ast.INVALID_NODE) and (pool.kinds[usize.from(pat)] != ast.NODE_PATTERN_WILD) {
+            let pat_addr_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+            x86_64.mov_mr64(inout em.cb, x86_64.RBP, pat_addr_slot, x86_64.RAX)
+            if !emit_native_data.emit_bind_pattern_from_addr(inout em, pool, sr, pat, pat_addr_slot, elem_ty, false, inout diags) {
+                emit_native_model.pop_scope_discard(inout em)
+                rvsdg_native.bce_restore(inout em.bce, bce_loop)
+                rvsdg_native.gvn_restore(inout em.gvn, gvn_tc_loop)
+                return false
+            }
+            rvsdg_native.gvn_clear(inout em.gvn)
         }
 
         Vec.push(
@@ -20663,6 +20697,14 @@ fn emit_for_stmt(
                 emit_native_model.emit_copy_bytes(inout em, x86_64.RDI, x86_64.RAX, esz)
             }
         }
+    } else if (pat != ast.INVALID_NODE) and (pool.kinds[usize.from(pat)] != ast.NODE_PATTERN_WILD) {
+        if !emit_native_data.emit_bind_pattern_from_addr(inout em, pool, sr, pat, cur_ptr_slot, elem_ty, false, inout diags) {
+            emit_native_model.pop_scope_discard(inout em)
+            rvsdg_native.bce_restore(inout em.bce, bce_loop)
+            rvsdg_native.gvn_restore(inout em.gvn, gvn_sl_loop)
+            return false
+        }
+        rvsdg_native.gvn_clear(inout em.gvn)
     }
 
     Vec.push(
@@ -25062,7 +25104,8 @@ fn finalize_native_elf64_image(
     } else {
         base_bss
     }
-    let payload = emit_native_model.build_x86_64_payload(em.cb, Vec.as_slice(em.rodata), bss_size, 0u32)
+    var payload = emit_native_model.build_x86_64_payload(em.cb, Vec.as_slice(em.rodata), bss_size, 0u32)
+    Vec.extend_from_slice(inout payload.rodata_ptr_relocs, Vec.as_slice(em.rodata_ptr_relocs))
     let built = if em.is_dynamic_elf {
         let got_fixups = emit_native_model.build_x86_64_got_fixups(em.cb)
         var libs_copy = Vec.[String].with_capacity(Vec.len(em.dyn_needed_libs))
@@ -26138,7 +26181,15 @@ fn emit_program_native_elf64_for_os_with_dce_parallel(
     let inline_info = emit_native_inline.compute_combined_inline_analysis(pool, sr, strings, dce)
     var em = init_native_elf64_emitter(strings, sr, rm, dce, inline_info, target_os, link_opts)
 
-    // Pre-emit reachable [Str; N] constant tables so workers share them read-only without duplication.
+    // Pre-emit reachable [Str; N] constant tables and static reflection tables so workers share them read-only.
+    let reflect_count = Vec.len(sr.reflect_slices)
+    for ri in 0usize..reflect_count {
+        let (rok, _, _) = emit_native_data.get_or_emit_reflect_slice_rodata(inout em, sr, ri)
+        if !rok {
+            diag.error(inout diags, "E_EMIT_NATIVE", source.span_invalid(), "cannot emit native static reflection table")
+            return Vec.[u8].new()
+        }
+    }
     let const_count = Vec.len(sr.consts)
     for ci in 0usize..const_count {
         if (ci < Vec.len(dce.consts)) and (dce.consts[ci] == 0u8) {

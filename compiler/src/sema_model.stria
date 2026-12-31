@@ -258,6 +258,8 @@ pub const TGT_SAMPLER_GATHER_COMPARE: u8 = 236u8
 pub const TGT_SYS_CAPTURE_BACKTRACE: u8 = 237u8
 pub const TGT_MATRIX_NEW: u8 = 238u8
 pub const TGT_MATRIX_DIAG: u8 = 239u8
+pub const TGT_BUILTIN_REFLECT_SLICE: u8 = 240u8
+pub const TGT_BUILTIN_HAS_ATTR: u8 = 241u8
 
 // Sub-operation ids for TGT_GPU_ATOMIC.
 pub const GPU_ATOMIC_ADD: u32 = 0u32
@@ -944,6 +946,13 @@ pub struct ImplDeclSummary {
     method_fn_indices: Vec[u32],
 }
 
+@flat
+pub struct StaticReflectSlice {
+    elem_type: u32,
+    elem_start: u32,
+    elem_count: u32,
+}
+
 pub struct SemaResult {
     types: types.TypePool,
     node_types: Vec[u32],
@@ -982,11 +991,14 @@ pub struct SemaResult {
     tests: Vec[TestInfo],
     impl_decls: Vec[ImplDeclSummary],
     custom_attrs: Vec[CustomAttrInstance],
+    reflect_slices: Vec[StaticReflectSlice],
     capture_backtrace_fns: Vec[u32],
 
     c_error_type: u32,
     target_os_type: u32,
     target_arch_type: u32,
+    field_info_type: u32,
+    variant_info_type: u32,
     entry_module_id: u32,
     entry_main_fn_idx: u32,
     uses_syscall: bool,
@@ -1106,10 +1118,13 @@ pub fn make_sema_result(node_count: usize, entry_mod: u32) -> SemaResult needs A
         tests: Vec.[TestInfo].new(),
         impl_decls: Vec.[ImplDeclSummary].new(),
         custom_attrs: Vec.[CustomAttrInstance].new(),
+        reflect_slices: Vec.[StaticReflectSlice].new(),
         capture_backtrace_fns: Vec.[u32].new(),
         c_error_type: types.TY_ERROR,
         target_os_type: types.TY_ERROR,
         target_arch_type: types.TY_ERROR,
+        field_info_type: types.TY_ERROR,
+        variant_info_type: types.TY_ERROR,
         entry_module_id: entry_mod,
         entry_main_fn_idx: INVALID_INDEX,
         uses_syscall: false,
@@ -1604,6 +1619,8 @@ pub struct Checker {
 
     // Direct symbol-id table mapping interned names to built-in type tags (0 = none).
     builtin_sym_tag: Vec[u8],
+    template_custom_attrs: Vec[CustomAttrInstance],
+    custom_attrs_collected: bool,
 }
 
 const BUILTIN_TAG_COUNT: usize = 46usize
@@ -1790,6 +1807,29 @@ pub fn new_checker(node_count: usize, mod_count: usize, entry_mod: u32, inout st
     let tarch_ty = types.add_enum(inout out.types, move tarch_ei)
     out.target_arch_type = tarch_ty
 
+    // Register built-in prelude FieldInfo and VariantInfo view structs for compile-time reflection.
+    var fi_si = types.make_struct_info(intern.intern(inout strings, "FieldInfo"), ast.INVALID_NODE, 0u32, true)
+    fi_si.is_view = true
+    Vec.push(inout fi_si.fields, types.FieldInfo.{ name: intern.intern(inout strings, "name"), ty: types.TY_STR, is_cold: false })
+    Vec.push(inout fi_si.fields, types.FieldInfo.{ name: intern.intern(inout strings, "type_name"), ty: types.TY_STR, is_cold: false })
+    Vec.push(inout fi_si.fields, types.FieldInfo.{ name: intern.intern(inout strings, "type_id"), ty: types.TY_U64, is_cold: false })
+    Vec.push(inout fi_si.fields, types.FieldInfo.{ name: intern.intern(inout strings, "offset"), ty: types.TY_USIZE, is_cold: false })
+    Vec.push(inout fi_si.fields, types.FieldInfo.{ name: intern.intern(inout strings, "size"), ty: types.TY_USIZE, is_cold: false })
+    Vec.push(inout fi_si.fields, types.FieldInfo.{ name: intern.intern(inout strings, "align"), ty: types.TY_USIZE, is_cold: false })
+    Vec.push(inout fi_si.fields, types.FieldInfo.{ name: intern.intern(inout strings, "is_pub"), ty: types.TY_BOOL, is_cold: false })
+    let fi_ty = types.add_struct(inout out.types, move fi_si)
+    out.field_info_type = fi_ty
+
+    var vi_si = types.make_struct_info(intern.intern(inout strings, "VariantInfo"), ast.INVALID_NODE, 0u32, true)
+    vi_si.is_view = true
+    Vec.push(inout vi_si.fields, types.FieldInfo.{ name: intern.intern(inout strings, "name"), ty: types.TY_STR, is_cold: false })
+    Vec.push(inout vi_si.fields, types.FieldInfo.{ name: intern.intern(inout strings, "tag"), ty: types.TY_U32, is_cold: false })
+    Vec.push(inout vi_si.fields, types.FieldInfo.{ name: intern.intern(inout strings, "payload_type_name"), ty: types.TY_STR, is_cold: false })
+    Vec.push(inout vi_si.fields, types.FieldInfo.{ name: intern.intern(inout strings, "payload_size"), ty: types.TY_USIZE, is_cold: false })
+    Vec.push(inout vi_si.fields, types.FieldInfo.{ name: intern.intern(inout strings, "has_payload"), ty: types.TY_BOOL, is_cold: false })
+    let vi_ty = types.add_struct(inout out.types, move vi_si)
+    out.variant_info_type = vi_ty
+
     var envs = Vec.[ModEnv].with_capacity(mod_count)
     for _ in 0usize..mod_count {
         Vec.push(inout envs, new_mod_env())
@@ -1973,6 +2013,8 @@ pub fn new_checker(node_count: usize, mod_count: usize, entry_mod: u32, inout st
         alias_resolve_state: Vec.[u8].new(),
         capset_resolve_state: Vec.[u8].new(),
         builtin_sym_tag: move builtin_sym_tag,
+        template_custom_attrs: Vec.[CustomAttrInstance].new(),
+        custom_attrs_collected: false,
     }
 }
 
@@ -2289,8 +2331,14 @@ pub fn check_inout_assignable(
     diag.error(inout diags, "E_SEMA_TYPE_MISMATCH", sp, String.as_str(msg))
 }
 
-pub fn is_copyable_view(in pool: types.TypePool, ty: u32) -> bool {
-    let k = types.kind_of(pool, ty)
+pub fn is_copyable_view(in sr: SemaResult, ty: u32) -> bool {
+    if (ty == sr.field_info_type) or (ty == sr.variant_info_type) {
+        return true
+    }
+    let k = types.kind_of(sr.types, ty)
+    if (k == types.TK_STRUCT) and sr.types.structs[usize.from(types.payload_of(sr.types, ty))].is_attr {
+        return true
+    }
     if (k == types.TK_STR) or (k == types.TK_CSTR) or (k == types.TK_ERROR_TRACE) or (k == types.TK_CAP_HANDLER) or
         (k == types.TK_SAMPLER2D) or (k == types.TK_SAMPLER2D_ARRAY) or (k == types.TK_STORAGE_IMAGE2D) or
         (k == types.TK_TEXTURE2D) or (k == types.TK_SAMPLER) or (k == types.TK_SAMPLER3D) or
@@ -2298,13 +2346,13 @@ pub fn is_copyable_view(in pool: types.TypePool, ty: u32) -> bool {
         return true
     }
     if k == types.TK_ARRAY {
-        return is_copyable_view(pool, pool.arrays[usize.from(types.payload_of(pool, ty))].elem)
+        return is_copyable_view(sr, sr.types.arrays[usize.from(types.payload_of(sr.types, ty))].elem)
     }
     if k == types.TK_VIEW_SLICE {
-        return !pool.view_slices[usize.from(types.payload_of(pool, ty))].is_mut
+        return !sr.types.view_slices[usize.from(types.payload_of(sr.types, ty))].is_mut
     }
     if k == types.TK_FN_TYPE {
-        let ck = pool.fn_types[usize.from(types.payload_of(pool, ty))].kind
+        let ck = sr.types.fn_types[usize.from(types.payload_of(sr.types, ty))].kind
         return (ck == types.CLOSURE_FN) or (ck == types.CLOSURE_PAR_FN)
     }
     false

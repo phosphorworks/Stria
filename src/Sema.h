@@ -67,6 +67,8 @@ enum class TargetKind : uint16_t {
     BuiltinOffsetOf,
     BuiltinAbiHash,
     BuiltinStaticAssert,
+    BuiltinReflectSlice,
+    BuiltinHasAttr,
     SimdNew,
     SimdSplat,
     SimdLoad,
@@ -1055,6 +1057,12 @@ struct ImplDeclSummary
     std::vector<uint32_t> methodFnIndices;
 };
 
+struct StaticReflectSlice
+{
+    TypeId elemType = kErrorType;
+    std::vector<ConstValue> elements;
+};
+
 struct SemaResult
 {
     TypePool types;
@@ -1093,6 +1101,7 @@ struct SemaResult
     std::vector<TestDeclInfo> tests;
     std::vector<ImplDeclSummary> implDecls;
     std::vector<CustomAttrInstance> customAttrs;
+    std::vector<StaticReflectSlice> reflectSlices;
     std::vector<std::string> externLinkLibs;
     std::vector<std::string> cIncludeHeaders;
     std::vector<std::string> cIncludeDirs;
@@ -1113,6 +1122,8 @@ struct SemaResult
     TypeId cppErrorType = kErrorType;
     TypeId targetOsType = kErrorType;
     TypeId targetArchType = kErrorType;
+    TypeId fieldInfoType = kErrorType;
+    TypeId variantInfoType = kErrorType;
     std::vector<uint32_t> coercedFnValues; // Unique fnIdx values coerced to FnType.
     std::unordered_map<NodeId, TypeId> fallibleErrTypes; // Error type produced by a fallible CallExpr.
     std::unordered_set<NodeId> tailCallNodes; // Verified self-tail-call CallExpr nodes inside @tailcall functions.
