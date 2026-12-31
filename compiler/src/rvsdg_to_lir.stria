@@ -440,6 +440,137 @@ fn region_has_calls(in g: rvsdg.RvsdgGraph, reg: u32) -> bool {
     false
 }
 
+fn collect_tail_callees_in_region(in g: rvsdg.RvsdgGraph, reg: u32, in_tail: bool, inout out_callees: Vec[usize]) -> bool needs Alloc {
+    if reg == rvsdg.INVALID_REGION { return false }
+    let r_res = if g.region_result_count[usize.from(reg)] >= 2u32 {
+        g.port_pool[usize.from(g.region_result_start[usize.from(reg)]) + 1usize]
+    } else {
+        rvsdg.INVALID_NODE
+    }
+    var cur = g.region_first_node[usize.from(reg)]
+    loop {
+        if cur == rvsdg.INVALID_NODE { break }
+        let ci = usize.from(cur)
+        let op = g.node_ops[ci]
+        let is_ = usize.from(g.node_input_start[ci])
+        let ic = g.node_input_count[ci]
+        if op == rvsdg.OP_OPAQUE_STMT {
+            return true
+        }
+        if (op == rvsdg.OP_OPAQUE_EXPR) and in_tail and (cur == r_res) {
+            return true
+        }
+        if (op == rvsdg.OP_CALL) and in_tail and (cur == r_res) {
+            Vec.push(inout out_callees, usize.from(g.node_aux[ci]))
+        } else if (op == rvsdg.OP_RETURN) and (ic >= 2u32) {
+            let rv = g.input_pool[is_ + 1usize]
+            if rv != rvsdg.INVALID_NODE {
+                let rv_i = usize.from(rv)
+                let rv_op = g.node_ops[rv_i]
+                if rv_op == rvsdg.OP_CALL {
+                    Vec.push(inout out_callees, usize.from(g.node_aux[rv_i]))
+                } else if rv_op == rvsdg.OP_OPAQUE_EXPR {
+                    return true
+                } else if (rv_op == rvsdg.OP_GAMMA) or (rv_op == rvsdg.OP_SWITCH) {
+                    let greg = g.node_aux[rv_i]
+                    let ss = usize.from(g.region_sub_start[usize.from(greg)])
+                    let sc = usize.from(g.region_sub_count[usize.from(greg)])
+                    for k in 0usize..sc {
+                        if collect_tail_callees_in_region(g, g.subregion_pool[ss + k], true, inout out_callees) {
+                            return true
+                        }
+                    }
+                } else if rv_op == rvsdg.OP_CATCH {
+                    if collect_tail_callees_in_region(g, g.node_aux[rv_i], true, inout out_callees) {
+                        return true
+                    }
+                }
+            }
+        } else if (op == rvsdg.OP_GAMMA) or (op == rvsdg.OP_SWITCH) {
+            let greg = g.node_aux[ci]
+            let sub_tail = in_tail and (cur == r_res)
+            let ss = usize.from(g.region_sub_start[usize.from(greg)])
+            let sc = usize.from(g.region_sub_count[usize.from(greg)])
+            for k in 0usize..sc {
+                if collect_tail_callees_in_region(g, g.subregion_pool[ss + k], sub_tail, inout out_callees) {
+                    return true
+                }
+            }
+        } else if op == rvsdg.OP_THETA {
+            let treg = g.node_aux[ci]
+            if collect_tail_callees_in_region(g, treg, false, inout out_callees) {
+                return true
+            }
+        } else if op == rvsdg.OP_CATCH {
+            if collect_tail_callees_in_region(g, g.node_aux[ci], in_tail and (cur == r_res), inout out_callees) {
+                return true
+            }
+        }
+        cur = g.node_next_in_region[ci]
+    }
+    false
+}
+
+fn is_tail_call_in_cycle(
+    in em: emit_native_model.NativeEmitter,
+    in g: rvsdg.RvsdgGraph,
+    in rm: rvsdg.RvsdgModule,
+    in sr: sema.SemaResult,
+    start_fi: usize,
+    target_fi: usize,
+) -> bool needs Alloc {
+    if start_fi == target_fi {
+        return true
+    }
+    var work = Vec.[usize].with_capacity(8usize)
+    var seen = Vec.[usize].with_capacity(16usize)
+    var callees = Vec.[usize].with_capacity(8usize)
+    Vec.push(inout work, start_fi)
+    Vec.push(inout seen, start_fi)
+    loop {
+        match Vec.pop(inout work) {
+            .Some(fi) => {
+                if fi >= Vec.len(sr.fns) {
+                    return true
+                }
+                if (!sr.fns[fi].has_body) or sr.fns[fi].is_extern_c {
+                    continue
+                }
+                if (fi >= Vec.len(em.fn_to_rvsdg_idx)) or (em.fn_to_rvsdg_idx[fi] == sema.INVALID_INDEX) {
+                    return true
+                }
+                let rf = rm.functions[usize.from(em.fn_to_rvsdg_idx[fi])]
+                Vec.clear(inout callees)
+                if collect_tail_callees_in_region(g, rf.root_region, true, inout callees) {
+                    return true
+                }
+                for i in 0usize..Vec.len(callees) {
+                    let cfi = callees[i]
+                    if cfi == target_fi {
+                        return true
+                    }
+                    var found = false
+                    for si in 0usize..Vec.len(seen) {
+                        if seen[si] == cfi {
+                            found = true
+                            break
+                        }
+                    }
+                    if !found {
+                        if Vec.len(seen) >= 16usize {
+                            return true
+                        }
+                        Vec.push(inout seen, cfi)
+                        Vec.push(inout work, cfi)
+                    }
+                }
+            }
+            .None => { break }
+        }
+    }
+    false
+}
+
 fn gate_check_region(
     inout gc: GateCheck,
     in em: emit_native_model.NativeEmitter,
@@ -968,16 +1099,11 @@ fn gate_check_region(
                     }
                 }
             }
-            // Defer tail-position infallible calls unless the callee is an inlinable non-recursive leaf helper.
-            if in_tail and (cur == r_res_val) and (sr.fns[callee_fi].error_type == types.TY_ERROR) {
-                let is_inline_tail = (callee_fi != gc.fn_idx) and (callee_fi < Vec.len(em.inline_candidates)) and
-                    (em.inline_candidates[callee_fi] != 0u8) and
-                    (callee_fi < Vec.len(em.fn_to_rvsdg_idx)) and (em.fn_to_rvsdg_idx[callee_fi] != sema.INVALID_INDEX) and
-                    (!region_has_calls(g, rm.functions[usize.from(em.fn_to_rvsdg_idx[callee_fi])].root_region))
-                if !is_inline_tail {
-                    gc.ok = false
-                    return
-                }
+            // Defer self-recursive and mutually-recursive tail calls to the AST tail-call emitter.
+            if in_tail and (cur == r_res_val) and (sr.fns[callee_fi].error_type == types.TY_ERROR) and
+                is_tail_call_in_cycle(em, g, rm, sr, callee_fi, gc.fn_idx) {
+                gc.ok = false
+                return
             }
             let expected_args = Vec.len(sr.fns[callee_fi].params)
             if usize.from(ic) != (1usize + expected_args) {
@@ -1051,7 +1177,8 @@ fn gate_check_region(
         if op == rvsdg.OP_RETURN {
             if ic >= 2u32 {
                 let rv = g.input_pool[is_ + 1usize]
-                if (g.node_ops[usize.from(rv)] == rvsdg.OP_CALL) and (gc.fn_err_ty == types.TY_ERROR) {
+                if (g.node_ops[usize.from(rv)] == rvsdg.OP_CALL) and (gc.fn_err_ty == types.TY_ERROR) and
+                    is_tail_call_in_cycle(em, g, rm, sr, usize.from(g.node_aux[usize.from(rv)]), gc.fn_idx) {
                     gc.ok = false
                     return
                 }
@@ -1875,23 +2002,44 @@ fn is_used_as_index_store_base(in g: rvsdg.RvsdgGraph, reg: u32, target: u32, de
     false
 }
 
-// Matches a Vec base node to (root_lid, field_idx, byte_offset) for counted-for BCE versioning.
+const VER_SLICE_INOUT: u32 = 0xFFFF_FFFEu32
+const VER_SLICE_NODE: u32 = 0xFFFF_FFFDu32
+
+// Matches a Vec or slice base node to (root_lid, field_idx, byte_offset) for counted-for BCE versioning.
 fn match_invariant_vec_base(
     in lo: Lowerer,
     in g: rvsdg.RvsdgGraph,
     in tp: types.TypePool,
+    treg: u32,
     base_n: u32,
 ) -> (bool, u32, u32, u64) needs Alloc {
     let bi = usize.from(base_n)
     let bty = emit_native_model.unwrap_distinct(tp, g.node_types[bi])
-    if types.kind_of(tp, bty) != types.TK_VEC {
+    let bkind = types.kind_of(tp, bty)
+    let bop = g.node_ops[bi]
+    if (bkind == types.TK_VIEW_SLICE) or (bkind == types.TK_STR) {
+        if bop == rvsdg.OP_LOCAL_LOAD {
+            let lid = g.node_aux[bi]
+            let si = find_slot(lo, lid)
+            if (si < Vec.len(lo.slot_lids)) and (lo.slot_kinds[si] == LSLOT_INOUT_SLICE) {
+                return (true, lid, VER_SLICE_INOUT, 0u64)
+            }
+        }
+        if g.node_regions[bi] != treg {
+            let (bk, _, _) = get_node_val(lo, base_n)
+            if bk == VAL_PAIR {
+                return (true, base_n, VER_SLICE_NODE, 0u64)
+            }
+        }
+        return (false, 0u32, sema.INVALID_INDEX, 0u64)
+    }
+    if bkind != types.TK_VEC {
         return (false, 0u32, sema.INVALID_INDEX, 0u64)
     }
     let ety = tp.vecs[usize.from(types.payload_of(tp, bty))]
     if types.needs_drop(tp, ety) {
         return (false, 0u32, sema.INVALID_INDEX, 0u64)
     }
-    let bop = g.node_ops[bi]
     if bop == rvsdg.OP_LOCAL_LOAD {
         let lid = g.node_aux[bi]
         let si = find_slot(lo, lid)
@@ -1959,8 +2107,10 @@ fn collect_versionable_counted_vecs(
             let base_n = g.input_pool[is_ + 1usize]
             let idx_n = g.input_pool[is_ + 2usize]
             if idx_n == ind_node {
-                let (ok, lid, fidx, off) = match_invariant_vec_base(lo, g, tp, base_n)
-                if ok {
+                let (ok, lid, fidx, off) = match_invariant_vec_base(lo, g, tp, treg, base_n)
+                let is_plain_slice = (fidx == VER_SLICE_INOUT) or (fidx == VER_SLICE_NODE)
+                let needs_check = (g.node_flags[ci] & rvsdg.FLAG_PROVEN_IN_BOUNDS) == 0u8
+                if ok and ((!is_plain_slice) or needs_check) {
                     var seen = false
                     for k in 0usize..Vec.len(out_lids) {
                         if (out_lids[k] == lid) and (out_fidxs[k] == fidx) {
@@ -1985,12 +2135,13 @@ fn find_versioned_vec(
     in lo: Lowerer,
     in g: rvsdg.RvsdgGraph,
     in tp: types.TypePool,
+    treg: u32,
     base_n: u32,
     idx_n: u32,
 ) -> (bool, u32, u32) needs Alloc {
     let n = Vec.len(lo.ver_vecs)
     if n == 0usize { return (false, lir.INVALID_VREG, lir.INVALID_VREG) }
-    let (ok, lid, fidx, _) = match_invariant_vec_base(lo, g, tp, base_n)
+    let (ok, lid, fidx, _) = match_invariant_vec_base(lo, g, tp, treg, base_n)
     if !ok { return (false, lir.INVALID_VREG, lir.INVALID_VREG) }
     for k in 0usize..n {
         let vv = lo.ver_vecs[k]
@@ -3057,9 +3208,15 @@ fn lower_region(
             var ver_proven = false
             if bk == VAL_PAIR {
                 ety = emit_native_model.slice_elem_type(sr.types, bty)
+                let (v_ok, v_ptr, v_len) = find_versioned_vec(lo, g, sr.types, reg, base_n, idx_n)
+                if v_ok {
+                    data_ptr = v_ptr
+                    len_v = v_len
+                    ver_proven = true
+                }
             } else if bkind == types.TK_VEC {
                 ety = sr.types.vecs[usize.from(types.payload_of(sr.types, bty))]
-                let (v_ok, v_ptr, v_len) = find_versioned_vec(lo, g, sr.types, base_n, idx_n)
+                let (v_ok, v_ptr, v_len) = find_versioned_vec(lo, g, sr.types, reg, base_n, idx_n)
                 if v_ok {
                     data_ptr = v_ptr
                     len_v = v_len
@@ -4033,12 +4190,24 @@ fn lower_region(
                     for k in 0usize..wn { Vec.push(inout slow_init_args, pre_vals[k]) }
 
                     for vi in 0usize..nvv {
-                        let vsi = find_slot(lo, ver_lids[vi])
-                        let bptr = lo.slot_cur_v0[vsi]
-                        let dp = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
-                        let dl = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
-                        let _ = lir.append_inst(inout f, check_blk, lir.LI_LOAD, dp, bptr, lir.INVALID_VREG, lir.INVALID_VREG, ver_offs[vi], 8u32, 0u8)
-                        let _ = lir.append_inst(inout f, check_blk, lir.LI_LOAD, dl, bptr, lir.INVALID_VREG, lir.INVALID_VREG, ver_offs[vi] + 8u64, 8u32, 0u8)
+                        var dp = lir.INVALID_VREG
+                        var dl = lir.INVALID_VREG
+                        if ver_fidxs[vi] == VER_SLICE_INOUT {
+                            let vsi = find_slot(lo, ver_lids[vi])
+                            dp = lo.slot_cur_v0[vsi]
+                            dl = lo.slot_cur_v1[vsi]
+                        } else if ver_fidxs[vi] == VER_SLICE_NODE {
+                            let (_, sp, sl) = get_node_val(lo, ver_lids[vi])
+                            dp = sp
+                            dl = sl
+                        } else {
+                            let vsi = find_slot(lo, ver_lids[vi])
+                            let bptr = lo.slot_cur_v0[vsi]
+                            dp = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                            dl = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                            let _ = lir.append_inst(inout f, check_blk, lir.LI_LOAD, dp, bptr, lir.INVALID_VREG, lir.INVALID_VREG, ver_offs[vi], 8u32, 0u8)
+                            let _ = lir.append_inst(inout f, check_blk, lir.LI_LOAD, dl, bptr, lir.INVALID_VREG, lir.INVALID_VREG, ver_offs[vi] + 8u64, 8u32, 0u8)
+                        }
                         Vec.push(inout dptrs, dp)
                         Vec.push(inout dlens, dl)
                         let next_ok_blk = if (vi + 1usize) < nvv { lir.new_block(inout f, lo.cur_depth) } else { fast_hdr }
@@ -4995,7 +5164,26 @@ fn rvsdg_callee_quick_reject(in g: rvsdg.RvsdgGraph, reg: u32, max_nodes: u32, i
     false
 }
 
-// Runs up to four rounds of LIR inlining for small LIR-eligible callees inside caller.
+fn call_site_has_const_arg(in f: lir.LirFunc, cdi: usize) -> bool {
+    let cas = usize.from(f.call_arg_start[cdi])
+    let cac = usize.from(f.call_arg_count[cdi])
+    let nv = Vec.len(f.vreg_def_inst)
+    for ai in 0usize..cac {
+        let av = f.call_arg_vreg_pool[cas + ai]
+        if (av != lir.INVALID_VREG) and (usize.from(av) < nv) {
+            let di = f.vreg_def_inst[usize.from(av)]
+            if (di != lir.INVALID_INST) and (f.inst_dead[usize.from(di)] == 0u8) {
+                let dop = f.inst_op[usize.from(di)]
+                if (dop == lir.LI_CONST_I) or (dop == lir.LI_CONST_F32) or (dop == lir.LI_CONST_F64) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+// Runs up to six rounds of LIR inlining for small LIR-eligible callees inside caller.
 fn inline_small_lir_calls(
     inout caller: lir.LirFunc,
     in em: emit_native_model.NativeEmitter,
@@ -5008,8 +5196,8 @@ fn inline_small_lir_calls(
     let _ = lir_opt.compute_cfg_and_doms(inout caller)
     let init_size = count_live_lir_insts(caller)
     if init_size > 4096usize { return }
-    let max_total = if (init_size + 2800usize) < 6400usize { init_size + 2800usize } else { 6400usize }
-    let tiny_max_total = if (init_size + 4800usize) < 9600usize { init_size + 4800usize } else { 9600usize }
+    let max_total = if (init_size + 3200usize) < 7200usize { init_size + 3200usize } else { 7200usize }
+    let tiny_max_total = if (init_size + 5200usize) < 10400usize { init_size + 5200usize } else { 10400usize }
     let n_fns = Vec.len(em.fn_to_rvsdg_idx)
     var callee_state = Vec.[u8].with_capacity(n_fns)
     Vec.resize(inout callee_state, n_fns, 0u8)
@@ -5017,10 +5205,12 @@ fn inline_small_lir_calls(
     Vec.resize(inout callee_cache_idx, n_fns, 0u32)
     var cached_callees = Vec.[lir.LirFunc].new()
     var cached_sizes = Vec.[usize].new()
-    for round in 0u32..4u32 {
-        if round > 0u32 {
+    var cfg_fresh = true
+    for round in 0u32..6u32 {
+        if (round > 0u32) and (!cfg_fresh) {
             let _ = lir_opt.compute_cfg_and_doms(inout caller)
         }
+        cfg_fresh = false
         let cur_size = count_live_lir_insts(caller)
         if cur_size >= tiny_max_total { break }
 
@@ -5045,6 +5235,7 @@ fn inline_small_lir_calls(
         if Vec.len(call_sites) == 0usize { break }
 
         var any_inlined = false
+        var any_const_inlined = false
         var total_size = cur_size
         for si in 0usize..Vec.len(call_sites) {
             if total_size >= tiny_max_total { break }
@@ -5057,7 +5248,10 @@ fn inline_small_lir_calls(
             if callee_state[callee_fi] == 2u8 { continue }
 
             let in_loop = call_depths[si] > 0u32
-            let budget: usize = if cur_size >= 1400usize {
+            let has_const = call_site_has_const_arg(caller, cdi)
+            let budget: usize = if has_const {
+                if in_loop { 180usize } else { 128usize }
+            } else if cur_size >= 1400usize {
                 if in_loop { 64usize } else { 40usize }
             } else {
                 if in_loop { 160usize } else { 96usize }
@@ -5072,7 +5266,7 @@ fn inline_small_lir_calls(
                 }
                 let crf = rm.functions[usize.from(c_rfi)]
                 var node_cnt: u32 = 0u32
-                if rvsdg_callee_quick_reject(rm.graph, crf.root_region, 336u32, inout node_cnt) {
+                if rvsdg_callee_quick_reject(rm.graph, crf.root_region, 384u32, inout node_cnt) {
                     callee_state[callee_fi] = 2u8
                     continue
                 }
@@ -5091,8 +5285,13 @@ fn inline_small_lir_calls(
                     callee_state[callee_fi] = 2u8
                     continue
                 }
+                let cf_callee = lir_opt.const_fold_and_simplify_tracked(inout callee_lf)
+                if cf_callee {
+                    let _ = lir_opt.compute_cfg_and_doms(inout callee_lf)
+                }
+                lir_opt.copy_prop_and_dce(inout callee_lf)
                 let csz = count_live_lir_insts(callee_lf)
-                if csz > 160usize {
+                if csz > 180usize {
                     callee_state[callee_fi] = 2u8
                     continue
                 }
@@ -5104,15 +5303,27 @@ fn inline_small_lir_calls(
 
             let cache_i = usize.from(callee_cache_idx[callee_fi])
             let callee_sz = cached_sizes[cache_i]
-            let cap_total = if callee_sz <= 24usize { tiny_max_total } else { max_total }
+            let cap_total = if (callee_sz <= 24usize) or has_const { tiny_max_total } else { max_total }
             if (callee_sz > effective_budget) or ((total_size + callee_sz) > cap_total) { continue }
 
             if inline_one_lir_call(inout caller, cinst, cached_callees[cache_i]) {
                 total_size = total_size + callee_sz
                 any_inlined = true
+                if has_const {
+                    any_const_inlined = true
+                }
             }
         }
         if !any_inlined { break }
+        // Fold newly specialized constant-argument callees so dead branches collapse before the next round.
+        if any_const_inlined {
+            let _ = lir_opt.compute_cfg_and_doms(inout caller)
+            let cf_in = lir_opt.const_fold_and_simplify_tracked(inout caller)
+            lir_opt.copy_prop_and_dce(inout caller)
+            if !cf_in {
+                cfg_fresh = true
+            }
+        }
     }
 }
 
