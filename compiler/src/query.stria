@@ -16,6 +16,7 @@ import std/algo as algo
 import std/encoding/hex as hex
 import std/fmt as fmt
 import std/regex as regex
+import std/strconv as strconv
 import sys/os as os
 import types
 
@@ -67,6 +68,9 @@ struct TypeListEntry {
     is_pub: bool,
     attrs: Vec[String],
     span: QuerySpanInfo,
+    has_custom_attr_target: bool,
+    custom_attr_kind: u8,
+    custom_attr_id: u32,
 }
 
 struct LayoutEntry {
@@ -357,6 +361,7 @@ fn format_cap_method_signature(
 
 fn collect_struct_attributes(in si: types.StructInfo) -> Vec[String] needs Alloc {
     var attrs = Vec.[String].new()
+    if si.is_attr { Vec.push(inout attrs, String.from_str("@attr")) }
     if si.is_flat { Vec.push(inout attrs, String.from_str("@flat")) }
     if si.is_zero_pad { Vec.push(inout attrs, String.from_str("@zero_pad")) }
     if si.has_abi_hash { Vec.push(inout attrs, String.from_str("@abi_hash")) }
@@ -387,6 +392,280 @@ fn collect_enum_attributes(in ei: types.EnumInfo) -> Vec[String] needs Alloc {
     if ei.is_open_extern_c { Vec.push(inout attrs, String.from_str("extern(c)")) }
     if ei.is_bitflags { Vec.push(inout attrs, String.from_str("bitflags")) }
     attrs
+}
+
+fn append_zeroed_const_val_json(
+    inout out: String,
+    in sr: sema.SemaResult,
+    ty: u32,
+    in strings: intern.StringInterner,
+    depth: u32,
+) needs Alloc {
+    if depth >= 32u32 {
+        String.push_str(inout out, "null")
+        return
+    }
+    let tk = types.kind_of(sr.types, ty)
+    if tk == types.TK_BOOL {
+        String.push_str(inout out, "false")
+        return
+    }
+    if types.is_int(sr.types, ty) or types.is_float(sr.types, ty) {
+        String.push_str(inout out, "0")
+        return
+    }
+    if tk == types.TK_STRUCT {
+        let sidx = usize.from(types.payload_of(sr.types, ty))
+        let fc = Vec.len(sr.types.structs[sidx].fields)
+        String.push_str(inout out, "{")
+        for i in 0usize..fc {
+            if i > 0usize { String.push_str(inout out, ",") }
+            diag.push_json_escaped(inout out, intern.get(strings, sr.types.structs[sidx].fields[i].name))
+            String.push_str(inout out, ":")
+            append_zeroed_const_val_json(inout out, sr, sr.types.structs[sidx].fields[i].ty, strings, depth + 1u32)
+        }
+        String.push_str(inout out, "}")
+        return
+    }
+    String.push_str(inout out, "null")
+}
+
+fn append_const_val_json(
+    inout out: String,
+    in sr: sema.SemaResult,
+    val_idx: u32,
+    ty: u32,
+    in strings: intern.StringInterner,
+    depth: u32,
+) needs Alloc {
+    if (depth >= 32u32) or (usize.from(val_idx) >= Vec.len(sr.const_vals)) {
+        String.push_str(inout out, "null")
+        return
+    }
+    let cv = sr.const_vals[usize.from(val_idx)]
+    if cv.kind == sema.CV_BOOL {
+        String.push_str(inout out, if cv.bool_val { "true" } else { "false" })
+        return
+    }
+    if cv.kind == sema.CV_SIGNED {
+        push_i64_dec(inout out, cv.signed_val)
+        return
+    }
+    if cv.kind == sema.CV_UNSIGNED {
+        diag.push_u64_dec(inout out, cv.unsigned_val)
+        return
+    }
+    if cv.kind == sema.CV_FLOAT {
+        let fv = if ty == types.TY_F32 { f64.from(f32.trunc(cv.float_val)) } else { cv.float_val }
+        if !f64.is_finite(fv) {
+            String.push_str(inout out, "null")
+            return
+        }
+        if fv == 0.0 {
+            String.push_str(inout out, "0")
+            return
+        }
+        if ty == types.TY_F32 {
+            strconv.append_f32_general(inout out, f32.trunc(fv))
+        } else {
+            strconv.append_f64_general(inout out, fv)
+        }
+        return
+    }
+    if cv.kind == sema.CV_STR {
+        if usize.from(cv.str_idx) < Vec.len(sr.const_strs) {
+            diag.push_json_escaped(inout out, String.as_str(sr.const_strs[usize.from(cv.str_idx)]))
+        } else {
+            String.push_str(inout out, "\"\"")
+        }
+        return
+    }
+    if cv.kind == sema.CV_EMBED {
+        if usize.from(cv.str_idx) < Vec.len(sr.embedded_assets) {
+            diag.push_json_escaped(inout out, Vec.as_slice(sr.embedded_assets[usize.from(cv.str_idx)].bytes))
+        } else {
+            String.push_str(inout out, "null")
+        }
+        return
+    }
+    if cv.kind == sema.CV_ENUM {
+        if types.kind_of(sr.types, ty) == types.TK_ENUM {
+            let eidx = usize.from(types.payload_of(sr.types, ty))
+            let vidx = usize.trunc(cv.unsigned_val)
+            if vidx < Vec.len(sr.types.enums[eidx].variants) {
+                let ename = String.fmt("{}.{}", intern.get(strings, sr.types.enums[eidx].name), intern.get(strings, sr.types.enums[eidx].variants[vidx].name))
+                diag.push_json_escaped(inout out, String.as_str(ename))
+                return
+            }
+        }
+        String.push_str(inout out, "null")
+        return
+    }
+    if cv.kind == sema.CV_STRUCT {
+        if types.kind_of(sr.types, ty) == types.TK_STRUCT {
+            let sidx = usize.from(types.payload_of(sr.types, ty))
+            let fc = Vec.len(sr.types.structs[sidx].fields)
+            String.push_str(inout out, "{")
+            for i in 0u32..cv.elem_count {
+                let iu = usize.from(i)
+                if iu >= fc { break }
+                let epos = usize.from(cv.elem_start) + iu
+                if epos >= Vec.len(sr.const_elems) { break }
+                if i > 0u32 { String.push_str(inout out, ",") }
+                diag.push_json_escaped(inout out, intern.get(strings, sr.types.structs[sidx].fields[iu].name))
+                String.push_str(inout out, ":")
+                append_const_val_json(inout out, sr, sr.const_elems[epos], sr.types.structs[sidx].fields[iu].ty, strings, depth + 1u32)
+            }
+            String.push_str(inout out, "}")
+            return
+        }
+        String.push_str(inout out, "null")
+        return
+    }
+    if cv.kind == sema.CV_ZEROED {
+        append_zeroed_const_val_json(inout out, sr, ty, strings, depth + 1u32)
+        return
+    }
+    String.push_str(inout out, "null")
+}
+
+fn has_custom_attrs_for(in sr: sema.SemaResult, target_kind: u8, target_id: u32, member_index: u32) -> bool {
+    let n = Vec.len(sr.custom_attrs)
+    for i in 0usize..n {
+        if (sr.custom_attrs[i].target_kind == target_kind) and
+            (sr.custom_attrs[i].target_id == target_id) and
+            (sr.custom_attrs[i].member_index == member_index) {
+            return true
+        }
+    }
+    false
+}
+
+fn append_custom_attrs_json_field(
+    inout out: String,
+    in prog: modules.Program,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    target_kind: u8,
+    target_id: u32,
+    member_index: u32,
+) needs Alloc {
+    if !has_custom_attrs_for(sr, target_kind, target_id, member_index) {
+        return
+    }
+    String.push_str(inout out, ",\"custom_attributes\":[")
+    var first = true
+    let n = Vec.len(sr.custom_attrs)
+    for i in 0usize..n {
+        if (sr.custom_attrs[i].target_kind != target_kind) or
+            (sr.custom_attrs[i].target_id != target_id) or
+            (sr.custom_attrs[i].member_index != member_index) {
+            continue
+        }
+        let aty = sr.custom_attrs[i].attr_type
+        if types.kind_of(sr.types, aty) != types.TK_STRUCT {
+            continue
+        }
+        let sidx = usize.from(types.payload_of(sr.types, aty))
+        let amod = sr.types.structs[sidx].module_id
+        let attr_mod = if usize.from(amod) < Vec.len(prog.modules) {
+            String.as_str(prog.modules[usize.from(amod)].path_str)
+        } else {
+            "<unknown>"
+        }
+        if !first { String.push_str(inout out, ",") }
+        first = false
+        String.push_str(inout out, "{\"name\":")
+        diag.push_json_escaped(inout out, intern.get(strings, sr.types.structs[sidx].name))
+        String.push_str(inout out, ",\"module\":")
+        diag.push_json_escaped(inout out, attr_mod)
+        String.push_str(inout out, ",\"fields\":{")
+        let fc = Vec.len(sr.custom_attrs[i].fields)
+        for fi in 0usize..fc {
+            if fi > 0usize { String.push_str(inout out, ",") }
+            let f = sr.custom_attrs[i].fields[fi]
+            diag.push_json_escaped(inout out, intern.get(strings, f.name))
+            String.push_str(inout out, ":")
+            append_const_val_json(inout out, sr, f.val_idx, f.ty, strings, 0u32)
+        }
+        String.push_str(inout out, "}}")
+    }
+    String.push_str(inout out, "]")
+}
+
+fn impl_has_any_custom_attrs(in sr: sema.SemaResult, impl_idx: u32) -> bool {
+    let ii = usize.from(impl_idx)
+    if ii >= Vec.len(sr.impl_decls) {
+        return false
+    }
+    if has_custom_attrs_for(sr, sema.CATTR_TARGET_IMPL, impl_idx, 0u32) {
+        return true
+    }
+    let mc = Vec.len(sr.impl_decls[ii].method_fn_indices)
+    for m in 0usize..mc {
+        if has_custom_attrs_for(sr, sema.CATTR_TARGET_FN, sr.impl_decls[ii].method_fn_indices[m], 0u32) {
+            return true
+        }
+    }
+    false
+}
+
+fn append_impl_summaries_json(
+    inout out: String,
+    in sm: source.SourceMap,
+    in pool: ast.AstPool,
+    in prog: modules.Program,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    in impl_indices: Vec[u32],
+) needs Alloc {
+    let cnt = Vec.len(impl_indices)
+    if cnt == 0usize {
+        return
+    }
+    String.push_str(inout out, ",\"impls\":[")
+    for i in 0usize..cnt {
+        if i > 0usize { String.push_str(inout out, ",") }
+        let impl_idx = impl_indices[i]
+        let ii = usize.from(impl_idx)
+        let sp = resolve_node_span(sm, pool, sr.impl_decls[ii].decl_node)
+        let tstr = if sr.impl_decls[ii].target_type != types.TY_ERROR {
+            types.format_type(sr.types, sr.impl_decls[ii].target_type, strings)
+        } else {
+            String.from_str("<generic>")
+        }
+        String.push_str(inout out, "{\"target\":")
+        diag.push_json_escaped(inout out, String.as_str(tstr))
+        let tid = sr.impl_decls[ii].trait_id
+        if usize.from(tid) < Vec.len(sr.traits) {
+            String.push_str(inout out, ",\"trait\":")
+            diag.push_json_escaped(inout out, intern.get(strings, sr.traits[usize.from(tid)].name))
+        }
+        append_custom_attrs_json_field(inout out, prog, sr, strings, sema.CATTR_TARGET_IMPL, impl_idx, 0u32)
+        String.push_str(inout out, ",\"methods\":[")
+        let mc = Vec.len(sr.impl_decls[ii].method_fn_indices)
+        for m in 0usize..mc {
+            if m > 0usize { String.push_str(inout out, ",") }
+            let fn_idx = sr.impl_decls[ii].method_fn_indices[m]
+            let fi = usize.from(fn_idx)
+            let msig = format_fn_signature(sr.fns[fi], sr, strings)
+            let msp = resolve_node_span(sm, pool, sr.fns[fi].decl_node)
+            String.push_str(inout out, "{\"name\":")
+            diag.push_json_escaped(inout out, intern.get(strings, sr.fns[fi].name))
+            String.push_str(inout out, ",\"signature\":")
+            diag.push_json_escaped(inout out, String.as_str(msig))
+            String.push_str(inout out, ",\"pub\":")
+            String.push_str(inout out, if sr.fns[fi].is_pub { "true" } else { "false" })
+            append_custom_attrs_json_field(inout out, prog, sr, strings, sema.CATTR_TARGET_FN, fn_idx, 0u32)
+            String.push_str(inout out, ",\"span\":")
+            append_span_json(inout out, msp)
+            String.push_str(inout out, "}")
+        }
+        String.push_str(inout out, "],\"span\":")
+        append_span_json(inout out, sp)
+        String.push_str(inout out, "}")
+    }
+    String.push_str(inout out, "]")
 }
 
 fn escape_const_string(s: Str) -> String needs Alloc {
@@ -1033,6 +1312,9 @@ pub fn query_symbols(path: Str, module_filter: Str, name_filter: Str, filter_is_
                     is_pub: lcp.sr.types.structs[idx].is_pub,
                     attrs: collect_struct_attributes(lcp.sr.types.structs[idx]),
                     span: resolve_node_span(lcp.sm, lcp.pool, lcp.sr.types.structs[idx].decl_node),
+                    has_custom_attr_target: true,
+                    custom_attr_kind: sema.CATTR_TARGET_STRUCT,
+                    custom_attr_id: tid,
                 },
             )
         }
@@ -1058,6 +1340,9 @@ pub fn query_symbols(path: Str, module_filter: Str, name_filter: Str, filter_is_
                     is_pub: lcp.sr.types.tables[idx].is_pub,
                     attrs: Vec.[String].new(),
                     span: resolve_node_span(lcp.sm, lcp.pool, lcp.sr.types.tables[idx].decl_node),
+                    has_custom_attr_target: true,
+                    custom_attr_kind: sema.CATTR_TARGET_TABLE,
+                    custom_attr_id: tid,
                 },
             )
         }
@@ -1083,6 +1368,9 @@ pub fn query_symbols(path: Str, module_filter: Str, name_filter: Str, filter_is_
                     is_pub: lcp.sr.types.enums[idx].is_pub,
                     attrs: collect_enum_attributes(lcp.sr.types.enums[idx]),
                     span: resolve_node_span(lcp.sm, lcp.pool, lcp.sr.types.enums[idx].decl_node),
+                    has_custom_attr_target: true,
+                    custom_attr_kind: sema.CATTR_TARGET_ENUM,
+                    custom_attr_id: tid,
                 },
             )
         }
@@ -1108,6 +1396,9 @@ pub fn query_symbols(path: Str, module_filter: Str, name_filter: Str, filter_is_
                     is_pub: lcp.sr.types.distincts[idx].is_pub,
                     attrs: Vec.[String].new(),
                     span: resolve_node_span(lcp.sm, lcp.pool, lcp.sr.types.distincts[idx].decl_node),
+                    has_custom_attr_target: false,
+                    custom_attr_kind: 0u8,
+                    custom_attr_id: 0u32,
                 },
             )
         }
@@ -1132,6 +1423,9 @@ pub fn query_symbols(path: Str, module_filter: Str, name_filter: Str, filter_is_
                     is_pub: ta.is_pub,
                     attrs: Vec.[String].new(),
                     span: resolve_node_span(lcp.sm, lcp.pool, ta.decl_node),
+                    has_custom_attr_target: false,
+                    custom_attr_kind: 0u8,
+                    custom_attr_id: 0u32,
                 },
             )
         }
@@ -1196,9 +1490,30 @@ pub fn query_symbols(path: Str, module_filter: Str, name_filter: Str, filter_is_
             Vec.push(inout test_indices, u32.trunc(ti))
         }
 
+        var annotated_impl_indices = Vec.[u32].new()
+        let impl_cnt = Vec.len(lcp.sr.impl_decls)
+        for ii in 0usize..impl_cnt {
+            if (lcp.sr.impl_decls[ii].module_id != mod_id) or (!impl_has_any_custom_attrs(lcp.sr, u32.trunc(ii))) {
+                continue
+            }
+            let tname = if lcp.sr.impl_decls[ii].target_type != types.TY_ERROR {
+                types.format_type(lcp.sr.types, lcp.sr.impl_decls[ii].target_type, lcp.strings)
+            } else {
+                String.from_str("<generic>")
+            }
+            let qname = String.fmt("{}.{}", mod_path, String.as_str(tname))
+            if (Slice.len(eff_filter) > 0usize) and
+                (!query_ffi.matches_name_filter(String.as_str(tname), eff_filter, use_regex, filter_re)) and
+                (!query_ffi.matches_name_filter(String.as_str(qname), eff_filter, use_regex, filter_re)) {
+                continue
+            }
+            Vec.push(inout annotated_impl_indices, u32.trunc(ii))
+        }
+
         if (Slice.len(eff_filter) > 0usize) and (Vec.len(fns) == 0usize) and (Vec.len(type_entries) == 0usize) and
             (Vec.len(cap_indices) == 0usize) and (Vec.len(capset_indices) == 0usize) and
-            (Vec.len(const_indices) == 0usize) and (Vec.len(test_indices) == 0usize) {
+            (Vec.len(const_indices) == 0usize) and (Vec.len(test_indices) == 0usize) and
+            (Vec.len(annotated_impl_indices) == 0usize) {
             continue
         }
 
@@ -1237,6 +1552,9 @@ pub fn query_symbols(path: Str, module_filter: Str, name_filter: Str, filter_is_
             if !String.is_empty(type_entries[i].target) {
                 String.push_str(inout json, ",\"target\":")
                 diag.push_json_escaped(inout json, String.as_str(type_entries[i].target))
+            }
+            if type_entries[i].has_custom_attr_target {
+                append_custom_attrs_json_field(inout json, lcp.prog, lcp.sr, lcp.strings, type_entries[i].custom_attr_kind, type_entries[i].custom_attr_id, 0u32)
             }
             String.push_str(inout json, ",\"span\":")
             append_span_json(inout json, type_entries[i].span)
@@ -1304,7 +1622,9 @@ pub fn query_symbols(path: Str, module_filter: Str, name_filter: Str, filter_is_
             String.push_str(inout json, if lcp.sr.fns[fi].is_extern_c { "true" } else { "false" })
             String.push_str(inout json, ",\"is_overlay\":")
             String.push_str(inout json, if lcp.sr.fns[fi].is_overlay_wrapper { "true" } else { "false" })
-            String.push_str(inout json, ",\"is_cpp_bridge\":false,\"span\":")
+            String.push_str(inout json, ",\"is_cpp_bridge\":false")
+            append_custom_attrs_json_field(inout json, lcp.prog, lcp.sr, lcp.strings, sema.CATTR_TARGET_FN, fns[i], 0u32)
+            String.push_str(inout json, ",\"span\":")
             append_span_json(inout json, sp)
             String.push_str(inout json, "}")
 
@@ -1433,7 +1753,9 @@ pub fn query_symbols(path: Str, module_filter: Str, name_filter: Str, filter_is_
             let tline = String.fmt("  test \"{}\" ({}:{}:{})\n", tname, String.as_str(sp.file), sp.line, sp.col)
             String.push_str(inout human, String.as_str(tline))
         }
-        String.push_str(inout json, "]}")
+        String.push_str(inout json, "]")
+        append_impl_summaries_json(inout json, lcp.sm, lcp.pool, lcp.prog, lcp.sr, lcp.strings, annotated_impl_indices)
+        String.push_str(inout json, "}")
     }
 
     String.push_str(inout json, "]}\n")
@@ -1562,7 +1884,9 @@ pub fn query_type(path: Str, name: Str, module_filter: Str) -> QueryResult needs
                 if i > 0usize { String.push_str(inout json, ",") }
                 diag.push_json_escaped(inout json, String.as_str(attrs[i]))
             }
-            String.push_str(inout json, "],\"fields\":[")
+            String.push_str(inout json, "]")
+            append_custom_attrs_json_field(inout json, lcp.prog, lcp.sr, lcp.strings, sema.CATTR_TARGET_STRUCT, tid, 0u32)
+            String.push_str(inout json, ",\"fields\":[")
             let fc = Vec.len(lcp.sr.types.structs[sidx].fields)
             for i in 0usize..fc {
                 if i > 0usize { String.push_str(inout json, ",") }
@@ -1574,13 +1898,24 @@ pub fn query_type(path: Str, name: Str, module_filter: Str) -> QueryResult needs
                 String.push_str(inout json, ",\"type\":")
                 diag.push_json_escaped(inout json, String.as_str(ft))
                 String.push_str(inout json, ",\"is_cold\":")
-                String.push_str(inout json, if f.is_cold { "true}" } else { "false}" })
+                String.push_str(inout json, if f.is_cold { "true" } else { "false" })
+                append_custom_attrs_json_field(inout json, lcp.prog, lcp.sr, lcp.strings, sema.CATTR_TARGET_STRUCT_FIELD, tid, u32.trunc(i))
+                String.push_str(inout json, "}")
                 let fl = String.fmt("  field {}: {}\n", fnm, String.as_str(ft))
                 String.push_str(inout human, String.as_str(fl))
             }
             String.push_str(inout json, "]")
+            var type_impls = Vec.[u32].new()
+            for ii in 0usize..Vec.len(lcp.sr.impl_decls) {
+                if (!lcp.sr.impl_decls[ii].is_generic) and (lcp.sr.impl_decls[ii].target_type == tid) and
+                    impl_has_any_custom_attrs(lcp.sr, u32.trunc(ii)) {
+                    Vec.push(inout type_impls, u32.trunc(ii))
+                }
+            }
+            append_impl_summaries_json(inout json, lcp.sm, lcp.pool, lcp.prog, lcp.sr, lcp.strings, type_impls)
         } else if tk == types.TK_TABLE {
             let tidx = usize.from(types.payload_of(lcp.sr.types, tid))
+            append_custom_attrs_json_field(inout json, lcp.prog, lcp.sr, lcp.strings, sema.CATTR_TARGET_TABLE, tid, 0u32)
             String.push_str(inout json, ",\"columns\":[")
             let cc = Vec.len(lcp.sr.types.tables[tidx].cols)
             for i in 0usize..cc {
@@ -1593,13 +1928,23 @@ pub fn query_type(path: Str, name: Str, module_filter: Str) -> QueryResult needs
                 String.push_str(inout json, ",\"type\":")
                 diag.push_json_escaped(inout json, String.as_str(ct))
                 String.push_str(inout json, ",\"is_cold\":")
-                String.push_str(inout json, if c.is_cold { "true}" } else { "false}" })
+                String.push_str(inout json, if c.is_cold { "true" } else { "false" })
+                append_custom_attrs_json_field(inout json, lcp.prog, lcp.sr, lcp.strings, sema.CATTR_TARGET_TABLE_COL, tid, u32.trunc(i))
+                String.push_str(inout json, "}")
                 String.push_str(inout human, "  column ")
                 if c.is_cold { String.push_str(inout human, "cold ") }
                 let cl = String.fmt("{}: {}\n", cnm, String.as_str(ct))
                 String.push_str(inout human, String.as_str(cl))
             }
             String.push_str(inout json, "]")
+            var type_impls = Vec.[u32].new()
+            for ii in 0usize..Vec.len(lcp.sr.impl_decls) {
+                if (!lcp.sr.impl_decls[ii].is_generic) and (lcp.sr.impl_decls[ii].target_type == tid) and
+                    impl_has_any_custom_attrs(lcp.sr, u32.trunc(ii)) {
+                    Vec.push(inout type_impls, u32.trunc(ii))
+                }
+            }
+            append_impl_summaries_json(inout json, lcp.sm, lcp.pool, lcp.prog, lcp.sr, lcp.strings, type_impls)
         } else if tk == types.TK_ENUM {
             let eidx = usize.from(types.payload_of(lcp.sr.types, tid))
             let attrs = collect_enum_attributes(lcp.sr.types.enums[eidx])
@@ -1609,7 +1954,9 @@ pub fn query_type(path: Str, name: Str, module_filter: Str) -> QueryResult needs
                 if i > 0usize { String.push_str(inout json, ",") }
                 diag.push_json_escaped(inout json, String.as_str(attrs[i]))
             }
-            String.push_str(inout json, "],\"is_open_extern_c\":")
+            String.push_str(inout json, "]")
+            append_custom_attrs_json_field(inout json, lcp.prog, lcp.sr, lcp.strings, sema.CATTR_TARGET_ENUM, tid, 0u32)
+            String.push_str(inout json, ",\"is_open_extern_c\":")
             String.push_str(inout json, if lcp.sr.types.enums[eidx].is_open_extern_c { "true" } else { "false" })
             String.push_str(inout json, ",\"is_bitflags\":")
             String.push_str(inout json, if lcp.sr.types.enums[eidx].is_bitflags { "true" } else { "false" })
@@ -1632,6 +1979,7 @@ pub fn query_type(path: Str, name: Str, module_filter: Str) -> QueryResult needs
                     String.push_str(inout json, ",\"value\":")
                     push_i64_dec(inout json, lcp.sr.types.enums[eidx].variants[i].value)
                 }
+                append_custom_attrs_json_field(inout json, lcp.prog, lcp.sr, lcp.strings, sema.CATTR_TARGET_ENUM_VARIANT, tid, u32.trunc(i))
                 String.push_str(inout json, "}")
 
                 String.push_str(inout human, "  variant ")
@@ -1652,6 +2000,14 @@ pub fn query_type(path: Str, name: Str, module_filter: Str) -> QueryResult needs
                 String.push_str(inout human, "\n")
             }
             String.push_str(inout json, "]")
+            var type_impls = Vec.[u32].new()
+            for ii in 0usize..Vec.len(lcp.sr.impl_decls) {
+                if (!lcp.sr.impl_decls[ii].is_generic) and (lcp.sr.impl_decls[ii].target_type == tid) and
+                    impl_has_any_custom_attrs(lcp.sr, u32.trunc(ii)) {
+                    Vec.push(inout type_impls, u32.trunc(ii))
+                }
+            }
+            append_impl_summaries_json(inout json, lcp.sm, lcp.pool, lcp.prog, lcp.sr, lcp.strings, type_impls)
         } else if tk == types.TK_DISTINCT {
             let didx = usize.from(types.payload_of(lcp.sr.types, tid))
             let und = types.format_type(lcp.sr.types, lcp.sr.types.distincts[didx].underlying, lcp.strings)
@@ -1728,7 +2084,9 @@ pub fn query_type(path: Str, name: Str, module_filter: Str) -> QueryResult needs
                 let ft = types.format_type(lcp.sr.types, lcp.sr.fns[fi].fail_types[f], lcp.strings)
                 diag.push_json_escaped(inout json, String.as_str(ft))
             }
-            String.push_str(inout json, "],\"span\":")
+            String.push_str(inout json, "]")
+            append_custom_attrs_json_field(inout json, lcp.prog, lcp.sr, lcp.strings, sema.CATTR_TARGET_FN, u32.trunc(fi), 0u32)
+            String.push_str(inout json, ",\"span\":")
             append_span_json(inout json, sp)
             String.push_str(inout json, "}\n")
 

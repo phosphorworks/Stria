@@ -623,6 +623,10 @@ public:
                             attrProbe.isLinear = (m_ast.flags[decl] & kFlagLinear) != 0;
                             attrProbe.isView = (m_ast.flags[decl] & kFlagView) != 0;
                             parseStructLayoutAttrs(decl, attrProbe, /*reportErrors=*/true);
+                            if (attrProbe.isAttr) {
+                                m_diags.error("E_SEMA_ATTR_INVALID", m_ast.spans[decl],
+                                              "'@attr' struct cannot be generic, 'view', or 'linear'");
+                            }
                             registerGenericType(modId, name, decl, isPub);
                         } else {
                             StructInfo info;
@@ -993,6 +997,9 @@ public:
                                 }
                                 isSpecConst = true;
                                 specConstId = static_cast<uint32_t>(idVal);
+                            } else if (aname == "attr") {
+                                m_diags.error("E_SEMA_ATTR_INVALID", m_ast.spans[attr],
+                                              "'@attr' is only valid on 'struct' declarations");
                             } else {
                                 m_diags.error("E_SEMA_UNKNOWN_ATTR", m_ast.spans[attr],
                                               "unknown const attribute '@" + std::string(aname) + "'");
@@ -1058,15 +1065,12 @@ public:
                             if (aname == "spec_const") {
                                 m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[aitem],
                                               "'@spec_const' is only valid on top-level 'const' declarations");
+                            } else if (aname == "attr") {
+                                m_diags.error("E_SEMA_ATTR_INVALID", m_ast.spans[aitem],
+                                              "'@attr' is only valid on 'struct' declarations");
                             } else if ((aname == "early_fragment_tests" || aname == "depth") && !hasFragment) {
                                 m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[aitem],
                                               "'@" + std::string(aname) + "' is only valid on '@fragment' functions");
-                            } else if (aname != "extern" && aname != "compute" && aname != "vertex"
-                                       && aname != "fragment" && aname != "early_fragment_tests" && aname != "depth"
-                                       && aname != "tailcall" && aname != "target" && aname != "no_drop_alloc"
-                                       && aname != "export" && aname != "cold" && aname != "opt") {
-                                m_diags.error("E_SEMA_UNKNOWN_ATTR", m_ast.spans[aitem],
-                                              "unknown function attribute '@" + std::string(aname) + "'");
                             }
                         }
                     }
@@ -1494,6 +1498,9 @@ public:
                 }
             }
         }
+
+        // Validate '@attr' struct definitions and evaluate custom annotations on all supported targets.
+        validateAndCollectCustomAttrs(realModCount);
 
         const uint32_t nonGenericFnCount = static_cast<uint32_t>(m_out.fns.size());
         for (uint32_t fnIdx = 0; fnIdx < nonGenericFnCount; ++fnIdx) {
@@ -6404,7 +6411,7 @@ private:
                 }
                 out.imageAccessFlags |= kStorageImageWriteOnly;
                 out.accessSpan = m_ast.spans[attr];
-            } else {
+            } else if (!isOutput || isReservedBuiltinAttrName(aname)) {
                 m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[attr],
                               "unsupported shader attribute '@" + std::string(aname) + "'");
             }
@@ -9954,6 +9961,11 @@ private:
                     m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[item],
                                   "'@spec_const' is only valid on top-level 'const' declarations");
                 }
+            } else if (aname == "attr") {
+                if (ac != 0 && reportErrors) {
+                    m_diags.error("E_SEMA_ATTR_INVALID", m_ast.spans[item], "'@attr' takes no arguments");
+                }
+                info.isAttr = true;
             } else if (aname == "flat") {
                 if (ac != 0) {
                     err(m_ast.spans[item], "'@flat' takes no arguments");
@@ -10091,6 +10103,618 @@ private:
             if (reportErrors) {
                 m_diags.error("E_SEMA_LAYOUT_INVALID", layoutSpan.length > 0 ? layoutSpan : m_ast.spans[decl],
                               "'@layout(std140/std430)' cannot be applied to 'view' or 'linear' structs");
+            }
+        }
+        if (info.isAttr && reportErrors) {
+            if (info.isView || info.isLinear) {
+                m_diags.error("E_SEMA_ATTR_INVALID", m_ast.spans[decl],
+                              "'@attr' struct cannot be generic, 'view', or 'linear'");
+            }
+            const std::string_view sname = m_strings.view(info.name);
+            if (isReservedBuiltinAttrName(sname)) {
+                m_diags.error("E_SEMA_ATTR_RESERVED", m_ast.spans[decl],
+                              "'@attr' struct name '" + std::string(sname) + "' collides with a built-in attribute");
+            }
+        }
+    }
+
+    static bool isReservedBuiltinAttrName(std::string_view name)
+    {
+        return name == "attr" || name == "target" || name == "flat" || name == "zero_pad" || name == "abi_hash"
+            || name == "thread_confined" || name == "opaque" || name == "packed" || name == "repr" || name == "layout"
+            || name == "align" || name == "extern" || name == "export" || name == "compute" || name == "vertex"
+            || name == "fragment" || name == "early_fragment_tests" || name == "depth" || name == "tailcall"
+            || name == "no_drop_alloc" || name == "cold" || name == "opt" || name == "spec_const" || name == "location"
+            || name == "builtin" || name == "interp" || name == "flat_interp" || name == "binding" || name == "format"
+            || name == "readonly" || name == "writeonly" || name == "index" || name == "workgroup" || name == "inline"
+            || name == "deprecated";
+    }
+
+    static bool isBuiltinAttrAllowedOnTarget(CustomAttrTargetKind targetKind, bool isImplMethod, std::string_view name)
+    {
+        switch (targetKind) {
+        case CustomAttrTargetKind::Struct:
+            return name == "attr" || name == "target" || name == "flat" || name == "zero_pad" || name == "abi_hash"
+                || name == "thread_confined" || name == "opaque" || name == "packed" || name == "repr"
+                || name == "layout" || name == "align";
+        case CustomAttrTargetKind::Enum:
+            return name == "target" || name == "flat";
+        case CustomAttrTargetKind::Table:
+        case CustomAttrTargetKind::Impl:
+            return name == "target";
+        case CustomAttrTargetKind::StructField:
+            return name == "location" || name == "builtin" || name == "interp" || name == "flat_interp"
+                || name == "index" || name == "binding" || name == "format" || name == "readonly"
+                || name == "writeonly";
+        case CustomAttrTargetKind::TableCol:
+        case CustomAttrTargetKind::EnumVariant:
+            return false;
+        case CustomAttrTargetKind::Fn:
+            if (isImplMethod) {
+                return name == "tailcall" || name == "target" || name == "no_drop_alloc" || name == "export"
+                    || name == "cold" || name == "opt";
+            }
+            return name == "extern" || name == "compute" || name == "vertex" || name == "fragment"
+                || name == "early_fragment_tests" || name == "depth" || name == "tailcall" || name == "target"
+                || name == "no_drop_alloc" || name == "export" || name == "cold" || name == "opt";
+        }
+        return false;
+    }
+
+    bool isValidAttrFieldType(TypeId tid, std::unordered_set<TypeId>& visiting,
+                              std::unordered_map<TypeId, bool>& validMemo) const
+    {
+        if (tid == kErrorType) {
+            return true;
+        }
+        if (tid == kBoolType || tid == kF32Type || tid == kF64Type || tid == kStrType) {
+            return true;
+        }
+        const TypeKind tk = m_out.types.kindOf(tid);
+        if (tk == TypeKind::I8 || tk == TypeKind::I16 || tk == TypeKind::I32 || tk == TypeKind::I64
+            || tk == TypeKind::ISize || tk == TypeKind::U8 || tk == TypeKind::U16 || tk == TypeKind::U32
+            || tk == TypeKind::U64 || tk == TypeKind::USize) {
+            return true;
+        }
+        if (tk == TypeKind::Enum) {
+            const auto& ei = m_out.types.enumInfo(tid);
+            if (ei.isLinear) {
+                return false;
+            }
+            for (const auto& v : ei.variants) {
+                if (!v.payloads.empty()) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (tk == TypeKind::Struct) {
+            const auto memoIt = validMemo.find(tid);
+            if (memoIt != validMemo.end()) {
+                return memoIt->second;
+            }
+            if (!visiting.insert(tid).second) {
+                return false;
+            }
+            const auto& si = m_out.types.structInfo(tid);
+            bool valid = !(si.isView || si.isLinear || si.isUnion || si.isOpaque || si.isCppOpaque || si.isExternC);
+            if (valid) {
+                for (const auto& f : si.fields) {
+                    if (!isValidAttrFieldType(f.type, visiting, validMemo)) {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+            visiting.erase(tid);
+            validMemo[tid] = valid;
+            return valid;
+        }
+        return false;
+    }
+
+    bool evalCustomAttrConstArg(uint32_t modId, NodeId valNode, TypeId expectedTy, ConstValue& outVal)
+    {
+        outVal = ConstValue{};
+        if (valNode == kInvalidNode || expectedTy == kErrorType) {
+            return false;
+        }
+        const uint32_t prevMod = m_curMod;
+        m_curMod = modId;
+        resetFnLocalState();
+        ensureNodeCapacity();
+        const size_t errsBefore = m_diags.diagnostics().size();
+        const TypeId gotTy = checkExpr(valNode, expectedTy);
+        checkAssignable(expectedTy, gotTy, m_ast.spans[valNode], "custom attribute field");
+        if (exprUsesSpecConst(valNode)) {
+            m_diags.error("E_SEMA_CONST_EXPR", m_ast.spans[valNode],
+                          "custom attribute field cannot reference a '@spec_const'");
+            m_curMod = prevMod;
+            return false;
+        }
+        std::unordered_set<uint32_t> visiting;
+        int64_t folded = 0;
+        bool hasSigned = false;
+        validateConstExpr(valNode, visiting, folded, hasSigned);
+        if (m_diags.diagnostics().size() > errsBefore) {
+            m_curMod = prevMod;
+            return false;
+        }
+        std::unordered_set<uint32_t> evalVisiting;
+        if (!evalConstValue(valNode, outVal, evalVisiting) || outVal.kind == ConstValue::Kind::Invalid) {
+            m_diags.error("E_SEMA_CONST_EXPR", m_ast.spans[valNode],
+                          "custom attribute argument must be a compile-time constant");
+            m_curMod = prevMod;
+            return false;
+        }
+        m_curMod = prevMod;
+        return true;
+    }
+
+    TypeId resolveCustomAttrType(uint32_t modId, std::string_view aname, Span sp, bool& reportedErr)
+    {
+        reportedErr = false;
+        const size_t dot = aname.find('.');
+        if (dot != std::string_view::npos) {
+            if (aname.find('.', dot + 1U) != std::string_view::npos) {
+                return kErrorType;
+            }
+            const std::string_view modAlias = aname.substr(0U, dot);
+            const std::string_view typeName = aname.substr(dot + 1U);
+            const auto& env = m_modules[modId];
+            const auto impIt = env.importAliasByStr.find(modAlias);
+            if (impIt == env.importAliasByStr.end()) {
+                return kErrorType;
+            }
+            const uint32_t targetMod = impIt->second;
+            const auto& tenv = m_modules[targetMod];
+            const auto symIt = tenv.typeSymByStr.find(typeName);
+            if (symIt == tenv.typeSymByStr.end()) {
+                return kErrorType;
+            }
+            const SymId sym = symIt->second;
+            const auto tyIt = tenv.typeByName.find(sym);
+            if (tyIt == tenv.typeByName.end()) {
+                return kErrorType;
+            }
+            if (targetMod != modId) {
+                const auto pubIt = tenv.typeIsPub.find(sym);
+                if (pubIt == tenv.typeIsPub.end() || !pubIt->second) {
+                    m_diags.error("E_SEMA_PRIVATE", sp,
+                                  "attribute type '" + std::string(aname) + "' is private to its module");
+                    reportedErr = true;
+                    return kErrorType;
+                }
+            }
+            return tyIt->second;
+        }
+        const auto& env = m_modules[modId];
+        const auto symIt = env.typeSymByStr.find(aname);
+        if (symIt == env.typeSymByStr.end()) {
+            return kErrorType;
+        }
+        const auto tyIt = env.typeByName.find(symIt->second);
+        if (tyIt == env.typeByName.end()) {
+            return kErrorType;
+        }
+        return tyIt->second;
+    }
+
+    void validateCustomAttrList(uint32_t modId, CustomAttrTargetKind targetKind, uint32_t targetId,
+                                uint32_t memberIndex, uint32_t listStart, uint32_t listCount, bool isImplMethod,
+                                bool recordInstance, const std::unordered_map<uint64_t, ConstValue>& attrFieldDefaults)
+    {
+        for (uint32_t i = 0; i < listCount; ++i) {
+            const NodeId item = listItem(listStart, i);
+            if (item == kInvalidNode || m_ast.kinds[item] != NodeKind::Attr) {
+                continue;
+            }
+            const std::string_view aname = m_strings.view(m_ast.names[item]);
+            if (aname == "attr") {
+                if (targetKind != CustomAttrTargetKind::Struct && targetKind != CustomAttrTargetKind::Fn) {
+                    m_diags.error("E_SEMA_ATTR_INVALID", m_ast.spans[item],
+                                  "'@attr' is only valid on 'struct' declarations");
+                }
+                continue;
+            }
+            if (aname == "spec_const") {
+                if (targetKind == CustomAttrTargetKind::StructField || targetKind == CustomAttrTargetKind::TableCol
+                    || targetKind == CustomAttrTargetKind::EnumVariant || targetKind == CustomAttrTargetKind::Impl) {
+                    m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[item],
+                                  "'@spec_const' is only valid on top-level 'const' declarations");
+                }
+                continue;
+            }
+            if (isBuiltinAttrAllowedOnTarget(targetKind, isImplMethod, aname)) {
+                continue;
+            }
+            if (targetKind == CustomAttrTargetKind::Fn && isImplMethod
+                && (aname == "extern" || aname == "compute" || aname == "vertex" || aname == "fragment"
+                    || aname == "early_fragment_tests" || aname == "depth")) {
+                continue;
+            }
+            if (isReservedBuiltinAttrName(aname)) {
+                m_diags.error("E_SEMA_UNKNOWN_ATTR", m_ast.spans[item],
+                              "attribute '@" + std::string(aname) + "' is not valid on this declaration");
+                continue;
+            }
+
+            bool reportedErr = false;
+            const TypeId attrTid = resolveCustomAttrType(modId, aname, m_ast.spans[item], reportedErr);
+            if (reportedErr) {
+                continue;
+            }
+            if (attrTid == kErrorType) {
+                m_diags.error("E_SEMA_UNKNOWN_ATTR", m_ast.spans[item],
+                              "unknown attribute '@" + std::string(aname) + "'");
+                continue;
+            }
+            if (m_out.types.kindOf(attrTid) != TypeKind::Struct || !m_out.types.structInfo(attrTid).isAttr) {
+                m_diags.error("E_SEMA_NOT_ATTR_STRUCT", m_ast.spans[item],
+                              "'" + std::string(aname) + "' is not an '@attr' struct");
+                continue;
+            }
+
+            const std::vector<FieldInfo> attrFields = m_out.types.structInfo(attrTid).fields;
+            const size_t fieldCount = attrFields.size();
+            std::vector<bool> seenField(fieldCount, false);
+            std::vector<ConstValue> fieldVals(fieldCount);
+            bool ok = true;
+
+            const uint32_t as = m_ast.a[item];
+            const uint32_t ac = m_ast.b[item];
+            for (uint32_t ai = 0; ai < ac; ++ai) {
+                const NodeId argNode = listItem(as, ai);
+                if (argNode == kInvalidNode || m_ast.kinds[argNode] != NodeKind::AttrArg) {
+                    continue;
+                }
+                const SymId keySym = m_ast.names[argNode];
+                if (keySym == kInvalidSym) {
+                    m_diags.error("E_SEMA_ATTR_ARG", m_ast.spans[argNode],
+                                  "custom attribute '@" + std::string(aname)
+                                      + "' arguments must be named (`field = value`)");
+                    ok = false;
+                    continue;
+                }
+                size_t matchIdx = fieldCount;
+                for (size_t fi = 0; fi < fieldCount; ++fi) {
+                    if (attrFields[fi].name == keySym) {
+                        matchIdx = fi;
+                        break;
+                    }
+                }
+                if (matchIdx == fieldCount) {
+                    m_diags.error("E_SEMA_ATTR_UNKNOWN_FIELD", m_ast.spans[argNode],
+                                  "attribute '@" + std::string(aname) + "' has no field '"
+                                      + std::string(m_strings.view(keySym)) + "'");
+                    ok = false;
+                    continue;
+                }
+                if (seenField[matchIdx]) {
+                    m_diags.error("E_SEMA_ATTR_DUPLICATE_FIELD", m_ast.spans[argNode],
+                                  "duplicate field '" + std::string(m_strings.view(keySym)) + "' in attribute '@"
+                                      + std::string(aname) + "'");
+                    ok = false;
+                    continue;
+                }
+                seenField[matchIdx] = true;
+                ConstValue cv;
+                if (!evalCustomAttrConstArg(modId, m_ast.a[argNode], attrFields[matchIdx].type, cv)) {
+                    ok = false;
+                    continue;
+                }
+                fieldVals[matchIdx] = std::move(cv);
+            }
+
+            for (size_t fi = 0; fi < fieldCount; ++fi) {
+                if (!seenField[fi]) {
+                    const uint64_t defKey = (static_cast<uint64_t>(attrTid) << 32U) | static_cast<uint64_t>(fi);
+                    const auto dit = attrFieldDefaults.find(defKey);
+                    if (dit != attrFieldDefaults.end()) {
+                        fieldVals[fi] = dit->second;
+                    } else {
+                        m_diags.error("E_SEMA_ATTR_MISSING_FIELD", m_ast.spans[item],
+                                      "missing required field '" + std::string(m_strings.view(attrFields[fi].name))
+                                          + "' in attribute '@" + std::string(aname) + "'");
+                        ok = false;
+                    }
+                }
+            }
+
+            if (ok && recordInstance) {
+                CustomAttrInstance inst;
+                inst.targetKind = targetKind;
+                inst.targetId = targetId;
+                inst.memberIndex = memberIndex;
+                inst.moduleId = modId;
+                inst.attrNode = item;
+                inst.attrType = attrTid;
+                inst.fields.reserve(fieldCount);
+                for (size_t fi = 0; fi < fieldCount; ++fi) {
+                    CustomAttrFieldVal fv;
+                    fv.name = attrFields[fi].name;
+                    fv.type = attrFields[fi].type;
+                    fv.value = std::move(fieldVals[fi]);
+                    inst.fields.push_back(std::move(fv));
+                }
+                m_out.customAttrs.push_back(std::move(inst));
+            }
+        }
+    }
+
+    void rejectAttrOnDeclList(uint32_t listStart, uint32_t listCount)
+    {
+        for (uint32_t i = 0; i < listCount; ++i) {
+            const NodeId item = listItem(listStart, i);
+            if (item != kInvalidNode && m_ast.kinds[item] == NodeKind::Attr
+                && m_strings.view(m_ast.names[item]) == "attr") {
+                m_diags.error("E_SEMA_ATTR_INVALID", m_ast.spans[item],
+                              "'@attr' is only valid on 'struct' declarations");
+            }
+        }
+    }
+
+    void validateAndCollectCustomAttrs(uint32_t realModCount)
+    {
+        std::unordered_map<uint64_t, ConstValue> attrFieldDefaults;
+        std::unordered_map<TypeId, bool> validFieldMemo;
+
+        // Snapshot type and declaration lists before loops because constant expression checks may instantiate generics.
+        const std::vector<TypeId> structTypes = m_out.types.allStructTypes();
+        const std::vector<TypeId> tableTypes = m_out.types.allTableTypes();
+        const std::vector<TypeId> enumTypes = m_out.types.allEnumTypes();
+        const size_t fnCount = m_out.fns.size();
+        const size_t implCount = m_out.implDecls.size();
+
+        // Validate '@attr' struct field types and default value expressions.
+        for (TypeId tid : structTypes) {
+            NodeId declNode = kInvalidNode;
+            uint32_t modId = 0U;
+            bool isAttr = false;
+            SymId structName = kInvalidSym;
+            std::vector<FieldInfo> fields;
+            {
+                const auto& si = m_out.types.structInfo(tid);
+                if (si.isGenericInst || si.isExternC || si.declNode == kInvalidNode) {
+                    continue;
+                }
+                declNode = si.declNode;
+                modId = si.moduleId;
+                isAttr = si.isAttr;
+                structName = si.name;
+                if (isAttr) {
+                    fields = si.fields;
+                }
+            }
+            const uint32_t ls = m_ast.a[declNode];
+            const uint32_t lc = m_ast.b[declNode];
+            std::unordered_set<SymId> seenFields;
+            uint32_t fieldIdx = 0;
+            for (uint32_t i = 0; i < lc; ++i) {
+                const NodeId item = listItem(ls, i);
+                if (item == kInvalidNode || m_ast.kinds[item] != NodeKind::FieldDecl) {
+                    continue;
+                }
+                if (!seenFields.insert(m_ast.names[item]).second) {
+                    continue;
+                }
+                const NodeId defExpr = m_ast.d[item];
+                if (!isAttr) {
+                    if (defExpr != kInvalidNode) {
+                        m_diags.error("E_SEMA_ATTR_INVALID", m_ast.spans[defExpr],
+                                      "field default values are only supported on '@attr' structs");
+                    }
+                    ++fieldIdx;
+                    continue;
+                }
+                if (fieldIdx < fields.size()) {
+                    const TypeId fty = fields[fieldIdx].type;
+                    std::unordered_set<TypeId> visiting;
+                    if (!isValidAttrFieldType(fty, visiting, validFieldMemo)) {
+                        m_diags.error("E_SEMA_ATTR_FIELD_TYPE", m_ast.spans[item],
+                                      "field '" + std::string(m_strings.view(fields[fieldIdx].name))
+                                          + "' of '@attr' struct '" + std::string(m_strings.view(structName))
+                                          + "' has unsupported type '" + m_out.types.format(fty, m_strings) + "'");
+                    } else if (defExpr != kInvalidNode) {
+                        ConstValue cv;
+                        if (evalCustomAttrConstArg(modId, defExpr, fty, cv)) {
+                            const uint64_t defKey =
+                                (static_cast<uint64_t>(tid) << 32U) | static_cast<uint64_t>(fieldIdx);
+                            attrFieldDefaults[defKey] = std::move(cv);
+                        }
+                    }
+                }
+                ++fieldIdx;
+            }
+        }
+
+        // Validate and collect custom attributes on structs and struct fields.
+        for (TypeId tid : structTypes) {
+            NodeId declNode = kInvalidNode;
+            uint32_t modId = 0U;
+            {
+                const auto& si = m_out.types.structInfo(tid);
+                if (si.isGenericInst || si.isExternC || si.declNode == kInvalidNode) {
+                    continue;
+                }
+                declNode = si.declNode;
+                modId = si.moduleId;
+            }
+            const uint32_t ls = m_ast.a[declNode];
+            const uint32_t lc = m_ast.b[declNode];
+            validateCustomAttrList(modId, CustomAttrTargetKind::Struct, tid, 0U, ls, lc, false, true,
+                                   attrFieldDefaults);
+            std::unordered_set<SymId> seenFields;
+            uint32_t fieldIdx = 0;
+            for (uint32_t i = 0; i < lc; ++i) {
+                const NodeId item = listItem(ls, i);
+                if (item == kInvalidNode || m_ast.kinds[item] != NodeKind::FieldDecl) {
+                    continue;
+                }
+                if (!seenFields.insert(m_ast.names[item]).second) {
+                    continue;
+                }
+                validateCustomAttrList(modId, CustomAttrTargetKind::StructField, tid, fieldIdx, m_ast.b[item],
+                                       m_ast.c[item], false, true, attrFieldDefaults);
+                ++fieldIdx;
+            }
+        }
+
+        // Validate and collect custom attributes on tables and table columns.
+        for (TypeId tid : tableTypes) {
+            NodeId declNode = kInvalidNode;
+            uint32_t modId = 0U;
+            {
+                const auto& ti = m_out.types.tableInfo(tid);
+                if (ti.declNode == kInvalidNode) {
+                    continue;
+                }
+                declNode = ti.declNode;
+                modId = ti.moduleId;
+            }
+            const uint32_t ls = m_ast.a[declNode];
+            const uint32_t lc = m_ast.b[declNode];
+            validateCustomAttrList(modId, CustomAttrTargetKind::Table, tid, 0U, ls, lc, false, true, attrFieldDefaults);
+            std::unordered_set<SymId> seenCols;
+            uint32_t colIdx = 0;
+            for (uint32_t i = 0; i < lc; ++i) {
+                const NodeId item = listItem(ls, i);
+                if (item == kInvalidNode || m_ast.kinds[item] != NodeKind::ColDecl) {
+                    continue;
+                }
+                if (!seenCols.insert(m_ast.names[item]).second) {
+                    continue;
+                }
+                validateCustomAttrList(modId, CustomAttrTargetKind::TableCol, tid, colIdx, m_ast.b[item], m_ast.c[item],
+                                       false, true, attrFieldDefaults);
+                ++colIdx;
+            }
+        }
+
+        // Validate and collect custom attributes on enums and enum variants.
+        for (TypeId tid : enumTypes) {
+            NodeId declNode = kInvalidNode;
+            uint32_t modId = 0U;
+            {
+                const auto& ei = m_out.types.enumInfo(tid);
+                if (ei.isGenericInst || ei.isOpenExternC || ei.declNode == kInvalidNode) {
+                    continue;
+                }
+                declNode = ei.declNode;
+                modId = ei.moduleId;
+            }
+            const uint32_t ls = m_ast.a[declNode];
+            const uint32_t lc = m_ast.b[declNode];
+            validateCustomAttrList(modId, CustomAttrTargetKind::Enum, tid, 0U, ls, lc, false, true, attrFieldDefaults);
+            std::unordered_set<SymId> seenVars;
+            uint32_t varIdx = 0;
+            for (uint32_t i = 0; i < lc; ++i) {
+                const NodeId item = listItem(ls, i);
+                if (item == kInvalidNode || m_ast.kinds[item] != NodeKind::Variant) {
+                    continue;
+                }
+                if (!seenVars.insert(m_ast.names[item]).second) {
+                    continue;
+                }
+                validateCustomAttrList(modId, CustomAttrTargetKind::EnumVariant, tid, varIdx, m_ast.c[item],
+                                       m_ast.d[item], false, true, attrFieldDefaults);
+                ++varIdx;
+            }
+        }
+
+        // Validate and collect custom attributes on non-generic functions and impl methods.
+        for (uint32_t fi = 0; fi < fnCount; ++fi) {
+            NodeId declNode = kInvalidNode;
+            uint32_t modId = 0U;
+            bool isImplMethod = false;
+            {
+                const auto& fn = m_out.fns[fi];
+                if (fn.isGenericInst || fn.isFromHeader || fn.isOverlayWrapper || fn.isCppBridge
+                    || fn.declNode == kInvalidNode) {
+                    continue;
+                }
+                declNode = fn.declNode;
+                modId = fn.moduleId;
+                isImplMethod = fn.isImplMethod;
+            }
+            validateCustomAttrList(modId, CustomAttrTargetKind::Fn, fi, 0U, m_ast.a[declNode], m_ast.b[declNode],
+                                   isImplMethod, true, attrFieldDefaults);
+        }
+
+        // Validate and collect custom attributes on impl blocks.
+        for (uint32_t ii = 0; ii < implCount; ++ii) {
+            NodeId declNode = kInvalidNode;
+            uint32_t modId = 0U;
+            {
+                const auto& imp = m_out.implDecls[ii];
+                if (imp.declNode == kInvalidNode) {
+                    continue;
+                }
+                declNode = imp.declNode;
+                modId = imp.moduleId;
+            }
+            validateCustomAttrList(modId, CustomAttrTargetKind::Impl, ii, 0U, m_ast.a[declNode], m_ast.b[declNode],
+                                   false, true, attrFieldDefaults);
+        }
+
+        // Validate custom attributes on generic templates and reject '@attr' on unsupported declarations.
+        for (uint32_t modId = 0; modId < realModCount; ++modId) {
+            for (NodeId decl : m_modules[modId].topDecls) {
+                const NodeKind dk = m_ast.kinds[decl];
+                if (dk == NodeKind::StructDecl && hasGenParams(decl)) {
+                    const uint32_t ls = m_ast.a[decl];
+                    const uint32_t lc = m_ast.b[decl];
+                    validateCustomAttrList(modId, CustomAttrTargetKind::Struct, 0U, 0U, ls, lc, false, false,
+                                           attrFieldDefaults);
+                    for (uint32_t i = 0; i < lc; ++i) {
+                        const NodeId item = listItem(ls, i);
+                        if (item != kInvalidNode && m_ast.kinds[item] == NodeKind::FieldDecl) {
+                            if (m_ast.d[item] != kInvalidNode) {
+                                m_diags.error("E_SEMA_ATTR_INVALID", m_ast.spans[m_ast.d[item]],
+                                              "field default values are only supported on '@attr' structs");
+                            }
+                            validateCustomAttrList(modId, CustomAttrTargetKind::StructField, 0U, 0U, m_ast.b[item],
+                                                   m_ast.c[item], false, false, attrFieldDefaults);
+                        }
+                    }
+                } else if (dk == NodeKind::EnumDecl && hasGenParams(decl)) {
+                    const uint32_t ls = m_ast.a[decl];
+                    const uint32_t lc = m_ast.b[decl];
+                    validateCustomAttrList(modId, CustomAttrTargetKind::Enum, 0U, 0U, ls, lc, false, false,
+                                           attrFieldDefaults);
+                    for (uint32_t i = 0; i < lc; ++i) {
+                        const NodeId item = listItem(ls, i);
+                        if (item != kInvalidNode && m_ast.kinds[item] == NodeKind::Variant) {
+                            validateCustomAttrList(modId, CustomAttrTargetKind::EnumVariant, 0U, 0U, m_ast.c[item],
+                                                   m_ast.d[item], false, false, attrFieldDefaults);
+                        }
+                    }
+                } else if (dk == NodeKind::FnDecl && (hasGenParams(decl) || fnDeclHasPolyEffects(decl))) {
+                    validateCustomAttrList(modId, CustomAttrTargetKind::Fn, 0U, 0U, m_ast.a[decl], m_ast.b[decl], false,
+                                           false, attrFieldDefaults);
+                } else if (dk == NodeKind::ImplDecl) {
+                    const uint32_t ls = m_ast.a[decl];
+                    const uint32_t lc = m_ast.b[decl];
+                    const bool implIsGen = hasGenParams(decl);
+                    for (uint32_t i = 0; i < lc; ++i) {
+                        const NodeId item = listItem(ls, i);
+                        if (item != kInvalidNode && m_ast.kinds[item] == NodeKind::FnDecl
+                            && (implIsGen || hasGenParams(item) || fnDeclHasPolyEffects(item))) {
+                            if (!evalDeclTargetAttrs(m_ast, m_strings, item, m_target, nullptr)) {
+                                continue;
+                            }
+                            validateCustomAttrList(modId, CustomAttrTargetKind::Fn, 0U, 0U, m_ast.a[item],
+                                                   m_ast.b[item], true, false, attrFieldDefaults);
+                        }
+                    }
+                } else if (dk == NodeKind::TypeDecl || dk == NodeKind::CapDecl || dk == NodeKind::CapsetDecl
+                           || dk == NodeKind::TraitDecl) {
+                    rejectAttrOnDeclList(m_ast.a[decl], m_ast.b[decl]);
+                } else if (dk == NodeKind::TestDecl || dk == NodeKind::OverlayDecl || dk == NodeKind::ImportDecl
+                           || dk == NodeKind::CImportDecl || dk == NodeKind::CppImportDecl
+                           || dk == NodeKind::StaticAssertDecl) {
+                    rejectAttrOnDeclList(m_ast.c[decl], m_ast.d[decl]);
+                }
             }
         }
     }
@@ -11940,10 +12564,9 @@ private:
                                               "method '" + std::string(m_strings.view(mname))
                                                   + "' inside 'impl' cannot use '@extern' or shader attributes");
                                 badImplAttr = true;
-                            } else if (aname != "tailcall" && aname != "target" && aname != "no_drop_alloc"
-                                       && aname != "export" && aname != "cold" && aname != "opt") {
-                                m_diags.error("E_SEMA_UNKNOWN_ATTR", m_ast.spans[ait],
-                                              "unknown function attribute '@" + std::string(aname) + "'");
+                            } else if (aname == "attr") {
+                                m_diags.error("E_SEMA_ATTR_INVALID", m_ast.spans[ait],
+                                              "'@attr' is only valid on 'struct' declarations");
                                 badImplAttr = true;
                             }
                         }
@@ -12276,7 +12899,22 @@ private:
                                               + trait.nameStr + "' does not match the trait signature");
                         }
                     }
-
+                }
+                {
+                    ImplDeclSummary summary;
+                    summary.declNode = entry.declNode;
+                    summary.moduleId = entry.moduleId;
+                    summary.targetType = entry.concreteTargetType;
+                    summary.traitId = entry.traitId;
+                    summary.isGeneric = entry.isGeneric;
+                    for (const auto& me : entry.methods) {
+                        if (!me.isGeneric && me.concreteFnIdx != std::numeric_limits<uint32_t>::max()) {
+                            summary.methodFnIndices.push_back(me.concreteFnIdx);
+                        }
+                    }
+                    m_out.implDecls.push_back(std::move(summary));
+                }
+                if (entry.traitId != kInvalidTrait) {
                     m_traitImpls.push_back(std::move(entry));
                 } else {
                     m_inherentImpls.push_back(std::move(entry));
@@ -14737,6 +15375,19 @@ private:
             return;
         }
         if (m_ast.kinds[id] == NodeKind::EmbedExpr) {
+            return;
+        }
+        if (m_ast.kinds[id] == NodeKind::FieldExpr && m_out.nodeTargetKinds[id] == TargetKind::NumericConst) {
+            const TypeId primTy = m_out.nodeTargets[id];
+            const std::string_view cname = m_strings.view(m_ast.names[id]);
+            if (m_out.types.isSignedInt(primTy) && (cname == "MIN" || cname == "MAX")) {
+                int64_t lo = 0;
+                int64_t hi = 0;
+                if (signedRangeForBits(intBitWidth(primTy), lo, hi)) {
+                    signedOut = (cname == "MIN") ? lo : hi;
+                    hasSigned = true;
+                }
+            }
             return;
         }
         if ((m_ast.kinds[id] == NodeKind::IdentExpr || m_ast.kinds[id] == NodeKind::FieldExpr)

@@ -16,7 +16,9 @@
 #include "Types.h"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <limits>
@@ -309,6 +311,9 @@ std::string formatCapMethodSignature(const CapMethodInfo& m, const SemaResult& s
 std::vector<std::string> collectStructAttributes(const StructInfo& si)
 {
     std::vector<std::string> attrs;
+    if (si.isAttr) {
+        attrs.emplace_back("@attr");
+    }
     if (si.isFlat) {
         attrs.emplace_back("@flat");
     }
@@ -519,6 +524,313 @@ std::string formatConstValRecursive(const ConstValue& cv, TypeId ty, const TypeP
         return {};
     }
     return {};
+}
+
+void appendFloatShortestJson(std::string& out, double fv, bool isF32)
+{
+    if (isF32) {
+        fv = static_cast<double>(static_cast<float>(fv));
+    }
+    if (!std::isfinite(fv)) {
+        out += "null";
+        return;
+    }
+    if (fv == 0.0) {
+        out.push_back('0');
+        return;
+    }
+    if (fv < 0.0) {
+        out.push_back('-');
+        fv = -fv;
+    }
+    char buf[64];
+    std::to_chars_result res{};
+    if (isF32) {
+        res = std::to_chars(buf, buf + sizeof(buf), static_cast<float>(fv), std::chars_format::scientific);
+    } else {
+        res = std::to_chars(buf, buf + sizeof(buf), fv, std::chars_format::scientific);
+    }
+    if (res.ec != std::errc{}) {
+        out += "null";
+        return;
+    }
+    const std::string_view sci(buf, static_cast<size_t>(res.ptr - buf));
+    const size_t epos = sci.find('e');
+    if (epos == std::string_view::npos) {
+        out += sci;
+        return;
+    }
+    std::string digits;
+    digits.reserve(epos);
+    for (size_t i = 0; i < epos; ++i) {
+        if (sci[i] != '.') {
+            digits.push_back(sci[i]);
+        }
+    }
+    int64_t exp10 = 0;
+    const char* expStart = buf + epos + 1U;
+    if (expStart < res.ptr && *expStart == '+') {
+        ++expStart;
+    }
+    const auto expRes = std::from_chars(expStart, res.ptr, exp10);
+    if (expRes.ec != std::errc{}) {
+        out += "null";
+        return;
+    }
+    if (exp10 >= -4 && exp10 < 17) {
+        if (exp10 < 0) {
+            out += "0.";
+            out.append(static_cast<size_t>(-exp10 - 1), '0');
+            out += digits;
+        } else {
+            const auto intDigits = static_cast<size_t>(exp10 + 1);
+            if (digits.size() <= intDigits) {
+                out += digits;
+                out.append(intDigits - digits.size(), '0');
+            } else {
+                out.append(digits, 0U, intDigits);
+                out.push_back('.');
+                out.append(digits, intDigits, digits.size() - intDigits);
+            }
+        }
+        return;
+    }
+    out.push_back(digits[0U]);
+    if (digits.size() > 1U) {
+        out.push_back('.');
+        out.append(digits, 1U, digits.size() - 1U);
+    }
+    out.push_back('e');
+    if (exp10 >= 0) {
+        out.push_back('+');
+        out += std::to_string(exp10);
+    } else {
+        out.push_back('-');
+        out += std::to_string(-exp10);
+    }
+}
+
+void appendZeroedConstValJson(std::string& out, TypeId ty, const TypePool& types, const StringPool& strings,
+                              uint32_t depth);
+
+void appendConstValJson(std::string& out, const ConstValue& cv, TypeId ty, const SemaResult& sema,
+                        const StringPool& strings, uint32_t depth)
+{
+    if (depth >= 32U) {
+        out += "null";
+        return;
+    }
+    const TypePool& types = sema.types;
+    switch (cv.kind) {
+    case ConstValue::Kind::Bool:
+        out += cv.boolVal ? "true" : "false";
+        return;
+    case ConstValue::Kind::Signed:
+        out += std::to_string(cv.signedVal);
+        return;
+    case ConstValue::Kind::Unsigned:
+        out += std::to_string(cv.unsignedVal);
+        return;
+    case ConstValue::Kind::Float:
+        appendFloatShortestJson(out, cv.floatVal, ty == kF32Type);
+        return;
+    case ConstValue::Kind::Str:
+        appendJsonString(out, cv.strVal);
+        return;
+    case ConstValue::Kind::Embed:
+        if (cv.unsignedVal < sema.embeddedAssets.size()) {
+            const auto& bytes = sema.embeddedAssets[static_cast<size_t>(cv.unsignedVal)].bytes;
+            appendJsonString(out, std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+            return;
+        }
+        out += "null";
+        return;
+    case ConstValue::Kind::Enum:
+        if (types.kindOf(ty) == TypeKind::Enum) {
+            const auto& ei = types.enumInfo(ty);
+            if (cv.unsignedVal < ei.variants.size()) {
+                const auto& var = ei.variants[static_cast<size_t>(cv.unsignedVal)];
+                const std::string ename =
+                    std::string(strings.view(ei.name)) + "." + std::string(strings.view(var.name));
+                appendJsonString(out, ename);
+                return;
+            }
+        }
+        out += "null";
+        return;
+    case ConstValue::Kind::Struct:
+        if (types.kindOf(ty) == TypeKind::Struct) {
+            const auto& si = types.structInfo(ty);
+            out.push_back('{');
+            for (size_t i = 0; i < si.fields.size() && i < cv.elements.size(); ++i) {
+                if (i > 0) {
+                    out.push_back(',');
+                }
+                appendJsonString(out, strings.view(si.fields[i].name));
+                out.push_back(':');
+                appendConstValJson(out, cv.elements[i], si.fields[i].type, sema, strings, depth + 1U);
+            }
+            out.push_back('}');
+            return;
+        }
+        out += "null";
+        return;
+    case ConstValue::Kind::Zeroed:
+        appendZeroedConstValJson(out, ty, types, strings, depth + 1U);
+        return;
+    default:
+        out += "null";
+        return;
+    }
+}
+
+void appendZeroedConstValJson(std::string& out, TypeId ty, const TypePool& types, const StringPool& strings,
+                              uint32_t depth)
+{
+    if (depth >= 32U) {
+        out += "null";
+        return;
+    }
+    const TypeKind tk = types.kindOf(ty);
+    if (tk == TypeKind::Bool) {
+        out += "false";
+        return;
+    }
+    if (types.isInt(ty) || types.isFloat(ty)) {
+        out += "0";
+        return;
+    }
+    if (tk == TypeKind::Struct) {
+        const auto& si = types.structInfo(ty);
+        out.push_back('{');
+        for (size_t i = 0; i < si.fields.size(); ++i) {
+            if (i > 0) {
+                out.push_back(',');
+            }
+            appendJsonString(out, strings.view(si.fields[i].name));
+            out.push_back(':');
+            appendZeroedConstValJson(out, si.fields[i].type, types, strings, depth + 1U);
+        }
+        out.push_back('}');
+        return;
+    }
+    out += "null";
+}
+
+bool hasCustomAttrsFor(const SemaResult& sema, CustomAttrTargetKind targetKind, uint32_t targetId, uint32_t memberIndex)
+{
+    for (const auto& ca : sema.customAttrs) {
+        if (ca.targetKind == targetKind && ca.targetId == targetId && ca.memberIndex == memberIndex) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void appendCustomAttrsJsonField(std::string& out, const Program& program, const SemaResult& sema,
+                                const StringPool& strings, CustomAttrTargetKind targetKind, uint32_t targetId,
+                                uint32_t memberIndex)
+{
+    if (!hasCustomAttrsFor(sema, targetKind, targetId, memberIndex)) {
+        return;
+    }
+    out += ",\"custom_attributes\":[";
+    bool first = true;
+    for (const auto& ca : sema.customAttrs) {
+        if (ca.targetKind != targetKind || ca.targetId != targetId || ca.memberIndex != memberIndex) {
+            continue;
+        }
+        if (sema.types.kindOf(ca.attrType) != TypeKind::Struct) {
+            continue;
+        }
+        const auto& attrSi = sema.types.structInfo(ca.attrType);
+        const std::string attrMod = (attrSi.moduleId < program.modules.size())
+            ? program.modules[attrSi.moduleId].pathStr
+            : std::string("<unknown>");
+        if (!first) {
+            out.push_back(',');
+        }
+        first = false;
+        out += "{\"name\":";
+        appendJsonString(out, strings.view(attrSi.name));
+        out += ",\"module\":";
+        appendJsonString(out, attrMod);
+        out += ",\"fields\":{";
+        for (size_t fi = 0; fi < ca.fields.size(); ++fi) {
+            if (fi > 0) {
+                out.push_back(',');
+            }
+            appendJsonString(out, strings.view(ca.fields[fi].name));
+            out.push_back(':');
+            appendConstValJson(out, ca.fields[fi].value, ca.fields[fi].type, sema, strings, 0U);
+        }
+        out += "}}";
+    }
+    out.push_back(']');
+}
+
+bool implHasAnyCustomAttrs(const SemaResult& sema, uint32_t implIdx)
+{
+    if (implIdx >= sema.implDecls.size()) {
+        return false;
+    }
+    if (hasCustomAttrsFor(sema, CustomAttrTargetKind::Impl, implIdx, 0U)) {
+        return true;
+    }
+    for (uint32_t fnIdx : sema.implDecls[implIdx].methodFnIndices) {
+        if (hasCustomAttrsFor(sema, CustomAttrTargetKind::Fn, fnIdx, 0U)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void appendImplSummariesJson(std::string& out, const SourceManager& sources, const AstPool& ast, const Program& program,
+                             const SemaResult& sema, const StringPool& strings,
+                             const std::vector<uint32_t>& implIndices)
+{
+    if (implIndices.empty()) {
+        return;
+    }
+    out += ",\"impls\":[";
+    for (size_t i = 0; i < implIndices.size(); ++i) {
+        if (i > 0) {
+            out.push_back(',');
+        }
+        const uint32_t implIdx = implIndices[i];
+        const auto& imp = sema.implDecls[implIdx];
+        const QuerySpanInfo sp = resolveNodeSpan(sources, ast, imp.declNode);
+        out += "{\"target\":";
+        appendJsonString(out, imp.targetType != kErrorType ? sema.types.format(imp.targetType, strings) : "<generic>");
+        if (imp.traitId < sema.traits.size()) {
+            out += ",\"trait\":";
+            appendJsonString(out, sema.traits[imp.traitId].nameStr);
+        }
+        appendCustomAttrsJsonField(out, program, sema, strings, CustomAttrTargetKind::Impl, implIdx, 0U);
+        out += ",\"methods\":[";
+        for (size_t m = 0; m < imp.methodFnIndices.size(); ++m) {
+            if (m > 0) {
+                out.push_back(',');
+            }
+            const uint32_t fnIdx = imp.methodFnIndices[m];
+            const auto& fn = sema.fns[fnIdx];
+            const QuerySpanInfo msp = resolveNodeSpan(sources, ast, fn.declNode);
+            out += "{\"name\":";
+            appendJsonString(out, strings.view(fn.name));
+            out += ",\"signature\":";
+            appendJsonString(out, formatFnSignature(fn, sema, strings));
+            out += ",\"pub\":";
+            out += fn.isPub ? "true" : "false";
+            appendCustomAttrsJsonField(out, program, sema, strings, CustomAttrTargetKind::Fn, fnIdx, 0U);
+            out += ",\"span\":";
+            appendSpanJson(out, msp);
+            out.push_back('}');
+        }
+        out += "],\"span\":";
+        appendSpanJson(out, sp);
+        out.push_back('}');
+    }
+    out.push_back(']');
 }
 
 std::string formatConstValue(const ConstDeclInfo& ci, const TypePool& types, const StringPool& strings)
@@ -1524,6 +1836,9 @@ QueryResult querySymbols(const SymbolsQueryOptions& opts)
             bool isPub = false;
             std::vector<std::string> attrs;
             QuerySpanInfo span;
+            bool hasCustomAttrTarget = false;
+            CustomAttrTargetKind customAttrKind = CustomAttrTargetKind::Struct;
+            uint32_t customAttrId = 0;
         };
         std::vector<TypeEntry> typeEntries;
 
@@ -1541,7 +1856,10 @@ QueryResult querySymbols(const SymbolsQueryOptions& opts)
                                             {},
                                             si.isPub,
                                             collectStructAttributes(si),
-                                            resolveNodeSpan(lcp.sources, lcp.ast, si.declNode)});
+                                            resolveNodeSpan(lcp.sources, lcp.ast, si.declNode),
+                                            true,
+                                            CustomAttrTargetKind::Struct,
+                                            tid});
         }
         for (TypeId tid : lcp.sema.types.allTableTypes()) {
             const auto& ti = lcp.sema.types.tableInfo(tid);
@@ -1552,8 +1870,15 @@ QueryResult querySymbols(const SymbolsQueryOptions& opts)
             if (!nameFilter.matches(name) && !nameFilter.matches(lm.pathStr + "." + name)) {
                 continue;
             }
-            typeEntries.push_back(
-                TypeEntry{name, "table", {}, ti.isPub, {}, resolveNodeSpan(lcp.sources, lcp.ast, ti.declNode)});
+            typeEntries.push_back(TypeEntry{name,
+                                            "table",
+                                            {},
+                                            ti.isPub,
+                                            {},
+                                            resolveNodeSpan(lcp.sources, lcp.ast, ti.declNode),
+                                            true,
+                                            CustomAttrTargetKind::Table,
+                                            tid});
         }
         for (TypeId tid : lcp.sema.types.allEnumTypes()) {
             const auto& ei = lcp.sema.types.enumInfo(tid);
@@ -1569,7 +1894,10 @@ QueryResult querySymbols(const SymbolsQueryOptions& opts)
                                             {},
                                             ei.isPub,
                                             collectEnumAttributes(ei),
-                                            resolveNodeSpan(lcp.sources, lcp.ast, ei.declNode)});
+                                            resolveNodeSpan(lcp.sources, lcp.ast, ei.declNode),
+                                            true,
+                                            CustomAttrTargetKind::Enum,
+                                            tid});
         }
         for (TypeId tid : lcp.sema.types.allDistinctTypes()) {
             const auto& di = lcp.sema.types.distinctInfo(tid);
@@ -1653,8 +1981,23 @@ QueryResult querySymbols(const SymbolsQueryOptions& opts)
             testIndices.push_back(ti);
         }
 
+        std::vector<uint32_t> annotatedImplIndices;
+        for (uint32_t ii = 0; ii < lcp.sema.implDecls.size(); ++ii) {
+            const auto& imp = lcp.sema.implDecls[ii];
+            if (imp.moduleId != modId || !implHasAnyCustomAttrs(lcp.sema, ii)) {
+                continue;
+            }
+            const std::string targetName =
+                (imp.targetType != kErrorType) ? lcp.sema.types.format(imp.targetType, lcp.strings) : "<generic>";
+            if (nameFilter.active() && !nameFilter.matches(targetName)
+                && !nameFilter.matches(lm.pathStr + "." + targetName)) {
+                continue;
+            }
+            annotatedImplIndices.push_back(ii);
+        }
+
         if (nameFilter.active() && fns.empty() && typeEntries.empty() && capIndices.empty() && capsetIndices.empty()
-            && constIndices.empty() && testIndices.empty()) {
+            && constIndices.empty() && testIndices.empty() && annotatedImplIndices.empty()) {
             continue;
         }
 
@@ -1695,6 +2038,10 @@ QueryResult querySymbols(const SymbolsQueryOptions& opts)
             if (!te.target.empty()) {
                 json += ",\"target\":";
                 appendJsonString(json, te.target);
+            }
+            if (te.hasCustomAttrTarget) {
+                appendCustomAttrsJsonField(json, lcp.program, lcp.sema, lcp.strings, te.customAttrKind, te.customAttrId,
+                                           0U);
             }
             json += ",\"span\":";
             appendSpanJson(json, te.span);
@@ -1758,6 +2105,7 @@ QueryResult querySymbols(const SymbolsQueryOptions& opts)
             json += fn.isOverlayWrapper ? "true" : "false";
             json += ",\"is_cpp_bridge\":";
             json += fn.isCppBridge ? "true" : "false";
+            appendCustomAttrsJsonField(json, lcp.program, lcp.sema, lcp.strings, CustomAttrTargetKind::Fn, fns[i], 0U);
             json += ",\"span\":";
             appendSpanJson(json, sp);
             json.push_back('}');
@@ -1875,7 +2223,9 @@ QueryResult querySymbols(const SymbolsQueryOptions& opts)
 
             human << "  test \"" << t.name << "\" (" << sp.file << ":" << sp.line << ":" << sp.col << ")\n";
         }
-        json += "]}";
+        json += "]";
+        appendImplSummariesJson(json, lcp.sources, lcp.ast, lcp.program, lcp.sema, lcp.strings, annotatedImplIndices);
+        json += "}";
     }
 
     json += "]}\n";
@@ -1984,7 +2334,9 @@ QueryResult queryType(const TypeQueryOptions& opts)
                 }
                 appendJsonString(json, attrs[i]);
             }
-            json += "],\"fields\":[";
+            json += "]";
+            appendCustomAttrsJsonField(json, lcp.program, lcp.sema, lcp.strings, CustomAttrTargetKind::Struct, tid, 0U);
+            json += ",\"fields\":[";
             for (size_t i = 0; i < si.fields.size(); ++i) {
                 if (i > 0) {
                     json.push_back(',');
@@ -1997,12 +2349,23 @@ QueryResult queryType(const TypeQueryOptions& opts)
                 appendJsonString(json, ft);
                 json += ",\"is_cold\":";
                 json += f.isCold ? "true" : "false";
+                appendCustomAttrsJsonField(json, lcp.program, lcp.sema, lcp.strings, CustomAttrTargetKind::StructField,
+                                           tid, static_cast<uint32_t>(i));
                 json.push_back('}');
                 human << "  field " << lcp.strings.view(f.name) << ": " << ft << "\n";
             }
             json += "]";
+            std::vector<uint32_t> typeImpls;
+            for (uint32_t ii = 0; ii < lcp.sema.implDecls.size(); ++ii) {
+                if (!lcp.sema.implDecls[ii].isGeneric && lcp.sema.implDecls[ii].targetType == tid
+                    && implHasAnyCustomAttrs(lcp.sema, ii)) {
+                    typeImpls.push_back(ii);
+                }
+            }
+            appendImplSummariesJson(json, lcp.sources, lcp.ast, lcp.program, lcp.sema, lcp.strings, typeImpls);
         } else if (tk == TypeKind::Table) {
             const auto& ti = lcp.sema.types.tableInfo(tid);
+            appendCustomAttrsJsonField(json, lcp.program, lcp.sema, lcp.strings, CustomAttrTargetKind::Table, tid, 0U);
             json += ",\"columns\":[";
             for (size_t i = 0; i < ti.cols.size(); ++i) {
                 if (i > 0) {
@@ -2016,10 +2379,20 @@ QueryResult queryType(const TypeQueryOptions& opts)
                 appendJsonString(json, ct);
                 json += ",\"is_cold\":";
                 json += c.isCold ? "true" : "false";
+                appendCustomAttrsJsonField(json, lcp.program, lcp.sema, lcp.strings, CustomAttrTargetKind::TableCol,
+                                           tid, static_cast<uint32_t>(i));
                 json.push_back('}');
                 human << "  column " << (c.isCold ? "cold " : "") << lcp.strings.view(c.name) << ": " << ct << "\n";
             }
             json += "]";
+            std::vector<uint32_t> typeImpls;
+            for (uint32_t ii = 0; ii < lcp.sema.implDecls.size(); ++ii) {
+                if (!lcp.sema.implDecls[ii].isGeneric && lcp.sema.implDecls[ii].targetType == tid
+                    && implHasAnyCustomAttrs(lcp.sema, ii)) {
+                    typeImpls.push_back(ii);
+                }
+            }
+            appendImplSummariesJson(json, lcp.sources, lcp.ast, lcp.program, lcp.sema, lcp.strings, typeImpls);
         } else if (tk == TypeKind::Enum) {
             const auto& ei = lcp.sema.types.enumInfo(tid);
             const auto attrs = collectEnumAttributes(ei);
@@ -2030,7 +2403,9 @@ QueryResult queryType(const TypeQueryOptions& opts)
                 }
                 appendJsonString(json, attrs[i]);
             }
-            json += "],\"is_open_extern_c\":";
+            json += "]";
+            appendCustomAttrsJsonField(json, lcp.program, lcp.sema, lcp.strings, CustomAttrTargetKind::Enum, tid, 0U);
+            json += ",\"is_open_extern_c\":";
             json += ei.isOpenExternC ? "true" : "false";
             json += ",\"is_bitflags\":";
             json += ei.isBitflags ? "true" : "false";
@@ -2053,6 +2428,8 @@ QueryResult queryType(const TypeQueryOptions& opts)
                 if (v.hasExplicitValue) {
                     json += ",\"value\":" + std::to_string(v.value);
                 }
+                appendCustomAttrsJsonField(json, lcp.program, lcp.sema, lcp.strings, CustomAttrTargetKind::EnumVariant,
+                                           tid, static_cast<uint32_t>(i));
                 json.push_back('}');
                 human << "  variant " << lcp.strings.view(v.name);
                 if (!v.payloads.empty()) {
@@ -2071,6 +2448,14 @@ QueryResult queryType(const TypeQueryOptions& opts)
                 human << "\n";
             }
             json += "]";
+            std::vector<uint32_t> typeImpls;
+            for (uint32_t ii = 0; ii < lcp.sema.implDecls.size(); ++ii) {
+                if (!lcp.sema.implDecls[ii].isGeneric && lcp.sema.implDecls[ii].targetType == tid
+                    && implHasAnyCustomAttrs(lcp.sema, ii)) {
+                    typeImpls.push_back(ii);
+                }
+            }
+            appendImplSummariesJson(json, lcp.sources, lcp.ast, lcp.program, lcp.sema, lcp.strings, typeImpls);
         } else if (tk == TypeKind::Distinct) {
             const auto& di = lcp.sema.types.distinctInfo(tid);
             const std::string und = lcp.sema.types.format(di.underlying, lcp.strings);
@@ -2085,7 +2470,8 @@ QueryResult queryType(const TypeQueryOptions& opts)
 
     // 2. Functions.
     for (uint32_t modId : mods) {
-        for (const auto& fn : lcp.sema.fns) {
+        for (uint32_t fi = 0; fi < lcp.sema.fns.size(); ++fi) {
+            const auto& fn = lcp.sema.fns[fi];
             if (fn.moduleId != modId || fn.isGenericInst || fn.isFromHeader || fn.isImplMethod) {
                 continue;
             }
@@ -2140,7 +2526,9 @@ QueryResult queryType(const TypeQueryOptions& opts)
                 }
                 appendJsonString(json, lcp.sema.types.format(fn.failTypes[i], lcp.strings));
             }
-            json += "],\"span\":";
+            json += "]";
+            appendCustomAttrsJsonField(json, lcp.program, lcp.sema, lcp.strings, CustomAttrTargetKind::Fn, fi, 0U);
+            json += ",\"span\":";
             appendSpanJson(json, sp);
             json += "}\n";
 

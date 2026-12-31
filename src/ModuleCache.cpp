@@ -248,7 +248,6 @@ void hashCanonicalNode(Sha256& h, const AstPool& ast, const StringPool& strings,
     case NodeKind::CapsetDecl:
     case NodeKind::TraitDecl:
     case NodeKind::Attr:
-    case NodeKind::Variant:
     case NodeKind::StructDecl:
     case NodeKind::TableDecl:
         hashCanonicalList(h, ast, strings, ast.a[id], ast.b[id], depth, sawEmbed, depthOverflow);
@@ -258,6 +257,7 @@ void hashCanonicalNode(Sha256& h, const AstPool& ast, const StringPool& strings,
         hashCanonicalList(h, ast, strings, ast.a[id], ast.b[id], depth, sawEmbed, depthOverflow);
         break;
     case NodeKind::OverlayDecl:
+    case NodeKind::Variant:
         hashCanonicalList(h, ast, strings, ast.c[id], ast.d[id], depth, sawEmbed, depthOverflow);
         hashCanonicalList(h, ast, strings, ast.a[id], ast.b[id], depth, sawEmbed, depthOverflow);
         break;
@@ -347,7 +347,6 @@ void hashCanonicalNode(Sha256& h, const AstPool& ast, const StringPool& strings,
     case NodeKind::TrustExpr:
     case NodeKind::ScopeStmt:
     case NodeKind::CallArg:
-    case NodeKind::ColDecl:
     case NodeKind::TypeView:
     case NodeKind::FieldExpr:
     case NodeKind::TupleIndexExpr:
@@ -360,6 +359,11 @@ void hashCanonicalNode(Sha256& h, const AstPool& ast, const StringPool& strings,
         hashCanonicalNode(h, ast, strings, ast.a[id], /*skipFnBody=*/false, depth + 1U, sawEmbed, depthOverflow);
         break;
     case NodeKind::FieldDecl:
+        hashCanonicalList(h, ast, strings, ast.b[id], ast.c[id], depth, sawEmbed, depthOverflow);
+        hashCanonicalNode(h, ast, strings, ast.a[id], /*skipFnBody=*/false, depth + 1U, sawEmbed, depthOverflow);
+        hashCanonicalNode(h, ast, strings, ast.d[id], /*skipFnBody=*/false, depth + 1U, sawEmbed, depthOverflow);
+        break;
+    case NodeKind::ColDecl:
     case NodeKind::Param:
         hashCanonicalList(h, ast, strings, ast.b[id], ast.c[id], depth, sawEmbed, depthOverflow);
         hashCanonicalNode(h, ast, strings, ast.a[id], /*skipFnBody=*/false, depth + 1U, sawEmbed, depthOverflow);

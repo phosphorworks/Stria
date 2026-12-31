@@ -261,6 +261,7 @@ struct StructInfo
     NodeId declNode = kInvalidNode;
     uint32_t moduleId = 0;
     bool isPub = false;
+    bool isAttr = false;
     bool isFlat = false;
     bool isZeroPad = false;
     bool hasAbiHash = false;

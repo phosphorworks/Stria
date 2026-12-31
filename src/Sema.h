@@ -1016,6 +1016,45 @@ struct EmbeddedAsset
     uint64_t contentHash = 0;
 };
 
+enum class CustomAttrTargetKind : uint8_t {
+    Struct = 0,
+    Enum,
+    Table,
+    StructField,
+    TableCol,
+    EnumVariant,
+    Fn,
+    Impl,
+};
+
+struct CustomAttrFieldVal
+{
+    SymId name = kInvalidSym;
+    TypeId type = kErrorType;
+    ConstValue value;
+};
+
+struct CustomAttrInstance
+{
+    CustomAttrTargetKind targetKind = CustomAttrTargetKind::Struct;
+    uint32_t targetId = 0;
+    uint32_t memberIndex = 0;
+    uint32_t moduleId = 0;
+    NodeId attrNode = kInvalidNode;
+    TypeId attrType = kErrorType;
+    std::vector<CustomAttrFieldVal> fields;
+};
+
+struct ImplDeclSummary
+{
+    NodeId declNode = kInvalidNode;
+    uint32_t moduleId = 0;
+    TypeId targetType = kErrorType;
+    uint32_t traitId = std::numeric_limits<uint32_t>::max();
+    bool isGeneric = false;
+    std::vector<uint32_t> methodFnIndices;
+};
+
 struct SemaResult
 {
     TypePool types;
@@ -1052,6 +1091,8 @@ struct SemaResult
     std::vector<WithAllocBindInfo> withAllocBinds; // Indexed by nodeTargets when TargetKind::WithAllocBind.
     std::vector<KernelInfo> kernels; // Indexed by FnDeclInfo::kernelIdx and KernelDispatchCpu/KernelSpirv nodeTargets.
     std::vector<TestDeclInfo> tests;
+    std::vector<ImplDeclSummary> implDecls;
+    std::vector<CustomAttrInstance> customAttrs;
     std::vector<std::string> externLinkLibs;
     std::vector<std::string> cIncludeHeaders;
     std::vector<std::string> cIncludeDirs;

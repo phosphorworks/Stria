@@ -23,6 +23,14 @@ import types
 
 // Public constants and result types re-exported from sema_model for external callers.
 pub const INVALID_INDEX: u32 = sema_model.INVALID_INDEX
+pub const CATTR_TARGET_STRUCT: u8 = sema_model.CATTR_TARGET_STRUCT
+pub const CATTR_TARGET_ENUM: u8 = sema_model.CATTR_TARGET_ENUM
+pub const CATTR_TARGET_TABLE: u8 = sema_model.CATTR_TARGET_TABLE
+pub const CATTR_TARGET_STRUCT_FIELD: u8 = sema_model.CATTR_TARGET_STRUCT_FIELD
+pub const CATTR_TARGET_TABLE_COL: u8 = sema_model.CATTR_TARGET_TABLE_COL
+pub const CATTR_TARGET_ENUM_VARIANT: u8 = sema_model.CATTR_TARGET_ENUM_VARIANT
+pub const CATTR_TARGET_FN: u8 = sema_model.CATTR_TARGET_FN
+pub const CATTR_TARGET_IMPL: u8 = sema_model.CATTR_TARGET_IMPL
 pub const TGT_NONE: u8 = sema_model.TGT_NONE
 pub const TGT_LOCAL: u8 = sema_model.TGT_LOCAL
 pub const TGT_CONST: u8 = sema_model.TGT_CONST
@@ -15213,6 +15221,627 @@ fn prune_target_branches_for_fn(
     prune_target_branches(inout pool, ck, prog, const_tevals, body_node, fmod, inout shadowed, strings, inout diags)
 }
 
+@flat
+struct AttrFieldDefaultEntry {
+    key: u64,
+    val_idx: u32,
+}
+
+fn find_attr_field_default(in defaults: Vec[AttrFieldDefaultEntry], attr_tid: u32, field_idx: u32) -> u32 {
+    let key = (u64.from(attr_tid) << 32u64) | u64.from(field_idx)
+    let n = Vec.len(defaults)
+    for i in 0usize..n {
+        if defaults[i].key == key {
+            return defaults[i].val_idx
+        }
+    }
+    0u32
+}
+
+fn is_builtin_attr_allowed_on_target(target_kind: u8, is_impl_method: bool, name: Str) -> bool {
+    if target_kind == sema_model.CATTR_TARGET_STRUCT {
+        return (name == "attr") or (name == "target") or (name == "flat") or (name == "zero_pad") or
+            (name == "abi_hash") or (name == "thread_confined") or (name == "opaque") or (name == "packed") or
+            (name == "repr") or (name == "layout") or (name == "align")
+    }
+    if target_kind == sema_model.CATTR_TARGET_ENUM {
+        return (name == "target") or (name == "flat")
+    }
+    if (target_kind == sema_model.CATTR_TARGET_TABLE) or (target_kind == sema_model.CATTR_TARGET_IMPL) {
+        return name == "target"
+    }
+    if target_kind == sema_model.CATTR_TARGET_STRUCT_FIELD {
+        return (name == "location") or (name == "builtin") or (name == "interp") or (name == "flat_interp") or
+            (name == "index") or (name == "binding") or (name == "format") or (name == "readonly") or
+            (name == "writeonly")
+    }
+    if (target_kind == sema_model.CATTR_TARGET_TABLE_COL) or (target_kind == sema_model.CATTR_TARGET_ENUM_VARIANT) {
+        return false
+    }
+    if target_kind == sema_model.CATTR_TARGET_FN {
+        if is_impl_method {
+            return (name == "tailcall") or (name == "target") or (name == "no_drop_alloc") or (name == "export") or
+                (name == "cold") or (name == "opt")
+        }
+        return (name == "extern") or (name == "compute") or (name == "vertex") or (name == "fragment") or
+            (name == "early_fragment_tests") or (name == "depth") or (name == "tailcall") or (name == "target") or
+            (name == "no_drop_alloc") or (name == "export") or (name == "cold") or (name == "opt")
+    }
+    false
+}
+
+fn is_valid_attr_field_type(in tpool: types.TypePool, tid: u32, inout visiting: Vec[u32], inout valid_memo: Vec[u8]) -> bool needs Alloc {
+    if (tid == types.TY_ERROR) or (tid == types.TY_BOOL) or (tid == types.TY_F32) or (tid == types.TY_F64) or
+        (tid == types.TY_STR) {
+        return true
+    }
+    let tk = types.kind_of(tpool, tid)
+    if (tk == types.TK_I8) or (tk == types.TK_I16) or (tk == types.TK_I32) or (tk == types.TK_I64) or
+        (tk == types.TK_ISIZE) or (tk == types.TK_U8) or (tk == types.TK_U16) or (tk == types.TK_U32) or
+        (tk == types.TK_U64) or (tk == types.TK_USIZE) {
+        return true
+    }
+    if tk == types.TK_ENUM {
+        let ep = usize.from(types.payload_of(tpool, tid))
+        if tpool.enums[ep].is_linear {
+            return false
+        }
+        let vn = Vec.len(tpool.enums[ep].variants)
+        for i in 0usize..vn {
+            if Vec.len(tpool.enums[ep].variants[i].payloads) > 0usize {
+                return false
+            }
+        }
+        return true
+    }
+    if tk == types.TK_STRUCT {
+        let tid_u = usize.from(tid)
+        if tid_u < Vec.len(valid_memo) {
+            if valid_memo[tid_u] == 1u8 { return true }
+            if valid_memo[tid_u] == 2u8 { return false }
+        }
+        if sema_model.vec_contains_u32(visiting, tid) {
+            return false
+        }
+        let sp = usize.from(types.payload_of(tpool, tid))
+        var ok = !(tpool.structs[sp].is_view or tpool.structs[sp].is_linear or tpool.structs[sp].is_union or
+            tpool.structs[sp].is_opaque or tpool.structs[sp].is_extern_c)
+        if ok {
+            Vec.push(inout visiting, tid)
+            let fn_cnt = Vec.len(tpool.structs[sp].fields)
+            for i in 0usize..fn_cnt {
+                if !is_valid_attr_field_type(tpool, tpool.structs[sp].fields[i].ty, inout visiting, inout valid_memo) {
+                    ok = false
+                    break
+                }
+            }
+            let _ = Vec.pop(inout visiting)
+        }
+        if tid_u >= Vec.len(valid_memo) {
+            Vec.resize(inout valid_memo, tid_u + 1usize, 0u8)
+        }
+        valid_memo[tid_u] = if ok { 1u8 } else { 2u8 }
+        return ok
+    }
+    false
+}
+
+fn eval_custom_attr_const_arg(
+    inout ck: sema_model.Checker,
+    in pool: ast.AstPool,
+    in prog: modules.Program,
+    mod_id: u32,
+    val_node: u32,
+    expected_ty: u32,
+    inout strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) -> u32 needs Alloc {
+    if (val_node == ast.INVALID_NODE) or (expected_ty == types.TY_ERROR) {
+        return 0u32
+    }
+    let prev_mod = ck.cur_mod
+    ck.cur_mod = mod_id
+    sema_ownership.reset_fn_local_state(inout ck)
+    let err_before = Vec.len(diags.items)
+    let got_ty = check_expr(inout ck, pool, prog, val_node, expected_ty, inout strings, inout diags)
+    sema_model.check_assignable(ck, expected_ty, got_ty, ast.span_of(pool, val_node), "custom attribute field", strings, inout diags)
+    if sema_decls.expr_uses_spec_const(ck, pool, prog, mod_id, val_node) {
+        diag.error(inout diags, "E_SEMA_CONST_EXPR", ast.span_of(pool, val_node), "custom attribute field cannot reference a '@spec_const'")
+        ck.cur_mod = prev_mod
+        return 0u32
+    }
+    if Vec.len(diags.items) > err_before {
+        ck.cur_mod = prev_mod
+        return 0u32
+    }
+    let cv = sema_decls.eval_const_expr(inout ck, pool, prog, val_node, expected_ty, inout strings, inout diags)
+    if cv.kind == sema_model.CV_INVALID {
+        if Vec.len(diags.items) == err_before {
+            diag.error(inout diags, "E_SEMA_CONST_EXPR", ast.span_of(pool, val_node), "custom attribute argument must be a compile-time constant")
+        }
+        ck.cur_mod = prev_mod
+        return 0u32
+    }
+    ck.cur_mod = prev_mod
+    let vid = u32.trunc(Vec.len(ck.out[0usize].const_vals))
+    Vec.push(inout ck.out[0usize].const_vals, cv)
+    vid
+}
+
+fn resolve_custom_attr_type(
+    in ck: sema_model.Checker,
+    in prog: modules.Program,
+    mod_id: u32,
+    aname: Str,
+    sp: source.Span,
+    inout strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+    inout reported_err: bool,
+) -> u32 needs Alloc {
+    reported_err = false
+    let n = Slice.len(aname)
+    var dot_pos: usize = n
+    for i in 0usize..n {
+        if aname[i] == '.' {
+            if dot_pos == n {
+                dot_pos = i
+            } else {
+                return types.TY_ERROR
+            }
+        }
+    }
+    if dot_pos < n {
+        let mod_alias = Slice.sub(aname, 0usize, dot_pos)
+        let type_name = Slice.sub(aname, dot_pos + 1usize, n)
+        let alias_sym = intern.lookup(strings, mod_alias)
+        if alias_sym == intern.INVALID_SYM {
+            return types.TY_ERROR
+        }
+        let target_mod = match sema_model.find_import_target_in(ck, prog, mod_id, alias_sym) {
+            .Some(tm) => tm,
+            .None => { return types.TY_ERROR }
+        }
+        let type_sym = intern.lookup(strings, type_name)
+        if type_sym == intern.INVALID_SYM {
+            return types.TY_ERROR
+        }
+        let tm = usize.from(target_mod)
+        match sema_model.find_type_in_env(ck.envs[tm], type_sym) {
+            .Some(idx) => {
+                if (target_mod != mod_id) and (ck.envs[tm].type_is_pub[idx] == 0u8) {
+                    let msg = String.fmt("attribute type '{}' is private to its module", aname)
+                    diag.error(inout diags, "E_SEMA_PRIVATE", sp, String.as_str(msg))
+                    reported_err = true
+                    return types.TY_ERROR
+                }
+                return ck.envs[tm].type_ids[idx]
+            }
+            .None => {}
+        }
+        match sema_model.find_alias_in_env(ck.envs[tm], type_sym) {
+            .Some(aid) => {
+                let ai = ck.out[0usize].type_aliases[usize.from(aid)]
+                if (target_mod != mod_id) and (!ai.is_pub) {
+                    let msg = String.fmt("attribute type '{}' is private to its module", aname)
+                    diag.error(inout diags, "E_SEMA_PRIVATE", sp, String.as_str(msg))
+                    reported_err = true
+                    return types.TY_ERROR
+                }
+                return ai.target
+            }
+            .None => {}
+        }
+        return types.TY_ERROR
+    }
+    let sym = intern.lookup(strings, aname)
+    if sym == intern.INVALID_SYM {
+        return types.TY_ERROR
+    }
+    let m = usize.from(mod_id)
+    match sema_model.find_type_in_env(ck.envs[m], sym) {
+        .Some(idx) => { return ck.envs[m].type_ids[idx] }
+        .None => {}
+    }
+    match sema_model.find_alias_in_env(ck.envs[m], sym) {
+        .Some(aid) => { return ck.out[0usize].type_aliases[usize.from(aid)].target }
+        .None => {}
+    }
+    types.TY_ERROR
+}
+
+fn validate_custom_attr_list(
+    inout ck: sema_model.Checker,
+    in pool: ast.AstPool,
+    in prog: modules.Program,
+    mod_id: u32,
+    target_kind: u8,
+    target_id: u32,
+    member_index: u32,
+    list_start: u32,
+    list_count: u32,
+    is_impl_method: bool,
+    record_instance: bool,
+    in defaults: Vec[AttrFieldDefaultEntry],
+    inout strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) needs Alloc {
+    for i in 0u32..list_count {
+        let item = sema_model.list_item(pool, list_start, i)
+        if (item == ast.INVALID_NODE) or (pool.kinds[usize.from(item)] != ast.NODE_ATTR) { continue }
+        let aname_owned = String.from_str(intern.get(strings, pool.names[usize.from(item)]))
+        let aname = String.as_str(aname_owned)
+        let sp = ast.span_of(pool, item)
+        if aname == "attr" {
+            if (target_kind != sema_model.CATTR_TARGET_STRUCT) and (target_kind != sema_model.CATTR_TARGET_FN) {
+                diag.error(inout diags, "E_SEMA_ATTR_INVALID", sp, "'@attr' is only valid on 'struct' declarations")
+            }
+            continue
+        }
+        if aname == "spec_const" {
+            if (target_kind == sema_model.CATTR_TARGET_STRUCT_FIELD) or
+                (target_kind == sema_model.CATTR_TARGET_TABLE_COL) or
+                (target_kind == sema_model.CATTR_TARGET_ENUM_VARIANT) or
+                (target_kind == sema_model.CATTR_TARGET_IMPL) {
+                diag.error(inout diags, "E_SEMA_SHADER_ATTR", sp, "'@spec_const' is only valid on top-level 'const' declarations")
+            }
+            continue
+        }
+        if is_builtin_attr_allowed_on_target(target_kind, is_impl_method, aname) {
+            continue
+        }
+        if (target_kind == sema_model.CATTR_TARGET_FN) and is_impl_method and
+            ((aname == "extern") or (aname == "compute") or (aname == "vertex") or (aname == "fragment") or
+                (aname == "early_fragment_tests") or (aname == "depth")) {
+            continue
+        }
+        if sema_decls.is_reserved_builtin_attr_name(aname) {
+            let msg = String.fmt("attribute '@{}' is not valid on this declaration", aname)
+            diag.error(inout diags, "E_SEMA_UNKNOWN_ATTR", sp, String.as_str(msg))
+            continue
+        }
+
+        var reported_err = false
+        let attr_tid = resolve_custom_attr_type(ck, prog, mod_id, aname, sp, inout strings, inout diags, inout reported_err)
+        if reported_err {
+            continue
+        }
+        if attr_tid == types.TY_ERROR {
+            let msg = String.fmt("unknown attribute '@{}'", aname)
+            diag.error(inout diags, "E_SEMA_UNKNOWN_ATTR", sp, String.as_str(msg))
+            continue
+        }
+        if (types.kind_of(ck.out[0usize].types, attr_tid) != types.TK_STRUCT) or
+            (!ck.out[0usize].types.structs[usize.from(types.payload_of(ck.out[0usize].types, attr_tid))].is_attr) {
+            let msg = String.fmt("'{}' is not an '@attr' struct", aname)
+            diag.error(inout diags, "E_SEMA_NOT_ATTR_STRUCT", sp, String.as_str(msg))
+            continue
+        }
+
+        let sp_idx = usize.from(types.payload_of(ck.out[0usize].types, attr_tid))
+        let fcount = Vec.len(ck.out[0usize].types.structs[sp_idx].fields)
+        var seen_field = Vec.[u8].with_capacity(fcount)
+        Vec.resize(inout seen_field, fcount, 0u8)
+        var field_vids = Vec.[u32].with_capacity(fcount)
+        Vec.resize(inout field_vids, fcount, 0u32)
+        var ok = true
+
+        let as_ = pool.a[usize.from(item)]
+        let ac = pool.b[usize.from(item)]
+        for ai in 0u32..ac {
+            let arg_node = sema_model.list_item(pool, as_, ai)
+            if (arg_node == ast.INVALID_NODE) or (pool.kinds[usize.from(arg_node)] != ast.NODE_ATTR_ARG) { continue }
+            let key_sym = pool.names[usize.from(arg_node)]
+            if key_sym == intern.INVALID_SYM {
+                let msg = String.fmt("custom attribute '@{}' arguments must be named (`field = value`)", aname)
+                diag.error(inout diags, "E_SEMA_ATTR_ARG", ast.span_of(pool, arg_node), String.as_str(msg))
+                ok = false
+                continue
+            }
+            var match_idx = fcount
+            for fi in 0usize..fcount {
+                if ck.out[0usize].types.structs[sp_idx].fields[fi].name == key_sym {
+                    match_idx = fi
+                    break
+                }
+            }
+            if match_idx == fcount {
+                let msg = String.fmt("attribute '@{}' has no field '{}'", aname, intern.get(strings, key_sym))
+                diag.error(inout diags, "E_SEMA_ATTR_UNKNOWN_FIELD", ast.span_of(pool, arg_node), String.as_str(msg))
+                ok = false
+                continue
+            }
+            if seen_field[match_idx] != 0u8 {
+                let msg = String.fmt("duplicate field '{}' in attribute '@{}'", intern.get(strings, key_sym), aname)
+                diag.error(inout diags, "E_SEMA_ATTR_DUPLICATE_FIELD", ast.span_of(pool, arg_node), String.as_str(msg))
+                ok = false
+                continue
+            }
+            seen_field[match_idx] = 1u8
+            let fty = ck.out[0usize].types.structs[sp_idx].fields[match_idx].ty
+            let vid = eval_custom_attr_const_arg(inout ck, pool, prog, mod_id, pool.a[usize.from(arg_node)], fty, inout strings, inout diags)
+            if vid == 0u32 {
+                ok = false
+                continue
+            }
+            field_vids[match_idx] = vid
+        }
+
+        for fi in 0usize..fcount {
+            if seen_field[fi] == 0u8 {
+                let def_vid = find_attr_field_default(defaults, attr_tid, u32.trunc(fi))
+                if def_vid != 0u32 {
+                    field_vids[fi] = def_vid
+                } else {
+                    let fname = intern.get(strings, ck.out[0usize].types.structs[sp_idx].fields[fi].name)
+                    let msg = String.fmt("missing required field '{}' in attribute '@{}'", fname, aname)
+                    diag.error(inout diags, "E_SEMA_ATTR_MISSING_FIELD", sp, String.as_str(msg))
+                    ok = false
+                }
+            }
+        }
+
+        if ok and record_instance {
+            var inst_fields = Vec.[sema_model.CustomAttrFieldVal].with_capacity(fcount)
+            for fi in 0usize..fcount {
+                let f = ck.out[0usize].types.structs[sp_idx].fields[fi]
+                Vec.push(
+                    inout inst_fields,
+                    sema_model.CustomAttrFieldVal.{ name: f.name, ty: f.ty, val_idx: field_vids[fi] },
+                )
+            }
+            Vec.push(
+                inout ck.out[0usize].custom_attrs,
+                sema_model.CustomAttrInstance.{
+                    target_kind: target_kind,
+                    target_id: target_id,
+                    member_index: member_index,
+                    module_id: mod_id,
+                    attr_node: item,
+                    attr_type: attr_tid,
+                    fields: move inst_fields,
+                },
+            )
+        }
+    }
+}
+
+fn reject_attr_on_decl_list(in pool: ast.AstPool, list_start: u32, list_count: u32, in strings: intern.StringInterner, inout diags: diag.DiagBag) needs Alloc {
+    for i in 0u32..list_count {
+        let item = sema_model.list_item(pool, list_start, i)
+        if (item != ast.INVALID_NODE) and (pool.kinds[usize.from(item)] == ast.NODE_ATTR) and
+            intern.equals_str(strings, pool.names[usize.from(item)], "attr") {
+            diag.error(inout diags, "E_SEMA_ATTR_INVALID", ast.span_of(pool, item), "'@attr' is only valid on 'struct' declarations")
+        }
+    }
+}
+
+fn validate_and_collect_custom_attrs(
+    inout ck: sema_model.Checker,
+    in pool: ast.AstPool,
+    in prog: modules.Program,
+    inout strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) needs Alloc {
+    var defaults = Vec.[AttrFieldDefaultEntry].new()
+    var valid_memo = Vec.[u8].new()
+
+    // Validate '@attr' struct field types and default value expressions.
+    let struct_n = Vec.len(ck.out[0usize].types.struct_types)
+    for si_i in 0usize..struct_n {
+        let tid = ck.out[0usize].types.struct_types[si_i]
+        let p = usize.from(types.payload_of(ck.out[0usize].types, tid))
+        if ck.out[0usize].types.structs[p].is_generic_inst or ck.out[0usize].types.structs[p].is_extern_c or
+            (ck.out[0usize].types.structs[p].decl_node == ast.INVALID_NODE) {
+            continue
+        }
+        let decl = ck.out[0usize].types.structs[p].decl_node
+        let is_attr = ck.out[0usize].types.structs[p].is_attr
+        let smod = ck.out[0usize].types.structs[p].module_id
+        let ls = pool.a[usize.from(decl)]
+        let lc = pool.b[usize.from(decl)]
+        var seen_fields = Vec.[u32].new()
+        var field_idx: usize = 0usize
+        for i in 0u32..lc {
+            let item = sema_model.list_item(pool, ls, i)
+            if (item == ast.INVALID_NODE) or (pool.kinds[usize.from(item)] != ast.NODE_FIELD_DECL) { continue }
+            let item_name = pool.names[usize.from(item)]
+            if sema_model.vec_contains_u32(seen_fields, item_name) { continue }
+            Vec.push(inout seen_fields, item_name)
+            let def_expr = pool.extra[usize.from(item)]
+            if !is_attr {
+                if def_expr != ast.INVALID_NODE {
+                    diag.error(inout diags, "E_SEMA_ATTR_INVALID", ast.span_of(pool, def_expr), "field default values are only supported on '@attr' structs")
+                }
+                field_idx = field_idx + 1usize
+                continue
+            }
+            if field_idx < Vec.len(ck.out[0usize].types.structs[p].fields) {
+                let fty = ck.out[0usize].types.structs[p].fields[field_idx].ty
+                var visiting = Vec.[u32].new()
+                if !is_valid_attr_field_type(ck.out[0usize].types, fty, inout visiting, inout valid_memo) {
+                    let fname = intern.get(strings, ck.out[0usize].types.structs[p].fields[field_idx].name)
+                    let sname = intern.get(strings, ck.out[0usize].types.structs[p].name)
+                    let tstr = types.format_type(ck.out[0usize].types, fty, strings)
+                    let msg = String.fmt("field '{}' of '@attr' struct '{}' has unsupported type '{}'", fname, sname, String.as_str(tstr))
+                    diag.error(inout diags, "E_SEMA_ATTR_FIELD_TYPE", ast.span_of(pool, item), String.as_str(msg))
+                } else if def_expr != ast.INVALID_NODE {
+                    let vid = eval_custom_attr_const_arg(inout ck, pool, prog, smod, def_expr, fty, inout strings, inout diags)
+                    if vid != 0u32 {
+                        let key = (u64.from(tid) << 32u64) | u64.from(u32.trunc(field_idx))
+                        Vec.push(inout defaults, AttrFieldDefaultEntry.{ key: key, val_idx: vid })
+                    }
+                }
+            }
+            field_idx = field_idx + 1usize
+        }
+    }
+
+    // Validate and collect custom attributes on structs and struct fields.
+    for si_i in 0usize..struct_n {
+        let tid = ck.out[0usize].types.struct_types[si_i]
+        let p = usize.from(types.payload_of(ck.out[0usize].types, tid))
+        if ck.out[0usize].types.structs[p].is_generic_inst or ck.out[0usize].types.structs[p].is_extern_c or
+            (ck.out[0usize].types.structs[p].decl_node == ast.INVALID_NODE) {
+            continue
+        }
+        let decl = ck.out[0usize].types.structs[p].decl_node
+        let smod = ck.out[0usize].types.structs[p].module_id
+        let ls = pool.a[usize.from(decl)]
+        let lc = pool.b[usize.from(decl)]
+        validate_custom_attr_list(inout ck, pool, prog, smod, sema_model.CATTR_TARGET_STRUCT, tid, 0u32, ls, lc, false, true, defaults, inout strings, inout diags)
+        var seen_fields = Vec.[u32].new()
+        var field_idx: u32 = 0u32
+        for i in 0u32..lc {
+            let item = sema_model.list_item(pool, ls, i)
+            if (item == ast.INVALID_NODE) or (pool.kinds[usize.from(item)] != ast.NODE_FIELD_DECL) { continue }
+            let item_name = pool.names[usize.from(item)]
+            if sema_model.vec_contains_u32(seen_fields, item_name) { continue }
+            Vec.push(inout seen_fields, item_name)
+            validate_custom_attr_list(inout ck, pool, prog, smod, sema_model.CATTR_TARGET_STRUCT_FIELD, tid, field_idx, pool.b[usize.from(item)], pool.c[usize.from(item)], false, true, defaults, inout strings, inout diags)
+            field_idx = field_idx + 1u32
+        }
+    }
+
+    // Validate and collect custom attributes on tables and table columns.
+    let table_n = Vec.len(ck.out[0usize].types.table_types)
+    for ti_i in 0usize..table_n {
+        let tid = ck.out[0usize].types.table_types[ti_i]
+        let p = usize.from(types.payload_of(ck.out[0usize].types, tid))
+        let decl = ck.out[0usize].types.tables[p].decl_node
+        if decl == ast.INVALID_NODE { continue }
+        let tmod = ck.out[0usize].types.tables[p].module_id
+        let ls = pool.a[usize.from(decl)]
+        let lc = pool.b[usize.from(decl)]
+        validate_custom_attr_list(inout ck, pool, prog, tmod, sema_model.CATTR_TARGET_TABLE, tid, 0u32, ls, lc, false, true, defaults, inout strings, inout diags)
+        var seen_cols = Vec.[u32].new()
+        var col_idx: u32 = 0u32
+        for i in 0u32..lc {
+            let item = sema_model.list_item(pool, ls, i)
+            if (item == ast.INVALID_NODE) or (pool.kinds[usize.from(item)] != ast.NODE_COL_DECL) { continue }
+            let item_name = pool.names[usize.from(item)]
+            if sema_model.vec_contains_u32(seen_cols, item_name) { continue }
+            Vec.push(inout seen_cols, item_name)
+            validate_custom_attr_list(inout ck, pool, prog, tmod, sema_model.CATTR_TARGET_TABLE_COL, tid, col_idx, pool.b[usize.from(item)], pool.c[usize.from(item)], false, true, defaults, inout strings, inout diags)
+            col_idx = col_idx + 1u32
+        }
+    }
+
+    // Validate and collect custom attributes on enums and enum variants.
+    let enum_n = Vec.len(ck.out[0usize].types.enum_types)
+    for ei_i in 0usize..enum_n {
+        let tid = ck.out[0usize].types.enum_types[ei_i]
+        let p = usize.from(types.payload_of(ck.out[0usize].types, tid))
+        if ck.out[0usize].types.enums[p].is_generic_inst or ck.out[0usize].types.enums[p].is_open_extern_c or
+            (ck.out[0usize].types.enums[p].decl_node == ast.INVALID_NODE) {
+            continue
+        }
+        let decl = ck.out[0usize].types.enums[p].decl_node
+        let emod = ck.out[0usize].types.enums[p].module_id
+        let ls = pool.a[usize.from(decl)]
+        let lc = pool.b[usize.from(decl)]
+        validate_custom_attr_list(inout ck, pool, prog, emod, sema_model.CATTR_TARGET_ENUM, tid, 0u32, ls, lc, false, true, defaults, inout strings, inout diags)
+        var seen_vars = Vec.[u32].new()
+        var var_idx: u32 = 0u32
+        for i in 0u32..lc {
+            let item = sema_model.list_item(pool, ls, i)
+            if (item == ast.INVALID_NODE) or (pool.kinds[usize.from(item)] != ast.NODE_VARIANT) { continue }
+            let item_name = pool.names[usize.from(item)]
+            if sema_model.vec_contains_u32(seen_vars, item_name) { continue }
+            Vec.push(inout seen_vars, item_name)
+            validate_custom_attr_list(inout ck, pool, prog, emod, sema_model.CATTR_TARGET_ENUM_VARIANT, tid, var_idx, pool.c[usize.from(item)], pool.extra[usize.from(item)], false, true, defaults, inout strings, inout diags)
+            var_idx = var_idx + 1u32
+        }
+    }
+
+    // Validate and collect custom attributes on non-generic functions and impl methods.
+    let fn_n = Vec.len(ck.out[0usize].fns)
+    for fi in 0usize..fn_n {
+        if ck.out[0usize].fns[fi].is_generic_inst or ck.out[0usize].fns[fi].is_from_header or
+            ck.out[0usize].fns[fi].is_overlay_wrapper or (ck.out[0usize].fns[fi].decl_node == ast.INVALID_NODE) {
+            continue
+        }
+        let decl = ck.out[0usize].fns[fi].decl_node
+        let fmod = ck.out[0usize].fns[fi].module_id
+        let is_impl_m = ck.out[0usize].fns[fi].is_impl_method
+        validate_custom_attr_list(inout ck, pool, prog, fmod, sema_model.CATTR_TARGET_FN, u32.trunc(fi), 0u32, pool.a[usize.from(decl)], pool.b[usize.from(decl)], is_impl_m, true, defaults, inout strings, inout diags)
+    }
+
+    // Validate and collect custom attributes on impl blocks.
+    let impl_n = Vec.len(ck.out[0usize].impl_decls)
+    for ii in 0usize..impl_n {
+        let decl = ck.out[0usize].impl_decls[ii].decl_node
+        if decl == ast.INVALID_NODE { continue }
+        let imod = ck.out[0usize].impl_decls[ii].module_id
+        validate_custom_attr_list(inout ck, pool, prog, imod, sema_model.CATTR_TARGET_IMPL, u32.trunc(ii), 0u32, pool.a[usize.from(decl)], pool.b[usize.from(decl)], false, true, defaults, inout strings, inout diags)
+    }
+
+    // Validate custom attributes on generic templates and reject '@attr' on unsupported declarations.
+    let mod_count = Vec.len(prog.modules)
+    for mi in 0usize..mod_count {
+        let mod_id = u32.trunc(mi)
+        let root = prog.modules[mi].file_root
+        let s = pool.a[usize.from(root)]
+        let c = pool.b[usize.from(root)]
+        for i in 0u32..c {
+            let decl = sema_model.list_item(pool, s, i)
+            if decl == ast.INVALID_NODE { continue }
+            let dk = pool.kinds[usize.from(decl)]
+            if (dk != ast.NODE_IMPORT_DECL) and (dk != ast.NODE_CIMPORT_DECL) and
+                (dk != ast.NODE_CPPIMPORT_DECL) and (dk != ast.NODE_OVERLAY_DECL) {
+                if !target_info.eval_decl_target_attrs(pool, strings, decl, prog.target, false, inout diags) {
+                    continue
+                }
+            }
+            if (dk == ast.NODE_STRUCT_DECL) and sema_model.has_gen_params(pool, decl) {
+                let ls = pool.a[usize.from(decl)]
+                let lc = pool.b[usize.from(decl)]
+                validate_custom_attr_list(inout ck, pool, prog, mod_id, sema_model.CATTR_TARGET_STRUCT, 0u32, 0u32, ls, lc, false, false, defaults, inout strings, inout diags)
+                for j in 0u32..lc {
+                    let item = sema_model.list_item(pool, ls, j)
+                    if (item != ast.INVALID_NODE) and (pool.kinds[usize.from(item)] == ast.NODE_FIELD_DECL) {
+                        if pool.extra[usize.from(item)] != ast.INVALID_NODE {
+                            diag.error(inout diags, "E_SEMA_ATTR_INVALID", ast.span_of(pool, pool.extra[usize.from(item)]), "field default values are only supported on '@attr' structs")
+                        }
+                        validate_custom_attr_list(inout ck, pool, prog, mod_id, sema_model.CATTR_TARGET_STRUCT_FIELD, 0u32, 0u32, pool.b[usize.from(item)], pool.c[usize.from(item)], false, false, defaults, inout strings, inout diags)
+                    }
+                }
+            } else if (dk == ast.NODE_ENUM_DECL) and sema_model.has_gen_params(pool, decl) {
+                let ls = pool.a[usize.from(decl)]
+                let lc = pool.b[usize.from(decl)]
+                validate_custom_attr_list(inout ck, pool, prog, mod_id, sema_model.CATTR_TARGET_ENUM, 0u32, 0u32, ls, lc, false, false, defaults, inout strings, inout diags)
+                for j in 0u32..lc {
+                    let item = sema_model.list_item(pool, ls, j)
+                    if (item != ast.INVALID_NODE) and (pool.kinds[usize.from(item)] == ast.NODE_VARIANT) {
+                        validate_custom_attr_list(inout ck, pool, prog, mod_id, sema_model.CATTR_TARGET_ENUM_VARIANT, 0u32, 0u32, pool.c[usize.from(item)], pool.extra[usize.from(item)], false, false, defaults, inout strings, inout diags)
+                    }
+                }
+            } else if (dk == ast.NODE_FN_DECL) and (sema_model.has_gen_params(pool, decl) or sema_model.fn_decl_has_poly_effects(pool, decl)) {
+                validate_custom_attr_list(inout ck, pool, prog, mod_id, sema_model.CATTR_TARGET_FN, 0u32, 0u32, pool.a[usize.from(decl)], pool.b[usize.from(decl)], false, false, defaults, inout strings, inout diags)
+            } else if dk == ast.NODE_IMPL_DECL {
+                let ls = pool.a[usize.from(decl)]
+                let lc = pool.b[usize.from(decl)]
+                let impl_is_gen = sema_model.has_gen_params(pool, decl)
+                for j in 0u32..lc {
+                    let item = sema_model.list_item(pool, ls, j)
+                    if (item != ast.INVALID_NODE) and (pool.kinds[usize.from(item)] == ast.NODE_FN_DECL) and
+                        (impl_is_gen or sema_model.has_gen_params(pool, item) or sema_model.fn_decl_has_poly_effects(pool, item)) {
+                        if !target_info.eval_decl_target_attrs(pool, strings, item, prog.target, false, inout diags) {
+                            continue
+                        }
+                        validate_custom_attr_list(inout ck, pool, prog, mod_id, sema_model.CATTR_TARGET_FN, 0u32, 0u32, pool.a[usize.from(item)], pool.b[usize.from(item)], true, false, defaults, inout strings, inout diags)
+                    }
+                }
+            } else if (dk == ast.NODE_TYPE_DECL) or (dk == ast.NODE_CAP_DECL) or (dk == ast.NODE_CAPSET_DECL) or
+                (dk == ast.NODE_TRAIT_DECL) {
+                reject_attr_on_decl_list(pool, pool.a[usize.from(decl)], pool.b[usize.from(decl)], strings, inout diags)
+            } else if (dk == ast.NODE_TEST_DECL) or (dk == ast.NODE_OVERLAY_DECL) or (dk == ast.NODE_IMPORT_DECL) or
+                (dk == ast.NODE_CIMPORT_DECL) or (dk == ast.NODE_CPPIMPORT_DECL) or (dk == ast.NODE_STATIC_ASSERT_DECL) {
+                reject_attr_on_decl_list(pool, pool.c[usize.from(decl)], pool.extra[usize.from(decl)], strings, inout diags)
+            }
+        }
+    }
+}
+
 pub fn check_program(
     inout pool: ast.AstPool,
     in prog: modules.Program,
@@ -15372,6 +16001,9 @@ pub fn check_program(
             }
         }
     }
+
+    // Validate '@attr' struct definitions and evaluate custom annotations on all supported targets.
+    validate_and_collect_custom_attrs(inout ck, pool, prog, inout strings, inout diags)
 
     // Pre-populate property bitfields for non-generic types so body checking hits O(1) cache.
     types.populate_prop_bits(inout ck.out[0usize].types)

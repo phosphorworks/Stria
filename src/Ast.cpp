@@ -360,10 +360,13 @@ void dumpNode(const AstPool& ast, NodeId id, const StringPool& strings, std::ost
     case NodeKind::CapsetDecl:
     case NodeKind::TraitDecl:
     case NodeKind::Attr:
-    case NodeKind::Variant:
     case NodeKind::StructDecl:
     case NodeKind::TableDecl:
     case NodeKind::EnumDecl:
+        dumpList(ast.a[id], ast.b[id]);
+        break;
+    case NodeKind::Variant:
+        dumpList(ast.c[id], ast.d[id]);
         dumpList(ast.a[id], ast.b[id]);
         break;
     case NodeKind::OverlayDecl:
@@ -457,7 +460,6 @@ void dumpNode(const AstPool& ast, NodeId id, const StringPool& strings, std::ost
     case NodeKind::TrustExpr:
     case NodeKind::ScopeStmt:
     case NodeKind::CallArg:
-    case NodeKind::ColDecl:
     case NodeKind::TypeView:
     case NodeKind::FieldExpr:
     case NodeKind::TupleIndexExpr:
@@ -470,6 +472,11 @@ void dumpNode(const AstPool& ast, NodeId id, const StringPool& strings, std::ost
         dumpNode(ast, ast.a[id], strings, out, depth + 1);
         break;
     case NodeKind::FieldDecl:
+        dumpList(ast.b[id], ast.c[id]);
+        dumpNode(ast, ast.a[id], strings, out, depth + 1);
+        dumpNode(ast, ast.d[id], strings, out, depth + 1);
+        break;
+    case NodeKind::ColDecl:
     case NodeKind::Param:
         dumpList(ast.b[id], ast.c[id]);
         dumpNode(ast, ast.a[id], strings, out, depth + 1);
@@ -545,7 +552,6 @@ NodeId cloneSubtreeImpl(AstPool& ast, NodeId root, std::vector<NodeId>& scratch)
     case NodeKind::CapsetDecl:
     case NodeKind::TraitDecl:
     case NodeKind::Attr:
-    case NodeKind::Variant:
     case NodeKind::StructDecl:
     case NodeKind::TableDecl:
     case NodeKind::EnumDecl: {
@@ -555,7 +561,8 @@ NodeId cloneSubtreeImpl(AstPool& ast, NodeId root, std::vector<NodeId>& scratch)
         fb = nl.count;
         break;
     }
-    case NodeKind::OverlayDecl: {
+    case NodeKind::OverlayDecl:
+    case NodeKind::Variant: {
         const NodeList nl = cloneList(fa, fb);
         fa = nl.start;
         fb = nl.count;
@@ -656,7 +663,6 @@ NodeId cloneSubtreeImpl(AstPool& ast, NodeId root, std::vector<NodeId>& scratch)
     case NodeKind::TrustExpr:
     case NodeKind::ScopeStmt:
     case NodeKind::CallArg:
-    case NodeKind::ColDecl:
     case NodeKind::TypeView:
     case NodeKind::FieldExpr:
     case NodeKind::TupleIndexExpr:
@@ -670,7 +676,15 @@ NodeId cloneSubtreeImpl(AstPool& ast, NodeId root, std::vector<NodeId>& scratch)
         fa = cloneSubtreeImpl(ast, fa, scratch);
         break;
     }
-    case NodeKind::FieldDecl:
+    case NodeKind::FieldDecl: {
+        fa = cloneSubtreeImpl(ast, fa, scratch);
+        const NodeList al = cloneList(fb, fc);
+        fb = al.start;
+        fc = al.count;
+        fd = cloneSubtreeImpl(ast, fd, scratch);
+        break;
+    }
+    case NodeKind::ColDecl:
     case NodeKind::Param: {
         fa = cloneSubtreeImpl(ast, fa, scratch);
         const NodeList al = cloneList(fb, fc);
