@@ -1388,6 +1388,9 @@ public:
         // Process all inherent and trait `impl` blocks after types, traits, and capabilities are resolved.
         processImplDecls(realModCount);
 
+        // Process all named capability handler declarations (`impl Cap as Name(...)`).
+        processCapHandlerDecls(realModCount);
+
         // Definition-time check of `T.method(...)` calls inside all generic functions and generic impl methods.
         for (uint32_t modId = 0; modId < m_modules.size(); ++modId) {
             m_curMod = modId;
@@ -1761,6 +1764,7 @@ private:
         std::unordered_map<SymId, bool> traitIsPub;
         std::unordered_map<SymId, uint32_t> importAliasToModId;
         std::unordered_map<std::string_view, uint32_t> importAliasByStr;
+        std::vector<uint32_t> capHandlerIds;
     };
 
     struct PinnedBorrow
@@ -2398,9 +2402,13 @@ private:
     std::vector<size_t> m_nodeClosureCapDepth;
     std::unordered_map<NodeId, std::vector<BorrowOrigin>> m_nodeBorrowOrigins;
     std::unordered_map<uint32_t, std::vector<BorrowOrigin>> m_localBorrowOrigins;
+    std::unordered_map<CapId, std::vector<BorrowOrigin>> m_activeCapBorrowOrigins;
     BorrowInvMap m_borrowInvalidated; // Sparse map of currently invalidated borrow local IDs.
     std::vector<ActivePin> m_activePins;
     bool m_checkingWithScratchTarget = false;
+    bool m_inSyntheticCapHandlerLit = false;
+    uint32_t m_capBindTmpCounter = 0;
+    std::unordered_map<SymId, uint32_t> m_syntheticCapHandlerFns;
     uint32_t m_activeScratchRegion = 0;
     uint32_t m_nextScratchRegion = 0;
     std::unordered_map<uint32_t, size_t> m_scratchRegionScopeDepth;
@@ -3040,9 +3048,11 @@ private:
             }
         }
 
-        // Validate constants (CStr constants are valid static storage; closures are forbidden).
+        // Validate constants (CStr and stateless CapHandler constants are valid static storage; closures are
+        // forbidden).
         for (const auto& ci : m_out.consts) {
-            if (ci.type != kErrorType && containsNonEscapingFn(ci.type)) {
+            if (ci.type != kErrorType && m_out.types.kindOf(ci.type) != TypeKind::CapHandler
+                && containsNonEscapingFn(ci.type)) {
                 m_diags.error("E_SEMA_VIEW_ESCAPE", m_ast.spans[ci.declNode],
                               "constant cannot have non-escaping closure type '"
                                   + m_out.types.format(ci.type, m_strings) + "'");
@@ -11008,11 +11018,11 @@ private:
                         }
                     }
                 } else if (dk == NodeKind::TypeDecl || dk == NodeKind::CapDecl || dk == NodeKind::CapsetDecl
-                           || dk == NodeKind::TraitDecl) {
+                           || dk == NodeKind::TraitDecl || dk == NodeKind::CapHandlerDecl) {
                     const uint32_t ls = m_ast.a[decl];
                     const uint32_t lc = m_ast.b[decl];
                     rejectAttrOnDeclList(ls, lc);
-                    if (dk == NodeKind::CapDecl || dk == NodeKind::TraitDecl) {
+                    if (dk == NodeKind::CapDecl || dk == NodeKind::TraitDecl || dk == NodeKind::CapHandlerDecl) {
                         for (uint32_t j = 0; j < lc; ++j) {
                             const NodeId item = listItem(ls, j);
                             if (item != kInvalidNode && m_ast.kinds[item] == NodeKind::FnDecl) {
@@ -13240,6 +13250,428 @@ private:
         }
     }
 
+    void processCapHandlerDecls(uint32_t realModCount)
+    {
+        for (uint32_t modId = 0; modId < realModCount; ++modId) {
+            m_curMod = modId;
+            for (NodeId decl : m_modules[modId].topDecls) {
+                if (m_ast.kinds[decl] != NodeKind::CapHandlerDecl) {
+                    continue;
+                }
+                const SymId handlerName = m_ast.names[decl];
+                const std::string handlerNameStr(m_strings.view(handlerName));
+                const bool isPub = (m_ast.flags[decl] & kFlagPub) != 0;
+                const NodeId capTypeNode = m_ast.c[decl];
+                const TypeId capTy = resolveType(capTypeNode);
+                if (capTy == kErrorType) {
+                    continue;
+                }
+                if (m_out.types.kindOf(capTy) != TypeKind::CapHandler) {
+                    m_diags.error("E_SEMA_CAP_HANDLER", m_ast.spans[capTypeNode],
+                                  "named handler target '" + m_out.types.format(capTy, m_strings)
+                                      + "' is not a capability");
+                    continue;
+                }
+                const CapId cid = m_out.types.capHandlerInfo(capTy).capId;
+                const std::string capNameStr = m_out.caps[cid].nameStr;
+                const bool isParCap = m_out.caps[cid].isPar;
+                if (m_out.caps[cid].isBuiltin && m_out.caps[cid].methods.empty()) {
+                    m_diags.error("E_SEMA_CAP_HANDLER", m_ast.spans[capTypeNode],
+                                  "built-in capability '" + capNameStr + "' does not support named handlers");
+                    continue;
+                }
+
+                bool duplicateHandler = false;
+                for (uint32_t existingId : m_modules[modId].capHandlerIds) {
+                    const auto& existing = m_out.capHandlerDecls[existingId];
+                    if (existing.capId == cid && existing.name == handlerName) {
+                        m_diags.error("E_SEMA_DUPLICATE_DECL", m_ast.spans[decl],
+                                      "duplicate capability handler '" + capNameStr + "." + handlerNameStr + "'");
+                        duplicateHandler = true;
+                        break;
+                    }
+                }
+                if (duplicateHandler) {
+                    continue;
+                }
+
+                CapHandlerDeclInfo hinfo;
+                hinfo.id = static_cast<uint32_t>(m_out.capHandlerDecls.size());
+                hinfo.name = handlerName;
+                hinfo.nameStr = handlerNameStr;
+                hinfo.declNode = decl;
+                hinfo.moduleId = modId;
+                hinfo.isPub = isPub;
+                hinfo.capId = cid;
+
+                const uint32_t ls = m_ast.a[decl];
+                const uint32_t lc = m_ast.b[decl];
+                std::unordered_set<SymId> seenHandlerParams;
+                std::vector<NodeId> handlerParamNodes;
+                std::vector<NodeId> methodNodes;
+                for (uint32_t i = 0; i < lc; ++i) {
+                    const NodeId item = listItem(ls, i);
+                    if (item == kInvalidNode) {
+                        continue;
+                    }
+                    const NodeKind ik = m_ast.kinds[item];
+                    if (ik == NodeKind::Param) {
+                        const SymId pname = m_ast.names[item];
+                        if (!seenHandlerParams.insert(pname).second) {
+                            m_diags.error("E_SEMA_DUPLICATE_PARAM", m_ast.spans[item],
+                                          "duplicate handler parameter '" + std::string(m_strings.view(pname)) + "'");
+                            continue;
+                        }
+                        const NodeId pTyNode = m_ast.a[item];
+                        const TypeId pty = resolveType(pTyNode);
+                        const uint32_t pf = m_ast.flags[item];
+                        ParamMode pm = ParamMode::In;
+                        if ((pf & kFlagInout) != 0) {
+                            pm = ParamMode::Inout;
+                        } else if ((pf & kFlagMove) != 0) {
+                            pm = ParamMode::Move;
+                        } else if ((pf & kFlagIn) != 0) {
+                            pm = ParamMode::InBorrow;
+                        }
+                        if (pty != kErrorType && m_out.types.isLinear(pty)) {
+                            m_diags.error("E_SEMA_CAP_HANDLER_SIG", m_ast.spans[item],
+                                          "capability handler parameter '" + std::string(m_strings.view(pname))
+                                              + "' cannot have linear type");
+                        }
+                        if (isParCap) {
+                            if (pm == ParamMode::Inout) {
+                                m_diags.error("E_SEMA_CAP_HANDLER_SIG", m_ast.spans[item],
+                                              "handler for 'par cap' '" + capNameStr
+                                                  + "' cannot take 'inout' parameter '"
+                                                  + std::string(m_strings.view(pname)) + "'");
+                            } else if (pty != kErrorType
+                                       && (m_out.types.isView(pty) || !m_out.types.isSend(pty)
+                                           || !m_out.types.isShare(pty))) {
+                                m_diags.error("E_SEMA_NOT_SEND", m_ast.spans[item],
+                                              "parameter '" + std::string(m_strings.view(pname))
+                                                  + "' of 'par cap' handler must satisfy Send + Share");
+                            }
+                        }
+                        setNode(item, pty);
+                        FnParamInfo pi;
+                        pi.name = pname;
+                        pi.type = pty;
+                        pi.mode = pm;
+                        hinfo.params.push_back(pi);
+                        hinfo.paramTypeNodes.push_back(pTyNode);
+                        handlerParamNodes.push_back(item);
+                    } else if (ik == NodeKind::NeedsItem) {
+                        if ((m_ast.flags[item] & kFlagRest) != 0) {
+                            m_diags.error("E_SEMA_CAP_HANDLER_NEEDS", m_ast.spans[item],
+                                          "named capability handlers do not support polymorphic '..' needs");
+                            continue;
+                        }
+                        resolveNeedsPath(m_strings.view(m_ast.names[item]), m_ast.spans[item], hinfo.needsCaps);
+                    } else if (ik == NodeKind::FnDecl) {
+                        if (evalDeclTargetAttrs(m_ast, m_strings, item, m_target, &m_diags)) {
+                            methodNodes.push_back(item);
+                        }
+                    }
+                }
+                std::sort(hinfo.needsCaps.begin(), hinfo.needsCaps.end());
+                hinfo.needsCaps.erase(std::unique(hinfo.needsCaps.begin(), hinfo.needsCaps.end()),
+                                      hinfo.needsCaps.end());
+                if (isParCap) {
+                    for (CapId ncid : hinfo.needsCaps) {
+                        if (ncid == kCapScratch || ncid == kCapRng
+                            || (ncid >= kFirstUserCap && !m_out.caps[ncid].isPar)) {
+                            m_diags.error("E_SEMA_PAR_CAP_VIOLATION", m_ast.spans[decl],
+                                          "'par cap' handler '" + capNameStr + "." + handlerNameStr
+                                              + "' cannot require non-parallel capability '" + m_out.caps[ncid].nameStr
+                                              + "'");
+                        }
+                    }
+                }
+
+                const size_t methodCount = m_out.caps[cid].methods.size();
+                hinfo.methodFnIds.assign(methodCount, std::numeric_limits<uint32_t>::max());
+                hinfo.methodDeclNodes.assign(methodCount, kInvalidNode);
+                std::vector<bool> seenMethods(methodCount, false);
+
+                for (NodeId mNode : methodNodes) {
+                    const SymId mname = m_ast.names[mNode];
+                    const std::string mnameStr(m_strings.view(mname));
+                    if (hasGenParams(mNode)) {
+                        m_diags.error("E_SEMA_CAP_HANDLER_SIG", m_ast.spans[mNode],
+                                      "capability handler method '" + capNameStr + "." + mnameStr
+                                          + "' cannot declare generic parameters");
+                        continue;
+                    }
+                    size_t matchIdx = methodCount;
+                    for (size_t mi = 0; mi < methodCount; ++mi) {
+                        if (m_out.caps[cid].methods[mi].nameStr == mnameStr) {
+                            matchIdx = mi;
+                            break;
+                        }
+                    }
+                    if (matchIdx == methodCount) {
+                        m_diags.error("E_SEMA_UNKNOWN_FIELD", m_ast.spans[mNode],
+                                      "capability '" + capNameStr + "' has no method '" + mnameStr + "'");
+                        continue;
+                    }
+                    if (seenMethods[matchIdx]) {
+                        m_diags.error("E_SEMA_DUPLICATE_FIELD_INIT", m_ast.spans[mNode],
+                                      "duplicate method '" + mnameStr + "' in capability handler '" + capNameStr + "."
+                                          + handlerNameStr + "'");
+                        continue;
+                    }
+                    seenMethods[matchIdx] = true;
+                    hinfo.methodDeclNodes[matchIdx] = mNode;
+
+                    const CapMethodInfo capMethod = m_out.caps[cid].methods[matchIdx];
+                    const uint32_t mFlags = m_ast.flags[mNode];
+                    const bool mIsMut = (mFlags & kFlagMut) != 0;
+                    const bool mIsPar = (mFlags & kFlagPar) != 0;
+                    if (isParCap && mIsMut) {
+                        m_diags.error("E_SEMA_CAP_HANDLER_SIG", m_ast.spans[mNode],
+                                      "handler method for 'par cap' '" + capNameStr + "." + mnameStr
+                                          + "' cannot be declared 'mut fn'");
+                    } else if (!capMethod.isMut && mIsMut) {
+                        m_diags.error("E_SEMA_CAP_HANDLER_SIG", m_ast.spans[mNode],
+                                      "immutable capability method '" + capNameStr + "." + mnameStr
+                                          + "' cannot be implemented as 'mut fn'");
+                    } else if (capMethod.isMut && !mIsMut) {
+                        m_diags.error("E_SEMA_CAP_HANDLER_SIG", m_ast.spans[mNode],
+                                      "mutable capability method '" + capNameStr + "." + mnameStr
+                                          + "' must be declared 'mut fn'");
+                    }
+                    if (isParCap && !mIsPar) {
+                        m_diags.error("E_SEMA_CAP_HANDLER_SIG", m_ast.spans[mNode],
+                                      "handler method for 'par cap' '" + capNameStr + "." + mnameStr
+                                          + "' must be declared 'par fn'");
+                    }
+                    if (!isParCap && mIsPar) {
+                        m_diags.error("E_SEMA_CAP_HANDLER_SIG", m_ast.spans[mNode],
+                                      "non-parallel capability method '" + capNameStr + "." + mnameStr
+                                          + "' cannot be declared 'par fn'");
+                    }
+
+                    std::vector<FnParamInfo> mParams;
+                    std::vector<NodeId> mParamNodes;
+                    const uint32_t ms = m_ast.a[mNode];
+                    const uint32_t mc = m_ast.b[mNode];
+                    for (uint32_t j = 0; j < mc; ++j) {
+                        const NodeId pItem = listItem(ms, j);
+                        if (pItem == kInvalidNode || m_ast.kinds[pItem] != NodeKind::Param) {
+                            continue;
+                        }
+                        const SymId mpName = m_ast.names[pItem];
+                        if (seenHandlerParams.contains(mpName)) {
+                            m_diags.error("E_SEMA_DUPLICATE_PARAM", m_ast.spans[pItem],
+                                          "method parameter '" + std::string(m_strings.view(mpName))
+                                              + "' shadows capability handler parameter");
+                        }
+                        FnParamInfo mpi;
+                        mpi.name = mpName;
+                        mpi.type = resolveType(m_ast.a[pItem]);
+                        const uint32_t pf = m_ast.flags[pItem];
+                        if ((pf & kFlagInout) != 0) {
+                            mpi.mode = ParamMode::Inout;
+                        } else if ((pf & kFlagMove) != 0) {
+                            mpi.mode = ParamMode::Move;
+                        } else if ((pf & kFlagIn) != 0) {
+                            mpi.mode = ParamMode::InBorrow;
+                        } else {
+                            mpi.mode = ParamMode::In;
+                        }
+                        setNode(pItem, mpi.type);
+                        mParams.push_back(mpi);
+                        mParamNodes.push_back(pItem);
+                    }
+                    const TypeId mRetTy = (m_ast.c[mNode] != kInvalidNode) ? resolveType(m_ast.c[mNode]) : kUnitType;
+                    std::vector<CapId> mNeedsCaps;
+                    std::vector<TypeId> mFailTypes;
+                    TypeId mErrTy = kErrorType;
+                    resolveFnEffects(mNode, mNeedsCaps, mFailTypes, mErrTy);
+                    if (!mNeedsCaps.empty()) {
+                        m_diags.error("E_SEMA_CAP_HANDLER_NEEDS", m_ast.spans[mNode],
+                                      "capability handler method '" + capNameStr + "." + mnameStr
+                                          + "' cannot declare 'needs' capabilities");
+                    }
+                    if (mParams.size() != capMethod.params.size()) {
+                        m_diags.error("E_SEMA_CAP_HANDLER_SIG", m_ast.spans[mNode],
+                                      "handler method '" + mnameStr + "' expects " + std::to_string(mParams.size())
+                                          + " parameters, but '" + capNameStr + "." + mnameStr + "' requires "
+                                          + std::to_string(capMethod.params.size()));
+                    } else {
+                        for (size_t pi = 0; pi < mParams.size(); ++pi) {
+                            if (!paramModesAbiCompatible(capMethod.params[pi].type, mParams[pi].mode,
+                                                         capMethod.params[pi].mode)
+                                || !typesCompatible(capMethod.params[pi].type, mParams[pi].type)) {
+                                m_diags.error("E_SEMA_CAP_HANDLER_SIG", m_ast.spans[mNode],
+                                              "parameter " + std::to_string(pi + 1) + " of handler method '" + mnameStr
+                                                  + "' does not match '" + capNameStr + "." + mnameStr + "'");
+                            }
+                        }
+                    }
+                    if (!typesCompatible(capMethod.returnType, mRetTy)) {
+                        m_diags.error("E_SEMA_CAP_HANDLER_SIG", m_ast.spans[mNode],
+                                      "return type of handler method '" + mnameStr + "' does not match '" + capNameStr
+                                          + "." + mnameStr + "'");
+                    }
+                    const bool errMatch = (capMethod.errorType == kErrorType && mErrTy == kErrorType)
+                        || (capMethod.errorType != kErrorType && mErrTy != kErrorType
+                            && typesCompatible(capMethod.errorType, mErrTy));
+                    if (!errMatch) {
+                        m_diags.error("E_SEMA_CAP_HANDLER_SIG", m_ast.spans[mNode],
+                                      "'fails' clause of handler method '" + mnameStr + "' does not match '"
+                                          + capNameStr + "." + mnameStr + "'");
+                    }
+
+                    // Synthesize a top-level FnDecl and FnDeclInfo with [handler_params..., method_params...].
+                    const SymId synthSym =
+                        m_strings.intern("__stria_caph_" + std::to_string(hinfo.id) + "_" + mnameStr);
+                    std::vector<NodeId> synthItems;
+                    synthItems.reserve(hinfo.params.size() + mParamNodes.size());
+                    std::vector<FnParamInfo> synthParams;
+                    synthParams.reserve(hinfo.params.size() + mParams.size());
+                    for (size_t hi = 0; hi < hinfo.params.size(); ++hi) {
+                        FnParamInfo hp = hinfo.params[hi];
+                        if (hp.mode == ParamMode::Inout) {
+                            hp.mode = capMethod.isMut ? ParamMode::Inout : ParamMode::InBorrow;
+                        } else if (hp.mode == ParamMode::Move
+                                   || (hp.mode == ParamMode::In && m_out.types.needsDrop(hp.type))) {
+                            hp.mode = ParamMode::InBorrow;
+                        }
+                        uint32_t spf = 0;
+                        if (hp.mode == ParamMode::Inout) {
+                            spf = kFlagInout;
+                        } else if (hp.mode == ParamMode::InBorrow) {
+                            spf = kFlagIn;
+                        }
+                        const NodeId spNode = m_ast.add(NodeKind::Param, m_ast.spans[handlerParamNodes[hi]], hp.name,
+                                                        spf, kInvalidNode, 0, 0);
+                        synthItems.push_back(spNode);
+                        synthParams.push_back(hp);
+                    }
+                    for (size_t pi = 0; pi < mParams.size(); ++pi) {
+                        synthItems.push_back(mParamNodes[pi]);
+                        synthParams.push_back(mParams[pi]);
+                    }
+                    const NodeList synthList = m_ast.addList(synthItems);
+                    const NodeId synthDecl =
+                        m_ast.add(NodeKind::FnDecl, m_ast.spans[mNode], synthSym, 0, synthList.start, synthList.count,
+                                  m_ast.c[mNode], m_ast.d[mNode]);
+                    ensureNodeCapacity();
+
+                    const auto fnIdx = static_cast<uint32_t>(m_out.fns.size());
+                    FnDeclInfo fdi;
+                    fdi.name = synthSym;
+                    fdi.declNode = synthDecl;
+                    fdi.moduleId = modId;
+                    fdi.params = std::move(synthParams);
+                    fdi.returnType = mRetTy;
+                    fdi.needsCaps = hinfo.needsCaps;
+                    fdi.failTypes = std::move(mFailTypes);
+                    fdi.errorType = mErrTy;
+                    fdi.isPub = isPub;
+                    fdi.hasBody = (m_ast.d[mNode] != kInvalidNode);
+                    fdi.isSyntheticCapHandlerMethod = true;
+                    m_out.fns.push_back(std::move(fdi));
+                    setNode(synthDecl, mRetTy, TargetKind::Fn, fnIdx);
+                    setNode(mNode, mRetTy, TargetKind::Fn, fnIdx);
+                    m_syntheticCapHandlerFns[synthSym] = fnIdx;
+                    hinfo.methodFnIds[matchIdx] = fnIdx;
+                }
+
+                for (size_t mi = 0; mi < methodCount; ++mi) {
+                    if (!seenMethods[mi]) {
+                        m_diags.error("E_SEMA_MISSING_FIELD", m_ast.spans[decl],
+                                      "missing handler for method '" + m_out.caps[cid].methods[mi].nameStr
+                                          + "' in capability '" + capNameStr + "'");
+                    }
+                }
+
+                const uint32_t hid = hinfo.id;
+                m_out.capHandlerDecls.push_back(std::move(hinfo));
+                m_modules[modId].capHandlerIds.push_back(hid);
+                setNode(decl, capTy, TargetKind::CapHandlerLit, cid);
+            }
+        }
+    }
+
+    uint32_t lookupNamedCapHandler(std::string_view fullPath, Span sp, bool& reportedErr)
+    {
+        reportedErr = false;
+        const size_t lastDot = fullPath.rfind('.');
+        if (lastDot == std::string_view::npos) {
+            m_diags.error("E_SEMA_UNKNOWN_CAP_HANDLER", sp,
+                          "expected 'Cap.Handler' in 'with' binding, got '" + std::string(fullPath) + "'");
+            reportedErr = true;
+            return std::numeric_limits<uint32_t>::max();
+        }
+        const std::string_view prefix = fullPath.substr(0, lastDot);
+        const std::string_view handlerName = fullPath.substr(lastDot + 1);
+        const size_t firstDot = prefix.find('.');
+        if (firstDot != std::string_view::npos) {
+            const std::string_view modAlias = prefix.substr(0, firstDot);
+            const std::string_view capName = prefix.substr(firstDot + 1);
+            if (const auto ait = curMod().importAliasByStr.find(modAlias); ait != curMod().importAliasByStr.end()) {
+                const uint32_t targetMod = ait->second;
+                const auto& targetEnv = m_modules[targetMod];
+                for (uint32_t hid : targetEnv.capHandlerIds) {
+                    const auto& h = m_out.capHandlerDecls[hid];
+                    if (h.nameStr == handlerName && h.capId < m_out.caps.size()
+                        && m_out.caps[h.capId].nameStr == capName) {
+                        if (targetMod != m_curMod && !h.isPub) {
+                            m_diags.error("E_SEMA_PRIVATE_ITEM", sp,
+                                          "capability handler '" + std::string(capName) + "." + std::string(handlerName)
+                                              + "' in module '" + targetEnv.pathStr + "' is private",
+                                          "mark the declaration `pub` to export it");
+                        }
+                        if (!m_out.caps[h.capId].isBuiltin && m_out.caps[h.capId].moduleId != m_curMod
+                            && !m_out.caps[h.capId].isPub) {
+                            m_diags.error("E_SEMA_PRIVATE_ITEM", sp,
+                                          "capability '" + std::string(capName) + "' is private",
+                                          "mark the declaration `pub` to export it");
+                        }
+                        return hid;
+                    }
+                }
+                // Also support handlers declared in the current module for an imported capability (`fsvfs.Fs.Mem`).
+                const CapId importedCid = lookupCapByPath(prefix, sp, /*reportUnknown=*/false);
+                if (importedCid != kInvalidCap) {
+                    for (uint32_t hid : curMod().capHandlerIds) {
+                        const auto& h = m_out.capHandlerDecls[hid];
+                        if (h.capId == importedCid && h.nameStr == handlerName) {
+                            return hid;
+                        }
+                    }
+                }
+                m_diags.error("E_SEMA_UNKNOWN_CAP_HANDLER", sp,
+                              "module '" + targetEnv.pathStr + "' has no capability handler '" + std::string(capName)
+                                  + "." + std::string(handlerName) + "'");
+                reportedErr = true;
+                return std::numeric_limits<uint32_t>::max();
+            }
+            m_diags.error("E_SEMA_UNKNOWN_CAP_HANDLER", sp,
+                          "unknown capability handler '" + std::string(fullPath) + "'");
+            reportedErr = true;
+            return std::numeric_limits<uint32_t>::max();
+        }
+
+        const CapId cid = lookupCapByPath(prefix, sp, /*reportUnknown=*/true);
+        if (cid == kInvalidCap) {
+            reportedErr = true;
+            return std::numeric_limits<uint32_t>::max();
+        }
+        for (uint32_t hid : curMod().capHandlerIds) {
+            const auto& h = m_out.capHandlerDecls[hid];
+            if (h.capId == cid && h.nameStr == handlerName) {
+                return hid;
+            }
+        }
+        m_diags.error("E_SEMA_UNKNOWN_CAP_HANDLER", sp,
+                      "capability '" + m_out.caps[cid].nameStr + "' has no handler '" + std::string(handlerName) + "'");
+        reportedErr = true;
+        return std::numeric_limits<uint32_t>::max();
+    }
+
     void checkGenericBodyBoundMethods(const GenericTemplate& tmpl)
     {
         const NodeId body = m_ast.d[tmpl.declNode];
@@ -13506,8 +13938,13 @@ private:
                     const NodeId bind = listItem(m_ast.a[n], i);
                     self(self, bind, FallibleCtx::None, hasFails);
                     if (bind != kInvalidNode && m_ast.kinds[bind] == NodeKind::CapBind) {
-                        const CapId cid = lookupCapByPath(m_strings.view(m_ast.names[bind]), m_ast.spans[bind],
-                                                          /*reportUnknown=*/false);
+                        std::string_view capPath = m_strings.view(m_ast.names[bind]);
+                        if ((m_ast.flags[bind] & kFlagNamedHandler) != 0) {
+                            if (const size_t dot = capPath.rfind('.'); dot != std::string_view::npos) {
+                                capPath = capPath.substr(0, dot);
+                            }
+                        }
+                        const CapId cid = lookupCapByPath(capPath, m_ast.spans[bind], /*reportUnknown=*/false);
                         if (cid != kInvalidCap && !availCaps.contains(cid)) {
                             availCaps.insert(cid);
                             addedCaps.push_back(cid);
@@ -13561,8 +13998,13 @@ private:
             case NodeKind::FieldExpr:
             case NodeKind::TupleIndexExpr:
             case NodeKind::FieldInit:
+                self(self, m_ast.a[n], FallibleCtx::None, hasFails);
+                return;
             case NodeKind::CapBind:
                 self(self, m_ast.a[n], FallibleCtx::None, hasFails);
+                for (uint32_t i = 0; i < m_ast.c[n]; ++i) {
+                    self(self, listItem(m_ast.b[n], i), FallibleCtx::None, hasFails);
+                }
                 return;
             default:
                 return;
@@ -14287,6 +14729,28 @@ private:
             (void)resolveAliasInModule(targetModId, sym);
         }
         if (sym == kInvalidSym) {
+            if (const auto csit = targetEnv.capSymByStr.find(typeName); csit != targetEnv.capSymByStr.end()) {
+                if (targetModId != m_curMod && !targetEnv.capIsPub[csit->second]) {
+                    m_diags.error("E_SEMA_PRIVATE_ITEM", useSpan,
+                                  "capability '" + std::string(typeName) + "' in module '" + targetEnv.pathStr
+                                      + "' is private",
+                                  "mark the declaration `pub` to export it");
+                }
+                return m_out.caps[targetEnv.capByName.at(csit->second)].handlerType;
+            }
+            if (const auto csit = targetEnv.capsetSymByStr.find(typeName); csit != targetEnv.capsetSymByStr.end()) {
+                if (targetModId != m_curMod && !targetEnv.capsetIsPub[csit->second]) {
+                    m_diags.error("E_SEMA_PRIVATE_ITEM", useSpan,
+                                  "capset '" + std::string(typeName) + "' in module '" + targetEnv.pathStr
+                                      + "' is private",
+                                  "mark the declaration `pub` to export it");
+                }
+                std::vector<CapId> expanded;
+                (void)resolveCapsetInModule(targetModId, csit->second, &expanded);
+                if (expanded.size() == 1) {
+                    return m_out.caps[expanded[0]].handlerType;
+                }
+            }
             m_diags.error("E_SEMA_UNKNOWN_TYPE", useSpan,
                           "module '" + targetEnv.pathStr + "' has no type '" + std::string(typeName) + "'");
             return kErrorType;
@@ -15026,6 +15490,57 @@ private:
             return true;
         }
         case NodeKind::StructLitExpr: {
+            if (id < m_out.nodeTargetKinds.size() && m_out.nodeTargetKinds[id] == TargetKind::CapHandlerLit) {
+                const CapId cid = m_out.nodeTargets[id];
+                if (cid >= m_out.caps.size()) {
+                    return false;
+                }
+                const auto& cap = m_out.caps[cid];
+                const uint32_t s = m_ast.a[id];
+                const uint32_t c = m_ast.b[id];
+                out.kind = ConstValue::Kind::CapHandler;
+                out.unsignedVal = cid;
+                out.elements.assign(cap.methods.size(), ConstValue{});
+                std::vector<bool> initialized(cap.methods.size(), false);
+                for (uint32_t i = 0; i < c; ++i) {
+                    const NodeId fiNode = listItem(s, i);
+                    if (fiNode == kInvalidNode || m_ast.kinds[fiNode] != NodeKind::FieldInit) {
+                        continue;
+                    }
+                    const std::string_view fname = m_strings.view(m_ast.names[fiNode]);
+                    for (size_t mi = 0; mi < cap.methods.size(); ++mi) {
+                        if (cap.methods[mi].nameStr == fname) {
+                            ConstValue mv;
+                            const NodeId valNode = m_ast.a[fiNode];
+                            if (fiNode < m_out.nodeTargetKinds.size()
+                                && m_out.nodeTargetKinds[fiNode] == TargetKind::Fn) {
+                                mv.kind = ConstValue::Kind::FnRef;
+                                mv.unsignedVal = m_out.nodeTargets[fiNode];
+                            } else if (valNode != kInvalidNode && valNode < m_out.nodeTargetKinds.size()
+                                       && m_out.nodeTargetKinds[valNode] == TargetKind::Lambda) {
+                                const uint32_t lamId = m_out.nodeTargets[valNode];
+                                if (lamId >= m_out.lambdas.size() || !m_out.lambdas[lamId].captures.empty()
+                                    || !m_out.lambdas[lamId].capturedCaps.empty()) {
+                                    return false;
+                                }
+                                mv.kind = ConstValue::Kind::LambdaRef;
+                                mv.unsignedVal = lamId;
+                            } else {
+                                return false;
+                            }
+                            out.elements[mi] = std::move(mv);
+                            initialized[mi] = true;
+                            break;
+                        }
+                    }
+                }
+                for (size_t mi = 0; mi < cap.methods.size(); ++mi) {
+                    if (!initialized[mi]) {
+                        return false;
+                    }
+                }
+                return true;
+            }
             if (m_out.types.kindOf(ty) != TypeKind::Struct) {
                 return false;
             }
@@ -15807,6 +16322,15 @@ private:
             return;
         }
         if (m_ast.kinds[id] == NodeKind::StructLitExpr) {
+            if (id < m_out.nodeTargetKinds.size() && m_out.nodeTargetKinds[id] == TargetKind::CapHandlerLit) {
+                std::unordered_set<uint32_t> evalVisiting = visiting;
+                ConstValue cv;
+                if (!evalConstValue(id, cv, evalVisiting)) {
+                    m_diags.error("E_SEMA_CONST_EXPR", m_ast.spans[id],
+                                  "constant capability handler requires concrete functions or non-capturing closures");
+                }
+                return;
+            }
             const size_t errBefore = m_diags.diagnostics().size();
             const uint32_t s = m_ast.a[id];
             const uint32_t c = m_ast.b[id];
@@ -16639,6 +17163,37 @@ private:
                 }
                 setNode(node, tid, TargetKind::TypeName, tid);
                 return tid;
+            }
+            if (const auto cit = curMod().capByName.find(sym); cit != curMod().capByName.end()) {
+                if (argCount > 0) {
+                    m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[node],
+                                  "capability '" + std::string(name) + "' takes no generic arguments");
+                }
+                const TypeId hty = m_out.caps[cit->second].handlerType;
+                setNode(node, hty, TargetKind::TypeName, hty);
+                return hty;
+            }
+            if (curMod().capsetByName.contains(sym)) {
+                std::vector<CapId> expanded;
+                (void)resolveCapsetInModule(m_curMod, sym, &expanded);
+                if (expanded.size() == 1) {
+                    if (argCount > 0) {
+                        m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[node],
+                                      "capset '" + std::string(name) + "' takes no generic arguments");
+                    }
+                    const TypeId hty = m_out.caps[expanded[0]].handlerType;
+                    setNode(node, hty, TargetKind::TypeName, hty);
+                    return hty;
+                }
+            }
+            if (const CapId bc = lookupBuiltinCap(name); bc != kInvalidCap && !m_out.caps[bc].methods.empty()) {
+                if (argCount > 0) {
+                    m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[node],
+                                  "capability '" + std::string(name) + "' takes no generic arguments");
+                }
+                const TypeId hty = m_out.caps[bc].handlerType;
+                setNode(node, hty, TargetKind::TypeName, hty);
+                return hty;
             }
             if (name == "FieldInfo" || name == "VariantInfo") {
                 if (argCount != 0) {
@@ -17672,9 +18227,17 @@ private:
         case NodeKind::FieldExpr:
         case NodeKind::TupleIndexExpr:
         case NodeKind::FieldInit:
-        case NodeKind::CapBind:
             pruneTargetBranches(m_ast.a[node], modId, shadowed);
             break;
+        case NodeKind::CapBind: {
+            pruneTargetBranches(m_ast.a[node], modId, shadowed);
+            const uint32_t s = m_ast.b[node];
+            const uint32_t c = m_ast.c[node];
+            for (uint32_t i = 0U; i < c; ++i) {
+                pruneTargetBranches(listItem(s, i), modId, shadowed);
+            }
+            break;
+        }
         default:
             break;
         }
@@ -17726,6 +18289,7 @@ private:
         m_localClosureCaptures.clear();
         m_nodeBorrowOrigins.clear();
         m_localBorrowOrigins.clear();
+        m_activeCapBorrowOrigins.clear();
         m_activePins.clear();
         m_polyFailsParamLocals.clear();
         m_polyInfallibleCalls.clear();
@@ -17956,6 +18520,10 @@ private:
                 for (uint32_t i = 0; i < c; ++i) {
                     const NodeId bind = listItem(s, i);
                     self(self, m_ast.a[bind], false, true);
+                    self(self, m_ast.d[bind], false, true);
+                    for (uint32_t ai = 0; ai < m_ast.c[bind]; ++ai) {
+                        self(self, listItem(m_ast.b[bind], ai), false, true);
+                    }
                 }
                 self(self, m_ast.c[n], false, true);
                 return;
@@ -18072,6 +18640,7 @@ private:
         m_localClosureCaptures.clear();
         m_nodeBorrowOrigins.clear();
         m_localBorrowOrigins.clear();
+        m_activeCapBorrowOrigins.clear();
         m_activePins.clear();
         m_polyFailsParamLocals.clear();
         m_polyInfallibleCalls.clear();
@@ -18610,14 +19179,376 @@ private:
             const uint32_t bs = m_ast.a[st];
             const uint32_t bc = m_ast.b[st];
             const NodeId body = m_ast.c[st];
+            bool hasNamedBind = false;
+            for (uint32_t i = 0; i < bc; ++i) {
+                const NodeId bind = listItem(bs, i);
+                if (bind != kInvalidNode && m_ast.kinds[bind] == NodeKind::CapBind
+                    && (m_ast.flags[bind] & kFlagNamedHandler) != 0) {
+                    hasNamedBind = true;
+                    break;
+                }
+            }
+            if (hasNamedBind) {
+                pushScope();
+            }
+            std::vector<uint32_t> namedPreLocals;
             std::vector<CapId> boundCaps;
             bool diverged = false;
             uint32_t newScratchRegion = 0;
             bool hasAllocBind = false;
             size_t pushedPins = 0;
+            std::unordered_map<CapId, std::vector<BorrowOrigin>> boundCapOrigins;
             for (uint32_t i = 0; i < bc; ++i) {
                 const NodeId bind = listItem(bs, i);
                 if (bind == kInvalidNode || m_ast.kinds[bind] != NodeKind::CapBind) {
+                    continue;
+                }
+                if ((m_ast.flags[bind] & kFlagNamedHandler) != 0) {
+                    const Span bindSp = m_ast.spans[bind];
+                    const std::string_view fullPath = m_strings.view(m_ast.names[bind]);
+                    bool reportedErr = false;
+                    const uint32_t hid = lookupNamedCapHandler(fullPath, bindSp, reportedErr);
+                    const uint32_t argStart = m_ast.b[bind];
+                    const uint32_t argCount = m_ast.c[bind];
+                    if (hid == std::numeric_limits<uint32_t>::max()) {
+                        for (uint32_t ai = 0; ai < argCount; ++ai) {
+                            const NodeId an = listItem(argStart, ai);
+                            if (an != kInvalidNode) {
+                                (void)checkExpr(m_ast.a[an], kErrorType);
+                            }
+                        }
+                        continue;
+                    }
+                    const CapHandlerDeclInfo hinfo = m_out.capHandlerDecls[hid];
+                    const CapId cid = hinfo.capId;
+                    const std::string capNameStr = m_out.caps[cid].nameStr;
+                    const TypeId expectedHandler = m_out.caps[cid].handlerType;
+                    const std::string handlerLabel = capNameStr + "." + hinfo.nameStr;
+
+                    checkNeedsSatisfied(hinfo.needsCaps, bindSp, "capability handler '" + handlerLabel + "'");
+                    for (CapId ncid : hinfo.needsCaps) {
+                        if (m_out.caps[cid].isPar && ncid == kCapAlloc && !m_allocScopeDepths.empty()) {
+                            m_diags.error("E_SEMA_ALLOC_CONCURRENT", bindSp,
+                                          "'par cap' handler '" + handlerLabel
+                                              + "' requiring 'Alloc' is forbidden inside a 'with Alloc' block");
+                        }
+                    }
+
+                    struct NamedArgBind
+                    {
+                        uint8_t kind = 0; // 0 = temp local, 1 = place inout, 2 = place in
+                        NodeId placeNode = kInvalidNode;
+                        uint32_t rootLid = 0;
+                        SymId tmpSym = kInvalidSym;
+                        Span argSpan{};
+                    };
+                    std::vector<NamedArgBind> argBinds;
+                    std::vector<NodeId> preStmts;
+                    bool argsOk = true;
+                    if (argCount != hinfo.params.size()) {
+                        m_diags.error("E_SEMA_CALL_ARITY", bindSp,
+                                      "capability handler '" + handlerLabel + "' expects "
+                                          + std::to_string(hinfo.params.size()) + " argument(s), got "
+                                          + std::to_string(argCount));
+                        argsOk = false;
+                        for (uint32_t ai = 0; ai < argCount; ++ai) {
+                            const NodeId an = listItem(argStart, ai);
+                            if (an != kInvalidNode) {
+                                (void)checkExpr(m_ast.a[an], kErrorType);
+                            }
+                        }
+                    } else {
+                        std::unordered_set<uint32_t> seenBindMut;
+                        std::unordered_set<uint32_t> seenBindRead;
+                        for (size_t pi = 0; pi < hinfo.params.size(); ++pi) {
+                            const NodeId argNode = listItem(argStart, static_cast<uint32_t>(pi));
+                            const uint32_t af = m_ast.flags[argNode];
+                            const NodeId argExpr = m_ast.a[argNode];
+                            const Span argSp = m_ast.spans[argNode];
+                            const FnParamInfo& hp = hinfo.params[pi];
+
+                            if (hp.mode == ParamMode::Inout) {
+                                if ((af & kFlagInout) == 0) {
+                                    m_diags.error("E_SEMA_INOUT_REQUIRED", argSp,
+                                                  "parameter " + std::to_string(pi + 1) + " of '" + handlerLabel
+                                                      + "' requires `inout`");
+                                }
+                                const TypeId argTy = checkExpr(argExpr, hp.type, /*forPlaceWrite=*/true);
+                                if (argTy == kNeverType) {
+                                    diverged = true;
+                                }
+                                checkAssignable(hp.type, argTy, argSp, "capability handler argument");
+                                const uint32_t rootLid = checkMutablePlace(argExpr, /*allowOuterAllocBind=*/false);
+                                if (rootLid != 0) {
+                                    if (seenBindMut.contains(rootLid) || seenBindRead.contains(rootLid)) {
+                                        m_diags.error(
+                                            "E_SEMA_ALIAS_CONFLICT", argSp,
+                                            "cannot pass '" + std::string(m_strings.view(m_out.locals[rootLid].name))
+                                                + "' as overlapping 'inout' argument to 'with " + handlerLabel + "'");
+                                    } else {
+                                        seenBindMut.insert(rootLid);
+                                    }
+                                }
+                                checkPinnedBorrowConflict(rootLid, std::numeric_limits<uint32_t>::max(), /*isMut=*/true,
+                                                          argSp);
+                                recordMutatedLocal(rootLid, argSp, std::numeric_limits<uint32_t>::max(),
+                                                   "borrowed by 'with " + handlerLabel + "'");
+                                argBinds.push_back(NamedArgBind{1U, argExpr, rootLid, kInvalidSym, argSp});
+                            } else if (hp.mode == ParamMode::InBorrow
+                                       || (hp.mode == ParamMode::In && hp.type != kErrorType
+                                           && m_out.types.needsDrop(hp.type))) {
+                                if ((af & kFlagInout) != 0) {
+                                    m_diags.error("E_SEMA_ARG_MODE", argSp,
+                                                  "parameter " + std::to_string(pi + 1) + " of '" + handlerLabel
+                                                      + "' expects `in`, not `inout`");
+                                }
+                                const TypeId argTy = checkExpr(argExpr, hp.type);
+                                if (argTy == kNeverType) {
+                                    diverged = true;
+                                }
+                                checkAssignable(hp.type, argTy, argSp, "capability handler argument");
+                                uint32_t staticRoot = 0;
+                                std::vector<std::pair<bool, uint32_t>> staticPath;
+                                const bool isPurePlace = extractStaticPlacePath(argExpr, staticRoot, staticPath)
+                                    && m_ast.kinds[argExpr] != NodeKind::MoveExpr;
+                                if (isPurePlace && staticRoot != 0) {
+                                    if (seenBindMut.contains(staticRoot)) {
+                                        m_diags.error(
+                                            "E_SEMA_ALIAS_CONFLICT", argSp,
+                                            "cannot pass '" + std::string(m_strings.view(m_out.locals[staticRoot].name))
+                                                + "' as both 'in' and 'inout' argument to 'with " + handlerLabel + "'");
+                                    } else {
+                                        seenBindRead.insert(staticRoot);
+                                    }
+                                    checkPinnedBorrowConflict(staticRoot, std::numeric_limits<uint32_t>::max(),
+                                                              /*isMut=*/false, argSp);
+                                    argBinds.push_back(NamedArgBind{2U, argExpr, staticRoot, kInvalidSym, argSp});
+                                } else {
+                                    consumeValueIfAffine(argExpr);
+                                    const SymId tmpSym =
+                                        m_strings.intern("__cap_arg_" + std::to_string(m_capBindTmpCounter++));
+                                    const NodeId patNode =
+                                        m_ast.add(NodeKind::PatternPath, argSp, tmpSym, 0, 0, 0, kInvalidNode);
+                                    const NodeId letNode = m_ast.add(NodeKind::LetStmt, argSp, kInvalidSym, 0, patNode,
+                                                                     kInvalidNode, argExpr);
+                                    ensureNodeCapacity();
+                                    const uint32_t tmpLid = addLocal(tmpSym, hp.type, argSp, false, false, false);
+                                    setNode(patNode, hp.type, TargetKind::Local, tmpLid);
+                                    setNode(letNode, (argTy == kNeverType) ? kNeverType : kUnitType);
+                                    appendNodeBorrowOrigins(patNode, argExpr);
+                                    if (const auto bit = m_nodeBorrowOrigins.find(argExpr);
+                                        bit != m_nodeBorrowOrigins.end()) {
+                                        m_localBorrowOrigins[tmpLid] = bit->second;
+                                    }
+                                    namedPreLocals.push_back(tmpLid);
+                                    preStmts.push_back(letNode);
+                                    argBinds.push_back(NamedArgBind{0U, kInvalidNode, tmpLid, tmpSym, argSp});
+                                }
+                            } else {
+                                if ((af & kFlagInout) != 0) {
+                                    m_diags.error("E_SEMA_ARG_MODE", argSp,
+                                                  "parameter " + std::to_string(pi + 1) + " of '" + handlerLabel
+                                                      + "' does not accept `inout`");
+                                }
+                                if (hp.mode == ParamMode::Move && (af & kFlagIn) != 0) {
+                                    m_diags.error("E_SEMA_ARG_MODE", argSp,
+                                                  "parameter " + std::to_string(pi + 1) + " of '" + handlerLabel
+                                                      + "' expects `move`, not `in`");
+                                }
+                                if (hp.mode == ParamMode::Move && hp.type != kErrorType
+                                    && m_out.types.needsDrop(hp.type) && m_ast.kinds[argExpr] == NodeKind::IdentExpr
+                                    && lookupLocal(m_ast.names[argExpr]) != 0) {
+                                    m_diags.error("E_SEMA_MOVE_REQUIRED", argSp,
+                                                  "passing non-Copy local to 'move' handler parameter requires `move`");
+                                }
+                                const TypeId argTy = checkExpr(argExpr, hp.type);
+                                if (argTy == kNeverType) {
+                                    diverged = true;
+                                }
+                                checkAssignable(hp.type, argTy, argSp, "capability handler argument");
+                                consumeValueIfAffine(argExpr);
+                                const SymId tmpSym =
+                                    m_strings.intern("__cap_arg_" + std::to_string(m_capBindTmpCounter++));
+                                const NodeId patNode =
+                                    m_ast.add(NodeKind::PatternPath, argSp, tmpSym, 0, 0, 0, kInvalidNode);
+                                const NodeId letNode =
+                                    m_ast.add(NodeKind::LetStmt, argSp, kInvalidSym, 0, patNode, kInvalidNode, argExpr);
+                                ensureNodeCapacity();
+                                const uint32_t tmpLid = addLocal(tmpSym, hp.type, argSp, false, false, false);
+                                setNode(patNode, hp.type, TargetKind::Local, tmpLid);
+                                setNode(letNode, (argTy == kNeverType) ? kNeverType : kUnitType);
+                                if (const auto bit = m_nodeBorrowOrigins.find(argExpr);
+                                    bit != m_nodeBorrowOrigins.end()) {
+                                    m_localBorrowOrigins[tmpLid] = bit->second;
+                                }
+                                namedPreLocals.push_back(tmpLid);
+                                preStmts.push_back(letNode);
+                                argBinds.push_back(NamedArgBind{0U, kInvalidNode, tmpLid, tmpSym, argSp});
+                            }
+                        }
+                    }
+
+                    NodeId preBlock = kInvalidNode;
+                    if (!preStmts.empty()) {
+                        const NodeList preList = m_ast.addList(preStmts);
+                        preBlock = m_ast.add(NodeKind::Block, bindSp, kInvalidSym, 0, preList.start, preList.count);
+                        ensureNodeCapacity();
+                        setNode(preBlock, kUnitType);
+                    }
+
+                    if (!argsOk) {
+                        m_ast.d[bind] = preBlock;
+                        setNode(bind, expectedHandler, TargetKind::CapHandlerLit, cid);
+                        boundCaps.push_back(cid);
+                        continue;
+                    }
+
+                    bool allMethodsValid = true;
+                    const size_t methodCount = m_out.caps[cid].methods.size();
+                    for (size_t mi = 0; mi < methodCount; ++mi) {
+                        if (mi >= hinfo.methodFnIds.size()
+                            || hinfo.methodFnIds[mi] == std::numeric_limits<uint32_t>::max()) {
+                            allMethodsValid = false;
+                            break;
+                        }
+                    }
+                    if (!allMethodsValid) {
+                        m_ast.d[bind] = preBlock;
+                        setNode(bind, expectedHandler, TargetKind::CapHandlerLit, cid);
+                        boundCaps.push_back(cid);
+                        continue;
+                    }
+
+                    const bool directStateless = hinfo.params.empty() && hinfo.needsCaps.empty();
+                    std::vector<NodeId> fieldInits;
+                    fieldInits.reserve(methodCount);
+                    for (size_t mi = 0; mi < methodCount; ++mi) {
+                        const CapMethodInfo capMethod = m_out.caps[cid].methods[mi];
+                        const uint32_t fnIdx = hinfo.methodFnIds[mi];
+                        const SymId fnSym = m_out.fns[fnIdx].name;
+                        const SymId mNameSym =
+                            (capMethod.name != kInvalidSym) ? capMethod.name : m_strings.intern(capMethod.nameStr);
+                        NodeId valExpr = kInvalidNode;
+                        if (directStateless) {
+                            valExpr = m_ast.add(NodeKind::IdentExpr, bindSp, fnSym);
+                        } else {
+                            std::vector<NodeId> lamItems;
+                            std::vector<NodeId> callArgs;
+                            for (size_t hi = 0; hi < hinfo.params.size(); ++hi) {
+                                const NamedArgBind& ab = argBinds[hi];
+                                const ParamMode fnParamMode = m_out.fns[fnIdx].params[hi].mode;
+                                uint32_t caf = 0;
+                                NodeId cav = kInvalidNode;
+                                if (ab.kind == 1U) {
+                                    caf = (fnParamMode == ParamMode::Inout) ? kFlagInout : kFlagIn;
+                                    cav = cloneSubtree(m_ast, ab.placeNode);
+                                } else if (ab.kind == 2U) {
+                                    caf = kFlagIn;
+                                    cav = cloneSubtree(m_ast, ab.placeNode);
+                                } else {
+                                    caf = (fnParamMode == ParamMode::InBorrow) ? kFlagIn : 0U;
+                                    cav = m_ast.add(NodeKind::IdentExpr, bindSp, ab.tmpSym);
+                                }
+                                callArgs.push_back(m_ast.add(NodeKind::CallArg, bindSp, kInvalidSym, caf, cav));
+                            }
+                            for (size_t mpi = 0; mpi < capMethod.params.size(); ++mpi) {
+                                const SymId mpSym = m_strings.intern("__cap_m" + std::to_string(mpi));
+                                const ParamMode mpm = capMethod.params[mpi].mode;
+                                uint32_t pf = 0;
+                                uint32_t caf = 0;
+                                if (mpm == ParamMode::Inout) {
+                                    pf = kFlagInout;
+                                    caf = kFlagInout;
+                                } else if (mpm == ParamMode::Move) {
+                                    pf = kFlagMove;
+                                } else if (mpm == ParamMode::InBorrow) {
+                                    pf = kFlagIn;
+                                    caf = kFlagIn;
+                                }
+                                lamItems.push_back(m_ast.add(NodeKind::Param, bindSp, mpSym, pf, kInvalidNode, 0, 0));
+                                NodeId argRef = m_ast.add(NodeKind::IdentExpr, bindSp, mpSym);
+                                if (mpm == ParamMode::Move) {
+                                    argRef = m_ast.add(NodeKind::MoveExpr, bindSp, kInvalidSym, 0, argRef);
+                                }
+                                callArgs.push_back(m_ast.add(NodeKind::CallArg, bindSp, kInvalidSym, caf, argRef));
+                            }
+                            const NodeId calleeId = m_ast.add(NodeKind::IdentExpr, bindSp, fnSym);
+                            const NodeList callArgList = m_ast.addList(callArgs);
+                            NodeId callNode = m_ast.add(NodeKind::CallExpr, bindSp, kInvalidSym, 0, callArgList.start,
+                                                        callArgList.count, calleeId);
+                            if (capMethod.errorType != kErrorType) {
+                                callNode = m_ast.add(NodeKind::TryExpr, bindSp, kInvalidSym, 0, callNode);
+                            }
+                            const NodeList lamParamList = m_ast.addList(lamItems);
+                            const uint32_t lamFlags = m_out.caps[cid].isPar ? kFlagPar : 0U;
+                            valExpr = m_ast.add(NodeKind::LambdaExpr, bindSp, kInvalidSym, lamFlags, lamParamList.start,
+                                                lamParamList.count, kInvalidNode, callNode);
+                        }
+                        fieldInits.push_back(m_ast.add(NodeKind::FieldInit, bindSp, mNameSym, 0, valExpr));
+                    }
+                    const NodeList fiList = m_ast.addList(fieldInits);
+                    const NodeId handlerLit = m_ast.add(NodeKind::StructLitExpr, bindSp, kInvalidSym, 0, fiList.start,
+                                                        fiList.count, kInvalidNode);
+                    ensureNodeCapacity();
+                    const bool prevSynth = m_inSyntheticCapHandlerLit;
+                    m_inSyntheticCapHandlerLit = true;
+                    (void)checkCapHandlerLit(handlerLit, cid);
+                    m_inSyntheticCapHandlerLit = prevSynth;
+                    m_ast.a[bind] = handlerLit;
+                    m_ast.d[bind] = preBlock;
+
+                    const std::string pinCtx = "'with " + handlerLabel + "'";
+                    std::unordered_set<uint32_t> pinnedMut;
+                    std::unordered_set<uint32_t> pinnedRead;
+                    for (const auto& ab : argBinds) {
+                        if (ab.rootLid != 0) {
+                            boundCapOrigins[cid].push_back(
+                                BorrowOrigin{ab.rootLid, std::numeric_limits<uint32_t>::max(), ab.kind == 1U});
+                        }
+                        if ((ab.kind == 1U || ab.kind == 2U) && ab.rootLid != 0) {
+                            const bool isMutPin = (ab.kind == 1U);
+                            if (isMutPin) {
+                                if (pinnedMut.insert(ab.rootLid).second) {
+                                    m_activePins.push_back(ActivePin{ab.rootLid, true, pinCtx, 0});
+                                    ++pushedPins;
+                                }
+                            } else if (!pinnedMut.contains(ab.rootLid) && pinnedRead.insert(ab.rootLid).second) {
+                                m_activePins.push_back(ActivePin{ab.rootLid, false, pinCtx, 0});
+                                ++pushedPins;
+                            }
+                        }
+                    }
+                    if (const auto bit = m_nodeBorrowOrigins.find(handlerLit); bit != m_nodeBorrowOrigins.end()) {
+                        for (const auto& orig : bit->second) {
+                            boundCapOrigins[cid].push_back(orig);
+                            std::vector<std::pair<uint32_t, uint32_t>> owners;
+                            std::unordered_set<uint32_t> vis;
+                            collectAffectedOwners(orig.ownerLocalId, orig.colIndex, owners, vis);
+                            for (const auto& [oLid, oCol] : owners) {
+                                if (oLid == 0) {
+                                    continue;
+                                }
+                                const bool isMutPin = orig.isMut;
+                                if (isMutPin) {
+                                    if (!pinnedMut.insert(oLid).second) {
+                                        continue;
+                                    }
+                                } else {
+                                    if (pinnedMut.contains(oLid) || !pinnedRead.insert(oLid).second) {
+                                        continue;
+                                    }
+                                }
+                                checkPinnedBorrowConflict(oLid, oCol, isMutPin, bindSp);
+                                if (isMutPin) {
+                                    recordMutatedLocal(oLid, bindSp, oCol, "borrowed by " + pinCtx);
+                                }
+                                m_activePins.push_back(ActivePin{oLid, isMutPin, pinCtx, 0});
+                                ++pushedPins;
+                            }
+                        }
+                    }
+                    setNode(bind, expectedHandler, TargetKind::CapHandlerLit, cid);
+                    boundCaps.push_back(cid);
                     continue;
                 }
                 const std::string_view capPath = m_strings.view(m_ast.names[bind]);
@@ -18712,6 +19643,7 @@ private:
                     std::unordered_set<uint32_t> pinnedMut;
                     std::unordered_set<uint32_t> pinnedRead;
                     for (const auto& orig : bit->second) {
+                        boundCapOrigins[cid].push_back(orig);
                         std::vector<std::pair<uint32_t, uint32_t>> owners;
                         std::unordered_set<uint32_t> vis;
                         collectAffectedOwners(orig.ownerLocalId, orig.colIndex, owners, vis);
@@ -18743,6 +19675,7 @@ private:
             }
             const auto savedCaps = m_activeCaps;
             const auto savedCapDepth = m_capScopeDepth;
+            const auto savedCapBorrowOrigins = m_activeCapBorrowOrigins;
             const uint32_t savedScratchRegion = m_activeScratchRegion;
             std::unordered_set<CapId> savedLocalCaps;
             if (!m_lambdaStack.empty()) {
@@ -18752,6 +19685,11 @@ private:
             for (CapId cid : boundCaps) {
                 m_activeCaps.insert(cid);
                 m_capScopeDepth[cid] = withBlockDepth;
+                if (const auto coit = boundCapOrigins.find(cid); coit != boundCapOrigins.end()) {
+                    m_activeCapBorrowOrigins[cid] = coit->second;
+                } else {
+                    m_activeCapBorrowOrigins.erase(cid);
+                }
                 if (!m_lambdaStack.empty()) {
                     m_lambdaStack.back().locallyProvidedCaps.insert(cid);
                 }
@@ -18792,6 +19730,7 @@ private:
             }
             m_activeCaps = savedCaps;
             m_capScopeDepth = savedCapDepth;
+            m_activeCapBorrowOrigins = savedCapBorrowOrigins;
             m_activeScratchRegion = savedScratchRegion;
             while (pushedPins > 0) {
                 m_activePins.pop_back();
@@ -18799,6 +19738,21 @@ private:
             }
             if (!m_lambdaStack.empty()) {
                 m_lambdaStack.back().locallyProvidedCaps = std::move(savedLocalCaps);
+            }
+            if (hasNamedBind) {
+                if (isTail && bodyTy != kNeverType && bodyTy != kErrorType && !namedPreLocals.empty()) {
+                    if (const auto bit = m_nodeBorrowOrigins.find(body); bit != m_nodeBorrowOrigins.end()) {
+                        for (const auto& orig : bit->second) {
+                            if (std::ranges::contains(namedPreLocals, orig.ownerLocalId)) {
+                                m_diags.error("E_SEMA_VIEW_ESCAPE", m_ast.spans[body],
+                                              "view value borrowing from a 'with' capability handler argument cannot "
+                                              "escape the 'with' block");
+                                break;
+                            }
+                        }
+                    }
+                }
+                popScope(m_ast.spans[st], bodyTy != kNeverType);
             }
             const TypeId resTy = (diverged || bodyTy == kNeverType) ? kNeverType : (isTail ? bodyTy : kUnitType);
             setNode(st, resTy);
@@ -19021,6 +19975,27 @@ private:
                     m_diags.error("E_SEMA_ALLOC_ESCAPE", m_ast.spans[m_ast.a[st] != kInvalidNode ? m_ast.a[st] : st],
                                   "cannot break with heap-allocated value of type '"
                                       + m_out.types.format(brkValTy, m_strings) + "' out of a 'with Alloc' block");
+                }
+                if (m_ast.a[st] != kInvalidNode && brkValTy != kErrorType) {
+                    const NodeId bval = m_ast.a[st];
+                    const PlaceEscapeState bState = snapshotExprEscapeState(bval, rootLocalOf(bval));
+                    if (containsAnyView(brkValTy)) {
+                        for (const auto& orig : bState.borrowOrigins) {
+                            if (orig.ownerLocalId != 0 && orig.ownerLocalId < m_out.locals.size()
+                                && !m_out.locals[orig.ownerLocalId].isParam && hasLocalScopeDepth(orig.ownerLocalId)
+                                && localScopeDepthOf(orig.ownerLocalId) > targetDepth) {
+                                m_diags.error("E_SEMA_VIEW_ESCAPE", m_ast.spans[bval],
+                                              "cannot break with view borrowing shorter-lived local '"
+                                                  + std::string(m_strings.view(m_out.locals[orig.ownerLocalId].name))
+                                                  + "' out of loop");
+                                break;
+                            }
+                        }
+                    }
+                    if (bState.scratchReg != 0 && targetDepth < scratchRegionDepth(bState.scratchReg)) {
+                        m_diags.error("E_SEMA_VIEW_ESCAPE", m_ast.spans[bval],
+                                      "cannot break with scratch arena value outside its 'with Scratch' block");
+                    }
                 }
                 BorrowInvMap afterBreakInv;
                 const std::vector<uint8_t> afterBreak =
@@ -21658,7 +22633,7 @@ private:
         }
 
         const bool hasPar = (lf & kFlagPar) != 0;
-        if ((hasPar || hasOwn) && !m_allocScopeDepths.empty()) {
+        if ((hasPar || hasOwn) && !m_allocScopeDepths.empty() && !m_inSyntheticCapHandlerLit) {
             m_diags.error("E_SEMA_ALLOC_CONCURRENT", m_ast.spans[id],
                           hasOwn ? "'own' thread closures are forbidden inside a 'with Alloc' block"
                                  : "'par' closures are forbidden inside a 'with Alloc' block");
@@ -22384,7 +23359,10 @@ private:
             if (valNode != kInvalidNode && m_ast.kinds[valNode] == NodeKind::IdentExpr) {
                 const SymId fnSym = m_ast.names[valNode];
                 if (lookupLocal(fnSym) == 0) {
-                    if (const auto fit = curMod().fnByName.find(fnSym); fit != curMod().fnByName.end()) {
+                    if (const auto sfit = m_syntheticCapHandlerFns.find(fnSym);
+                        sfit != m_syntheticCapHandlerFns.end()) {
+                        fnIdx = sfit->second;
+                    } else if (const auto fit = curMod().fnByName.find(fnSym); fit != curMod().fnByName.end()) {
                         fnIdx = fit->second;
                     }
                 }
@@ -23762,6 +24740,14 @@ private:
         const TypeId res = argDiverged ? kNeverType : method.returnType;
         setNode(callId, res, TargetKind::CapCall, capCallIdx);
         propagateCallResultBorrowsAndScratch(callId, res, s, c, /*calleeNeedsScratch=*/capId == kCapScratch);
+        if (res != kErrorType && res != kNeverType && containsAnyView(res)) {
+            if (const auto coit = m_activeCapBorrowOrigins.find(capId); coit != m_activeCapBorrowOrigins.end()) {
+                auto& dst = m_nodeBorrowOrigins[callId];
+                for (const auto& orig : coit->second) {
+                    dst.push_back(orig);
+                }
+            }
+        }
         return res;
     }
 
@@ -30149,8 +31135,14 @@ private:
                 setNode(id, kUnitType, TargetKind::BuiltinStaticAssert, 0);
                 return kUnitType;
             }
-            if (const auto fit = curMod().fnByName.find(name); fit != curMod().fnByName.end()) {
-                const uint32_t fnIdx = fit->second;
+            uint32_t directFnIdx = std::numeric_limits<uint32_t>::max();
+            if (const auto sfit = m_syntheticCapHandlerFns.find(name); sfit != m_syntheticCapHandlerFns.end()) {
+                directFnIdx = sfit->second;
+            } else if (const auto fit = curMod().fnByName.find(name); fit != curMod().fnByName.end()) {
+                directFnIdx = fit->second;
+            }
+            if (directFnIdx != std::numeric_limits<uint32_t>::max()) {
+                const uint32_t fnIdx = directFnIdx;
                 if (m_out.fns[fnIdx].isKernel) {
                     if (m_inKernel && fnIdx == m_curFnIdx) {
                         m_diags.error("E_SEMA_KERNEL_RECURSION", m_ast.spans[callee],

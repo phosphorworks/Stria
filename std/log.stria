@@ -470,9 +470,36 @@ pub struct Logger {
     entries: Vec[String],
 }
 
-// Capability interface for scoped and testable structured logging via `with Log = ...`.
+// Capability interface for scoped and testable structured logging via `with Log = ...` or `with Log.Capture(...)`.
 pub cap Log {
     mut fn emit(level: Level, target: Str, msg: Str, fields: view [LogField])
+}
+
+fn discard_log_emit(level: Level, target: Str, msg: Str, fields: view [LogField]) {
+    let _ = level
+    let _ = target
+    let _ = msg
+    let _ = fields
+}
+
+// Reusable constant Log handler that drops every emitted record.
+pub const DISCARD: Log = Log.{ emit: discard_log_emit }
+
+// Reusable named Log handler that drops every emitted record.
+pub impl Log as Discard {
+    mut fn emit(level: Level, target: Str, msg: Str, fields: view [LogField]) {
+        let _ = level
+        let _ = target
+        let _ = msg
+        let _ = fields
+    }
+}
+
+// Reusable named Log handler that writes records into a mutable Logger.
+pub impl Log as Capture(inout logger: Logger) needs Alloc {
+    mut fn emit(level: Level, target: Str, msg: Str, fields: view [LogField]) {
+        Logger.emit_fields(inout logger, level, target, msg, fields)
+    }
 }
 
 // Formats a structured log record as "[LEVEL] target: message".
@@ -909,11 +936,7 @@ pub fn emit_error(target: Str, msg: Str) needs Log {
 // Executes f with the Log capability bound to logger.
 pub fn with_logger[R](inout logger: Logger, f: fn mut() -> R needs Log) -> R needs Alloc {
     var cb = f
-    with Log = Log.{
-        emit: |level: Level, target: Str, msg: Str, fields: view [LogField]| {
-            Logger.emit_fields(inout logger, level, target, msg, fields)
-        },
-    } {
+    with Log.Capture(inout logger) {
         cb()
     }
 }
@@ -1044,6 +1067,24 @@ fn verify_structured_logging() needs Alloc {
     assert(Vec.len(cap_records) == 2usize)
     assert(String.as_str(cap_records[0usize]) == "[INFO] cap: hello")
     assert(String.as_str(cap_records[1usize]) == "[WARN] cap: structured port=8080 tls=true note=\"ready now\"")
+
+    // Direct named handlers and const handler for Log.
+    with Log = DISCARD {
+        emit_error("discard", "dropped const")
+    }
+    with Log.Discard {
+        emit_error("discard", "dropped named")
+    }
+    var direct_logger = Logger.with_capture(Level.Info)
+    with Log.Capture(inout direct_logger) {
+        emit_debug("direct", "skipped")
+        emit_info("direct", "captured")
+    }
+    assert(Logger.captured_len(in direct_logger) == 1usize)
+    match Logger.captured_at(in direct_logger, 0usize) {
+        .Some(s) => assert(s == "[INFO] direct: captured"),
+        .None => assert(false),
+    }
 
     // LogField traits: Eq, Clone, Display, Debug.
     let lf = LogField.int("delta", -5i64)

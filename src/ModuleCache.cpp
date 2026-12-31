@@ -287,6 +287,7 @@ void hashCanonicalNode(Sha256& h, const AstPool& ast, const StringPool& strings,
     case NodeKind::GenParam:
     case NodeKind::TypeDecl:
     case NodeKind::WithStmt:
+    case NodeKind::CapHandlerDecl:
     case NodeKind::TypeFn:
     case NodeKind::CallExpr:
     case NodeKind::StructLitExpr:
@@ -351,13 +352,13 @@ void hashCanonicalNode(Sha256& h, const AstPool& ast, const StringPool& strings,
     case NodeKind::FieldExpr:
     case NodeKind::TupleIndexExpr:
     case NodeKind::FieldInit:
-    case NodeKind::CapBind:
     case NodeKind::Contract:
     case NodeKind::AttrArg:
     case NodeKind::FailsItem:
     case NodeKind::PatternField:
         hashCanonicalNode(h, ast, strings, ast.a[id], /*skipFnBody=*/false, depth + 1U, sawEmbed, depthOverflow);
         break;
+    case NodeKind::CapBind:
     case NodeKind::FieldDecl:
         hashCanonicalList(h, ast, strings, ast.b[id], ast.c[id], depth, sawEmbed, depthOverflow);
         hashCanonicalNode(h, ast, strings, ast.a[id], /*skipFnBody=*/false, depth + 1U, sawEmbed, depthOverflow);
@@ -500,6 +501,37 @@ std::optional<std::string> computeModuleInterfaceHash(const Program& program, si
                 } else if (isPub || hasPubGenerics) {
                     feedField(h, "decl", isPub ? "pub_fn_sig" : "priv_fn_sig");
                     hashCanonicalNode(h, ast, strings, decl, /*skipFnBody=*/true, 0U, sawEmbed, depthOverflow);
+                }
+                continue;
+            }
+            if (kind == NodeKind::CapHandlerDecl) {
+                const bool isPub = (ast.flags[decl] & kFlagPub) != 0U;
+                if (!isPub && !hasPubGenerics) {
+                    continue;
+                }
+                feedField(h, "decl", isPub ? "pub_cap_handler_hdr" : "priv_cap_handler_hdr");
+                feedU32(h, ast.flags[decl]);
+                feedSym(h, strings, ast.names[decl]);
+                hashCanonicalNode(h, ast, strings, ast.c[decl], /*skipFnBody=*/false, 0U, sawEmbed, depthOverflow);
+                const uint32_t mStart = ast.a[decl];
+                const uint32_t mCount = ast.b[decl];
+                for (uint32_t mi = 0; mi < mCount && !depthOverflow; ++mi) {
+                    const uint64_t mPos = static_cast<uint64_t>(mStart) + static_cast<uint64_t>(mi);
+                    if (mPos >= ast.listPool.size()) {
+                        break;
+                    }
+                    const NodeId item = ast.listPool[static_cast<size_t>(mPos)];
+                    if (item == kInvalidNode || item >= ast.kinds.size()) {
+                        continue;
+                    }
+                    if (ast.kinds[item] == NodeKind::FnDecl) {
+                        if (!evalDeclTargetAttrs(ast, strings, item, program.target, nullptr)) {
+                            continue;
+                        }
+                        hashCanonicalNode(h, ast, strings, item, /*skipFnBody=*/true, 0U, sawEmbed, depthOverflow);
+                    } else {
+                        hashCanonicalNode(h, ast, strings, item, /*skipFnBody=*/false, 0U, sawEmbed, depthOverflow);
+                    }
                 }
                 continue;
             }

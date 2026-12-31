@@ -520,6 +520,9 @@ std::string formatConstValRecursive(const ConstValue& cv, TypeId ty, const TypeP
             return out;
         }
         return {};
+    case ConstValue::Kind::CapHandler:
+    case ConstValue::Kind::FnRef:
+    case ConstValue::Kind::LambdaRef:
     case ConstValue::Kind::Invalid:
         return {};
     }
@@ -1479,6 +1482,9 @@ private:
                     continue;
                 }
                 // Handler expression is evaluated outside the new capability binding.
+                if (m_ast.d[bind] != kInvalidNode) {
+                    walk(m_ast.d[bind], /*isAssignLhs=*/false);
+                }
                 walk(m_ast.a[bind], /*isAssignLhs=*/false);
                 CapId cid = std::numeric_limits<CapId>::max();
                 if (bind < m_sema.nodeTargetKinds.size() && m_sema.nodeTargetKinds[bind] == TargetKind::CapHandlerLit) {
@@ -1818,7 +1824,8 @@ QueryResult querySymbols(const SymbolsQueryOptions& opts)
         std::vector<uint32_t> fns;
         for (uint32_t fi = 0; fi < lcp.sema.fns.size(); ++fi) {
             const auto& fn = lcp.sema.fns[fi];
-            if (fn.moduleId != modId || fn.isGenericInst || fn.isFromHeader || fn.isImplMethod) {
+            if (fn.moduleId != modId || fn.isGenericInst || fn.isFromHeader || fn.isImplMethod
+                || fn.isSyntheticCapHandlerMethod) {
                 continue;
             }
             const std::string_view fnName = lcp.strings.view(fn.name);
@@ -1996,8 +2003,27 @@ QueryResult querySymbols(const SymbolsQueryOptions& opts)
             annotatedImplIndices.push_back(ii);
         }
 
+        std::vector<uint32_t> capHandlerIndices;
+        for (uint32_t hi = 0; hi < lcp.sema.capHandlerDecls.size(); ++hi) {
+            const auto& h = lcp.sema.capHandlerDecls[hi];
+            if (h.moduleId != modId) {
+                continue;
+            }
+            const std::string capName =
+                (h.capId < lcp.sema.caps.size()) ? lcp.sema.caps[h.capId].nameStr : std::string{};
+            const std::string capQualified = capName.empty() ? h.nameStr : (capName + "." + h.nameStr);
+            const std::string modQualified = lm.pathStr + "." + h.nameStr;
+            const std::string fullQualified = lm.pathStr + "." + capQualified;
+            if (!nameFilter.matches(h.nameStr) && !nameFilter.matches(capQualified) && !nameFilter.matches(modQualified)
+                && !nameFilter.matches(fullQualified)) {
+                continue;
+            }
+            capHandlerIndices.push_back(hi);
+        }
+
         if (nameFilter.active() && fns.empty() && typeEntries.empty() && capIndices.empty() && capsetIndices.empty()
-            && constIndices.empty() && testIndices.empty() && annotatedImplIndices.empty()) {
+            && capHandlerIndices.empty() && constIndices.empty() && testIndices.empty()
+            && annotatedImplIndices.empty()) {
             continue;
         }
 
@@ -2176,6 +2202,53 @@ QueryResult querySymbols(const SymbolsQueryOptions& opts)
                   << ":" << sp.line << ":" << sp.col << ")\n";
         }
         json += "]";
+
+        if (!capHandlerIndices.empty()) {
+            json += ",\"cap_handlers\":[";
+            for (size_t i = 0; i < capHandlerIndices.size(); ++i) {
+                if (i > 0) {
+                    json.push_back(',');
+                }
+                const auto& h = lcp.sema.capHandlerDecls[capHandlerIndices[i]];
+                const QuerySpanInfo sp = resolveNodeSpan(lcp.sources, lcp.ast, h.declNode);
+                const std::string capName =
+                    (h.capId < lcp.sema.caps.size()) ? lcp.sema.caps[h.capId].nameStr : std::string{};
+                json += "{\"name\":";
+                appendJsonString(json, h.nameStr);
+                json += ",\"cap\":";
+                appendJsonString(json, capName);
+                json += ",\"pub\":";
+                json += h.isPub ? "true" : "false";
+                json += ",\"params\":[";
+                for (size_t p = 0; p < h.params.size(); ++p) {
+                    if (p > 0) {
+                        json.push_back(',');
+                    }
+                    const auto& pm = h.params[p];
+                    json += "{\"name\":";
+                    appendJsonString(json, lcp.strings.view(pm.name));
+                    json += ",\"type\":";
+                    appendJsonString(json, lcp.sema.types.format(pm.type, lcp.strings));
+                    json += ",\"mode\":";
+                    appendJsonString(json, paramModeName(pm.mode));
+                    json.push_back('}');
+                }
+                json += "],\"needs\":[";
+                for (size_t c = 0; c < h.needsCaps.size(); ++c) {
+                    if (c > 0) {
+                        json.push_back(',');
+                    }
+                    appendJsonString(json, formatCapName(lcp.sema, h.needsCaps[c]));
+                }
+                json += "],\"span\":";
+                appendSpanJson(json, sp);
+                json.push_back('}');
+
+                human << "  " << (h.isPub ? "pub " : "") << "impl " << capName << " as " << h.nameStr << " (" << sp.file
+                      << ":" << sp.line << ":" << sp.col << ")\n";
+            }
+            json += "]";
+        }
 
         json += ",\"consts\":[";
         for (size_t i = 0; i < constIndices.size(); ++i) {
@@ -2472,7 +2545,8 @@ QueryResult queryType(const TypeQueryOptions& opts)
     for (uint32_t modId : mods) {
         for (uint32_t fi = 0; fi < lcp.sema.fns.size(); ++fi) {
             const auto& fn = lcp.sema.fns[fi];
-            if (fn.moduleId != modId || fn.isGenericInst || fn.isFromHeader || fn.isImplMethod) {
+            if (fn.moduleId != modId || fn.isGenericInst || fn.isFromHeader || fn.isImplMethod
+                || fn.isSyntheticCapHandlerMethod) {
                 continue;
             }
             if (lcp.strings.view(fn.name) != q.itemName) {
@@ -3223,7 +3297,8 @@ QueryResult queryCapTrace(const CapTraceQueryOptions& opts)
     for (uint32_t modId : mods) {
         for (uint32_t fi = 0; fi < lcp.sema.fns.size(); ++fi) {
             const auto& fn = lcp.sema.fns[fi];
-            if (fn.moduleId != modId || fn.isGenericInst || fn.isFromHeader || fn.isImplMethod) {
+            if (fn.moduleId != modId || fn.isGenericInst || fn.isFromHeader || fn.isImplMethod
+                || fn.isSyntheticCapHandlerMethod) {
                 continue;
             }
             if (lcp.strings.view(fn.name) == q.itemName) {

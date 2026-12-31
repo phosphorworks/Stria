@@ -68,7 +68,9 @@ variant      = IDENT [ "(" type { "," type } [ "," ] ")" ] ;
 type_decl    = "type" IDENT [ gen_params ] "=" ( "distinct" type | type { "|" type } ) ;
 trait_decl   = "trait" IDENT "{" { { attr } [ "pub" ] fn_sig } "}" ;
 impl_decl    = "impl" [ gen_params ] ( path "for" type | type )
-               "{" { { attr } [ "pub" ] fn_decl } "}" ;
+               "{" { { attr } [ "pub" ] fn_decl } "}"
+             | "impl" path "as" IDENT [ "(" [ param { "," param } [ "," ] ] ")" ] [ needs_clause ]
+               "{" { { attr } [ "mut" | "par" ] fn_decl } "}" ;
 cap_decl     = [ "par" ] "cap" IDENT "{" { { attr } [ "mut" ] fn_sig } "}" ;
 capset_decl  = "capset" IDENT "=" path { "," path } ;
 const_decl   = "const" IDENT ":" type "=" expr ;
@@ -101,7 +103,8 @@ var_stmt     = { attr } "var" IDENT [ ":" type ] [ "=" expr ] ;
                (* unattributed `var` requires `= expr`. `@workgroup var` requires `: type` and forbids `= expr`. *)
 defer_stmt   = ( "defer" | "errdefer" ) expr ;
 with_stmt    = "with" cap_bind { "," cap_bind } block ;
-cap_bind     = path "=" [ "inout" ] expr ;
+cap_bind     = path "=" [ "inout" ] expr
+             | path [ "(" [ call_arg { "," call_arg } [ "," ] ] ")" ] ;
 scope_stmt   = "scope" "|" IDENT "|" block ;
 weak_stmt    = "weak_section" "(" expr ")" block "upgrade" "|" "inout" IDENT "|" block ;
 for_stmt     = [ "independent" ] "for" [ "inout" ] pattern "in" expr block ;
@@ -202,7 +205,7 @@ table Surface {
 ## 5. Capabilities, errors, arenas and concurrency
 
 - **Capabilities:** Every `fn` lists `needs Cap1, Cap2` or a `capset` alias. `capset` declarations support nested and module-qualified aliases and reject cycles. Built-in `Share` caps are `Alloc`, `Tasks`, `Threads`, `Blocking`, `Clock` and `Ffi` (raw C/C++ capability discharged by `trust` inside `ffi_modules`). Built-in `!Share` caps are `Scratch` and `Rng`.
-- **User capabilities:** `cap` methods default to `fn`. `par cap` (`Share`) requires `par fn`. `mut fn` inside `!Share` caps borrows `inout Cap`. Any closure using a `!Share` or `mut fn` cap captures `inout Cap` and cannot be `fn`. Calling a `needs Cap` function for such a cap borrows `inout Cap`. Bind handlers with `with log.Log = log.Log.{ write: my_write } { ... }`.
+- **User capabilities and named handlers:** `cap` methods default to `fn`. `par cap` (`Share`) requires `par fn`. `mut fn` inside `!Share` caps borrows `inout Cap`. Any closure using a `!Share` or `mut fn` cap captures `inout Cap` and cannot be `fn`. Calling a `needs Cap` function for such a cap borrows `inout Cap`. Bind handlers inline with `with log.Log = log.Log.{ write: my_write } { ... }` or with a `const` handler (`pub const CONSOLE: Logger = Logger.{ log: console_log }`). Built-in record caps (`Clock`, `Rng`) also resolve as capability types for `const` and named handlers. Declare reusable named handlers with `impl Cap as Name(params...) [needs ...] { ... }` and bind them with `with Cap.Name(args...) { ... }`. Handler methods forbid `needs` clauses. Declare handler dependencies on the handler header so the checker validates them at each `with` site. Named handlers lower at compile time with zero heap allocation and zero vtables.
 - **Errors and traces:** Every `fails` error type must satisfy `Affine` (`!view` and `!linear`). A non-`distinct` `type` alias can name an error union (`type AppErr = IoErr | ParseErr`), including nested and module-qualified error-set aliases with cycle detection. Error-set aliases flatten in `fails`, `?`, `catch` and exhaustive `match`. `?` widens `fails A` into `fails A | B`. `catch |e, trace|` handles errors inline, and `match e` matches exhaustively. Traps jump to a `@cold` handler printing `.stria` stack traces and aborting. Debug and test builds push per-TU `const StriaLoc*` pointers onto a stacked TLS watermark buffer on `fail` and `?` error edges. Worker tasks copy up to 16 locations on error return. `ErrorTrace` is a `view` type that becomes zero-sized in release builds.
 - **Memory tiers:**
   1. Zero-alloc (no `needs`): `FixedVec`, `StaticPool` and slices. Hard-RT audio code adds `@no_drop_alloc` to ban `free()` transitively.

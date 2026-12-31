@@ -211,6 +211,7 @@ public:
         emitConsts();
         emitKernelSpirvData();
         emitFnPrototypes();
+        emitCapHandlerConsts();
         emitWithAllocTrampolines();
         emitConcurrencyHelpers();
         std::ostringstream savedOut;
@@ -347,6 +348,7 @@ public:
         emitConsts();
         emitKernelSpirvData();
         emitFnPrototypes();
+        emitCapHandlerConsts();
         emitWithAllocTrampolines();
         emitConcurrencyHelpers();
 
@@ -5745,6 +5747,26 @@ private:
             }
             return "{(const char*)\"\", 0u}";
         }
+        case ConstValue::Kind::CapHandler: {
+            if (cv.elements.empty()) {
+                return "{ 0 }";
+            }
+            std::string out = "{ ";
+            for (size_t i = 0; i < cv.elements.size(); ++i) {
+                if (i > 0) {
+                    out += ", ";
+                }
+                if (cv.elements[i].kind == ConstValue::Kind::FnRef) {
+                    out += "stria_fnwrap_" + std::to_string(cv.elements[i].unsignedVal) + ", NULL";
+                } else if (cv.elements[i].kind == ConstValue::Kind::LambdaRef) {
+                    out += "stria_lam_" + std::to_string(cv.elements[i].unsignedVal) + ", NULL";
+                } else {
+                    out += "NULL, NULL";
+                }
+            }
+            out += " }";
+            return out;
+        }
         default:
             return "0";
         }
@@ -5802,6 +5824,9 @@ private:
         }
         for (uint32_t cid = 0; cid < m_sema.consts.size(); ++cid) {
             const auto& ci = m_sema.consts[cid];
+            if (m_sema.types.kindOf(ci.type) == TypeKind::CapHandler) {
+                continue;
+            }
             const std::string cname = constCName(cid);
             const std::string cty = cType(ci.type);
             if (ci.isSynthetic) {
@@ -5832,6 +5857,27 @@ private:
             }
         }
         if (!m_sema.consts.empty()) {
+            m_out << '\n';
+        }
+    }
+
+    void emitCapHandlerConsts()
+    {
+        bool emittedAny = false;
+        for (uint32_t cid = 0; cid < m_sema.consts.size(); ++cid) {
+            const auto& ci = m_sema.consts[cid];
+            if (m_sema.types.kindOf(ci.type) != TypeKind::CapHandler || ci.isSynthetic) {
+                continue;
+            }
+            const std::string cname = constCName(cid);
+            const std::string cty = cType(ci.type);
+            if (ci.foldedValue.kind == ConstValue::Kind::CapHandler) {
+                m_out << "STRIA_MAYBE_UNUSED static const " << cty << " " << cname << " = "
+                      << formatFoldedConst(ci.foldedValue, ci.type) << ";\n";
+                emittedAny = true;
+            }
+        }
+        if (emittedAny) {
             m_out << '\n';
         }
     }
@@ -10721,6 +10767,8 @@ private:
             }
             indent(out, ind);
             out << "{\n";
+            m_scopes.emplace_back();
+            const size_t withDepth = m_scopes.size() - 1;
             std::vector<std::pair<CapId, std::string>> stagedCaps;
             std::vector<std::pair<std::string, std::string>> scratchRestores;
             std::vector<std::pair<std::string, uint32_t>> stagedAllocs;
@@ -10729,6 +10777,24 @@ private:
                 const NodeId bind = listItem(bs, i);
                 if (bind == kInvalidNode || m_ast.kinds[bind] != NodeKind::CapBind) {
                     continue;
+                }
+                const NodeId preBlock = m_ast.d[bind];
+                if (preBlock != kInvalidNode && m_ast.kinds[preBlock] == NodeKind::Block) {
+                    const uint32_t ps = m_ast.a[preBlock];
+                    const uint32_t pc = m_ast.b[preBlock];
+                    for (uint32_t pi = 0; pi < pc; ++pi) {
+                        const NodeId pst = listItem(ps, pi);
+                        if (pst != kInvalidNode) {
+                            const std::string pRes = emitStmt(pst, false, out, ind + 1);
+                            if (pRes.empty() || m_sema.nodeTypes[pst] == kNeverType) {
+                                diverged = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (diverged) {
+                        break;
+                    }
                 }
                 const TargetKind btk = m_sema.nodeTargetKinds[bind];
                 const NodeId valNode = m_ast.a[bind];
@@ -10788,8 +10854,6 @@ private:
                 for (const auto& [cid, ptrVar] : stagedCaps) {
                     m_capVarNames[cid] = ptrVar;
                 }
-                m_scopes.emplace_back();
-                const size_t withDepth = m_scopes.size() - 1;
                 for (const auto& [ptrVar, markVar] : scratchRestores) {
                     m_scopes.back().push_back(CleanupItem::makeArenaRestore(ptrVar, markVar));
                 }
@@ -10816,8 +10880,8 @@ private:
                     }
                     emitCleanupsRange(out, withDepth, ind + 1);
                 }
-                m_scopes.pop_back();
             }
+            m_scopes.pop_back();
             indent(out, ind);
             out << "}\n";
             m_capVarNames = savedCaps;

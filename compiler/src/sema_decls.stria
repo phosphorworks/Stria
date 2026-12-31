@@ -991,6 +991,18 @@ pub fn resolve_type(
             .None => {}
         }
 
+        // Built-in record capabilities (`Clock`, `Rng`) resolve to their handler types.
+        if (name_str == "Clock") or (name_str == "Rng") {
+            if arg_count > 0u32 {
+                let msg = String.fmt("capability '{}' takes no generic arguments", name_str)
+                diag.error(inout diags, "E_SEMA_GENERIC_ARITY", sp, String.as_str(msg))
+            }
+            let cid = if name_str == "Clock" { sema_model.CAP_CLOCK } else { sema_model.CAP_RNG }
+            let hty = ck.out[0usize].caps[usize.from(cid)].handler_type
+            sema_model.set_node(inout ck, node, hty, sema_model.TGT_TYPE_NAME, hty)
+            return hty
+        }
+
         // Prelude reflection view structs (checked after local types so modules may define their own).
         if (name_str == "FieldInfo") or (name_str == "VariantInfo") {
             if arg_count > 0u32 {
@@ -2431,6 +2443,70 @@ pub fn eval_const_expr(
     }
 
     if nk == ast.NODE_STRUCT_LIT_EXPR {
+        if (usize.from(expr) < Vec.len(ck.out[0usize].node_target_kinds)) and
+            (ck.out[0usize].node_target_kinds[usize.from(expr)] == sema_model.TGT_CAP_HANDLER_LIT) {
+            let cid = ck.out[0usize].node_targets[usize.from(expr)]
+            let ci_u = usize.from(cid)
+            if ci_u >= Vec.len(ck.out[0usize].caps) {
+                return sema_model.empty_const_val()
+            }
+            let mn = Vec.len(ck.out[0usize].caps[ci_u].methods)
+            var mvids = Vec.[u32].with_capacity(mn)
+            var mset = Vec.[u8].with_capacity(mn)
+            for _ in 0usize..mn {
+                Vec.push(inout mvids, 0u32)
+                Vec.push(inout mset, 0u8)
+            }
+            let is_ = pool.a[usize.from(expr)]
+            let ic = pool.b[usize.from(expr)]
+            for i in 0u32..ic {
+                let fi = sema_model.list_item(pool, is_, i)
+                if fi == ast.INVALID_NODE { continue }
+                let fsym = pool.names[usize.from(fi)]
+                for mi in 0usize..mn {
+                    if ck.out[0usize].caps[ci_u].methods[mi].name == fsym {
+                        let fval = pool.a[usize.from(fi)]
+                        var mcv = sema_model.empty_const_val()
+                        if (usize.from(fi) < Vec.len(ck.out[0usize].node_target_kinds)) and
+                            (ck.out[0usize].node_target_kinds[usize.from(fi)] == sema_model.TGT_FN_VALUE) {
+                            mcv.kind = sema_model.CV_FN_REF
+                            mcv.unsigned_val = u64.from(ck.out[0usize].node_targets[usize.from(fi)])
+                        } else if (fval != ast.INVALID_NODE) and
+                            (usize.from(fval) < Vec.len(ck.out[0usize].node_target_kinds)) and
+                            (ck.out[0usize].node_target_kinds[usize.from(fval)] == sema_model.TGT_LAMBDA) {
+                            let lid = usize.from(ck.out[0usize].node_targets[usize.from(fval)])
+                            if (lid >= Vec.len(ck.out[0usize].lambdas)) or
+                                (Vec.len(ck.out[0usize].lambdas[lid].captures) > 0usize) or
+                                (Vec.len(ck.out[0usize].lambdas[lid].needs_caps) > 0usize) {
+                                return sema_model.empty_const_val()
+                            }
+                            mcv.kind = sema_model.CV_LAMBDA_REF
+                            mcv.unsigned_val = u64.from(lid)
+                        } else {
+                            return sema_model.empty_const_val()
+                        }
+                        let mvid = u32.trunc(Vec.len(ck.out[0usize].const_vals))
+                        Vec.push(inout ck.out[0usize].const_vals, mcv)
+                        mvids[mi] = mvid
+                        mset[mi] = 1u8
+                        break
+                    }
+                }
+            }
+            for mi in 0usize..mn {
+                if mset[mi] == 0u8 {
+                    return sema_model.empty_const_val()
+                }
+            }
+            let estart = u32.trunc(Vec.len(ck.out[0usize].const_elems))
+            Vec.extend_from_slice(inout ck.out[0usize].const_elems, Vec.as_slice(mvids))
+            var cv = sema_model.empty_const_val()
+            cv.kind = sema_model.CV_CAP_HANDLER
+            cv.unsigned_val = u64.from(cid)
+            cv.elem_start = estart
+            cv.elem_count = u32.trunc(mn)
+            return cv
+        }
         var sty = hint_ty
         if (sty == types.TY_ERROR) and (usize.from(expr) < Vec.len(ck.out[0usize].node_types)) {
             sty = ck.out[0usize].node_types[usize.from(expr)]
@@ -3004,6 +3080,9 @@ pub fn eval_const_decl(
         }
     } else if expr_uses_spec_const(ck, pool, prog, ck.cur_mod, init_n) {
         diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, init_n), "'const' initializer cannot reference a '@spec_const'")
+    } else if (types.kind_of(ck.out[0usize].types, ty) == types.TK_CAP_HANDLER) and
+        (cv.kind == sema_model.CV_INVALID) and (Vec.len(diags.items) == err_before) {
+        diag.error(inout diags, "E_SEMA_CONST_EXPR", ast.span_of(pool, init_n), "constant capability handler requires concrete functions or non-capturing closures")
     }
     ck.cur_mod = prev_mod
     let vid = u32.trunc(Vec.len(ck.out[0usize].const_vals))
@@ -3653,6 +3732,7 @@ pub fn register_module_decls(
                         has_body: has_body,
                         is_generic_inst: false,
                         is_impl_method: false,
+                        is_synthetic_cap_handler_method: false,
                         impl_owner_type: types.TY_ERROR,
                         is_extern_c: is_extern,
                         is_from_header: false,
@@ -6212,6 +6292,7 @@ pub fn instantiate_generic_fn(
             has_body: has_body,
             is_generic_inst: true,
             is_impl_method: false,
+            is_synthetic_cap_handler_method: false,
             impl_owner_type: types.TY_ERROR,
             is_extern_c: false,
             is_from_header: false,

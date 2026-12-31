@@ -152,6 +152,8 @@ const char* nodeKindName(NodeKind kind)
         return "TraitDecl";
     case NodeKind::ImplDecl:
         return "ImplDecl";
+    case NodeKind::CapHandlerDecl:
+        return "CapHandlerDecl";
     case NodeKind::ConstDecl:
         return "ConstDecl";
     case NodeKind::TestDecl:
@@ -402,6 +404,7 @@ void dumpNode(const AstPool& ast, NodeId id, const StringPool& strings, std::ost
         dumpList(ast.a[id], ast.b[id]);
         break;
     case NodeKind::WithStmt:
+    case NodeKind::CapHandlerDecl:
         dumpList(ast.a[id], ast.b[id]);
         dumpNode(ast, ast.c[id], strings, out, depth + 1);
         break;
@@ -464,13 +467,13 @@ void dumpNode(const AstPool& ast, NodeId id, const StringPool& strings, std::ost
     case NodeKind::FieldExpr:
     case NodeKind::TupleIndexExpr:
     case NodeKind::FieldInit:
-    case NodeKind::CapBind:
     case NodeKind::Contract:
     case NodeKind::AttrArg:
     case NodeKind::FailsItem:
     case NodeKind::PatternField:
         dumpNode(ast, ast.a[id], strings, out, depth + 1);
         break;
+    case NodeKind::CapBind:
     case NodeKind::FieldDecl:
         dumpList(ast.b[id], ast.c[id]);
         dumpNode(ast, ast.a[id], strings, out, depth + 1);
@@ -592,6 +595,7 @@ NodeId cloneSubtreeImpl(AstPool& ast, NodeId root, std::vector<NodeId>& scratch)
     case NodeKind::GenParam:
     case NodeKind::TypeDecl:
     case NodeKind::WithStmt:
+    case NodeKind::CapHandlerDecl:
     case NodeKind::TypeFn: {
         const NodeList nl = cloneList(fa, fb);
         fa = nl.start;
@@ -667,7 +671,6 @@ NodeId cloneSubtreeImpl(AstPool& ast, NodeId root, std::vector<NodeId>& scratch)
     case NodeKind::FieldExpr:
     case NodeKind::TupleIndexExpr:
     case NodeKind::FieldInit:
-    case NodeKind::CapBind:
     case NodeKind::Contract:
     case NodeKind::AttrArg:
     case NodeKind::FailsItem:
@@ -676,6 +679,7 @@ NodeId cloneSubtreeImpl(AstPool& ast, NodeId root, std::vector<NodeId>& scratch)
         fa = cloneSubtreeImpl(ast, fa, scratch);
         break;
     }
+    case NodeKind::CapBind:
     case NodeKind::FieldDecl: {
         fa = cloneSubtreeImpl(ast, fa, scratch);
         const NodeList al = cloneList(fb, fc);

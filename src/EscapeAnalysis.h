@@ -249,6 +249,7 @@ struct Analyzer
                     if (nodeTargetKind(sema, bind) == TargetKind::WithAllocBind) {
                         hasAllocBind = true;
                     }
+                    collectCandidates(ast.d[bind]);
                     collectCandidates(ast.a[bind]);
                 }
             }
@@ -396,6 +397,7 @@ struct Analyzer
             for (uint32_t i = 0; i < c; ++i) {
                 const NodeId bind = listItem(ast, s, i);
                 if (bind != kInvalidNode && bind < ast.a.size()) {
+                    walkEscapeAll(ast.d[bind]);
                     walkEscapeAll(ast.a[bind]);
                 }
             }
@@ -669,6 +671,7 @@ struct Analyzer
             for (uint32_t i = 0; i < c; ++i) {
                 const NodeId bind = listItem(ast, s, i);
                 if (bind != kInvalidNode && bind < ast.a.size()) {
+                    walkNormal(ast.d[bind]);
                     walkNormal(ast.a[bind]);
                 }
             }
