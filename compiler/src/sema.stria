@@ -2100,6 +2100,9 @@ fn check_expr_inner(
     }
 
     if nk == ast.NODE_TRUST_EXPR {
+        if ck.in_kernel {
+            diag.error(inout diags, "E_SEMA_KERNEL_UNSUPPORTED", sp, "shader functions forbid 'trust' blocks")
+        }
         let _ = sema_model.check_ffi_quarantine(prog, ck.cur_mod, sp, "trust block", inout diags)
         let reason = sema_model.unquote_string_literal(intern.get(strings, pool.names[usize.from(expr)]))
         if Slice.len(manifest.trim(String.as_str(reason))) == 0usize {
@@ -15285,8 +15288,9 @@ fn is_builtin_attr_allowed_on_target(target_kind: u8, is_impl_method: bool, name
                 (name == "cold") or (name == "opt")
         }
         return (name == "extern") or (name == "compute") or (name == "vertex") or (name == "fragment") or
-            (name == "early_fragment_tests") or (name == "depth") or (name == "tailcall") or (name == "target") or
-            (name == "no_drop_alloc") or (name == "export") or (name == "cold") or (name == "opt")
+            (name == "early_fragment_tests") or (name == "depth") or (name == "spirv_ext") or (name == "spirv_cap") or
+            (name == "tailcall") or (name == "target") or (name == "no_drop_alloc") or (name == "export") or
+            (name == "cold") or (name == "opt")
     }
     false
 }
@@ -15547,7 +15551,8 @@ fn validate_custom_attr_list_mode(
         }
         if (target_kind == sema_model.CATTR_TARGET_FN) and is_impl_method and
             ((aname == "extern") or (aname == "compute") or (aname == "vertex") or (aname == "fragment") or
-                (aname == "early_fragment_tests") or (aname == "depth")) {
+                (aname == "early_fragment_tests") or (aname == "depth") or (aname == "spirv_ext") or
+                (aname == "spirv_cap")) {
             continue
         }
         if sema_decls.is_reserved_builtin_attr_name(aname) {
@@ -15666,9 +15671,15 @@ fn validate_custom_attr_list_mode(
 fn reject_attr_on_decl_list(in pool: ast.AstPool, list_start: u32, list_count: u32, in strings: intern.StringInterner, inout diags: diag.DiagBag) needs Alloc {
     for i in 0u32..list_count {
         let item = sema_model.list_item(pool, list_start, i)
-        if (item != ast.INVALID_NODE) and (pool.kinds[usize.from(item)] == ast.NODE_ATTR) and
-            intern.equals_str(strings, pool.names[usize.from(item)], "attr") {
+        if (item == ast.INVALID_NODE) or (pool.kinds[usize.from(item)] != ast.NODE_ATTR) {
+            continue
+        }
+        let aname = intern.get(strings, pool.names[usize.from(item)])
+        if aname == "attr" {
             diag.error(inout diags, "E_SEMA_ATTR_INVALID", ast.span_of(pool, item), "'@attr' is only valid on 'struct' declarations")
+        } else if (aname == "spirv_ext") or (aname == "spirv_cap") {
+            let msg = String.fmt("'@{}' is only valid on '@compute', '@vertex' or '@fragment' shader entry points", aname)
+            diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, item), String.as_str(msg))
         }
     }
 }
@@ -15903,7 +15914,17 @@ fn validate_and_collect_custom_attrs(
                 }
             } else if (dk == ast.NODE_TYPE_DECL) or (dk == ast.NODE_CAP_DECL) or (dk == ast.NODE_CAPSET_DECL) or
                 (dk == ast.NODE_TRAIT_DECL) {
-                reject_attr_on_decl_list(pool, pool.a[usize.from(decl)], pool.b[usize.from(decl)], strings, inout diags)
+                let ls = pool.a[usize.from(decl)]
+                let lc = pool.b[usize.from(decl)]
+                reject_attr_on_decl_list(pool, ls, lc, strings, inout diags)
+                if (dk == ast.NODE_CAP_DECL) or (dk == ast.NODE_TRAIT_DECL) {
+                    for j in 0u32..lc {
+                        let item = sema_model.list_item(pool, ls, j)
+                        if (item != ast.INVALID_NODE) and (pool.kinds[usize.from(item)] == ast.NODE_FN_DECL) {
+                            reject_attr_on_decl_list(pool, pool.a[usize.from(item)], pool.b[usize.from(item)], strings, inout diags)
+                        }
+                    }
+                }
             } else if (dk == ast.NODE_TEST_DECL) or (dk == ast.NODE_OVERLAY_DECL) or (dk == ast.NODE_IMPORT_DECL) or
                 (dk == ast.NODE_CIMPORT_DECL) or (dk == ast.NODE_CPPIMPORT_DECL) or (dk == ast.NODE_STATIC_ASSERT_DECL) {
                 reject_attr_on_decl_list(pool, pool.c[usize.from(decl)], pool.extra[usize.from(decl)], strings, inout diags)
@@ -16841,6 +16862,239 @@ fn check_reflect_has_attr(
     types.TY_BOOL
 }
 
+fn is_curated_spirv_ext(name: Str) -> bool {
+    (name == "SPV_KHR_storage_buffer_storage_class") or (name == "SPV_KHR_16bit_storage") or
+        (name == "SPV_KHR_8bit_storage") or (name == "SPV_KHR_float_controls") or
+        (name == "SPV_KHR_shader_draw_parameters") or (name == "SPV_KHR_multiview") or
+        (name == "SPV_KHR_device_group") or (name == "SPV_KHR_variable_pointers") or
+        (name == "SPV_KHR_vulkan_memory_model") or (name == "SPV_KHR_non_semantic_info") or
+        (name == "SPV_KHR_physical_storage_buffer") or (name == "SPV_KHR_terminate_invocation") or
+        (name == "SPV_KHR_shader_ballot") or (name == "SPV_KHR_shader_clock") or
+        (name == "SPV_KHR_subgroup_vote") or (name == "SPV_EXT_descriptor_indexing") or
+        (name == "SPV_EXT_demote_to_helper_invocation") or (name == "SPV_EXT_shader_viewport_index_layer") or
+        (name == "SPV_EXT_shader_stencil_export") or (name == "SPV_EXT_fragment_shader_interlock") or
+        (name == "SPV_KHR_post_depth_coverage") or (name == "SPV_KHR_ray_query") or
+        (name == "SPV_KHR_ray_tracing") or (name == "SPV_KHR_fragment_shading_rate") or
+        (name == "SPV_KHR_integer_dot_product") or (name == "SPV_KHR_maximal_reconvergence") or
+        (name == "SPV_EXT_mesh_shader") or (name == "SPV_KHR_fragment_shader_barycentric") or
+        (name == "SPV_KHR_subgroup_rotate") or (name == "SPV_KHR_workgroup_memory_explicit_layout") or
+        (name == "SPV_EXT_shader_atomic_float_add") or (name == "SPV_EXT_shader_atomic_float_min_max") or
+        (name == "SPV_EXT_shader_image_int64") or (name == "SPV_KHR_shader_atomic_counter_ops")
+}
+
+fn lookup_curated_spirv_cap(name: Str) -> (bool, u32, Str) {
+    if name == "Shader" { return (true, 1u32, "") }
+    if name == "Float16" { return (true, 9u32, "") }
+    if name == "Float64" { return (true, 10u32, "") }
+    if name == "Int64" { return (true, 11u32, "") }
+    if name == "Int64Atomics" { return (true, 12u32, "") }
+    if name == "Int16" { return (true, 22u32, "") }
+    if name == "GeometryPointSize" { return (true, 24u32, "") }
+    if name == "ClipDistance" { return (true, 32u32, "") }
+    if name == "CullDistance" { return (true, 33u32, "") }
+    if name == "ImageCubeArray" { return (true, 34u32, "") }
+    if name == "SampleRateShading" { return (true, 35u32, "") }
+    if name == "Int8" { return (true, 39u32, "") }
+    if name == "MinLod" { return (true, 42u32, "") }
+    if name == "Sampled1D" { return (true, 43u32, "") }
+    if name == "Image1D" { return (true, 44u32, "") }
+    if name == "SampledCubeArray" { return (true, 45u32, "") }
+    if name == "StorageImageExtendedFormats" { return (true, 49u32, "") }
+    if name == "ImageQuery" { return (true, 50u32, "") }
+    if name == "DerivativeControl" { return (true, 51u32, "") }
+    if name == "StorageImageReadWithoutFormat" { return (true, 55u32, "") }
+    if name == "StorageImageWriteWithoutFormat" { return (true, 56u32, "") }
+    if name == "GroupNonUniform" { return (true, 61u32, "") }
+    if name == "GroupNonUniformVote" { return (true, 62u32, "") }
+    if name == "GroupNonUniformArithmetic" { return (true, 63u32, "") }
+    if name == "GroupNonUniformBallot" { return (true, 64u32, "") }
+    if name == "GroupNonUniformShuffle" { return (true, 65u32, "") }
+    if name == "GroupNonUniformShuffleRelative" { return (true, 66u32, "") }
+    if name == "GroupNonUniformClustered" { return (true, 67u32, "") }
+    if name == "GroupNonUniformQuad" { return (true, 68u32, "") }
+    if name == "ShaderLayer" { return (true, 69u32, "") }
+    if name == "ShaderViewportIndex" { return (true, 70u32, "") }
+    if name == "SubgroupBallotKHR" { return (true, 4423u32, "SPV_KHR_shader_ballot") }
+    if name == "DrawParameters" { return (true, 4427u32, "") }
+    if name == "SubgroupVoteKHR" { return (true, 4431u32, "SPV_KHR_subgroup_vote") }
+    if name == "StorageBuffer16BitAccess" { return (true, 4433u32, "") }
+    if name == "UniformAndStorageBuffer16BitAccess" { return (true, 4434u32, "") }
+    if name == "StoragePushConstant16" { return (true, 4435u32, "") }
+    if name == "DeviceGroup" { return (true, 4437u32, "") }
+    if name == "MultiView" { return (true, 4439u32, "") }
+    if name == "VariablePointersStorageBuffer" { return (true, 4441u32, "") }
+    if name == "VariablePointers" { return (true, 4442u32, "") }
+    if name == "StorageBuffer8BitAccess" { return (true, 4448u32, "") }
+    if name == "UniformAndStorageBuffer8BitAccess" { return (true, 4449u32, "") }
+    if name == "StoragePushConstant8" { return (true, 4450u32, "") }
+    if name == "DenormPreserve" { return (true, 4464u32, "") }
+    if name == "DenormFlushToZero" { return (true, 4465u32, "") }
+    if name == "SignedZeroInfNanPreserve" { return (true, 4466u32, "") }
+    if name == "RoundingModeRTE" { return (true, 4467u32, "") }
+    if name == "RoundingModeRTZ" { return (true, 4468u32, "") }
+    if name == "RayQueryKHR" { return (true, 4472u32, "SPV_KHR_ray_query") }
+    if name == "StencilExportEXT" { return (true, 5013u32, "SPV_EXT_shader_stencil_export") }
+    if name == "ShaderClockKHR" { return (true, 5055u32, "SPV_KHR_shader_clock") }
+    if name == "FragmentBarycentricKHR" { return (true, 5284u32, "SPV_KHR_fragment_shader_barycentric") }
+    if name == "ShaderNonUniform" { return (true, 5301u32, "") }
+    if name == "RuntimeDescriptorArray" { return (true, 5302u32, "") }
+    if name == "UniformBufferArrayNonUniformIndexing" { return (true, 5306u32, "") }
+    if name == "SampledImageArrayNonUniformIndexing" { return (true, 5307u32, "") }
+    if name == "StorageBufferArrayNonUniformIndexing" { return (true, 5308u32, "") }
+    if name == "StorageImageArrayNonUniformIndexing" { return (true, 5309u32, "") }
+    if name == "PhysicalStorageBufferAddresses" { return (true, 5347u32, "") }
+    if name == "FragmentShaderSampleInterlockEXT" { return (true, 5363u32, "SPV_EXT_fragment_shader_interlock") }
+    if name == "FragmentShaderPixelInterlockEXT" { return (true, 5378u32, "SPV_EXT_fragment_shader_interlock") }
+    if name == "DemoteToHelperInvocation" { return (true, 5379u32, "SPV_EXT_demote_to_helper_invocation") }
+    if name == "DotProductInputAll" { return (true, 6016u32, "SPV_KHR_integer_dot_product") }
+    if name == "DotProductInput4x8Bit" { return (true, 6017u32, "SPV_KHR_integer_dot_product") }
+    if name == "DotProductInput4x8BitPacked" { return (true, 6018u32, "SPV_KHR_integer_dot_product") }
+    if name == "DotProduct" { return (true, 6019u32, "SPV_KHR_integer_dot_product") }
+    (false, 0u32, "")
+}
+
+fn add_unique_spirv_ext(inout exts: Vec[String], name: Str) needs Alloc {
+    let n = Vec.len(exts)
+    for i in 0usize..n {
+        if String.as_str(exts[i]) == name {
+            return
+        }
+    }
+    Vec.push(inout exts, String.from_str(name))
+}
+
+fn add_unique_spirv_cap(inout caps: Vec[sema_model.SpirvCapEntry], name: Str, cap_id: u32) needs Alloc {
+    let n = Vec.len(caps)
+    for i in 0usize..n {
+        if caps[i].cap_id == cap_id {
+            return
+        }
+    }
+    Vec.push(inout caps, sema_model.SpirvCapEntry.{ name: String.from_str(name), cap_id: cap_id })
+}
+
+fn resolve_shader_spirv_attrs(
+    inout ck: sema_model.Checker,
+    in pool: ast.AstPool,
+    in prog: modules.Program,
+    inout strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) needs Alloc {
+    let kcount = Vec.len(ck.out[0usize].kernels)
+    for kidx in 0usize..kcount {
+        let fn_idx = usize.from(ck.out[0usize].kernels[kidx].fn_idx)
+        let decl = ck.out[0usize].fns[fn_idx].decl_node
+        if decl == ast.INVALID_NODE { continue }
+        let mod_id = ck.out[0usize].fns[fn_idx].module_id
+        let ls = pool.a[usize.from(decl)]
+        let lc = pool.b[usize.from(decl)]
+        var exts = Vec.[String].new()
+        var caps = Vec.[sema_model.SpirvCapEntry].new()
+        for i in 0u32..lc {
+            let item = sema_model.list_item(pool, ls, i)
+            if (item == ast.INVALID_NODE) or (pool.kinds[usize.from(item)] != ast.NODE_ATTR) { continue }
+            let aname_owned = String.from_str(intern.get(strings, pool.names[usize.from(item)]))
+            let aname = String.as_str(aname_owned)
+            if aname == "spirv_ext" {
+                let aas = pool.a[usize.from(item)]
+                let aac = pool.b[usize.from(item)]
+                if aac == 0u32 {
+                    diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, item), "'@spirv_ext' requires at least 1 SPIR-V extension name string")
+                    continue
+                }
+                for j in 0u32..aac {
+                    let arg = sema_model.list_item(pool, aas, j)
+                    if (arg == ast.INVALID_NODE) or (pool.kinds[usize.from(arg)] != ast.NODE_ATTR_ARG) or
+                        (pool.names[usize.from(arg)] != intern.INVALID_SYM) or (pool.a[usize.from(arg)] == ast.INVALID_NODE) {
+                        let esp = if arg != ast.INVALID_NODE { ast.span_of(pool, arg) } else { ast.span_of(pool, item) }
+                        diag.error(inout diags, "E_SEMA_SHADER_ATTR", esp, "'@spirv_ext' expects positional constant 'Str' extension names")
+                        continue
+                    }
+                    let val_node = pool.a[usize.from(arg)]
+                    let prev_mod = ck.cur_mod
+                    ck.cur_mod = mod_id
+                    sema_ownership.reset_fn_local_state(inout ck)
+                    let err_before = Vec.len(diags.items)
+                    let arg_ty = check_expr(inout ck, pool, prog, val_node, types.TY_STR, inout strings, inout diags)
+                    var ext_buf = String.new()
+                    var got_str = false
+                    if (Vec.len(diags.items) == err_before) and (arg_ty == types.TY_STR) and
+                        (!sema_decls.expr_uses_spec_const(ck, pool, prog, mod_id, val_node)) {
+                        let cv = sema_decls.eval_const_expr(inout ck, pool, prog, val_node, types.TY_STR, inout strings, inout diags)
+                        if Vec.len(diags.items) == err_before {
+                            if (cv.kind == sema_model.CV_STR) and (usize.from(cv.str_idx) < Vec.len(ck.out[0usize].const_strs)) {
+                                String.push_str(inout ext_buf, String.as_str(ck.out[0usize].const_strs[usize.from(cv.str_idx)]))
+                                got_str = true
+                            } else if (cv.kind == sema_model.CV_EMBED) and (usize.from(cv.str_idx) < Vec.len(ck.out[0usize].embedded_assets)) {
+                                String.push_str(inout ext_buf, Vec.as_slice(ck.out[0usize].embedded_assets[usize.from(cv.str_idx)].bytes))
+                                got_str = true
+                            }
+                        }
+                    }
+                    ck.cur_mod = prev_mod
+                    let ext_s = String.as_str(ext_buf)
+                    if (!got_str) or (Slice.len(ext_s) == 0usize) {
+                        if Vec.len(diags.items) == err_before {
+                            diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, val_node), "'@spirv_ext' argument must be a non-empty compile-time constant 'Str'")
+                        }
+                        continue
+                    }
+                    if !is_curated_spirv_ext(ext_s) {
+                        let msg = String.fmt("unsupported SPIR-V extension '{}'", ext_s)
+                        diag.error_with_hint(
+                            inout diags,
+                            "E_SEMA_SHADER_ATTR",
+                            ast.span_of(pool, val_node),
+                            String.as_str(msg),
+                            "use @embed_bytes(\"shader.spv\") to bundle precompiled SPIR-V binaries for uncurated extensions",
+                        )
+                        continue
+                    }
+                    add_unique_spirv_ext(inout exts, ext_s)
+                }
+            } else if aname == "spirv_cap" {
+                let aas = pool.a[usize.from(item)]
+                let aac = pool.b[usize.from(item)]
+                if aac == 0u32 {
+                    diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, item), "'@spirv_cap' requires at least 1 SPIR-V capability identifier")
+                    continue
+                }
+                for j in 0u32..aac {
+                    let arg = sema_model.list_item(pool, aas, j)
+                    if (arg == ast.INVALID_NODE) or (pool.kinds[usize.from(arg)] != ast.NODE_ATTR_ARG) or
+                        (pool.names[usize.from(arg)] != intern.INVALID_SYM) or (pool.a[usize.from(arg)] == ast.INVALID_NODE) or
+                        (pool.kinds[usize.from(pool.a[usize.from(arg)])] != ast.NODE_IDENT_EXPR) {
+                        let esp = if arg != ast.INVALID_NODE { ast.span_of(pool, arg) } else { ast.span_of(pool, item) }
+                        diag.error(inout diags, "E_SEMA_SHADER_ATTR", esp, "'@spirv_cap' expects curated SPIR-V capability identifiers such as 'Float64'")
+                        continue
+                    }
+                    let val_node = pool.a[usize.from(arg)]
+                    let cap_owned = String.from_str(intern.get(strings, pool.names[usize.from(val_node)]))
+                    let cap_name = String.as_str(cap_owned)
+                    let (found, cap_id, req_ext) = lookup_curated_spirv_cap(cap_name)
+                    if !found {
+                        let msg = String.fmt("unsupported SPIR-V capability '{}'", cap_name)
+                        diag.error_with_hint(
+                            inout diags,
+                            "E_SEMA_SHADER_ATTR",
+                            ast.span_of(pool, val_node),
+                            String.as_str(msg),
+                            "use @embed_bytes(\"shader.spv\") to bundle precompiled SPIR-V binaries for uncurated capabilities",
+                        )
+                        continue
+                    }
+                    add_unique_spirv_cap(inout caps, cap_name, cap_id)
+                    if Slice.len(req_ext) > 0usize {
+                        add_unique_spirv_ext(inout exts, req_ext)
+                    }
+                }
+            }
+        }
+        ck.out[0usize].kernels[kidx].spirv_exts = move exts
+        ck.out[0usize].kernels[kidx].spirv_caps = move caps
+    }
+}
+
 pub fn check_program(
     inout pool: ast.AstPool,
     in prog: modules.Program,
@@ -16979,6 +17233,8 @@ pub fn check_program(
         sema_ownership.reset_fn_local_state(inout ck)
         let _ = sema_decls.eval_const_decl(inout ck, pool, prog, u32.trunc(ci), inout strings, inout diags)
     }
+
+    resolve_shader_spirv_attrs(inout ck, pool, prog, inout strings, inout diags)
 
     // Validate '@attr' struct definitions and evaluate custom annotations before static assertions and bodies.
     validate_and_collect_custom_attrs(inout ck, pool, prog, inout strings, inout diags)

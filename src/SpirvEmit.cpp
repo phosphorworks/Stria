@@ -19,6 +19,7 @@ inline constexpr uint32_t kSpvVersion15 = 0x00010500U;
 inline constexpr uint32_t kSpvGenerator = 0U;
 
 // SPIR-V opcodes (verified against SPIRV-Tools unified1).
+inline constexpr uint16_t kOpExtension = 10U;
 inline constexpr uint16_t kOpExtInstImport = 11U;
 inline constexpr uint16_t kOpExtInst = 12U;
 inline constexpr uint16_t kOpMemoryModel = 14U;
@@ -398,11 +399,17 @@ public:
         const uint32_t spvVersion = kSpvVersion15;
 
         // 1. Capabilities and extensions.
-        emitInst(m_secCaps, kOpCapability, {kCapShader});
+        emitCapability(kCapShader);
         if (exactFp) {
-            emitInst(m_secCaps, kOpCapability, {kCapDenormFlushToZero});
-            emitInst(m_secCaps, kOpCapability, {kCapSignedZeroInfNanPreserve});
-            emitInst(m_secCaps, kOpCapability, {kCapRoundingModeRTE});
+            emitCapability(kCapDenormFlushToZero);
+            emitCapability(kCapSignedZeroInfNanPreserve);
+            emitCapability(kCapRoundingModeRTE);
+        }
+        for (const auto& cap : m_ki.spirvCaps) {
+            emitCapability(cap.capId);
+        }
+        for (const auto& ext : m_ki.spirvExts) {
+            emitExtension(ext);
         }
 
         // 2. Extended instruction set import.
@@ -931,16 +938,8 @@ private:
     uint32_t m_sampledImg2DShadowTy = 0;
     std::unordered_map<uint64_t, uint32_t> m_storageImg2DCache;
     std::unordered_map<uint32_t, uint32_t> m_runtimeArrTypeCache;
-    bool m_hasCapImageQuery = false;
-    bool m_hasCapSampleRateShading = false;
-    bool m_hasCapDrawParameters = false;
-    bool m_hasCapShaderLayer = false;
-    bool m_hasCapShaderViewportIndex = false;
-    bool m_hasCapStorageImageExtFmts = false;
-    bool m_hasCapRuntimeDescArray = false;
-    bool m_hasCapShaderNonUniform = false;
-    bool m_hasCapSampledImgNonUniform = false;
-    bool m_hasCapStorageImgNonUniform = false;
+    std::unordered_set<uint32_t> m_emittedCaps;
+    std::unordered_set<std::string> m_emittedExts;
 
     std::vector<std::pair<std::vector<uint32_t>, uint32_t>> m_fnTypeCache;
     std::vector<std::pair<HelperSpec, uint32_t>> m_helperSpecs;
@@ -1961,84 +1960,70 @@ private:
             || bi == ShaderBuiltIn::SampleMask;
     }
 
+    void emitCapability(uint32_t capId)
+    {
+        if (m_emittedCaps.insert(capId).second) {
+            emitInst(m_secCaps, kOpCapability, {capId});
+        }
+    }
+
+    void emitExtension(std::string_view extName)
+    {
+        if (m_emittedExts.emplace(extName).second) {
+            std::vector<uint32_t> ops;
+            appendStringWords(ops, extName);
+            emitInst(m_secExts, kOpExtension, ops);
+        }
+    }
+
     void ensureImageQueryCap()
     {
-        if (!m_hasCapImageQuery) {
-            m_hasCapImageQuery = true;
-            emitInst(m_secCaps, kOpCapability, {kCapImageQuery});
-        }
+        emitCapability(kCapImageQuery);
     }
 
     void ensureSampleRateShadingCap()
     {
-        if (!m_hasCapSampleRateShading) {
-            m_hasCapSampleRateShading = true;
-            emitInst(m_secCaps, kOpCapability, {kCapSampleRateShading});
-        }
+        emitCapability(kCapSampleRateShading);
     }
 
     void ensureDrawParametersCap()
     {
-        if (!m_hasCapDrawParameters) {
-            m_hasCapDrawParameters = true;
-            emitInst(m_secCaps, kOpCapability, {kCapDrawParameters});
-        }
+        emitCapability(kCapDrawParameters);
     }
 
     void ensureShaderLayerCap()
     {
-        if (!m_hasCapShaderLayer) {
-            m_hasCapShaderLayer = true;
-            emitInst(m_secCaps, kOpCapability, {kCapShaderLayer});
-        }
+        emitCapability(kCapShaderLayer);
     }
 
     void ensureShaderViewportIndexCap()
     {
-        if (!m_hasCapShaderViewportIndex) {
-            m_hasCapShaderViewportIndex = true;
-            emitInst(m_secCaps, kOpCapability, {kCapShaderViewportIndex});
-        }
+        emitCapability(kCapShaderViewportIndex);
     }
 
     void ensureStorageImageExtFmtsCap()
     {
-        if (!m_hasCapStorageImageExtFmts) {
-            m_hasCapStorageImageExtFmts = true;
-            emitInst(m_secCaps, kOpCapability, {kCapStorageImageExtendedFormats});
-        }
+        emitCapability(kCapStorageImageExtendedFormats);
     }
 
     void ensureRuntimeDescriptorArrayCap()
     {
-        if (!m_hasCapRuntimeDescArray) {
-            m_hasCapRuntimeDescArray = true;
-            emitInst(m_secCaps, kOpCapability, {kCapRuntimeDescriptorArray});
-        }
+        emitCapability(kCapRuntimeDescriptorArray);
     }
 
     void ensureShaderNonUniformCap()
     {
-        if (!m_hasCapShaderNonUniform) {
-            m_hasCapShaderNonUniform = true;
-            emitInst(m_secCaps, kOpCapability, {kCapShaderNonUniform});
-        }
+        emitCapability(kCapShaderNonUniform);
     }
 
     void ensureSampledImageArrayNonUniformCap()
     {
-        if (!m_hasCapSampledImgNonUniform) {
-            m_hasCapSampledImgNonUniform = true;
-            emitInst(m_secCaps, kOpCapability, {kCapSampledImageArrayNonUniformIndexing});
-        }
+        emitCapability(kCapSampledImageArrayNonUniformIndexing);
     }
 
     void ensureStorageImageArrayNonUniformCap()
     {
-        if (!m_hasCapStorageImgNonUniform) {
-            m_hasCapStorageImgNonUniform = true;
-            emitInst(m_secCaps, kOpCapability, {kCapStorageImageArrayNonUniformIndexing});
-        }
+        emitCapability(kCapStorageImageArrayNonUniformIndexing);
     }
 
     void ensureBuiltInCap(ShaderBuiltIn bi)

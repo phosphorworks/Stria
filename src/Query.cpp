@@ -4729,7 +4729,30 @@ QueryResult queryShader(const ShaderQueryOptions& opts)
             json.push_back('}');
             human << "  spec_const @" << sc.specId << " " << scName << ": " << scTy << "\n";
         }
-        json += "]}";
+        json.push_back(']');
+        if (!kinfo.spirvExts.empty()) {
+            json += ",\"spirv_extensions\":[";
+            for (size_t ei = 0; ei < kinfo.spirvExts.size(); ++ei) {
+                if (ei > 0U) {
+                    json.push_back(',');
+                }
+                appendJsonString(json, kinfo.spirvExts[ei]);
+                human << "  spirv_extension " << kinfo.spirvExts[ei] << "\n";
+            }
+            json.push_back(']');
+        }
+        if (!kinfo.spirvCaps.empty()) {
+            json += ",\"spirv_capabilities\":[";
+            for (size_t ci = 0; ci < kinfo.spirvCaps.size(); ++ci) {
+                if (ci > 0U) {
+                    json.push_back(',');
+                }
+                appendJsonString(json, kinfo.spirvCaps[ci].name);
+                human << "  spirv_capability " << kinfo.spirvCaps[ci].name << "\n";
+            }
+            json.push_back(']');
+        }
+        json.push_back('}');
     }
 
     json += "]}\n";

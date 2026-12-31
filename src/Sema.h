@@ -737,6 +737,12 @@ struct ShaderSpecConstInfo
     ConstValue defaultValue;
 };
 
+struct SpirvCapEntry
+{
+    std::string name;
+    uint32_t capId = 0;
+};
+
 struct KernelInfo
 {
     uint32_t fnIdx = 0;
@@ -764,6 +770,8 @@ struct KernelInfo
     std::vector<KernelParamBinding> bindings;
     std::vector<ShaderOutputField> outputs;
     std::vector<ShaderSpecConstInfo> specConsts;
+    std::vector<std::string> spirvExts;
+    std::vector<SpirvCapEntry> spirvCaps;
 };
 
 struct FnDeclInfo
