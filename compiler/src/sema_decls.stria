@@ -368,7 +368,7 @@ pub fn instantiate_generic_type(
         si.is_linear = (pool.flags[usize.from(decl)] & ast.FLAG_LINEAR) != 0u32
         si.is_generic_inst = true
         si.generic_args = move display_args
-        apply_struct_attrs(inout si, pool, decl, strings)
+        apply_struct_attrs(inout si, pool, decl, strings, false, inout diags)
         res_ty = types.add_struct(inout ck.out[0usize].types, move si)
         let _ = stable_vec.StableVec.push(
             inout ck.gen_type_cache,
@@ -1231,17 +1231,42 @@ pub fn resolve_fn_effects(
     types.intern_error_union(inout ck.out[0usize].types, Vec.as_slice(fails_out))
 }
 
-fn apply_struct_attrs(inout si: types.StructInfo, in pool: ast.AstPool, decl: u32, in strings: intern.StringInterner) {
+pub fn is_reserved_builtin_attr_name(name: Str) -> bool {
+    (name == "attr") or (name == "target") or (name == "flat") or (name == "zero_pad") or
+        (name == "abi_hash") or (name == "thread_confined") or (name == "opaque") or (name == "packed") or
+        (name == "repr") or (name == "layout") or (name == "align") or (name == "extern") or
+        (name == "export") or (name == "compute") or (name == "vertex") or (name == "fragment") or
+        (name == "early_fragment_tests") or (name == "depth") or (name == "tailcall") or
+        (name == "no_drop_alloc") or (name == "cold") or (name == "opt") or (name == "spec_const") or
+        (name == "location") or (name == "builtin") or (name == "interp") or (name == "flat_interp") or
+        (name == "binding") or (name == "format") or (name == "readonly") or (name == "writeonly") or
+        (name == "index") or (name == "workgroup") or (name == "inline") or (name == "deprecated")
+}
+
+fn apply_struct_attrs(
+    inout si: types.StructInfo,
+    in pool: ast.AstPool,
+    decl: u32,
+    in strings: intern.StringInterner,
+    report_errors: bool,
+    inout diags: diag.DiagBag,
+) needs Alloc {
     let s = pool.a[usize.from(decl)]
     let c = pool.b[usize.from(decl)]
     for i in 0u32..c {
         let item = sema_model.list_item(pool, s, i)
         if (item == ast.INVALID_NODE) or (pool.kinds[usize.from(item)] != ast.NODE_ATTR) { continue }
         let aname = intern.get(strings, pool.names[usize.from(item)])
-        if aname == "flat" { si.is_flat = true }
+        if aname == "attr" {
+            if report_errors and (pool.b[usize.from(item)] != 0u32) {
+                diag.error(inout diags, "E_SEMA_ATTR_INVALID", ast.span_of(pool, item), "'@attr' takes no arguments")
+            }
+            si.is_attr = true
+        } else if aname == "flat" { si.is_flat = true }
         else if aname == "zero_pad" { si.is_zero_pad = true }
         else if aname == "abi_hash" { si.has_abi_hash = true }
         else if aname == "thread_confined" { si.is_thread_confined = true }
+        else if aname == "opaque" { si.is_opaque = true }
         else if aname == "packed" { si.layout_kind = types.LAYOUT_PACKED }
         else if aname == "repr" { si.layout_kind = types.LAYOUT_REPR_C }
         else if aname == "layout" {
@@ -1545,7 +1570,7 @@ pub fn resolve_embed_expr(
     types.TY_STR
 }
 
-fn eval_const_expr(
+pub fn eval_const_expr(
     inout ck: sema_model.Checker,
     in pool: ast.AstPool,
     in prog: modules.Program,
@@ -1632,9 +1657,17 @@ fn eval_const_expr(
         if tk == token.TOK_FLOAT_LIT {
             let p = sema_model.parse_float_literal(text)
             if !p.ok { return sema_model.empty_const_val() }
+            var expr_ty = if usize.from(expr) < Vec.len(ck.out[0usize].node_types) {
+                ck.out[0usize].node_types[usize.from(expr)]
+            } else {
+                types.TY_ERROR
+            }
+            if expr_ty == types.TY_ERROR {
+                expr_ty = hint_ty
+            }
             var cv = sema_model.empty_const_val()
             cv.kind = sema_model.CV_FLOAT
-            cv.float_val = p.val
+            cv.float_val = if expr_ty == types.TY_F32 { f64.from(f32.trunc(p.val)) } else { p.val }
             return cv
         }
         return sema_model.empty_const_val()
@@ -1688,6 +1721,14 @@ fn eval_const_expr(
     }
 
     if nk == ast.NODE_FIELD_EXPR {
+        if (usize.from(expr) < Vec.len(ck.out[0usize].node_target_kinds)) and
+            (ck.out[0usize].node_target_kinds[usize.from(expr)] == sema_model.TGT_ENUM_VARIANT) {
+            var cv = sema_model.empty_const_val()
+            cv.kind = sema_model.CV_ENUM
+            cv.unsigned_val = u64.from(ck.out[0usize].node_targets[usize.from(expr)])
+            cv.signed_val = i64.from(ck.out[0usize].node_types[usize.from(expr)])
+            return cv
+        }
         let base = pool.a[usize.from(expr)]
         let fname = pool.names[usize.from(expr)]
         if pool.kinds[usize.from(base)] == ast.NODE_IDENT_EXPR {
@@ -1784,12 +1825,15 @@ fn eval_const_expr(
                 }
             }
         }
-        // Struct constant field access (e.g. SIM.steps or CONFIG.arena_bytes).
+        // Struct constant field access for local, imported, and chained expressions.
         let bcv = eval_const_expr(inout ck, pool, prog, base, types.TY_ERROR, inout strings, inout diags)
         if bcv.kind == sema_model.CV_STRUCT {
-            // Find the struct type from the base const decl.
-            var sty = types.TY_ERROR
-            if pool.kinds[usize.from(base)] == ast.NODE_IDENT_EXPR {
+            var sty = if usize.from(base) < Vec.len(ck.out[0usize].node_types) {
+                ck.out[0usize].node_types[usize.from(base)]
+            } else {
+                types.TY_ERROR
+            }
+            if (sty == types.TY_ERROR) and (pool.kinds[usize.from(base)] == ast.NODE_IDENT_EXPR) {
                 match sema_model.find_const_in_env(ck.envs[usize.from(ck.cur_mod)], pool.names[usize.from(base)]) {
                     .Some(cid) => { sty = ck.out[0usize].consts[usize.from(cid)].ty }
                     .None => {}
@@ -1900,6 +1944,9 @@ fn eval_const_expr(
 
     if nk == ast.NODE_STRUCT_LIT_EXPR {
         var sty = hint_ty
+        if (sty == types.TY_ERROR) and (usize.from(expr) < Vec.len(ck.out[0usize].node_types)) {
+            sty = ck.out[0usize].node_types[usize.from(expr)]
+        }
         let target_node = pool.c[usize.from(expr)]
         if (sty == types.TY_ERROR) and (target_node != ast.INVALID_NODE) and (pool.kinds[usize.from(target_node)] == ast.NODE_IDENT_EXPR) {
             match sema_model.lookup_named_type_in_mod(ck, ck.cur_mod, pool.names[usize.from(target_node)], sp, strings, inout diags) {
@@ -1911,14 +1958,21 @@ fn eval_const_expr(
             return sema_model.empty_const_val()
         }
         let sp_idx = usize.from(types.payload_of(ck.out[0usize].types, sty))
+        if ck.out[0usize].types.structs[sp_idx].is_union or
+            (ck.out[0usize].types.structs[sp_idx].layout_kind == types.LAYOUT_PACKED) {
+            return sema_model.empty_const_val()
+        }
         let fcount = Vec.len(ck.out[0usize].types.structs[sp_idx].fields)
+        let has_zeroed = (pool.flags[usize.from(expr)] & ast.FLAG_ZEROED) != 0u32
         var field_vids = Vec.[u32].with_capacity(fcount)
+        var field_set = Vec.[u8].with_capacity(fcount)
         for _ in 0usize..fcount {
             var zv = sema_model.empty_const_val()
             zv.kind = sema_model.CV_ZEROED
             let zid = u32.trunc(Vec.len(ck.out[0usize].const_vals))
             Vec.push(inout ck.out[0usize].const_vals, zv)
             Vec.push(inout field_vids, zid)
+            Vec.push(inout field_set, 0u8)
         }
         let is_ = pool.a[usize.from(expr)]
         let ic = pool.b[usize.from(expr)]
@@ -1930,10 +1984,21 @@ fn eval_const_expr(
                 if ck.out[0usize].types.structs[sp_idx].fields[k].name == fn_sym {
                     let fty = ck.out[0usize].types.structs[sp_idx].fields[k].ty
                     let fcv = eval_const_expr(inout ck, pool, prog, pool.a[usize.from(fi)], fty, inout strings, inout diags)
+                    if fcv.kind == sema_model.CV_INVALID {
+                        return sema_model.empty_const_val()
+                    }
                     let fvid = u32.trunc(Vec.len(ck.out[0usize].const_vals))
                     Vec.push(inout ck.out[0usize].const_vals, fcv)
                     field_vids[k] = fvid
+                    field_set[k] = 1u8
                     break
+                }
+            }
+        }
+        if !has_zeroed {
+            for k in 0usize..fcount {
+                if field_set[k] == 0u8 {
+                    return sema_model.empty_const_val()
                 }
             }
         }
@@ -1948,7 +2013,16 @@ fn eval_const_expr(
 
     if nk == ast.NODE_UNARY_EXPR {
         let op = u8.trunc(pool.c[usize.from(expr)])
-        let sub = eval_const_expr(inout ck, pool, prog, pool.a[usize.from(expr)], hint_ty, inout strings, inout diags)
+        let inner = pool.a[usize.from(expr)]
+        let sub = eval_const_expr(inout ck, pool, prog, inner, hint_ty, inout strings, inout diags)
+        var expr_ty = if usize.from(expr) < Vec.len(ck.out[0usize].node_types) {
+            ck.out[0usize].node_types[usize.from(expr)]
+        } else {
+            types.TY_ERROR
+        }
+        if expr_ty == types.TY_ERROR {
+            expr_ty = hint_ty
+        }
         if op == token.TOK_BANG {
             if sub.kind == sema_model.CV_BOOL {
                 var cv = sema_model.empty_const_val()
@@ -1958,6 +2032,23 @@ fn eval_const_expr(
             }
         } else if op == token.TOK_MINUS {
             if sub.kind == sema_model.CV_SIGNED {
+                let is_int_lit = (inner != ast.INVALID_NODE) and
+                    (pool.kinds[usize.from(inner)] == ast.NODE_LITERAL_EXPR) and
+                    (u8.trunc(pool.c[usize.from(inner)]) == token.TOK_INT_LIT)
+                if !is_int_lit {
+                    let bw = sema_model.int_bit_width(ck.out[0usize].types, expr_ty)
+                    var overflowed = false
+                    if (bw == 8u32) and (sub.signed_val <= -128i64) { overflowed = true }
+                    else if (bw == 16u32) and (sub.signed_val <= -32768i64) { overflowed = true }
+                    else if (bw == 32u32) and (sub.signed_val <= -2147483648i64) { overflowed = true }
+                    else if (bw == 64u32) and (sub.signed_val <= (-9223372036854775807i64 - 1i64)) { overflowed = true }
+                    if overflowed {
+                        let tname = types.format_type(ck.out[0usize].types, expr_ty, strings)
+                        let msg = String.fmt("signed constant negation overflows type '{}'", String.as_str(tname))
+                        diag.error(inout diags, "E_SEMA_CONST_OVERFLOW", sp, String.as_str(msg))
+                        return sema_model.empty_const_val()
+                    }
+                }
                 var cv = sema_model.empty_const_val()
                 cv.kind = sema_model.CV_SIGNED
                 cv.signed_val = 0i64 -% sub.signed_val
@@ -1971,16 +2062,31 @@ fn eval_const_expr(
                 return cv
             }
         } else if op == token.TOK_TILDE {
+            var bw = sema_model.int_bit_width(ck.out[0usize].types, expr_ty)
+            if (bw == 0u32) and types.is_bit_uint(ck.out[0usize].types, expr_ty) {
+                bw = u32.from(types.bit_uint_bits(ck.out[0usize].types, expr_ty))
+            }
+            let mask = if (bw > 0u32) and (bw < 64u32) {
+                (1u64 << bw) - 1u64
+            } else {
+                0xFFFF_FFFF_FFFF_FFFFu64
+            }
             if sub.kind == sema_model.CV_UNSIGNED {
                 var cv = sema_model.empty_const_val()
                 cv.kind = sema_model.CV_UNSIGNED
-                cv.unsigned_val = ~sub.unsigned_val
+                cv.unsigned_val = (~sub.unsigned_val) & mask
+                cv.signed_val = i64.trunc(cv.unsigned_val)
                 return cv
             }
             if sub.kind == sema_model.CV_SIGNED {
+                var res = (~u64.trunc(sub.signed_val)) & mask
+                if (bw > 0u32) and (bw < 64u32) and ((res & (1u64 << (bw - 1u32))) != 0u64) {
+                    res = res | (~mask)
+                }
                 var cv = sema_model.empty_const_val()
                 cv.kind = sema_model.CV_SIGNED
-                cv.signed_val = ~sub.signed_val
+                cv.signed_val = i64.trunc(res)
+                cv.unsigned_val = res
                 return cv
             }
         }
@@ -2113,12 +2219,28 @@ fn eval_const_expr(
                 else { cv.bool_val = a >= b }
                 return cv
             }
+            var expr_ty = if usize.from(expr) < Vec.len(ck.out[0usize].node_types) {
+                ck.out[0usize].node_types[usize.from(expr)]
+            } else {
+                types.TY_ERROR
+            }
+            if expr_ty == types.TY_ERROR {
+                expr_ty = hint_ty
+            }
             cv.kind = sema_model.CV_FLOAT
-            if op == token.TOK_PLUS { cv.float_val = a + b }
-            else if op == token.TOK_MINUS { cv.float_val = a - b }
-            else if op == token.TOK_STAR { cv.float_val = a * b }
-            else if op == token.TOK_SLASH { cv.float_val = a / b }
+            var r = 0.0
+            if op == token.TOK_PLUS { r = a + b }
+            else if op == token.TOK_MINUS { r = a - b }
+            else if op == token.TOK_STAR { r = a * b }
+            else if op == token.TOK_SLASH {
+                if b == 0.0 { return sema_model.empty_const_val() }
+                r = a / b
+            }
             else { return sema_model.empty_const_val() }
+            cv.float_val = if expr_ty == types.TY_F32 { f64.from(f32.trunc(r)) } else { r }
+            if !f64.is_finite(cv.float_val) {
+                return sema_model.empty_const_val()
+            }
             return cv
         }
         if (lhs.kind == sema_model.CV_UNSIGNED) or (rhs.kind == sema_model.CV_UNSIGNED) {
@@ -2491,6 +2613,18 @@ pub fn register_module_decls(
                 continue
             }
             if sema_model.has_gen_params(pool, decl) {
+                var probe = types.make_struct_info(name_sym, decl, mod_id, is_pub)
+                probe.is_view = (pool.flags[usize.from(decl)] & ast.FLAG_VIEW) != 0u32
+                probe.is_linear = (pool.flags[usize.from(decl)] & ast.FLAG_LINEAR) != 0u32
+                apply_struct_attrs(inout probe, pool, decl, strings, true, inout diags)
+                if probe.is_attr {
+                    diag.error(inout diags, "E_SEMA_ATTR_INVALID", sp, "'@attr' struct cannot be generic, 'view', or 'linear'")
+                    let sname = intern.get(strings, name_sym)
+                    if is_reserved_builtin_attr_name(sname) {
+                        let rmsg = String.fmt("'@attr' struct name '{}' collides with a built-in attribute", sname)
+                        diag.error(inout diags, "E_SEMA_ATTR_RESERVED", sp, String.as_str(rmsg))
+                    }
+                }
                 Vec.push(
                     inout ck.envs[m].generic_types,
                     sema_model.GenericDeclEntry.{ name: name_sym, decl_node: decl, module_id: mod_id, is_pub: is_pub },
@@ -2507,7 +2641,17 @@ pub fn register_module_decls(
                 var si = types.make_struct_info(name_sym, decl, mod_id, is_pub)
                 si.is_view = (pool.flags[usize.from(decl)] & ast.FLAG_VIEW) != 0u32
                 si.is_linear = (pool.flags[usize.from(decl)] & ast.FLAG_LINEAR) != 0u32
-                apply_struct_attrs(inout si, pool, decl, strings)
+                apply_struct_attrs(inout si, pool, decl, strings, true, inout diags)
+                if si.is_attr {
+                    if si.is_view or si.is_linear {
+                        diag.error(inout diags, "E_SEMA_ATTR_INVALID", sp, "'@attr' struct cannot be generic, 'view', or 'linear'")
+                    }
+                    let sname = intern.get(strings, name_sym)
+                    if is_reserved_builtin_attr_name(sname) {
+                        let rmsg = String.fmt("'@attr' struct name '{}' collides with a built-in attribute", sname)
+                        diag.error(inout diags, "E_SEMA_ATTR_RESERVED", sp, String.as_str(rmsg))
+                    }
+                }
                 let tid = types.add_struct(inout ck.out[0usize].types, move si)
                 sema_model.add_type_to_env(inout ck.envs[m], name_sym, tid, if is_pub { 1u8 } else { 0u8 })
             }
@@ -2758,15 +2902,11 @@ pub fn register_module_decls(
                     let an = intern.get(strings, pool.names[usize.from(anode)])
                     if an == "spec_const" {
                         diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, anode), "'@spec_const' is only valid on top-level 'const' declarations")
+                    } else if an == "attr" {
+                        diag.error(inout diags, "E_SEMA_ATTR_INVALID", ast.span_of(pool, anode), "'@attr' is only valid on 'struct' declarations")
                     } else if ((an == "early_fragment_tests") or (an == "depth")) and (!has_frag_attr) {
                         let fmsg = String.fmt("'@{}' is only valid on '@fragment' functions", an)
                         diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, anode), String.as_str(fmsg))
-                    } else if (an != "extern") and (an != "compute") and (an != "vertex") and (an != "fragment") and
-                        (an != "early_fragment_tests") and (an != "depth") and
-                        (an != "tailcall") and (an != "target") and (an != "no_drop_alloc") and
-                        (an != "export") and (an != "cold") and (an != "opt") {
-                        let umsg = String.fmt("unknown function attribute '@{}'", an)
-                        diag.error(inout diags, "E_SEMA_UNKNOWN_ATTR", ast.span_of(pool, anode), String.as_str(umsg))
                     }
                 }
             }
@@ -3067,7 +3207,8 @@ pub fn resolve_all_decls(
             if (fty != types.TY_ERROR) and types.contains_shader_only_handle_cached(inout ck.out[0usize].types, fty) {
                 diag.error(inout diags, "E_SEMA_GPU_STAGE", ast.span_of(pool, item), "shader handle or Uniform type is only allowed as a shader parameter")
             }
-            if (!ck.out[0usize].types.structs[p].is_view) and types.is_view_cached(inout ck.out[0usize].types, fty) {
+            if (!ck.out[0usize].types.structs[p].is_view) and (!ck.out[0usize].types.structs[p].is_attr) and
+                types.is_view_cached(inout ck.out[0usize].types, fty) {
                 diag.error(inout diags, "E_SEMA_VIEW_ESCAPE", ast.span_of(pool, item), "non-view struct cannot contain a 'view' field")
             }
             if ck.out[0usize].types.structs[p].is_flat and (!types.is_plain_cached(inout ck.out[0usize].types, fty)) {
@@ -3264,6 +3405,8 @@ pub fn resolve_all_decls(
                         diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, arg), "'@spec_const' id must be a non-negative u32 constant")
                     }
                 }
+            } else if an == "attr" {
+                diag.error(inout diags, "E_SEMA_ATTR_INVALID", ast.span_of(pool, attr), "'@attr' is only valid on 'struct' declarations")
             } else {
                 let umsg = String.fmt("unknown const attribute '@{}'", an)
                 diag.error(inout diags, "E_SEMA_UNKNOWN_ATTR", ast.span_of(pool, attr), String.as_str(umsg))
@@ -3914,7 +4057,7 @@ fn expr_uses_spec_const_impl(
     false
 }
 
-fn expr_uses_spec_const(in ck: sema_model.Checker, in pool: ast.AstPool, in prog: modules.Program, mod_id: u32, id: u32) -> bool needs Alloc {
+pub fn expr_uses_spec_const(in ck: sema_model.Checker, in pool: ast.AstPool, in prog: modules.Program, mod_id: u32, id: u32) -> bool needs Alloc {
     var visited = Vec.[u32].new()
     expr_uses_spec_const_impl(ck, pool, prog, mod_id, id, inout visited)
 }
@@ -4438,7 +4581,7 @@ fn parse_shader_slot_attrs(
             }
             out.image_access_flags = out.image_access_flags | sema_model.IMG_ACCESS_WRITEONLY
             access_span = ast.span_of(pool, attr)
-        } else {
+        } else if (!is_output) or is_reserved_builtin_attr_name(aname) {
             diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, attr), "unsupported shader attribute")
         }
     }

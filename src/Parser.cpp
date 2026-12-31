@@ -477,7 +477,8 @@ private:
             advance();
             SymId name = kInvalidSym;
             if (check(TokenKind::Ident)) {
-                name = m_tokens.syms[advance()];
+                Span attrNameSpan{};
+                name = parseQualifiedPath(attrNameSpan);
             } else if (check(TokenKind::KwCold)) {
                 name = symCold();
                 advance();
@@ -815,8 +816,12 @@ private:
                 }
                 expect(TokenKind::Colon, "after field name");
                 const NodeId fTy = parseType(false);
+                NodeId fDefault = kInvalidNode;
+                if (match(TokenKind::Eq)) {
+                    fDefault = parseExpr(false);
+                }
                 m_scratch.push_back(m_ast.add(NodeKind::FieldDecl, mergeSpans(fStart, prevSpan()), fName, 0, fTy,
-                                              fAttrs.start, fAttrs.count));
+                                              fAttrs.start, fAttrs.count, fDefault));
                 if (!match(TokenKind::Comma)) {
                     break;
                 }
@@ -835,6 +840,12 @@ private:
         if (expect(TokenKind::LBrace, "opening table body")) {
             while (!check(TokenKind::RBrace) && !atEof()) {
                 const Span cStart = curSpan();
+                NodeList cAttrs{0, 0};
+                if (check(TokenKind::At)) {
+                    ScratchFrame attrFrame(m_scratch);
+                    parseAttrsIntoScratch();
+                    cAttrs = flushScratch(attrFrame.mark);
+                }
                 uint32_t cFlags = 0;
                 if (match(TokenKind::KwCold)) {
                     cFlags |= kFlagCold;
@@ -845,7 +856,8 @@ private:
                 }
                 expect(TokenKind::Colon, "after column name");
                 const NodeId cTy = parseType(false);
-                m_scratch.push_back(m_ast.add(NodeKind::ColDecl, mergeSpans(cStart, prevSpan()), cName, cFlags, cTy));
+                m_scratch.push_back(m_ast.add(NodeKind::ColDecl, mergeSpans(cStart, prevSpan()), cName, cFlags, cTy,
+                                              cAttrs.start, cAttrs.count));
                 if (!match(TokenKind::Comma)) {
                     break;
                 }
@@ -869,6 +881,12 @@ private:
         if (expect(TokenKind::LBrace, "opening enum body")) {
             while (!check(TokenKind::RBrace) && !atEof()) {
                 const Span vStart = curSpan();
+                NodeList vAttrs{0, 0};
+                if (check(TokenKind::At)) {
+                    ScratchFrame attrFrame(m_scratch);
+                    parseAttrsIntoScratch();
+                    vAttrs = flushScratch(attrFrame.mark);
+                }
                 const SymId vName = expectIdent("as variant name");
                 if (vName == kInvalidSym) {
                     break;
@@ -890,8 +908,8 @@ private:
                     expect(TokenKind::RParen, "closing variant payload");
                     pl = flushScratch(payloadFrame.mark);
                 }
-                m_scratch.push_back(
-                    m_ast.add(NodeKind::Variant, mergeSpans(vStart, prevSpan()), vName, 0, pl.start, pl.count));
+                m_scratch.push_back(m_ast.add(NodeKind::Variant, mergeSpans(vStart, prevSpan()), vName, 0, pl.start,
+                                              pl.count, vAttrs.start, vAttrs.count));
                 if (!match(TokenKind::Comma)) {
                     break;
                 }

@@ -12,6 +12,7 @@ import manifest
 import modules
 import source
 import std/collections/stable_vec as stable_vec
+import std/text/parse as text_parse
 import types
 
 pub const INVALID_INDEX: u32 = 4294967295u32
@@ -908,6 +909,41 @@ pub struct EmbeddedAsset {
     content_hash: u64,
 }
 
+pub const CATTR_TARGET_STRUCT: u8 = 0u8
+pub const CATTR_TARGET_ENUM: u8 = 1u8
+pub const CATTR_TARGET_TABLE: u8 = 2u8
+pub const CATTR_TARGET_STRUCT_FIELD: u8 = 3u8
+pub const CATTR_TARGET_TABLE_COL: u8 = 4u8
+pub const CATTR_TARGET_ENUM_VARIANT: u8 = 5u8
+pub const CATTR_TARGET_FN: u8 = 6u8
+pub const CATTR_TARGET_IMPL: u8 = 7u8
+
+@flat
+pub struct CustomAttrFieldVal {
+    name: u32,
+    ty: u32,
+    val_idx: u32,
+}
+
+pub struct CustomAttrInstance {
+    target_kind: u8,
+    target_id: u32,
+    member_index: u32,
+    module_id: u32,
+    attr_node: u32,
+    attr_type: u32,
+    fields: Vec[CustomAttrFieldVal],
+}
+
+pub struct ImplDeclSummary {
+    decl_node: u32,
+    module_id: u32,
+    target_type: u32,
+    trait_id: u32,
+    is_generic: bool,
+    method_fn_indices: Vec[u32],
+}
+
 pub struct SemaResult {
     types: types.TypePool,
     node_types: Vec[u32],
@@ -944,6 +980,8 @@ pub struct SemaResult {
     arc_box_withs: Vec[ArcBoxWithInfo],
     kernels: Vec[KernelInfo],
     tests: Vec[TestInfo],
+    impl_decls: Vec[ImplDeclSummary],
+    custom_attrs: Vec[CustomAttrInstance],
     capture_backtrace_fns: Vec[u32],
 
     c_error_type: u32,
@@ -1066,6 +1104,8 @@ pub fn make_sema_result(node_count: usize, entry_mod: u32) -> SemaResult needs A
         arc_box_withs: Vec.[ArcBoxWithInfo].new(),
         kernels: Vec.[KernelInfo].new(),
         tests: Vec.[TestInfo].new(),
+        impl_decls: Vec.[ImplDeclSummary].new(),
+        custom_attrs: Vec.[CustomAttrInstance].new(),
         capture_backtrace_fns: Vec.[u32].new(),
         c_error_type: types.TY_ERROR,
         target_os_type: types.TY_ERROR,
@@ -2936,6 +2976,10 @@ pub struct ParsedFloatLit {
     suffix_ty: u32,
 }
 
+struct FloatCleanBuf {
+    bytes: [u8; 128],
+}
+
 pub fn parse_float_literal(text: Str) -> ParsedFloatLit {
     let n = Slice.len(text)
     if n == 0usize {
@@ -2950,60 +2994,45 @@ pub fn parse_float_literal(text: Str) -> ParsedFloatLit {
         suf_ty = types.TY_F64
         end = n - 3usize
     }
-    var int_part: f64 = 0.0
-    var frac_part: f64 = 0.0
-    var frac_scale: f64 = 0.1
-    var in_frac = false
-    var i: usize = 0usize
-    var exp_neg = false
-    var exp_val: i32 = 0
-    loop {
-        if i >= end { break }
-        let c = text[i]
-        i = i + 1usize
-        if c == '_' { continue }
-        if c == '.' {
-            in_frac = true
-            continue
-        }
-        if (c == 'e') or (c == 'E') {
-            if (i < end) and (text[i] == '-') {
-                exp_neg = true
-                i = i + 1usize
-            } else if (i < end) and (text[i] == '+') {
-                i = i + 1usize
-            }
-            loop {
-                if i >= end { break }
-                let ec = text[i]
-                i = i + 1usize
-                if ec == '_' { continue }
-                if (ec >= '0') and (ec <= '9') {
-                    if exp_val < 400 {
-                        exp_val = (exp_val * 10) + i32.from(ec - '0')
-                    }
-                }
-            }
+    var has_us = false
+    for i in 0usize..end {
+        if text[i] == '_' {
+            has_us = true
             break
         }
-        if (c >= '0') and (c <= '9') {
-            let d = f64.from(c - '0')
-            if in_frac {
-                frac_part = frac_part + (d * frac_scale)
-                frac_scale = frac_scale * 0.1
-            } else {
-                int_part = (int_part * 10.0) + d
-            }
+    }
+    if !has_us {
+        let body = Slice.sub(text, 0usize, end)
+        let parsed = text_parse.parse_f64(body) catch |_| {
+            return ParsedFloatLit.{ ok: false, val: 0.0, suffix_ty: suf_ty }
         }
+        return ParsedFloatLit.{ ok: true, val: parsed, suffix_ty: suf_ty }
     }
-    var res = int_part + frac_part
-    var e: i32 = 0
-    loop {
-        if e >= exp_val { break }
-        if exp_neg { res = res * 0.1 } else { res = res * 10.0 }
-        e = e + 1
+    var clean = FloatCleanBuf.{ ..zeroed }
+    var clen: usize = 0usize
+    var overflow = false
+    for i in 0usize..end {
+        let c = text[i]
+        if c == '_' { continue }
+        if clen >= 128usize {
+            overflow = true
+            break
+        }
+        clean.bytes[clen] = c
+        clen = clen + 1usize
     }
-    ParsedFloatLit.{ ok: true, val: res, suffix_ty: suf_ty }
+    if !overflow {
+        let body = Slice.sub(Slice.as_view(clean.bytes), 0usize, clen)
+        let parsed = text_parse.parse_f64(body) catch |_| {
+            return ParsedFloatLit.{ ok: false, val: 0.0, suffix_ty: suf_ty }
+        }
+        return ParsedFloatLit.{ ok: true, val: parsed, suffix_ty: suf_ty }
+    }
+    let body = Slice.sub(text, 0usize, end)
+    let parsed = text_parse.parse_f64_with_underscores(body) catch |_| {
+        return ParsedFloatLit.{ ok: false, val: 0.0, suffix_ty: suf_ty }
+    }
+    ParsedFloatLit.{ ok: true, val: parsed, suffix_ty: suf_ty }
 }
 
 pub fn parse_byte_literal(text: Str) -> u8 {

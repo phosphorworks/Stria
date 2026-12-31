@@ -929,11 +929,14 @@ bool collectEmbedAssetPathsRange(const Program& program, size_t startMod, size_t
                 case NodeKind::TableDecl:
                 case NodeKind::EnumDecl:
                 case NodeKind::TraitDecl:
-                case NodeKind::Variant:
                 case NodeKind::TypeTuple:
                 case NodeKind::TypeErrorUnion:
                 case NodeKind::Attr:
                     pushList(ast.a[nid], ast.b[nid]);
+                    break;
+                case NodeKind::Variant:
+                    pushList(ast.a[nid], ast.b[nid]);
+                    pushList(ast.c[nid], ast.d[nid]);
                     break;
                 case NodeKind::ImplDecl: {
                     const uint32_t start = ast.a[nid];
@@ -1019,7 +1022,6 @@ bool collectEmbedAssetPathsRange(const Program& program, size_t startMod, size_t
                 case NodeKind::TrustExpr:
                 case NodeKind::ScopeStmt:
                 case NodeKind::CallArg:
-                case NodeKind::ColDecl:
                 case NodeKind::FieldExpr:
                 case NodeKind::TupleIndexExpr:
                 case NodeKind::FieldInit:
@@ -1030,6 +1032,11 @@ bool collectEmbedAssetPathsRange(const Program& program, size_t startMod, size_t
                     pushNode(ast.a[nid]);
                     break;
                 case NodeKind::FieldDecl:
+                    pushNode(ast.a[nid]);
+                    pushList(ast.b[nid], ast.c[nid]);
+                    pushNode(ast.d[nid]);
+                    break;
+                case NodeKind::ColDecl:
                 case NodeKind::Param:
                     pushNode(ast.a[nid]);
                     pushList(ast.b[nid], ast.c[nid]);
