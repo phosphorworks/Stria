@@ -1445,6 +1445,147 @@ fn cmp_i32(a: CPtr[()], b: CPtr[()]) -> i32 needs Ffi {
     }
 }
 
+TEST(SelfHostBootstrapTest, NativeDispatchCpuPreservesR8R9SliceArgs)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const std::filesystem::path& striaBin = selfHost->native;
+
+    const auto tempDir = StriaTest::makeUniqueTempDir("stria_selfhost_dispatch_r89");
+    ASSERT_FALSE(tempDir.empty());
+    const StriaTest::TempDirGuard guard(tempDir);
+    constexpr std::string_view kSrc = R"(
+module dispatch_r89_repro
+
+@flat @layout(std430)
+pub struct WavePush {
+    count: u32,
+    k_spring: f32,
+    spread: f32,
+    damping: f32,
+}
+
+@compute(wg = (4, 1, 1), fp = .exact)
+pub fn vel_kernel(gid: u32, p: WavePush, heights: view [f32], vels: view mut [f32]) {
+    if gid < p.count {
+        let h = heights[gid]
+        var acc = (-p.k_spring) * h
+        if gid > 0u32 {
+            acc = acc + ((heights[gid -% 1u32] - h) * p.spread)
+        }
+        let nxt = gid +% 1u32
+        if nxt < p.count {
+            acc = acc + ((heights[nxt] - h) * p.spread)
+        }
+        vels[gid] = (vels[gid] + acc) * p.damping
+    }
+}
+
+@compute(wg = (4, 1, 1), fp = .exact)
+pub fn height_kernel(gid: u32, p: WavePush, vels: view [f32], heights: view mut [f32]) {
+    if gid < p.count {
+        heights[gid] = f32.min(40.0f32, f32.max(-40.0f32, heights[gid] + vels[gid]))
+    }
+}
+
+struct Grid {
+    enabled: bool,
+    heights: Vec[f32],
+    vels: Vec[f32],
+    wave_speed: f32,
+    damping: f32,
+}
+
+fn step_compute(inout g: Grid) -> f32 {
+    if !g.enabled {
+        return 0.0f32
+    }
+    let n = Vec.len(g.heights)
+    if n == 0usize {
+        return 0.0f32
+    }
+    let nu = u32.trunc(n)
+    let wg_x = (nu + 3u32) / 4u32
+    var live_acc: f32 = g.wave_speed + g.damping
+    let push_vel: Shader.Push[vel_kernel] = Shader.Push.[vel_kernel].{
+        count: nu,
+        k_spring: 0.06f32,
+        spread: g.wave_speed,
+        damping: g.damping,
+    }
+    let hs_v = Vec.as_slice(g.heights)
+    let vs_m = Vec.as_mut_slice(inout g.vels)
+    Shader.dispatch_cpu(vel_kernel, (wg_x, 1u32, 1u32), push_vel, hs_v, vs_m)
+    live_acc = live_acc + g.vels[5usize]
+
+    let push_h: Shader.Push[height_kernel] = Shader.Push.[height_kernel].{
+        count: nu,
+        k_spring: 0.06f32,
+        spread: g.wave_speed,
+        damping: g.damping,
+    }
+    let vs_v = Vec.as_slice(g.vels)
+    let hs_m = Vec.as_mut_slice(inout g.heights)
+    Shader.dispatch_cpu(height_kernel, (wg_x, 1u32, 1u32), push_h, vs_v, hs_m)
+    live_acc + g.heights[5usize]
+}
+
+fn main() -> i32 needs Alloc {
+    var hs = Vec.[f32].new()
+    var vs = Vec.[f32].new()
+    Vec.resize(inout hs, 39usize, 0.0f32)
+    Vec.resize(inout vs, 39usize, 0.0f32)
+    vs[5usize] = -18.0f32
+    vs[27usize] = 22.0f32
+    var g = Grid.{
+        enabled: true,
+        heights: move hs,
+        vels: move vs,
+        wave_speed: 0.22f32,
+        damping: 0.96f32,
+    }
+    var acc: f32 = 0.0f32
+    for _ in 0u32..50u32 {
+        acc = acc + step_compute(inout g)
+    }
+    io.println(bitcast.[u32](g.heights[5usize]))
+    io.println(bitcast.[u32](g.heights[27usize]))
+    io.println(bitcast.[u32](acc))
+    0
+}
+)";
+    const auto srcPath = guard.path() / "dispatch_r89.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kSrc));
+
+    const auto natBin = guard.path() / "dispatch_r89_nat";
+    const ProcResult natBuild =
+        runCommand({striaBin.string(), "build-native", "--no-cache", srcPath.string(), "-o", natBin.string()});
+    ASSERT_EQ(natBuild.exitCode, 0) << natBuild.stderrText;
+    EXPECT_TRUE(natBuild.stderrText.empty()) << natBuild.stderrText;
+
+    const ProcResult natRun = runCommand({natBin.string()});
+    ASSERT_EQ(natRun.exitCode, 0) << natRun.stderrText;
+    EXPECT_TRUE(natRun.stderrText.empty()) << natRun.stderrText;
+    EXPECT_FALSE(natRun.stdoutText.empty());
+    EXPECT_NE(natRun.stdoutText, "0\n0\n0\n");
+
+    const auto cPath = guard.path() / "dispatch_r89.c";
+    const ProcResult emitC = runCommand({striaBin.string(), "emit-c", srcPath.string(), "-o", cPath.string()});
+    ASSERT_EQ(emitC.exitCode, 0) << emitC.stderrText;
+    EXPECT_TRUE(emitC.stderrText.empty()) << emitC.stderrText;
+
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty());
+    std::string buildErr;
+    const auto cBin = guard.path() / "dispatch_r89_c";
+    ASSERT_TRUE(buildStandaloneProgram(cPath, compilers.front(), cBin, buildErr)) << buildErr;
+    const ProcResult cRun = runCommand({cBin.string()});
+    ASSERT_EQ(cRun.exitCode, 0) << cRun.stderrText;
+    EXPECT_TRUE(cRun.stderrText.empty()) << cRun.stderrText;
+    EXPECT_EQ(natRun.stdoutText, cRun.stdoutText);
+}
+
 #endif
 
 } // namespace SelfHostBootstrapDetail
