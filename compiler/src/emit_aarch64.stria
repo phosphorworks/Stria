@@ -9,9 +9,13 @@ import diag
 import emit_native_dce
 import emit_native_model
 import intern
+import lir
+import lir_isel_a64
+import lir_regalloc
 import modules
 import obj_formats
 import rvsdg
+import rvsdg_to_lir
 import sema
 import source
 import spirv_emit
@@ -71,12 +75,6 @@ const FREEBSD_AARCH64_SYS_EXIT: u16 = 1u16
 const FREEBSD_AARCH64_SYS_WRITE: u16 = 4u16
 
 const INVALID_POS: u32 = 0xFFFFFFFFu32
-const BR_B26: u8 = 0u8
-const BR_BL26: u8 = 1u8
-const BR_BCOND19: u8 = 2u8
-const BR_CBZ19: u8 = 3u8
-const BR_CBNZ19: u8 = 4u8
-const BR_ADR21: u8 = 5u8
 
 // BSS layout for the self-contained bump allocator and scoped `with Alloc` hook.
 const BSS_ALLOC_CTX_OFF: u32 = 0u32
@@ -91,13 +89,6 @@ const BSS_TOTAL_SIZE: u32 = 1048640u32
 const CLEANUP_DEFER: u8 = 0u8
 const CLEANUP_ERRDEFER: u8 = 1u8
 const CLEANUP_ALLOC_RESTORE: u8 = 2u8
-
-@flat
-struct ArmBranchFixup {
-    insn_offset: u32,
-    label_id: u32,
-    kind: u8,
-}
 
 @flat
 struct A64CleanupItem {
@@ -122,10 +113,7 @@ struct ArmExternReloc {
 }
 
 struct Aarch64Emitter {
-    bytes: Vec[u8],
-    labels: Vec[u32],
-    branch_fixups: stable_vec.StableVec[ArmBranchFixup],
-    rodata_fixups: stable_vec.StableVec[obj_formats.Arm64RodataFixup],
+    cb: lir_isel_a64.A64CodeBuf,
     rw_fixups: stable_vec.StableVec[obj_formats.Arm64RodataFixup],
     rodata: Vec[u8],
     embed_rodata_offs: Vec[u32],
@@ -159,7 +147,6 @@ struct Aarch64Emitter {
     cleanups: Vec[A64CleanupItem],
     extern_relocs: Vec[ArmExternReloc],
     in_kernel: bool,
-    has_encode_error: bool,
     failed: bool,
 }
 
@@ -170,35 +157,35 @@ fn align_up_u32(v: u32, a: u32) -> u32 {
 }
 
 fn emit32(inout em: Aarch64Emitter, insn: u32) needs Alloc {
-    Vec.push(inout em.bytes, u8.trunc(insn & 0xFFu32))
-    Vec.push(inout em.bytes, u8.trunc((insn >> 8u32) & 0xFFu32))
-    Vec.push(inout em.bytes, u8.trunc((insn >> 16u32) & 0xFFu32))
-    Vec.push(inout em.bytes, u8.trunc((insn >> 24u32) & 0xFFu32))
+    Vec.push(inout em.cb.bytes, u8.trunc(insn & 0xFFu32))
+    Vec.push(inout em.cb.bytes, u8.trunc((insn >> 8u32) & 0xFFu32))
+    Vec.push(inout em.cb.bytes, u8.trunc((insn >> 16u32) & 0xFFu32))
+    Vec.push(inout em.cb.bytes, u8.trunc((insn >> 24u32) & 0xFFu32))
 }
 
 fn read32(in em: Aarch64Emitter, off: u32) -> u32 {
-    bin.read_u32_le(Vec.as_slice(em.bytes), usize.from(off))
+    bin.read_u32_le(Vec.as_slice(em.cb.bytes), usize.from(off))
 }
 
 fn patch32(inout em: Aarch64Emitter, off: u32, insn: u32) {
-    var bytes_mut = Vec.as_mut_slice(inout em.bytes)
+    var bytes_mut = Vec.as_mut_slice(inout em.cb.bytes)
     bin.write_u32_le(inout bytes_mut, usize.from(off), insn)
 }
 
 fn pos(in em: Aarch64Emitter) -> u32 {
-    u32.trunc(Vec.len(em.bytes))
+    u32.trunc(Vec.len(em.cb.bytes))
 }
 
 fn new_label(inout em: Aarch64Emitter) -> u32 needs Alloc {
-    let id = u32.trunc(Vec.len(em.labels))
-    Vec.push(inout em.labels, INVALID_POS)
+    let id = u32.trunc(Vec.len(em.cb.labels))
+    Vec.push(inout em.cb.labels, INVALID_POS)
     id
 }
 
 fn bind_label(inout em: Aarch64Emitter, lbl: u32) {
     let idx = usize.from(lbl)
-    if idx < Vec.len(em.labels) {
-        em.labels[idx] = pos(em)
+    if idx < Vec.len(em.cb.labels) {
+        em.cb.labels[idx] = pos(em)
     }
 }
 
@@ -214,7 +201,7 @@ fn a64_adds_reg(inout em: Aarch64Emitter, rd: u8, rn: u8, rm: u8, is64: bool) ne
 
 fn a64_add_imm12(inout em: Aarch64Emitter, rd: u8, rn: u8, imm12: u16, is64: bool) needs Alloc {
     if imm12 > 4095u16 {
-        em.has_encode_error = true
+        em.cb.has_encode_error = true
         return
     }
     let base: u32 = if is64 { 0x91000000u32 } else { 0x11000000u32 }
@@ -262,7 +249,7 @@ fn a64_csel(inout em: Aarch64Emitter, rd: u8, rn: u8, rm: u8, cond: u8, is64: bo
 
 fn a64_sub_imm12(inout em: Aarch64Emitter, rd: u8, rn: u8, imm12: u16, is64: bool) needs Alloc {
     if imm12 > 4095u16 {
-        em.has_encode_error = true
+        em.cb.has_encode_error = true
         return
     }
     let base: u32 = if is64 { 0xD1000000u32 } else { 0x51000000u32 }
@@ -331,7 +318,7 @@ fn a64_cmp_reg(inout em: Aarch64Emitter, rn: u8, rm: u8, is64: bool) needs Alloc
 
 fn a64_cmp_imm12(inout em: Aarch64Emitter, rn: u8, imm12: u16, is64: bool) needs Alloc {
     if imm12 > 4095u16 {
-        em.has_encode_error = true
+        em.cb.has_encode_error = true
         return
     }
     let base: u32 = if is64 { 0xF100001Fu32 } else { 0x7100001Fu32 }
@@ -396,7 +383,7 @@ fn a64_adrp_add_rodata(inout em: Aarch64Emitter, rd: u8, ro_off: u32) needs Allo
     emit32(inout em, 0x90000000u32 | u32.from(rd))
     let add_off = pos(em)
     a64_add_imm12(inout em, rd, rd, 0u16, true)
-    let _ = stable_vec.StableVec.push(inout em.rodata_fixups, obj_formats.Arm64RodataFixup.{ adrp_offset: adrp_off, add_offset: add_off, rodata_offset: ro_off })
+    let _ = stable_vec.StableVec.push(inout em.cb.rodata_fixups, obj_formats.Arm64RodataFixup.{ adrp_offset: adrp_off, add_offset: add_off, rodata_offset: ro_off })
 }
 
 fn a64_adrp_add_rw(inout em: Aarch64Emitter, rd: u8, rw_off: u32) needs Alloc {
@@ -409,7 +396,7 @@ fn a64_adrp_add_rw(inout em: Aarch64Emitter, rd: u8, rw_off: u32) needs Alloc {
 
 fn a64_adr_label(inout em: Aarch64Emitter, rd: u8, lbl: u32) needs Alloc {
     let off = pos(em)
-    let _ = stable_vec.StableVec.push(inout em.branch_fixups, ArmBranchFixup.{ insn_offset: off, label_id: lbl, kind: BR_ADR21 })
+    let _ = stable_vec.StableVec.push(inout em.cb.branch_fixups, lir_isel_a64.ArmBranchFixup.{ insn_offset: off, label_id: lbl, kind: lir_isel_a64.BR_ADR21 })
     emit32(inout em, 0x10000000u32 | u32.from(rd))
 }
 
@@ -446,32 +433,32 @@ fn a64_patch_frame(inout em: Aarch64Emitter, off: u32, frame_bytes: u32) {
 
 fn a64_b(inout em: Aarch64Emitter, lbl: u32) needs Alloc {
     let off = pos(em)
-    let _ = stable_vec.StableVec.push(inout em.branch_fixups, ArmBranchFixup.{ insn_offset: off, label_id: lbl, kind: BR_B26 })
+    let _ = stable_vec.StableVec.push(inout em.cb.branch_fixups, lir_isel_a64.ArmBranchFixup.{ insn_offset: off, label_id: lbl, kind: lir_isel_a64.BR_B26 })
     emit32(inout em, 0x14000000u32)
 }
 
 fn a64_bl(inout em: Aarch64Emitter, lbl: u32) needs Alloc {
     let off = pos(em)
-    let _ = stable_vec.StableVec.push(inout em.branch_fixups, ArmBranchFixup.{ insn_offset: off, label_id: lbl, kind: BR_BL26 })
+    let _ = stable_vec.StableVec.push(inout em.cb.branch_fixups, lir_isel_a64.ArmBranchFixup.{ insn_offset: off, label_id: lbl, kind: lir_isel_a64.BR_BL26 })
     emit32(inout em, 0x94000000u32)
 }
 
 fn a64_bcond(inout em: Aarch64Emitter, cond: u8, lbl: u32) needs Alloc {
     let off = pos(em)
-    let _ = stable_vec.StableVec.push(inout em.branch_fixups, ArmBranchFixup.{ insn_offset: off, label_id: lbl, kind: BR_BCOND19 })
+    let _ = stable_vec.StableVec.push(inout em.cb.branch_fixups, lir_isel_a64.ArmBranchFixup.{ insn_offset: off, label_id: lbl, kind: lir_isel_a64.BR_BCOND19 })
     emit32(inout em, 0x54000000u32 | u32.from(cond & 0xFu8))
 }
 
 fn a64_cbz(inout em: Aarch64Emitter, rt: u8, lbl: u32, is64: bool) needs Alloc {
     let off = pos(em)
-    let _ = stable_vec.StableVec.push(inout em.branch_fixups, ArmBranchFixup.{ insn_offset: off, label_id: lbl, kind: BR_CBZ19 })
+    let _ = stable_vec.StableVec.push(inout em.cb.branch_fixups, lir_isel_a64.ArmBranchFixup.{ insn_offset: off, label_id: lbl, kind: lir_isel_a64.BR_CBZ19 })
     let base: u32 = if is64 { 0xB4000000u32 } else { 0x34000000u32 }
     emit32(inout em, base | u32.from(rt))
 }
 
 fn a64_cbnz(inout em: Aarch64Emitter, rt: u8, lbl: u32, is64: bool) needs Alloc {
     let off = pos(em)
-    let _ = stable_vec.StableVec.push(inout em.branch_fixups, ArmBranchFixup.{ insn_offset: off, label_id: lbl, kind: BR_CBNZ19 })
+    let _ = stable_vec.StableVec.push(inout em.cb.branch_fixups, lir_isel_a64.ArmBranchFixup.{ insn_offset: off, label_id: lbl, kind: lir_isel_a64.BR_CBNZ19 })
     let base: u32 = if is64 { 0xB5000000u32 } else { 0x35000000u32 }
     emit32(inout em, base | u32.from(rt))
 }
@@ -490,7 +477,7 @@ fn a64_brk0(inout em: Aarch64Emitter) needs Alloc {
 
 fn a64_stp_pre(inout em: Aarch64Emitter, rt1: u8, rt2: u8, rn: u8, byte_off: i32) needs Alloc {
     if ((byte_off & 7) != 0) or (byte_off < -512) or (byte_off > 504) {
-        em.has_encode_error = true
+        em.cb.has_encode_error = true
         return
     }
     let imm7 = bitcast.[u32](byte_off / 8) & 0x7Fu32
@@ -499,7 +486,7 @@ fn a64_stp_pre(inout em: Aarch64Emitter, rt1: u8, rt2: u8, rn: u8, byte_off: i32
 
 fn a64_ldp_post(inout em: Aarch64Emitter, rt1: u8, rt2: u8, rn: u8, byte_off: i32) needs Alloc {
     if ((byte_off & 7) != 0) or (byte_off < -512) or (byte_off > 504) {
-        em.has_encode_error = true
+        em.cb.has_encode_error = true
         return
     }
     let imm7 = bitcast.[u32](byte_off / 8) & 0x7Fu32
@@ -508,7 +495,7 @@ fn a64_ldp_post(inout em: Aarch64Emitter, rt1: u8, rt2: u8, rn: u8, byte_off: i3
 
 fn a64_ldr64(inout em: Aarch64Emitter, rt: u8, rn: u8, off: u32) needs Alloc {
     if ((off & 7u32) != 0u32) or ((off >> 3u32) > 4095u32) {
-        em.has_encode_error = true
+        em.cb.has_encode_error = true
         return
     }
     emit32(inout em, 0xF9400000u32 | (((off >> 3u32) & 0xFFFu32) << 10u32) | (u32.from(rn) << 5u32) | u32.from(rt))
@@ -516,7 +503,7 @@ fn a64_ldr64(inout em: Aarch64Emitter, rt: u8, rn: u8, off: u32) needs Alloc {
 
 fn a64_str64(inout em: Aarch64Emitter, rt: u8, rn: u8, off: u32) needs Alloc {
     if ((off & 7u32) != 0u32) or ((off >> 3u32) > 4095u32) {
-        em.has_encode_error = true
+        em.cb.has_encode_error = true
         return
     }
     emit32(inout em, 0xF9000000u32 | (((off >> 3u32) & 0xFFFu32) << 10u32) | (u32.from(rn) << 5u32) | u32.from(rt))
@@ -524,7 +511,7 @@ fn a64_str64(inout em: Aarch64Emitter, rt: u8, rn: u8, off: u32) needs Alloc {
 
 fn a64_ldr32(inout em: Aarch64Emitter, rt: u8, rn: u8, off: u32) needs Alloc {
     if ((off & 3u32) != 0u32) or ((off >> 2u32) > 4095u32) {
-        em.has_encode_error = true
+        em.cb.has_encode_error = true
         return
     }
     emit32(inout em, 0xB9400000u32 | (((off >> 2u32) & 0xFFFu32) << 10u32) | (u32.from(rn) << 5u32) | u32.from(rt))
@@ -532,7 +519,7 @@ fn a64_ldr32(inout em: Aarch64Emitter, rt: u8, rn: u8, off: u32) needs Alloc {
 
 fn a64_str32(inout em: Aarch64Emitter, rt: u8, rn: u8, off: u32) needs Alloc {
     if ((off & 3u32) != 0u32) or ((off >> 2u32) > 4095u32) {
-        em.has_encode_error = true
+        em.cb.has_encode_error = true
         return
     }
     emit32(inout em, 0xB9000000u32 | (((off >> 2u32) & 0xFFFu32) << 10u32) | (u32.from(rn) << 5u32) | u32.from(rt))
@@ -540,7 +527,7 @@ fn a64_str32(inout em: Aarch64Emitter, rt: u8, rn: u8, off: u32) needs Alloc {
 
 fn a64_ldr16(inout em: Aarch64Emitter, rt: u8, rn: u8, off: u32) needs Alloc {
     if ((off & 1u32) != 0u32) or ((off >> 1u32) > 4095u32) {
-        em.has_encode_error = true
+        em.cb.has_encode_error = true
         return
     }
     emit32(inout em, 0x79400000u32 | (((off >> 1u32) & 0xFFFu32) << 10u32) | (u32.from(rn) << 5u32) | u32.from(rt))
@@ -548,7 +535,7 @@ fn a64_ldr16(inout em: Aarch64Emitter, rt: u8, rn: u8, off: u32) needs Alloc {
 
 fn a64_str16(inout em: Aarch64Emitter, rt: u8, rn: u8, off: u32) needs Alloc {
     if ((off & 1u32) != 0u32) or ((off >> 1u32) > 4095u32) {
-        em.has_encode_error = true
+        em.cb.has_encode_error = true
         return
     }
     emit32(inout em, 0x79000000u32 | (((off >> 1u32) & 0xFFFu32) << 10u32) | (u32.from(rn) << 5u32) | u32.from(rt))
@@ -556,7 +543,7 @@ fn a64_str16(inout em: Aarch64Emitter, rt: u8, rn: u8, off: u32) needs Alloc {
 
 fn a64_ldr8(inout em: Aarch64Emitter, rt: u8, rn: u8, off: u32) needs Alloc {
     if off > 4095u32 {
-        em.has_encode_error = true
+        em.cb.has_encode_error = true
         return
     }
     emit32(inout em, 0x39400000u32 | ((off & 0xFFFu32) << 10u32) | (u32.from(rn) << 5u32) | u32.from(rt))
@@ -564,7 +551,7 @@ fn a64_ldr8(inout em: Aarch64Emitter, rt: u8, rn: u8, off: u32) needs Alloc {
 
 fn a64_str8(inout em: Aarch64Emitter, rt: u8, rn: u8, off: u32) needs Alloc {
     if off > 4095u32 {
-        em.has_encode_error = true
+        em.cb.has_encode_error = true
         return
     }
     emit32(inout em, 0x39000000u32 | ((off & 0xFFFu32) << 10u32) | (u32.from(rn) << 5u32) | u32.from(rt))
@@ -572,7 +559,7 @@ fn a64_str8(inout em: Aarch64Emitter, rt: u8, rn: u8, off: u32) needs Alloc {
 
 fn a64_ldr_s(inout em: Aarch64Emitter, vt: u8, rn: u8, off: u32) needs Alloc {
     if ((off & 3u32) != 0u32) or ((off >> 2u32) > 4095u32) {
-        em.has_encode_error = true
+        em.cb.has_encode_error = true
         return
     }
     emit32(inout em, 0xBD400000u32 | (((off >> 2u32) & 0xFFFu32) << 10u32) | (u32.from(rn) << 5u32) | u32.from(vt))
@@ -580,7 +567,7 @@ fn a64_ldr_s(inout em: Aarch64Emitter, vt: u8, rn: u8, off: u32) needs Alloc {
 
 fn a64_str_s(inout em: Aarch64Emitter, vt: u8, rn: u8, off: u32) needs Alloc {
     if ((off & 3u32) != 0u32) or ((off >> 2u32) > 4095u32) {
-        em.has_encode_error = true
+        em.cb.has_encode_error = true
         return
     }
     emit32(inout em, 0xBD000000u32 | (((off >> 2u32) & 0xFFFu32) << 10u32) | (u32.from(rn) << 5u32) | u32.from(vt))
@@ -588,7 +575,7 @@ fn a64_str_s(inout em: Aarch64Emitter, vt: u8, rn: u8, off: u32) needs Alloc {
 
 fn a64_ldr_d(inout em: Aarch64Emitter, vt: u8, rn: u8, off: u32) needs Alloc {
     if ((off & 7u32) != 0u32) or ((off >> 3u32) > 4095u32) {
-        em.has_encode_error = true
+        em.cb.has_encode_error = true
         return
     }
     emit32(inout em, 0xFD400000u32 | (((off >> 3u32) & 0xFFFu32) << 10u32) | (u32.from(rn) << 5u32) | u32.from(vt))
@@ -596,7 +583,7 @@ fn a64_ldr_d(inout em: Aarch64Emitter, vt: u8, rn: u8, off: u32) needs Alloc {
 
 fn a64_str_d(inout em: Aarch64Emitter, vt: u8, rn: u8, off: u32) needs Alloc {
     if ((off & 7u32) != 0u32) or ((off >> 3u32) > 4095u32) {
-        em.has_encode_error = true
+        em.cb.has_encode_error = true
         return
     }
     emit32(inout em, 0xFD000000u32 | (((off >> 3u32) & 0xFFFu32) << 10u32) | (u32.from(rn) << 5u32) | u32.from(vt))
@@ -604,7 +591,7 @@ fn a64_str_d(inout em: Aarch64Emitter, vt: u8, rn: u8, off: u32) needs Alloc {
 
 fn a64_ldr_q(inout em: Aarch64Emitter, vt: u8, rn: u8, off: u32) needs Alloc {
     if ((off & 15u32) != 0u32) or ((off >> 4u32) > 4095u32) {
-        em.has_encode_error = true
+        em.cb.has_encode_error = true
         return
     }
     emit32(inout em, 0x3DC00000u32 | (((off >> 4u32) & 0xFFFu32) << 10u32) | (u32.from(rn) << 5u32) | u32.from(vt))
@@ -612,7 +599,7 @@ fn a64_ldr_q(inout em: Aarch64Emitter, vt: u8, rn: u8, off: u32) needs Alloc {
 
 fn a64_str_q(inout em: Aarch64Emitter, vt: u8, rn: u8, off: u32) needs Alloc {
     if ((off & 15u32) != 0u32) or ((off >> 4u32) > 4095u32) {
-        em.has_encode_error = true
+        em.cb.has_encode_error = true
         return
     }
     emit32(inout em, 0x3D800000u32 | (((off >> 4u32) & 0xFFFu32) << 10u32) | (u32.from(rn) << 5u32) | u32.from(vt))
@@ -7267,6 +7254,10 @@ fn emit_call(
             let has_p = usize.from(i) < Vec.len(sr.types.fn_types[ft_idx].param_types)
             let is_inout = has_p and (sr.types.fn_types[ft_idx].param_modes[usize.from(i)] == types.PARAM_INOUT)
             let pty = if has_p { types.unwrap_distinct(sr.types, sr.types.fn_types[ft_idx].param_types[usize.from(i)]) } else { types.unwrap_distinct(sr.types, sr.node_types[usize.from(ae)]) }
+            if is_unit_or_never(sr.types, pty) {
+                if !emit_expr(inout em, pool, sr, strings, ae, false, inout diags) { return false }
+                continue
+            }
             let by_ptr = is_inout or is_aggregate(sr.types, pty)
             if by_ptr {
                 if is_inout {
@@ -7434,6 +7425,11 @@ fn emit_call(
                 return false
             }
             let on_var_stack = macos_variadic and (i >= sr.fns[callee_idx].extern_variadic_after)
+            let pty_u = types.unwrap_distinct(sr.types, param_ty)
+            if (!is_extern) and is_unit_or_never(sr.types, pty_u) {
+                if !emit_expr(inout em, pool, sr, strings, ae, false, inout diags) { return false }
+                continue
+            }
             let by_ptr = is_inout or (has_param and is_aggregate(sr.types, sr.fns[callee_idx].params[usize.from(i)].ty))
             if by_ptr {
                 if is_inout {
@@ -7559,19 +7555,19 @@ fn emit_call(
 }
 
 fn patch_branches(inout em: Aarch64Emitter) -> bool {
-    if em.has_encode_error { return false }
-    let nc = stable_vec.StableVec.chunk_count(em.branch_fixups)
+    if em.cb.has_encode_error { return false }
+    let nc = stable_vec.StableVec.chunk_count(em.cb.branch_fixups)
     for ci in 0usize..nc {
-        let clen = stable_vec.StableVec.chunk_len(em.branch_fixups, ci)
+        let clen = stable_vec.StableVec.chunk_len(em.cb.branch_fixups, ci)
         for i in 0usize..clen {
-            let fx = stable_vec.StableVec.chunk_slice(em.branch_fixups, ci)[i]
+            let fx = stable_vec.StableVec.chunk_slice(em.cb.branch_fixups, ci)[i]
             let li = usize.from(fx.label_id)
-            if li >= Vec.len(em.labels) { return false }
-            let tgt = em.labels[li]
+            if li >= Vec.len(em.cb.labels) { return false }
+            let tgt = em.cb.labels[li]
             if tgt == INVALID_POS { return false }
             let diff_bytes = i64.from(tgt) - i64.from(fx.insn_offset)
             var word = read32(em, fx.insn_offset)
-            if fx.kind == BR_ADR21 {
+            if fx.kind == lir_isel_a64.BR_ADR21 {
                 if (diff_bytes < -1048576i64) or (diff_bytes >= 1048576i64) { return false }
                 let u = u32.trunc(bitcast.[u64](diff_bytes)) & 0x1FFFFFu32
                 let immlo = u & 3u32
@@ -7582,7 +7578,7 @@ fn patch_branches(inout em: Aarch64Emitter) -> bool {
             }
             if (diff_bytes & 3i64) != 0i64 { return false }
             let diff_insns = diff_bytes / 4i64
-            if (fx.kind == BR_B26) or (fx.kind == BR_BL26) {
+            if (fx.kind == lir_isel_a64.BR_B26) or (fx.kind == lir_isel_a64.BR_BL26) {
                 if (diff_insns < -33554432i64) or (diff_insns >= 33554432i64) { return false }
                 word = (word & 0xFC000000u32) | (u32.trunc(bitcast.[u64](diff_insns)) & 0x03FFFFFFu32)
             } else {
@@ -7646,6 +7642,7 @@ fn emit_lambda_function(
     var next_fp: u8 = 0u8
     for pi in 0usize..pcount {
         let p = sr.lambdas[lam_id].params[pi]
+        if is_unit_or_never(sr.types, p.ty) { continue }
         let lid = usize.from(p.local_id)
         let by_ptr = (p.mode == types.PARAM_INOUT) or is_aggregate(sr.types, p.ty)
         em.local_is_ptr[lid] = if by_ptr { 1u8 } else { 0u8 }
@@ -7857,6 +7854,25 @@ fn emit_aarch64_core(
         if emit_obj_only { emit_native_dce.DCE_MODE_OBJECT } else { emit_native_dce.DCE_MODE_CONTAINER },
     )
 
+    // Lower live functions through the shared RVSDG and LIR pipeline before per-function code emission.
+    let rvsdg_live_mask = emit_native_dce.build_rvsdg_live_mask(dce)
+    if Vec.len(em.rvsdg_mod) == 0usize {
+        Vec.push(inout em.rvsdg_mod, rvsdg.build_and_optimize_filtered(pool, strings, sr, Vec.as_slice(rvsdg_live_mask)))
+    }
+    var fn_to_rvsdg_idx = Vec.[u32].with_capacity(fn_count)
+    Vec.resize(inout fn_to_rvsdg_idx, fn_count, sema.INVALID_INDEX)
+    let rfn_count = Vec.len(em.rvsdg_mod[0usize].functions)
+    for ri in 0usize..rfn_count {
+        let rfi = usize.from(em.rvsdg_mod[0usize].functions[ri].fn_idx)
+        if rfi < fn_count {
+            fn_to_rvsdg_idx[rfi] = u32.trunc(ri)
+        }
+    }
+    let empty_u8 = Vec.[u8].new()
+    let empty_u32 = Vec.[u32].new()
+    var lir_fn_labels = Vec.[u32].with_capacity(fn_count)
+    Vec.extend_from_slice(inout lir_fn_labels, Vec.as_slice(em.fn_labels))
+
     for fi in 0usize..fn_count {
         if sr.fns[fi].is_extern_c {
             if !allow_extern_calls {
@@ -7876,16 +7892,13 @@ fn emit_aarch64_core(
         var fp_cnt: usize = 0usize
         for pci in 0usize..pcount {
             let pp = sr.fns[fi].params[pci]
+            if is_unit_or_never(sr.types, pp.ty) { continue }
             let p_by_ptr = (pp.mode == types.PARAM_INOUT) or is_aggregate(sr.types, pp.ty)
             if p_by_ptr or ((!is_float(sr.types, pp.ty)) and (!is_simd_vec(sr.types, pp.ty))) {
                 gp_cnt = gp_cnt + 1usize
             } else {
                 fp_cnt = fp_cnt + 1usize
             }
-        }
-        if (gp_cnt > 8usize) or (fp_cnt > 8usize) {
-            diag.error(inout diags, "E_EMIT_AARCH64", ast.span_of(pool, sr.fns[fi].decl_node), "too many params for AArch64")
-            return false
         }
 
         em.frame_bytes = 0u32
@@ -7897,109 +7910,149 @@ fn emit_aarch64_core(
         em.sret_slot = 0u32
         let is_main = (sr.entry_main_fn_idx != sema.INVALID_INDEX) and (fi == usize.from(sr.entry_main_fn_idx))
         em.is_entry_main = is_main
-        let epi_lbl = new_label(inout em)
-        em.epilogue_lbl = epi_lbl
-        Vec.clear(inout em.loops)
-        Vec.clear(inout em.cleanups)
-
-        if em.has_sret {
-            let sslot = alloc_slot(inout em, 8u32, 16u32)
-            em.sret_slot = sslot
-        }
-
-        for pi in 0usize..pcount {
-            let p = sr.fns[fi].params[pi]
-            let lid = usize.from(p.local_id)
-            let by_ptr = (p.mode == types.PARAM_INOUT) or is_aggregate(sr.types, p.ty)
-            em.local_is_ptr[lid] = if by_ptr { 1u8 } else { 0u8 }
-            if by_ptr {
-                let sl = alloc_slot(inout em, 8u32, 16u32)
-                em.local_offs[lid] = sl
-            } else {
-                let sl = alloc_slot(inout em, type_size_u32(sr.types, p.ty), type_align_u32(sr.types, p.ty))
-                em.local_offs[lid] = sl
-            }
-        }
-        let body = pool.extra[usize.from(sr.fns[fi].decl_node)]
 
         let fn_lbl = em.fn_labels[fi]
         bind_label(inout em, fn_lbl)
-        let fn_pos = em.labels[usize.from(fn_lbl)]
+        let fn_pos = em.cb.labels[usize.from(fn_lbl)]
         if (target_os == TARGET_OS_MACOS) and is_main and (!main_is_fallible) {
             entry_offset = fn_pos
         }
 
-        a64_stp_pre(inout em, FP, LR, SP, -16)
-        a64_mov_reg(inout em, FP, SP, true)
-        let frame_patch = a64_emit_patchable_frame(inout em)
-        if em.has_sret {
-            let sslot = em.sret_slot
-            compute_fp_addr(inout em, X16, sslot)
-            a64_str64(inout em, X8, X16, 0u32)
+        let lir_ctx = rvsdg_to_lir.LirTargetContext.{
+            fn_to_rvsdg_idx: Vec.as_slice(fn_to_rvsdg_idx),
+            fn_ret_abi: Vec.as_slice(empty_u8),
+            const_rodata_offs: Vec.as_slice(empty_u32),
+            rodata: Vec.as_slice(em.rodata),
+            inline_candidates: Vec.as_slice(empty_u8),
+            emit_debug_info: false,
+            sret_in_gp0: false,
+            max_gp_arg_regs: 8u32,
+            allow_vec_push: false,
+        }
+        let unit_ret = is_unit_or_never(sr.types, em.cur_ret_ty)
+        var emitted_by_lir = false
+        match rvsdg_to_lir.build_optimized_lir_for_target(lir_ctx, pool, sr, em.rvsdg_mod[0usize], strings, fi) {
+            .Some(lf_in) => {
+                var lf = move lf_in
+                lir_regalloc.allocate_registers_for_arch(inout lf, lir_regalloc.ARCH_A64)
+                lir_isel_a64.emit_lir_function(
+                    inout em.cb,
+                    inout lf,
+                    Vec.as_slice(lir_fn_labels),
+                    Vec.as_slice(empty_u32),
+                    is_main,
+                    unit_ret,
+                )
+                em.in_kernel = false
+                emitted_by_lir = true
+            }
+            .None => {}
         }
 
-        var next_gp: u8 = 0u8
-        var next_fp: u8 = 0u8
-        for pi in 0usize..pcount {
-            let p = sr.fns[fi].params[pi]
-            let lid = usize.from(p.local_id)
-            let ploff = em.local_offs[lid]
-            compute_fp_addr(inout em, X16, ploff)
-            if em.local_is_ptr[lid] != 0u8 {
-                a64_str64(inout em, next_gp, X16, 0u32)
-                next_gp = next_gp + 1u8
-            } else if is_simd_vec(sr.types, p.ty) {
-                a64_str_simd(inout em, sr.types, next_fp, X16, p.ty)
-                next_fp = next_fp + 1u8
-            } else if is_float(sr.types, p.ty) {
-                if types.kind_of(sr.types, types.unwrap_distinct(sr.types, p.ty)) == types.TK_F32 {
-                    a64_str_s(inout em, next_fp, X16, 0u32)
+        if !emitted_by_lir {
+            if (gp_cnt > 8usize) or (fp_cnt > 8usize) {
+                diag.error(inout diags, "E_EMIT_AARCH64", ast.span_of(pool, sr.fns[fi].decl_node), "too many params for AArch64")
+                return false
+            }
+            let epi_lbl = new_label(inout em)
+            em.epilogue_lbl = epi_lbl
+            Vec.clear(inout em.loops)
+            Vec.clear(inout em.cleanups)
+
+            if em.has_sret {
+                let sslot = alloc_slot(inout em, 8u32, 16u32)
+                em.sret_slot = sslot
+            }
+
+            for pi in 0usize..pcount {
+                let p = sr.fns[fi].params[pi]
+                if is_unit_or_never(sr.types, p.ty) { continue }
+                let lid = usize.from(p.local_id)
+                let by_ptr = (p.mode == types.PARAM_INOUT) or is_aggregate(sr.types, p.ty)
+                em.local_is_ptr[lid] = if by_ptr { 1u8 } else { 0u8 }
+                if by_ptr {
+                    let sl = alloc_slot(inout em, 8u32, 16u32)
+                    em.local_offs[lid] = sl
                 } else {
-                    a64_str_d(inout em, next_fp, X16, 0u32)
-                }
-                next_fp = next_fp + 1u8
-            } else {
-                let sz = type_size_u32(sr.types, p.ty)
-                if sz == 1u32 { a64_str8(inout em, next_gp, X16, 0u32) }
-                else if sz == 2u32 { a64_str16(inout em, next_gp, X16, 0u32) }
-                else if sz == 4u32 { a64_str32(inout em, next_gp, X16, 0u32) }
-                else { a64_str64(inout em, next_gp, X16, 0u32) }
-                next_gp = next_gp + 1u8
-            }
-        }
-
-        let want_fn_ret = !is_unit_or_never(sr.types, em.cur_ret_ty)
-        if !emit_expr(inout em, pool, sr, strings, body, want_fn_ret, inout diags) {
-            return false
-        }
-        if sr.node_types[usize.from(body)] != types.TY_NEVER {
-            if (em.cur_err_ty != types.TY_ERROR) or em.has_sret {
-                emit_return_value_store(inout em, sr.types)
-                if !emit_cleanups_down_to(inout em, pool, sr, strings, 0usize, false, inout diags) { return false }
-            } else if want_fn_ret and (Vec.len(em.cleanups) > 0usize) {
-                let rty = em.cur_ret_ty
-                let rv_slot = alloc_slot(inout em, type_size_u32(sr.types, rty), type_align_u32(sr.types, rty))
-                compute_fp_addr(inout em, X16, rv_slot)
-                store_typed(inout em, sr.types, X16, rty)
-                if !emit_cleanups_down_to(inout em, pool, sr, strings, 0usize, false, inout diags) { return false }
-                compute_fp_addr(inout em, X16, rv_slot)
-                load_typed(inout em, sr.types, X16, rty)
-            } else {
-                if !emit_cleanups_down_to(inout em, pool, sr, strings, 0usize, false, inout diags) { return false }
-                if is_main and is_unit_or_never(sr.types, em.cur_ret_ty) {
-                    a64_movz(inout em, X0, 0u16, 0u8, true)
+                    let sl = alloc_slot(inout em, type_size_u32(sr.types, p.ty), type_align_u32(sr.types, p.ty))
+                    em.local_offs[lid] = sl
                 }
             }
-        }
+            let body = pool.extra[usize.from(sr.fns[fi].decl_node)]
 
-        let end_epi = em.epilogue_lbl
-        bind_label(inout em, end_epi)
-        let fn_fb = em.frame_bytes
-        a64_patch_frame(inout em, frame_patch, fn_fb)
-        a64_mov_reg(inout em, SP, FP, true)
-        a64_ldp_post(inout em, FP, LR, SP, 16)
-        a64_ret(inout em)
-        em.in_kernel = false
+            a64_stp_pre(inout em, FP, LR, SP, -16)
+            a64_mov_reg(inout em, FP, SP, true)
+            let frame_patch = a64_emit_patchable_frame(inout em)
+            if em.has_sret {
+                let sslot = em.sret_slot
+                compute_fp_addr(inout em, X16, sslot)
+                a64_str64(inout em, X8, X16, 0u32)
+            }
+
+            var next_gp: u8 = 0u8
+            var next_fp: u8 = 0u8
+            for pi in 0usize..pcount {
+                let p = sr.fns[fi].params[pi]
+                if is_unit_or_never(sr.types, p.ty) { continue }
+                let lid = usize.from(p.local_id)
+                let ploff = em.local_offs[lid]
+                compute_fp_addr(inout em, X16, ploff)
+                if em.local_is_ptr[lid] != 0u8 {
+                    a64_str64(inout em, next_gp, X16, 0u32)
+                    next_gp = next_gp + 1u8
+                } else if is_simd_vec(sr.types, p.ty) {
+                    a64_str_simd(inout em, sr.types, next_fp, X16, p.ty)
+                    next_fp = next_fp + 1u8
+                } else if is_float(sr.types, p.ty) {
+                    if types.kind_of(sr.types, types.unwrap_distinct(sr.types, p.ty)) == types.TK_F32 {
+                        a64_str_s(inout em, next_fp, X16, 0u32)
+                    } else {
+                        a64_str_d(inout em, next_fp, X16, 0u32)
+                    }
+                    next_fp = next_fp + 1u8
+                } else {
+                    let sz = type_size_u32(sr.types, p.ty)
+                    if sz == 1u32 { a64_str8(inout em, next_gp, X16, 0u32) }
+                    else if sz == 2u32 { a64_str16(inout em, next_gp, X16, 0u32) }
+                    else if sz == 4u32 { a64_str32(inout em, next_gp, X16, 0u32) }
+                    else { a64_str64(inout em, next_gp, X16, 0u32) }
+                    next_gp = next_gp + 1u8
+                }
+            }
+
+            let want_fn_ret = !is_unit_or_never(sr.types, em.cur_ret_ty)
+            if !emit_expr(inout em, pool, sr, strings, body, want_fn_ret, inout diags) {
+                return false
+            }
+            if sr.node_types[usize.from(body)] != types.TY_NEVER {
+                if (em.cur_err_ty != types.TY_ERROR) or em.has_sret {
+                    emit_return_value_store(inout em, sr.types)
+                    if !emit_cleanups_down_to(inout em, pool, sr, strings, 0usize, false, inout diags) { return false }
+                } else if want_fn_ret and (Vec.len(em.cleanups) > 0usize) {
+                    let rty = em.cur_ret_ty
+                    let rv_slot = alloc_slot(inout em, type_size_u32(sr.types, rty), type_align_u32(sr.types, rty))
+                    compute_fp_addr(inout em, X16, rv_slot)
+                    store_typed(inout em, sr.types, X16, rty)
+                    if !emit_cleanups_down_to(inout em, pool, sr, strings, 0usize, false, inout diags) { return false }
+                    compute_fp_addr(inout em, X16, rv_slot)
+                    load_typed(inout em, sr.types, X16, rty)
+                } else {
+                    if !emit_cleanups_down_to(inout em, pool, sr, strings, 0usize, false, inout diags) { return false }
+                    if is_main and is_unit_or_never(sr.types, em.cur_ret_ty) {
+                        a64_movz(inout em, X0, 0u16, 0u8, true)
+                    }
+                }
+            }
+
+            let end_epi = em.epilogue_lbl
+            bind_label(inout em, end_epi)
+            let fn_fb = em.frame_bytes
+            a64_patch_frame(inout em, frame_patch, fn_fb)
+            a64_mov_reg(inout em, SP, FP, true)
+            a64_ldp_post(inout em, FP, LR, SP, 16)
+            a64_ret(inout em)
+            em.in_kernel = false
+        }
 
         let fn_end = pos(em)
         let is_exported = is_main or ((sr.fns[fi].module_id == sr.entry_module_id) and sr.fns[fi].is_pub and
@@ -8062,10 +8115,13 @@ fn init_aarch64_emitter(
     let emit_elf_start = ((target_os == TARGET_OS_LINUX) or is_freebsd) and (!emit_obj_only)
 
     var em = Aarch64Emitter.{
-        bytes: Vec.[u8].with_capacity(1024usize),
-        labels: Vec.[u32].with_capacity(64usize),
-        branch_fixups: stable_vec.StableVec.[ArmBranchFixup].with_capacity(64usize),
-        rodata_fixups: stable_vec.StableVec.[obj_formats.Arm64RodataFixup].with_capacity(16usize),
+        cb: lir_isel_a64.A64CodeBuf.{
+            bytes: Vec.[u8].with_capacity(1024usize),
+            labels: Vec.[u32].with_capacity(64usize),
+            branch_fixups: stable_vec.StableVec.[lir_isel_a64.ArmBranchFixup].with_capacity(64usize),
+            rodata_fixups: stable_vec.StableVec.[obj_formats.Arm64RodataFixup].with_capacity(16usize),
+            has_encode_error: false,
+        },
         rw_fixups: stable_vec.StableVec.[obj_formats.Arm64RodataFixup].new(),
         rodata: Vec.[u8].with_capacity(128usize),
         embed_rodata_offs: Vec.[u32].with_capacity(Vec.len(sr.embedded_assets)),
@@ -8099,7 +8155,6 @@ fn init_aarch64_emitter(
         cleanups: Vec.[A64CleanupItem].new(),
         extern_relocs: Vec.[ArmExternReloc].new(),
         in_kernel: false,
-        has_encode_error: false,
         failed: false,
     }
     Vec.resize(inout em.local_offs, local_count, 0u32)
@@ -8159,14 +8214,14 @@ pub fn emit_program_aarch64_payload_with_options(
         }
     }
 
-    var text_copy = Vec.[u8].with_capacity(Vec.len(em.bytes))
-    Vec.extend_from_slice(inout text_copy, Vec.as_slice(em.bytes))
+    var text_copy = Vec.[u8].with_capacity(Vec.len(em.cb.bytes))
+    Vec.extend_from_slice(inout text_copy, Vec.as_slice(em.cb.bytes))
     var rodata_copy = Vec.[u8].with_capacity(Vec.len(em.rodata))
     Vec.extend_from_slice(inout rodata_copy, Vec.as_slice(em.rodata))
-    var rfx_copy = Vec.[obj_formats.Arm64RodataFixup].with_capacity(stable_vec.StableVec.len(em.rodata_fixups))
-    let rnc = stable_vec.StableVec.chunk_count(em.rodata_fixups)
+    var rfx_copy = Vec.[obj_formats.Arm64RodataFixup].with_capacity(stable_vec.StableVec.len(em.cb.rodata_fixups))
+    let rnc = stable_vec.StableVec.chunk_count(em.cb.rodata_fixups)
     for ci in 0usize..rnc {
-        let cs = stable_vec.StableVec.chunk_slice(em.rodata_fixups, ci)
+        let cs = stable_vec.StableVec.chunk_slice(em.cb.rodata_fixups, ci)
         let clen = Slice.len(cs)
         for i in 0usize..clen {
             Vec.push(inout rfx_copy, cs[i])
@@ -8313,15 +8368,15 @@ pub fn emit_program_aarch64_object_payload(
         return Option.[obj_formats.ObjectPayload].None
     }
 
-    let n_ro = stable_vec.StableVec.len(em.rodata_fixups)
+    let n_ro = stable_vec.StableVec.len(em.cb.rodata_fixups)
     let n_rw = stable_vec.StableVec.len(em.rw_fixups)
     let n_ext = Vec.len(em.extern_relocs)
     var relocs = Vec.[obj_formats.ObjectReloc].with_capacity(((n_ro + n_rw) * 2usize) + n_ext)
 
     // Emit ADRP + ADD lo12 relocation pairs targeting the .rodata section symbol.
-    let rnc = stable_vec.StableVec.chunk_count(em.rodata_fixups)
+    let rnc = stable_vec.StableVec.chunk_count(em.cb.rodata_fixups)
     for ci in 0usize..rnc {
-        let cs = stable_vec.StableVec.chunk_slice(em.rodata_fixups, ci)
+        let cs = stable_vec.StableVec.chunk_slice(em.cb.rodata_fixups, ci)
         let clen = Slice.len(cs)
         for i in 0usize..clen {
             let fx = cs[i]
@@ -8433,8 +8488,8 @@ pub fn emit_program_aarch64_object_payload(
         )
     }
 
-    var text_copy = Vec.[u8].with_capacity(Vec.len(em.bytes))
-    Vec.extend_from_slice(inout text_copy, Vec.as_slice(em.bytes))
+    var text_copy = Vec.[u8].with_capacity(Vec.len(em.cb.bytes))
+    Vec.extend_from_slice(inout text_copy, Vec.as_slice(em.cb.bytes))
     var rodata_copy = Vec.[u8].with_capacity(Vec.len(em.rodata))
     Vec.extend_from_slice(inout rodata_copy, Vec.as_slice(em.rodata))
 

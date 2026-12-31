@@ -2500,79 +2500,127 @@ fn main() -> i32 {
     uint64_t armTextOff = 0ULL;
     uint64_t armTextEnd = 0ULL;
     ASSERT_NO_FATAL_FAILURE(verifyFreeBsdElf64(armPath, 183U, armBytes, armTextOff, armTextEnd));
-    ASSERT_GT(armTextEnd, armTextOff);
-    EXPECT_EQ((armTextEnd - armTextOff) % 4ULL, 0ULL);
+    auto verifyFreeBsdArm64Code = [&](const std::filesystem::path& binPath, const std::string& binBytes,
+                                      uint64_t textOff, uint64_t textEnd) {
+        ASSERT_GT(textEnd, textOff);
+        EXPECT_EQ((textEnd - textOff) % 4ULL, 0ULL);
 
-    std::vector<uint32_t> armWords;
-    armWords.reserve(static_cast<size_t>((armTextEnd - armTextOff) / 4ULL));
-    for (size_t off = static_cast<size_t>(armTextOff); off + 4U <= static_cast<size_t>(armTextEnd); off += 4U) {
-        armWords.push_back(readLe32(armBytes, off));
-    }
-
-    auto hasWordSeq = [&](std::initializer_list<uint32_t> pat) -> bool {
-        const std::vector<uint32_t> seq(pat);
-        if (seq.empty() || seq.size() > armWords.size()) {
-            return false;
+        std::vector<uint32_t> armWords;
+        armWords.reserve(static_cast<size_t>((textEnd - textOff) / 4ULL));
+        for (size_t off = static_cast<size_t>(textOff); off + 4U <= static_cast<size_t>(textEnd); off += 4U) {
+            armWords.push_back(readLe32(binBytes, off));
         }
-        for (size_t i = 0; i + seq.size() <= armWords.size(); ++i) {
-            bool ok = true;
-            for (size_t j = 0; j < seq.size(); ++j) {
-                if (armWords[i + j] != seq[j]) {
-                    ok = false;
-                    break;
+
+        auto hasWordSeq = [&](std::initializer_list<uint32_t> pat) -> bool {
+            const std::vector<uint32_t> seq(pat);
+            if (seq.empty() || seq.size() > armWords.size()) {
+                return false;
+            }
+            for (size_t i = 0; i + seq.size() <= armWords.size(); ++i) {
+                bool ok = true;
+                for (size_t j = 0; j < seq.size(); ++j) {
+                    if (armWords[i + j] != seq[j]) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) {
+                    return true;
                 }
             }
-            if (ok) {
-                return true;
+            return false;
+        };
+
+        bool sawRet = false;
+        bool sawLinuxExit = false;
+        bool sawLinuxWrite = false;
+        bool sawEintrRetry = false;
+        bool sawShortWriteAdvance = false;
+        for (size_t i = 0; i < armWords.size(); ++i) {
+            const uint32_t word = armWords[i];
+            if (word == 0xD65F03C0U) {
+                sawRet = true;
+            } else if (word == 0xD2800BC8U || word == 0xD2800BA8U) { // Linux SYS_exit_group (94) / SYS_exit (93)
+                sawLinuxExit = true;
+            } else if (word == 0xD2800808U) { // Linux SYS_write (64)
+                sawLinuxWrite = true;
+            }
+            if (word == 0x91001009U && i + 1U < armWords.size() && (armWords[i + 1U] & 0xFF00001FU) == 0xB4000009U) {
+                sawEintrRetry = true; // add x9, x0, #4 followed by cbz x9, loop
+            }
+            if (word == 0x8B00014AU && i + 2U < armWords.size() && armWords[i + 1U] == 0xEB00016BU
+                && (armWords[i + 2U] & 0xFF00001FU) == 0x54000008U) {
+                sawShortWriteAdvance = true; // add x10, x10, x0; subs x11, x11, x0; b.hi loop
             }
         }
-        return false;
+        EXPECT_TRUE(sawRet) << "expected AArch64 ret in " << binPath;
+        EXPECT_TRUE(hasWordSeq({0xD2800028U, 0xD4000001U}))
+            << "expected contiguous FreeBSD SYS_exit (movz x8, #1; svc #0) in " << binPath;
+        EXPECT_TRUE(hasWordSeq(
+            {0xD2800020U, 0xAA0A03E1U, 0xAA0B03E2U, 0xD2800088U, 0xD4000001U, 0xCB0003E9U, 0x9A802120U, 0xF100001FU}))
+            << "expected contiguous FreeBSD SYS_write (4) + x1/x2 reload + svc #0 + carry csel + cmp sequence in "
+            << binPath;
+        EXPECT_TRUE(sawEintrRetry) << "expected contiguous AArch64 -EINTR (-4) retry sequence in " << binPath;
+        EXPECT_TRUE(sawShortWriteAdvance) << "expected contiguous AArch64 short-write advance loop in " << binPath;
+        EXPECT_FALSE(sawLinuxExit) << "FreeBSD AArch64 must not emit Linux SYS_exit/SYS_exit_group (93/94) in "
+                                   << binPath;
+        EXPECT_FALSE(sawLinuxWrite) << "FreeBSD AArch64 must not emit Linux SYS_write (64) in " << binPath;
+
+        if (StriaTest::hasExecutableInPath("llvm-objdump")) {
+            const uint64_t entry = readLe64(binBytes, 24);
+            std::ostringstream startFlag;
+            startFlag << "--start-address=0x" << std::hex << entry;
+            const ProcResult dis = runCommand(
+                {"llvm-objdump", "-d", "--triple=aarch64-unknown-freebsd", startFlag.str(), binPath.string()});
+            ASSERT_EQ(dis.exitCode, 0) << dis.stderrText;
+            EXPECT_EQ(dis.stdoutText.find("<unknown>"), std::string::npos) << dis.stdoutText;
+            EXPECT_EQ(dis.stdoutText.find(".word"), std::string::npos) << dis.stdoutText;
+            EXPECT_NE(dis.stdoutText.find("svc"), std::string::npos) << dis.stdoutText;
+            EXPECT_NE(dis.stdoutText.find("csel"), std::string::npos) << dis.stdoutText;
+            EXPECT_NE(dis.stdoutText.find("ret"), std::string::npos) << dis.stdoutText;
+            auto isHexChar = [](char c) -> bool {
+                return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            };
+            auto isRegChar = [](char c) -> bool {
+                return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+            };
+            size_t inspectedInsns = 0U;
+            std::istringstream iss(dis.stdoutText);
+            std::string line;
+            while (std::getline(iss, line)) {
+                size_t p = 0U;
+                while (p < line.size() && (line[p] == ' ' || line[p] == '\t')) {
+                    ++p;
+                }
+                const size_t hexStart = p;
+                while (p < line.size() && isHexChar(line[p])) {
+                    ++p;
+                }
+                if (p == hexStart || p + 1U >= line.size() || line[p] != ':'
+                    || (line[p + 1U] != ' ' && line[p + 1U] != '\t')) {
+                    continue;
+                }
+                const size_t mnemTab = line.find('\t', p + 1U);
+                if (mnemTab == std::string::npos) {
+                    continue;
+                }
+                ++inspectedInsns;
+                const std::string_view ops = std::string_view(line).substr(mnemTab + 1U);
+                for (const std::string_view reg : {"x18", "w18"}) {
+                    size_t pos = ops.find(reg);
+                    while (pos != std::string_view::npos) {
+                        const bool leftOk = (pos == 0U) || !isRegChar(ops[pos - 1U]);
+                        const bool rightOk = (pos + reg.size() >= ops.size()) || !isRegChar(ops[pos + reg.size()]);
+                        EXPECT_FALSE(leftOk && rightOk) << "platform-reserved " << reg << " used in: " << line;
+                        pos = ops.find(reg, pos + reg.size());
+                    }
+                }
+            }
+            EXPECT_GT(inspectedInsns, 0U) << "inspected zero instructions in:\n" << dis.stdoutText;
+        }
     };
 
-    bool sawRet = false;
-    bool sawLinuxExit = false;
-    bool sawLinuxWrite = false;
-    bool sawEintrRetry = false;
-    bool sawShortWriteAdvance = false;
-    for (size_t i = 0; i < armWords.size(); ++i) {
-        const uint32_t word = armWords[i];
-        if (word == 0xD65F03C0U) {
-            sawRet = true;
-        } else if (word == 0xD2800BC8U || word == 0xD2800BA8U) { // Linux SYS_exit_group (94) / SYS_exit (93)
-            sawLinuxExit = true;
-        } else if (word == 0xD2800808U) { // Linux SYS_write (64)
-            sawLinuxWrite = true;
-        }
-        if (word == 0x91001009U && i + 1U < armWords.size() && (armWords[i + 1U] & 0xFF00001FU) == 0xB4000009U) {
-            sawEintrRetry = true; // add x9, x0, #4 followed by cbz x9, loop
-        }
-        if (word == 0x8B00014AU && i + 2U < armWords.size() && armWords[i + 1U] == 0xEB00016BU
-            && (armWords[i + 2U] & 0xFF00001FU) == 0x54000008U) {
-            sawShortWriteAdvance = true; // add x10, x10, x0; subs x11, x11, x0; b.hi loop
-        }
-    }
-    EXPECT_TRUE(sawRet) << "expected AArch64 ret";
-    EXPECT_TRUE(hasWordSeq({0xD2800028U, 0xD4000001U})) << "expected contiguous FreeBSD SYS_exit (movz x8, #1; svc #0)";
-    EXPECT_TRUE(hasWordSeq(
-        {0xD2800020U, 0xAA0A03E1U, 0xAA0B03E2U, 0xD2800088U, 0xD4000001U, 0xCB0003E9U, 0x9A802120U, 0xF100001FU}))
-        << "expected contiguous FreeBSD SYS_write (4) + x1/x2 reload + svc #0 + carry csel + cmp sequence";
-    EXPECT_TRUE(sawEintrRetry) << "expected contiguous AArch64 -EINTR (-4) retry sequence";
-    EXPECT_TRUE(sawShortWriteAdvance) << "expected contiguous AArch64 short-write advance loop";
-    EXPECT_FALSE(sawLinuxExit) << "FreeBSD AArch64 must not emit Linux SYS_exit/SYS_exit_group (93/94)";
-    EXPECT_FALSE(sawLinuxWrite) << "FreeBSD AArch64 must not emit Linux SYS_write (64)";
-
-    if (StriaTest::hasExecutableInPath("llvm-objdump")) {
-        const uint64_t entry = readLe64(armBytes, 24);
-        std::ostringstream startFlag;
-        startFlag << "--start-address=0x" << std::hex << entry;
-        const ProcResult dis =
-            runCommand({"llvm-objdump", "-d", "--triple=aarch64-unknown-freebsd", startFlag.str(), armPath.string()});
-        ASSERT_EQ(dis.exitCode, 0) << dis.stderrText;
-        EXPECT_EQ(dis.stdoutText.find("<unknown>"), std::string::npos) << dis.stdoutText;
-        EXPECT_NE(dis.stdoutText.find("svc"), std::string::npos) << dis.stdoutText;
-        EXPECT_NE(dis.stdoutText.find("csel"), std::string::npos) << dis.stdoutText;
-        EXPECT_NE(dis.stdoutText.find("ret"), std::string::npos) << dis.stdoutText;
-    }
+    ASSERT_NO_FATAL_FAILURE(verifyFreeBsdArm64Code(armPath, armBytes, armTextOff, armTextEnd));
 
     const ProcResult rArmMin = runCommand(
         {STRIA_BIN_PATH, "build", minSrcPath.string(), "--target=aarch64-freebsd-elf", "-o", armMinPath.string()});
@@ -2669,7 +2717,19 @@ fn main() -> i32 {
     uint64_t natOff = 0ULL;
     uint64_t natEnd = 0ULL;
     ASSERT_NO_FATAL_FAILURE(verifyFreeBsdElf64(natArmPath, 183U, natArmBytes, natOff, natEnd));
-    EXPECT_EQ(natArmBytes, armBytes) << "self-hosted native aarch64-freebsd-elf output must match bootstrap";
+    ASSERT_NO_FATAL_FAILURE(verifyFreeBsdArm64Code(natArmPath, natArmBytes, natOff, natEnd));
+
+    // Self-hosted aarch64-freebsd-elf uses the shared LIR pipeline and emits deterministic ELF64 output.
+    const auto natArmPath2 = guard.path() / "native_arm64_freebsd_2";
+    const ProcResult rNatArmSecond = runCommand({selfHostNative->native.string(), "build-native", srcPath.string(),
+                                                 "--target=aarch64-freebsd-elf", "-o", natArmPath2.string()});
+    ASSERT_EQ(rNatArmSecond.exitCode, 0) << rNatArmSecond.stderrText;
+    EXPECT_TRUE(rNatArmSecond.stderrText.empty()) << rNatArmSecond.stderrText;
+    std::string natArmBytes2;
+    uint64_t natOff2 = 0ULL;
+    uint64_t natEnd2 = 0ULL;
+    ASSERT_NO_FATAL_FAILURE(verifyFreeBsdElf64(natArmPath2, 183U, natArmBytes2, natOff2, natEnd2));
+    EXPECT_EQ(natArmBytes, natArmBytes2) << "self-hosted native aarch64-freebsd-elf output must be deterministic";
 
     // Self-hosted x86_64-freebsd-elf emits a deterministic FreeBSD 14 static ELF64 with FreeBSD runtime syscalls.
     const auto natX64Path = guard.path() / "native_x64_freebsd";
