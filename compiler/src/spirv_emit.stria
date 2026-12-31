@@ -4862,6 +4862,9 @@ fn emit_node(
         let cp_count = Vec.len(sr.fns[cfi].params)
         var img_fmts = Vec.[u8].with_capacity(cp_count)
         var nu_flags = Vec.[u8].with_capacity(cp_count)
+        var wb_tmp_vars = Vec.[u32].new()
+        var wb_field_ptrs = Vec.[u32].new()
+        var wb_field_tys = Vec.[u32].new()
         var arg_spv_ids = Vec.[u32].with_capacity(if ic > 0u32 { usize.from(ic) - 1usize } else { 0usize })
         var ai: u32 = 1u32
         loop {
@@ -4875,9 +4878,42 @@ fn emit_node(
                     return
                 }
                 let lid = g.node_aux[ani]
-                let mapped_ty = lookup_local_var_type(st, sr, lid)
-                let var_ty = if mapped_ty != types.TY_ERROR { mapped_ty } else { g.node_types[ani] }
-                Vec.push(inout arg_spv_ids, ensure_local_var(inout st, sr.types, strings, lid, var_ty))
+                let fp_count = g.node_aux2[ani]
+                if fp_count == 0u32 {
+                    let mapped_ty = lookup_local_var_type(st, sr, lid)
+                    let var_ty = if mapped_ty != types.TY_ERROR { mapped_ty } else { g.node_types[ani] }
+                    Vec.push(inout arg_spv_ids, ensure_local_var(inout st, sr.types, strings, lid, var_ty))
+                } else {
+                    let mapped_ty = lookup_local_var_type(st, sr, lid)
+                    let var_ty = if mapped_ty != types.TY_ERROR { mapped_ty } else { g.node_types[ani] }
+                    let var_id = ensure_local_var(inout st, sr.types, strings, lid, var_ty)
+                    if st.has_error { return }
+                    let field_spv_ty = get_value_ty(inout st, sr.types, strings, g.node_types[ani])
+                    if st.has_error { return }
+                    let field_ptr_ty = get_ptr_ty(inout st, local_storage_class(sr, lid), field_spv_ty)
+                    let field_ptr_id = next_id(inout st)
+                    let fp_start = u32.trunc(g.node_imm_u64[ani])
+                    var chain_ops = Vec.[u32].with_capacity(3usize + usize.from(fp_count))
+                    Vec.push(inout chain_ops, field_ptr_ty)
+                    Vec.push(inout chain_ops, field_ptr_id)
+                    Vec.push(inout chain_ops, var_id)
+                    for fi in 0u32..fp_count {
+                        let cid = get_const_u32(inout st, g.field_path_pool[usize.from(fp_start) + usize.from(fi)])
+                        Vec.push(inout chain_ops, cid)
+                    }
+                    emit_inst(inout st.fn_body, OP_ACCESS_CHAIN, Vec.as_slice(chain_ops))
+                    // SPIR-V Logical Addressing requires a memory object declaration for OpFunctionCall.
+                    let tmp_ptr_ty = get_ptr_ty(inout st, STORAGE_FUNCTION, field_spv_ty)
+                    let tmp_var_id = next_id(inout st)
+                    emit_3(inout st.fn_vars, OP_VARIABLE, tmp_ptr_ty, tmp_var_id, STORAGE_FUNCTION)
+                    let in_val_id = next_id(inout st)
+                    emit_3(inout st.fn_body, OP_LOAD, field_spv_ty, in_val_id, field_ptr_id)
+                    emit_2(inout st.fn_body, OP_STORE, tmp_var_id, in_val_id)
+                    Vec.push(inout arg_spv_ids, tmp_var_id)
+                    Vec.push(inout wb_tmp_vars, tmp_var_id)
+                    Vec.push(inout wb_field_ptrs, field_ptr_id)
+                    Vec.push(inout wb_field_tys, field_spv_ty)
+                }
                 Vec.push(inout img_fmts, 0u8)
                 Vec.push(inout nu_flags, 0u8)
             } else if (ani < Vec.len(st.desc_by_node)) and st.desc_by_node[ani].valid {
@@ -4906,6 +4942,12 @@ fn emit_node(
         Vec.push(inout ops, callee_spv_id)
         Vec.extend_from_slice(inout ops, Vec.as_slice(arg_spv_ids))
         emit_inst(inout st.fn_body, OP_FUNCTION_CALL, Vec.as_slice(ops))
+        let wbn = Vec.len(wb_tmp_vars)
+        for wi in 0usize..wbn {
+            let out_val_id = next_id(inout st)
+            emit_3(inout st.fn_body, OP_LOAD, wb_field_tys[wi], out_val_id, wb_tmp_vars[wi])
+            emit_2(inout st.fn_body, OP_STORE, wb_field_ptrs[wi], out_val_id)
+        }
         st.node_spv_id[ni] = res_id
         return
     }
