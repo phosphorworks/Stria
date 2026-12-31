@@ -311,6 +311,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         tests/NativeElfObjectLibTest.cpp
         tests/NativeTargetsTest.cpp
         tests/NativeAarch64PeMachoParityTest.cpp
+        tests/NativeAarch64LirTest.cpp
         tests/NativeOptimizerTest.cpp
         tests/NativePerfParityTest.cpp
         tests/NativeTortureTest.cpp

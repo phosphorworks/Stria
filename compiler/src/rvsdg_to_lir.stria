@@ -21,6 +21,41 @@ import token
 import types
 import x86_64
 
+// Target-independent read-only emitter context shared across x86-64 and AArch64 LIR lowering.
+pub view struct LirTargetContext {
+    fn_to_rvsdg_idx: view [u32],
+    fn_ret_abi: view [u8],
+    const_rodata_offs: view [u32],
+    rodata: view [u8],
+    inline_candidates: view [u8],
+    emit_debug_info: bool,
+    sret_in_gp0: bool,
+    max_gp_arg_regs: u32,
+    allow_vec_push: bool,
+}
+
+fn x64_target_context(in em: emit_native_model.NativeEmitter) -> LirTargetContext {
+    LirTargetContext.{
+        fn_to_rvsdg_idx: Vec.as_slice(em.fn_to_rvsdg_idx),
+        fn_ret_abi: Vec.as_slice(em.fn_ret_abi),
+        const_rodata_offs: Vec.as_slice(em.const_rodata_offs),
+        rodata: Vec.as_slice(em.rodata),
+        inline_candidates: Vec.as_slice(em.inline_candidates),
+        emit_debug_info: em.emit_debug_info,
+        sret_in_gp0: true,
+        max_gp_arg_regs: 6u32,
+        allow_vec_push: true,
+    }
+}
+
+fn ctx_fn_ret_abi_of(in ctx: LirTargetContext, fidx: usize) -> u8 {
+    if fidx < Slice.len(ctx.fn_ret_abi) {
+        ctx.fn_ret_abi[fidx]
+    } else {
+        emit_native_model.RET_ABI_DEFAULT
+    }
+}
+
 // Lowered RVSDG node value kinds.
 const VAL_NONE: u8 = 0u8
 const VAL_SCALAR: u8 = 1u8
@@ -276,8 +311,8 @@ fn pair_elem_types(in tp: types.TypePool, ty: u32) -> (u32, u32) {
     (tp.structs[p].fields[0usize].ty, tp.structs[p].fields[1usize].ty)
 }
 
-fn fn_uses_sret(in em: emit_native_model.NativeEmitter, in sr: sema.SemaResult, fidx: usize) -> bool {
-    let rabi = emit_native_model.fn_ret_abi_of(em, fidx)
+fn fn_uses_sret(in ctx: LirTargetContext, in sr: sema.SemaResult, fidx: usize) -> bool {
+    let rabi = ctx_fn_ret_abi_of(ctx, fidx)
     if rabi != emit_native_model.RET_ABI_DEFAULT { return false }
     if sr.fns[fidx].error_type != types.TY_ERROR { return true }
     let rty = emit_native_model.unwrap_distinct(sr.types, sr.fns[fidx].return_type)
@@ -343,7 +378,7 @@ fn is_readonly_in_agg_param(in sr: sema.SemaResult, p_mode: u8, p_ty: u32, p_lid
     true
 }
 
-fn is_supported_fn_signature(in em: emit_native_model.NativeEmitter, in sr: sema.SemaResult, fidx: usize) -> bool needs Alloc {
+fn is_supported_fn_signature(in ctx: LirTargetContext, in sr: sema.SemaResult, fidx: usize) -> bool needs Alloc {
     if fidx >= Vec.len(sr.fns) { return false }
     if (!sr.fns[fidx].has_body) or sr.fns[fidx].is_extern_c or sr.fns[fidx].is_overlay_wrapper or sr.fns[fidx].is_kernel {
         return false
@@ -354,7 +389,7 @@ fn is_supported_fn_signature(in em: emit_native_model.NativeEmitter, in sr: sema
     if ety != types.TY_ERROR {
         let eu = emit_native_model.unwrap_distinct(sr.types, ety)
         if !is_lir_value_type(sr.types, eu) { return false }
-        let rabi = emit_native_model.fn_ret_abi_of(em, fidx)
+        let rabi = ctx_fn_ret_abi_of(ctx, fidx)
         if (rabi == emit_native_model.RET_ABI_RES_GP) or (rabi == emit_native_model.RET_ABI_RES_XMM) {
             if !is_lir_scalar_gp(sr.types, eu) { return false }
         }
@@ -512,7 +547,7 @@ fn collect_tail_callees_in_region(in g: rvsdg.RvsdgGraph, reg: u32, in_tail: boo
 }
 
 fn is_tail_call_in_cycle(
-    in em: emit_native_model.NativeEmitter,
+    in ctx: LirTargetContext,
     in g: rvsdg.RvsdgGraph,
     in rm: rvsdg.RvsdgModule,
     in sr: sema.SemaResult,
@@ -536,10 +571,10 @@ fn is_tail_call_in_cycle(
                 if (!sr.fns[fi].has_body) or sr.fns[fi].is_extern_c {
                     continue
                 }
-                if (fi >= Vec.len(em.fn_to_rvsdg_idx)) or (em.fn_to_rvsdg_idx[fi] == sema.INVALID_INDEX) {
+                if (fi >= Slice.len(ctx.fn_to_rvsdg_idx)) or (ctx.fn_to_rvsdg_idx[fi] == sema.INVALID_INDEX) {
                     return true
                 }
-                let rf = rm.functions[usize.from(em.fn_to_rvsdg_idx[fi])]
+                let rf = rm.functions[usize.from(ctx.fn_to_rvsdg_idx[fi])]
                 Vec.clear(inout callees)
                 if collect_tail_callees_in_region(g, rf.root_region, true, inout callees) {
                     return true
@@ -573,7 +608,7 @@ fn is_tail_call_in_cycle(
 
 fn gate_check_region(
     inout gc: GateCheck,
-    in em: emit_native_model.NativeEmitter,
+    in ctx: LirTargetContext,
     in g: rvsdg.RvsdgGraph,
     in rm: rvsdg.RvsdgModule,
     in pool: ast.AstPool,
@@ -634,7 +669,7 @@ fn gate_check_region(
         }
         if op == rvsdg.OP_CONST_ADDR {
             let cidx = usize.from(g.node_aux[ci])
-            if (cidx >= Vec.len(em.const_rodata_offs)) or (em.const_rodata_offs[cidx] == x86_64.INVALID_POS) {
+            if (cidx >= Slice.len(ctx.const_rodata_offs)) or (ctx.const_rodata_offs[cidx] == 0xFFFFFFFFu32) {
                 gc.ok = false
                 return
             }
@@ -799,6 +834,10 @@ fn gate_check_region(
             continue
         }
         if op == rvsdg.OP_VEC_PUSH {
+            if !ctx.allow_vec_push {
+                gc.ok = false
+                return
+            }
             if ic != 3u32 {
                 gc.ok = false
                 return
@@ -1082,17 +1121,17 @@ fn gate_check_region(
         }
         if op == rvsdg.OP_CALL {
             let callee_fi = usize.from(g.node_aux[ci])
-            if !is_supported_fn_signature(em, sr, callee_fi) {
+            if !is_supported_fn_signature(ctx, sr, callee_fi) {
                 gc.ok = false
                 return
             }
             // Defer to AST inlining only for non-LIR leaf inline candidates (intrinsic wrappers without calls).
-            if (!gc.allow_inline_callees) and (callee_fi < Vec.len(em.inline_candidates)) and
-                (em.inline_candidates[callee_fi] != 0u8) and (callee_fi != gc.fn_idx) and
-                (callee_fi < Vec.len(em.fn_to_rvsdg_idx)) and (em.fn_to_rvsdg_idx[callee_fi] != sema.INVALID_INDEX) {
-                let callee_rf = rm.functions[usize.from(em.fn_to_rvsdg_idx[callee_fi])]
+            if (!gc.allow_inline_callees) and (callee_fi < Slice.len(ctx.inline_candidates)) and
+                (ctx.inline_candidates[callee_fi] != 0u8) and (callee_fi != gc.fn_idx) and
+                (callee_fi < Slice.len(ctx.fn_to_rvsdg_idx)) and (ctx.fn_to_rvsdg_idx[callee_fi] != sema.INVALID_INDEX) {
+                let callee_rf = rm.functions[usize.from(ctx.fn_to_rvsdg_idx[callee_fi])]
                 if !region_has_calls(g, callee_rf.root_region) {
-                    let callee_lir_ok = can_lower_fn_to_lir_inner(em, g, rm, callee_rf, pool, strings, sr, callee_fi, true)
+                    let callee_lir_ok = can_lower_fn_to_lir_inner(ctx, g, rm, callee_rf, pool, strings, sr, callee_fi, true)
                     if !callee_lir_ok {
                         gc.ok = false
                         return
@@ -1101,7 +1140,7 @@ fn gate_check_region(
             }
             // Defer self-recursive and mutually-recursive tail calls to the AST tail-call emitter.
             if in_tail and (cur == r_res_val) and (sr.fns[callee_fi].error_type == types.TY_ERROR) and
-                is_tail_call_in_cycle(em, g, rm, sr, callee_fi, gc.fn_idx) {
+                is_tail_call_in_cycle(ctx, g, rm, sr, callee_fi, gc.fn_idx) {
                 gc.ok = false
                 return
             }
@@ -1169,7 +1208,7 @@ fn gate_check_region(
                 return
             }
             let catch_reg = g.node_aux[ci]
-            gate_check_region(inout gc, em, g, rm, pool, strings, sr, catch_reg, in_tail and (cur == r_res_val))
+            gate_check_region(inout gc, ctx, g, rm, pool, strings, sr, catch_reg, in_tail and (cur == r_res_val))
             if !gc.ok { return }
             cur = g.node_next_in_region[ci]
             continue
@@ -1178,7 +1217,7 @@ fn gate_check_region(
             if ic >= 2u32 {
                 let rv = g.input_pool[is_ + 1usize]
                 if (g.node_ops[usize.from(rv)] == rvsdg.OP_CALL) and (gc.fn_err_ty == types.TY_ERROR) and
-                    is_tail_call_in_cycle(em, g, rm, sr, usize.from(g.node_aux[usize.from(rv)]), gc.fn_idx) {
+                    is_tail_call_in_cycle(ctx, g, rm, sr, usize.from(g.node_aux[usize.from(rv)]), gc.fn_idx) {
                     gc.ok = false
                     return
                 }
@@ -1235,7 +1274,7 @@ fn gate_check_region(
                     gc.ok = false
                     return
                 }
-                gate_check_region(inout gc, em, g, rm, pool, strings, sr, sub, sub_tail)
+                gate_check_region(inout gc, ctx, g, rm, pool, strings, sr, sub, sub_tail)
                 if !gc.ok { return }
             }
             cur = g.node_next_in_region[ci]
@@ -1282,7 +1321,7 @@ fn gate_check_region(
                     return
                 }
             }
-            gate_check_region(inout gc, em, g, rm, pool, strings, sr, treg, false)
+            gate_check_region(inout gc, ctx, g, rm, pool, strings, sr, treg, false)
             if !gc.ok { return }
             cur = g.node_next_in_region[ci]
             continue
@@ -1295,7 +1334,7 @@ fn gate_check_region(
 }
 
 fn run_gate_check(
-    in em: emit_native_model.NativeEmitter,
+    in ctx: LirTargetContext,
     in g: rvsdg.RvsdgGraph,
     in rm: rvsdg.RvsdgModule,
     in rf: rvsdg.RvsdgFunction,
@@ -1318,7 +1357,7 @@ fn run_gate_check(
         in_agg_lids: Vec.[u32].new(),
         addr_taken_lids: Vec.[u32].new(),
     }
-    if em.emit_debug_info { return gc }
+    if ctx.emit_debug_info { return gc }
     if fidx >= Vec.len(sr.fns) { return gc }
     if (!sr.fns[fidx].has_body) or sr.fns[fidx].is_kernel or sr.fns[fidx].is_extern_c or sr.fns[fidx].is_overlay_wrapper or sr.fns[fidx].is_tailcall {
         return gc
@@ -1326,7 +1365,7 @@ fn run_gate_check(
     if (Vec.len(sr.fns[fidx].requires_exprs) > 0usize) or (Vec.len(sr.fns[fidx].ensures_exprs) > 0usize) {
         return gc
     }
-    if !is_supported_fn_signature(em, sr, fidx) {
+    if !is_supported_fn_signature(ctx, sr, fidx) {
         return gc
     }
     gc.fn_err_ty = sr.fns[fidx].error_type
@@ -1350,12 +1389,12 @@ fn run_gate_check(
     }
 
     gc.ok = true
-    gate_check_region(inout gc, em, g, rm, pool, strings, sr, rf.root_region, true)
+    gate_check_region(inout gc, ctx, g, rm, pool, strings, sr, rf.root_region, true)
     gc
 }
 
 fn can_lower_fn_to_lir_inner(
-    in em: emit_native_model.NativeEmitter,
+    in ctx: LirTargetContext,
     in g: rvsdg.RvsdgGraph,
     in rm: rvsdg.RvsdgModule,
     in rf: rvsdg.RvsdgFunction,
@@ -1365,7 +1404,7 @@ fn can_lower_fn_to_lir_inner(
     fidx: usize,
     allow_inline_callees: bool,
 ) -> bool needs Alloc {
-    let gc = run_gate_check(em, g, rm, rf, pool, strings, sr, fidx, allow_inline_callees)
+    let gc = run_gate_check(ctx, g, rm, rf, pool, strings, sr, fidx, allow_inline_callees)
     gc.ok
 }
 
@@ -1380,7 +1419,8 @@ pub fn can_lower_fn_to_lir(
     in sr: sema.SemaResult,
     fidx: usize,
 ) -> bool needs Alloc {
-    can_lower_fn_to_lir_inner(em, g, rm, rf, pool, strings, sr, fidx, false)
+    let ctx = x64_target_context(em)
+    can_lower_fn_to_lir_inner(ctx, g, rm, rf, pool, strings, sr, fidx, false)
 }
 
 // ============================================================================
@@ -2154,7 +2194,7 @@ fn find_versioned_vec(
 
 // Computes the exclusive unsigned upper bound for a constant 1D array in rodata, or (0, 0).
 fn compute_const_array_elem_ub(
-    in em: emit_native_model.NativeEmitter,
+    in ctx: LirTargetContext,
     in tp: types.TypePool,
     ty: u32,
     const_idx: u32,
@@ -2173,10 +2213,10 @@ fn compute_const_array_elem_ub(
     else if (ek == types.TK_U64) or (ek == types.TK_USIZE) { ew = 8usize }
     else { return (0u64, 0u8) }
     let ci = usize.from(const_idx)
-    if ci >= Vec.len(em.const_rodata_offs) { return (0u64, 0u8) }
-    let ro_off = usize.from(em.const_rodata_offs[ci])
+    if ci >= Slice.len(ctx.const_rodata_offs) { return (0u64, 0u8) }
+    let ro_off = usize.from(ctx.const_rodata_offs[ci])
     let total_bytes = usize.trunc(alen) * ew
-    if (ro_off > Vec.len(em.rodata)) or ((Vec.len(em.rodata) - ro_off) < total_bytes) {
+    if (ro_off > Slice.len(ctx.rodata)) or ((Slice.len(ctx.rodata) - ro_off) < total_bytes) {
         return (0u64, 0u8)
     }
     var max_v: u64 = 0u64
@@ -2185,7 +2225,7 @@ fn compute_const_array_elem_ub(
         let base = ro_off + (k * ew)
         var v: u64 = 0u64
         for bi in 0usize..ew {
-            v = v | (u64.from(em.rodata[base + bi]) << u64.from(bi * 8usize))
+            v = v | (u64.from(ctx.rodata[base + bi]) << u64.from(bi * 8usize))
         }
         if v > max_v { max_v = v }
     }
@@ -2549,7 +2589,7 @@ fn resolve_copy_base_ptr_len(
 fn lower_region(
     inout f: lir.LirFunc,
     inout lo: Lowerer,
-    in em: emit_native_model.NativeEmitter,
+    in ctx: LirTargetContext,
     in g: rvsdg.RvsdgGraph,
     in pool: ast.AstPool,
     in strings: intern.StringInterner,
@@ -2574,7 +2614,7 @@ fn lower_region(
         if op == rvsdg.OP_CONST_ADDR {
             let dst = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
             let cidx = g.node_aux[ci]
-            let (elem_ub, elem_ew) = compute_const_array_elem_ub(em, sr.types, ty, cidx)
+            let (elem_ub, elem_ew) = compute_const_array_elem_ub(ctx, sr.types, ty, cidx)
             let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_RODATA_ADDR, dst, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, elem_ub, cidx, elem_ew)
             set_node_val(inout lo, cur, VAL_PTR, dst, lir.INVALID_VREG)
             cur = g.node_next_in_region[ci]
@@ -3305,11 +3345,11 @@ fn lower_region(
         if op == rvsdg.OP_CALL {
             let callee_fi = g.node_aux[ci]
             let cfi = usize.from(callee_fi)
-            let rabi = emit_native_model.fn_ret_abi_of(em, cfi)
+            let rabi = ctx_fn_ret_abi_of(ctx, cfi)
             let lir_rabi = map_to_lir_ret_abi(rabi)
             let callee_err = sr.fns[cfi].error_type
             let rty = emit_native_model.unwrap_distinct(sr.types, sr.fns[cfi].return_type)
-            let needs_sret = fn_uses_sret(em, sr, cfi)
+            let needs_sret = fn_uses_sret(ctx, sr, cfi)
 
             let pc = Vec.len(sr.fns[cfi].params)
             var arg_vregs = Vec.[u32].with_capacity(1usize + pc * 2usize)
@@ -3331,7 +3371,7 @@ fn lower_region(
                 call_sret_ptr = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
                 let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_STACK_ADDR, call_sret_ptr, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, aid, 0u8)
                 Vec.push(inout arg_vregs, call_sret_ptr)
-                Vec.push(inout arg_kinds, lir.CARG_GP)
+                Vec.push(inout arg_kinds, if ctx.sret_in_gp0 { lir.CARG_GP } else { lir.CARG_SRET })
             }
 
             for pi in 0usize..pc {
@@ -3642,7 +3682,7 @@ fn lower_region(
                     }
                 }
             }
-            lower_region(inout f, inout lo, em, g, pool, strings, sr, catch_reg)
+            lower_region(inout f, inout lo, ctx, g, pool, strings, sr, catch_reg)
             var err_reaches = false
             if !lo.cur_terminated {
                 var eargs = Vec.[u32].with_capacity(Vec.len(mparams))
@@ -3799,7 +3839,7 @@ fn lower_region(
             // Lower then arm.
             lo.cur_blk = then_blk
             lo.cur_terminated = false
-            lower_region(inout f, inout lo, em, g, pool, strings, sr, then_reg)
+            lower_region(inout f, inout lo, ctx, g, pool, strings, sr, then_reg)
             if !lo.cur_terminated {
                 var targs = Vec.[u32].with_capacity(Vec.len(mparams))
                 if val_kind == VAL_SCALAR {
@@ -3832,7 +3872,7 @@ fn lower_region(
             for k in 0usize..wn { lo.slot_cur_v0[wslots[k]] = pre_vals[k] }
             lo.cur_blk = else_blk
             lo.cur_terminated = false
-            lower_region(inout f, inout lo, em, g, pool, strings, sr, else_reg)
+            lower_region(inout f, inout lo, ctx, g, pool, strings, sr, else_reg)
             if !lo.cur_terminated {
                 var eargs = Vec.[u32].with_capacity(Vec.len(mparams))
                 if val_kind == VAL_SCALAR {
@@ -3961,7 +4001,7 @@ fn lower_region(
                 let sub = g.subregion_pool[ss + ai]
                 lo.cur_blk = arm_blks[ai]
                 lo.cur_terminated = false
-                lower_region(inout f, inout lo, em, g, pool, strings, sr, sub)
+                lower_region(inout f, inout lo, ctx, g, pool, strings, sr, sub)
                 if !lo.cur_terminated {
                     var aargs = Vec.[u32].with_capacity(Vec.len(mparams))
                     if val_kind == VAL_SCALAR {
@@ -4141,7 +4181,7 @@ fn lower_region(
                     lo.cur_depth = inner_depth
                     lo.cur_blk = slow_body
                     lo.cur_terminated = false
-                    lower_region(inout f, inout lo, em, g, pool, strings, sr, treg)
+                    lower_region(inout f, inout lo, ctx, g, pool, strings, sr, treg)
                     let s_one = lir.new_vreg(inout f, ivc, iw, isgn)
                     let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_CONST_I, s_one, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 1u64, 0u32, 0u8)
                     let s_next = lir.new_vreg(inout f, ivc, iw, isgn)
@@ -4248,7 +4288,7 @@ fn lower_region(
                     lo.cur_depth = inner_depth
                     lo.cur_blk = fast_hdr
                     lo.cur_terminated = false
-                    lower_region(inout f, inout lo, em, g, pool, strings, sr, treg)
+                    lower_region(inout f, inout lo, ctx, g, pool, strings, sr, treg)
                     Vec.clear(inout lo.ver_vecs)
                     let f_one = lir.new_vreg(inout f, ivc, iw, isgn)
                     let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_CONST_I, f_one, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 1u64, 0u32, 0u8)
@@ -4285,7 +4325,7 @@ fn lower_region(
                     for k in 0usize..wn { lo.slot_cur_v0[wslots[k]] = sparams[1usize + k] }
                     lo.cur_blk = slow_body
                     lo.cur_terminated = false
-                    lower_region(inout f, inout lo, em, g, pool, strings, sr, treg)
+                    lower_region(inout f, inout lo, ctx, g, pool, strings, sr, treg)
                     let s_one = lir.new_vreg(inout f, ivc, iw, isgn)
                     let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_CONST_I, s_one, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 1u64, 0u32, 0u8)
                     let s_next = lir.new_vreg(inout f, ivc, iw, isgn)
@@ -4361,7 +4401,7 @@ fn lower_region(
                 lo.cur_depth = inner_depth
                 lo.cur_blk = body_blk
                 lo.cur_terminated = false
-                lower_region(inout f, inout lo, em, g, pool, strings, sr, treg)
+                lower_region(inout f, inout lo, ctx, g, pool, strings, sr, treg)
                 if !lo.cur_terminated {
                     var b2l = Vec.[u32].with_capacity(wn)
                     for k in 0usize..wn { Vec.push(inout b2l, lo.slot_cur_v0[wslots[k]]) }
@@ -4430,7 +4470,7 @@ fn lower_region(
                 lo.cur_depth = inner_depth
                 lo.cur_blk = hdr_blk
                 lo.cur_terminated = false
-                lower_region(inout f, inout lo, em, g, pool, strings, sr, treg)
+                lower_region(inout f, inout lo, ctx, g, pool, strings, sr, treg)
                 if !lo.cur_terminated {
                     var back_args = Vec.[u32].with_capacity(wn)
                     for k in 0usize..wn { Vec.push(inout back_args, lo.slot_cur_v0[wslots[k]]) }
@@ -4490,7 +4530,7 @@ fn scan_region_node_bounds(in g: rvsdg.RvsdgGraph, reg: u32, inout min_n: usize,
 
 // Lowers an eligible RVSDG function to SSA LIR using the gate's pre-analyzed local storage info.
 fn lower_rvsdg_to_lir_with_gate(
-    in em: emit_native_model.NativeEmitter,
+    in ctx: LirTargetContext,
     in g: rvsdg.RvsdgGraph,
     in rf: rvsdg.RvsdgFunction,
     in gc: GateCheck,
@@ -4501,9 +4541,9 @@ fn lower_rvsdg_to_lir_with_gate(
 ) -> lir.LirFunc needs Alloc {
     let ret_ty = emit_native_model.unwrap_distinct(sr.types, sr.fns[fidx].return_type)
     let err_ty = sr.fns[fidx].error_type
-    let ret_abi = emit_native_model.fn_ret_abi_of(em, fidx)
+    let ret_abi = ctx_fn_ret_abi_of(ctx, fidx)
     let lir_ret_abi = map_to_lir_ret_abi(ret_abi)
-    let needs_sret = fn_uses_sret(em, sr, fidx)
+    let needs_sret = fn_uses_sret(ctx, sr, fidx)
     let res_poff = if (err_ty != types.TY_ERROR) and needs_sret {
         emit_native_model.result_payload_offset(sr.types, ret_ty, err_ty)
     } else {
@@ -4575,9 +4615,12 @@ fn lower_rvsdg_to_lir_with_gate(
 
     if needs_sret {
         let sret_v = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
-        let _ = lir.append_inst(inout f, entry, lir.LI_PARAM_GP, sret_v, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+        let sret_aux = if ctx.sret_in_gp0 { 0u32 } else { lir.PARAM_SRET_AUX }
+        let _ = lir.append_inst(inout f, entry, lir.LI_PARAM_GP, sret_v, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, sret_aux, 0u8)
         lo.fn_sret_ptr = sret_v
-        gp_idx = 1u32
+        if ctx.sret_in_gp0 {
+            gp_idx = 1u32
+        }
     }
 
     var param_raw_vreg = Vec.[u32].with_capacity(pcount)
@@ -4597,7 +4640,7 @@ fn lower_rvsdg_to_lir_with_gate(
             let cur_gi = gp_idx
             gp_idx = gp_idx + 1u32
             var cur_so = 0u64
-            if cur_gi >= 6u32 {
+            if cur_gi >= ctx.max_gp_arg_regs {
                 cur_so = stk_off
                 stk_off = stk_off + 8u64
             }
@@ -4630,7 +4673,7 @@ fn lower_rvsdg_to_lir_with_gate(
             let cur_gi = gp_idx
             gp_idx = gp_idx + 1u32
             var cur_so = 0u64
-            if cur_gi >= 6u32 {
+            if cur_gi >= ctx.max_gp_arg_regs {
                 cur_so = stk_off
                 stk_off = stk_off + 8u64
             }
@@ -4644,7 +4687,7 @@ fn lower_rvsdg_to_lir_with_gate(
             let cur_gi = gp_idx
             gp_idx = gp_idx + 1u32
             var cur_so = 0u64
-            if cur_gi >= 6u32 {
+            if cur_gi >= ctx.max_gp_arg_regs {
                 cur_so = stk_off
                 stk_off = stk_off + 8u64
             }
@@ -4740,7 +4783,7 @@ fn lower_rvsdg_to_lir_with_gate(
     }
 
     // 4. Lower root region body.
-    lower_region(inout f, inout lo, em, g, pool, strings, sr, root)
+    lower_region(inout f, inout lo, ctx, g, pool, strings, sr, root)
 
     // 5. If the root region falls through without terminating, emit an implicit tail return.
     if !lo.cur_terminated {
@@ -4813,9 +4856,10 @@ fn inline_one_lir_call(
     let as_ = usize.from(caller.call_arg_start[cdi])
     let ac = usize.from(caller.call_arg_count[cdi])
 
-    // Collect GP and XMM argument counts before mutating caller so parameter arity checks fail cleanly.
+    // Collect GP, XMM, and dedicated sret argument counts before mutating caller so arity checks fail cleanly.
     var gp_arg_cnt: usize = 0usize
     var xmm_arg_cnt: usize = 0usize
+    var has_sret_arg = false
     var ai_chk: usize = 0usize
     loop {
         if ai_chk >= ac { break }
@@ -4823,6 +4867,9 @@ fn inline_one_lir_call(
         if ak == lir.CARG_SLICE_PTR {
             gp_arg_cnt = gp_arg_cnt + 1usize
             ai_chk = ai_chk + 2usize
+        } else if ak == lir.CARG_SRET {
+            has_sret_arg = true
+            ai_chk = ai_chk + 1usize
         } else if (ak == lir.CARG_F32) or (ak == lir.CARG_F64) {
             xmm_arg_cnt = xmm_arg_cnt + 1usize
             ai_chk = ai_chk + 1usize
@@ -4838,7 +4885,14 @@ fn inline_one_lir_call(
         if p0 == lir.INVALID_INST { break }
         let p0i = usize.from(p0)
         let pop = callee.inst_op[p0i]
-        if (pop == lir.LI_PARAM_GP) and (usize.from(callee.inst_aux[p0i]) >= gp_arg_cnt) { return false }
+        if pop == lir.LI_PARAM_GP {
+            let paux = callee.inst_aux[p0i]
+            if paux == lir.PARAM_SRET_AUX {
+                if !has_sret_arg { return false }
+            } else if usize.from(paux) >= gp_arg_cnt {
+                return false
+            }
+        }
         if (pop == lir.LI_PARAM_XMM) and (usize.from(callee.inst_aux[p0i]) >= xmm_arg_cnt) { return false }
         p0 = callee.inst_next[p0i]
     }
@@ -4883,9 +4937,10 @@ fn inline_one_lir_call(
         lir.set_block_params(inout caller, cont_blk, Vec.as_slice(cont_params))
     }
 
-    // Build GP and XMM argument lists in call_blk (materializing slice pairs into stack descriptors for SROA).
+    // Build GP, XMM, and dedicated sret argument lists in call_blk (materializing slice pairs into stack descriptors).
     var gp_args = Vec.[u32].with_capacity(gp_arg_cnt)
     var xmm_args = Vec.[u32].with_capacity(xmm_arg_cnt)
+    var sret_arg_vreg = lir.INVALID_VREG
     var ai: usize = 0usize
     loop {
         if ai >= ac { break }
@@ -4900,6 +4955,9 @@ fn inline_one_lir_call(
             let _ = lir.append_inst(inout caller, call_blk, lir.LI_STORE, lir.INVALID_VREG, sptr, av_len, lir.INVALID_VREG, 8u64, 8u32, 0u8)
             Vec.push(inout gp_args, sptr)
             ai = ai + 2usize
+        } else if ak == lir.CARG_SRET {
+            sret_arg_vreg = av
+            ai = ai + 1usize
         } else if (ak == lir.CARG_F32) or (ak == lir.CARG_F64) {
             Vec.push(inout xmm_args, av)
             ai = ai + 1usize
@@ -4938,7 +4996,12 @@ fn inline_one_lir_call(
         let pop = callee.inst_op[pci]
         let pdst = callee.inst_dst[pci]
         if (pop == lir.LI_PARAM_GP) and (pdst != lir.INVALID_VREG) {
-            vreg_map[usize.from(pdst)] = gp_args[usize.from(callee.inst_aux[pci])]
+            let paux = callee.inst_aux[pci]
+            if paux == lir.PARAM_SRET_AUX {
+                vreg_map[usize.from(pdst)] = sret_arg_vreg
+            } else {
+                vreg_map[usize.from(pdst)] = gp_args[usize.from(paux)]
+            }
         } else if (pop == lir.LI_PARAM_XMM) and (pdst != lir.INVALID_VREG) {
             vreg_map[usize.from(pdst)] = xmm_args[usize.from(callee.inst_aux[pci])]
         }
@@ -5186,7 +5249,7 @@ fn call_site_has_const_arg(in f: lir.LirFunc, cdi: usize) -> bool {
 // Runs up to six rounds of LIR inlining for small LIR-eligible callees inside caller.
 fn inline_small_lir_calls(
     inout caller: lir.LirFunc,
-    in em: emit_native_model.NativeEmitter,
+    in ctx: LirTargetContext,
     in rm: rvsdg.RvsdgModule,
     in pool: ast.AstPool,
     in strings: intern.StringInterner,
@@ -5198,7 +5261,7 @@ fn inline_small_lir_calls(
     if init_size > 4096usize { return }
     let max_total = if (init_size + 3200usize) < 7200usize { init_size + 3200usize } else { 7200usize }
     let tiny_max_total = if (init_size + 5200usize) < 10400usize { init_size + 5200usize } else { 10400usize }
-    let n_fns = Vec.len(em.fn_to_rvsdg_idx)
+    let n_fns = Slice.len(ctx.fn_to_rvsdg_idx)
     var callee_state = Vec.[u8].with_capacity(n_fns)
     Vec.resize(inout callee_state, n_fns, 0u8)
     var callee_cache_idx = Vec.[u32].with_capacity(n_fns)
@@ -5259,7 +5322,7 @@ fn inline_small_lir_calls(
             let effective_budget = if total_size >= max_total { 24usize } else { budget }
 
             if callee_state[callee_fi] == 0u8 {
-                let c_rfi = em.fn_to_rvsdg_idx[callee_fi]
+                let c_rfi = ctx.fn_to_rvsdg_idx[callee_fi]
                 if (c_rfi == sema.INVALID_INDEX) or (usize.from(c_rfi) >= Vec.len(rm.functions)) {
                     callee_state[callee_fi] = 2u8
                     continue
@@ -5270,12 +5333,12 @@ fn inline_small_lir_calls(
                     callee_state[callee_fi] = 2u8
                     continue
                 }
-                let cgc = run_gate_check(em, rm.graph, rm, crf, pool, strings, sr, callee_fi, true)
+                let cgc = run_gate_check(ctx, rm.graph, rm, crf, pool, strings, sr, callee_fi, true)
                 if !cgc.ok {
                     callee_state[callee_fi] = 2u8
                     continue
                 }
-                var callee_lf = lower_rvsdg_to_lir_with_gate(em, rm.graph, crf, cgc, pool, strings, sr, callee_fi)
+                var callee_lf = lower_rvsdg_to_lir_with_gate(ctx, rm.graph, crf, cgc, pool, strings, sr, callee_fi)
                 if (!lir.verify_lir(callee_lf)) or lir_func_is_self_recursive(callee_lf, callee_fi) {
                     callee_state[callee_fi] = 2u8
                     continue
@@ -5327,6 +5390,44 @@ fn inline_small_lir_calls(
     }
 }
 
+// Lowers, inlines, optimizes, and verifies function fidx into SSA LIR for any native target ISA.
+pub fn build_optimized_lir_for_target(
+    in ctx: LirTargetContext,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in rm: rvsdg.RvsdgModule,
+    in strings: intern.StringInterner,
+    fidx: usize,
+) -> Option[lir.LirFunc] needs Alloc {
+    if fidx >= Slice.len(ctx.fn_to_rvsdg_idx) {
+        return Option.[lir.LirFunc].None
+    }
+    let rfi = ctx.fn_to_rvsdg_idx[fidx]
+    if (rfi == sema.INVALID_INDEX) or (usize.from(rfi) >= Vec.len(rm.functions)) {
+        return Option.[lir.LirFunc].None
+    }
+    let rf = rm.functions[usize.from(rfi)]
+    let gc = run_gate_check(ctx, rm.graph, rm, rf, pool, strings, sr, fidx, false)
+    if !gc.ok {
+        return Option.[lir.LirFunc].None
+    }
+    var lf = lower_rvsdg_to_lir_with_gate(ctx, rm.graph, rf, gc, pool, strings, sr, fidx)
+    if !lir.verify_lir(lf) {
+        return Option.[lir.LirFunc].None
+    }
+    if lf.has_calls {
+        inline_small_lir_calls(inout lf, ctx, rm, pool, strings, sr, fidx)
+        if !lir.verify_lir(lf) {
+            return Option.[lir.LirFunc].None
+        }
+    }
+    lir_opt.optimize_func(inout lf)
+    if !lir.verify_lir(lf) {
+        return Option.[lir.LirFunc].None
+    }
+    Option.[lir.LirFunc].Some(move lf)
+}
+
 // Lowers an eligible RVSDG function to SSA LIR.
 pub fn lower_rvsdg_to_lir(
     in em: emit_native_model.NativeEmitter,
@@ -5338,8 +5439,9 @@ pub fn lower_rvsdg_to_lir(
     in sr: sema.SemaResult,
     fidx: usize,
 ) -> lir.LirFunc needs Alloc {
-    let gc = run_gate_check(em, g, rm, rf, pool, strings, sr, fidx, false)
-    lower_rvsdg_to_lir_with_gate(em, g, rf, gc, pool, strings, sr, fidx)
+    let ctx = x64_target_context(em)
+    let gc = run_gate_check(ctx, g, rm, rf, pool, strings, sr, fidx, false)
+    lower_rvsdg_to_lir_with_gate(ctx, g, rf, gc, pool, strings, sr, fidx)
 }
 
 // Attempts to lower, inline, optimize, allocate, and emit function fidx through the SSA LIR x86-64 backend.
@@ -5352,34 +5454,15 @@ pub fn try_emit_function_via_lir(
     in strings: intern.StringInterner,
     fidx: usize,
 ) -> bool needs Alloc {
-    if fidx >= Vec.len(em.fn_to_rvsdg_idx) {
-        return false
-    }
-    let rfi = em.fn_to_rvsdg_idx[fidx]
-    if (rfi == sema.INVALID_INDEX) or (usize.from(rfi) >= Vec.len(rm.functions)) {
-        return false
-    }
-    let rf = rm.functions[usize.from(rfi)]
-    let gc = run_gate_check(em, rm.graph, rm, rf, pool, strings, sr, fidx, false)
-    if !gc.ok {
-        return false
-    }
-    var lf = lower_rvsdg_to_lir_with_gate(em, rm.graph, rf, gc, pool, strings, sr, fidx)
-    if !lir.verify_lir(lf) {
-        return false
-    }
-    if lf.has_calls {
-        inline_small_lir_calls(inout lf, em, rm, pool, strings, sr, fidx)
-        if !lir.verify_lir(lf) {
-            return false
+    let ctx = x64_target_context(em)
+    match build_optimized_lir_for_target(ctx, pool, sr, rm, strings, fidx) {
+        .Some(lf_in) => {
+            var lf = move lf_in
+            lir_regalloc.allocate_registers_for_arch(inout lf, lir_regalloc.ARCH_X64)
+            lir_isel_x64.emit_lir_function(inout em, inout lf, sr)
+            em.lir_lowered_count = em.lir_lowered_count + 1u32
+            true
         }
+        .None => false,
     }
-    lir_opt.optimize_func(inout lf)
-    if !lir.verify_lir(lf) {
-        return false
-    }
-    lir_regalloc.allocate_registers(inout lf)
-    lir_isel_x64.emit_lir_function(inout em, inout lf, sr)
-    em.lir_lowered_count = em.lir_lowered_count + 1u32
-    true
 }

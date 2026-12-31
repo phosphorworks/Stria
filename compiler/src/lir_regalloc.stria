@@ -9,33 +9,42 @@ import lir
 import lir_opt
 import x86_64
 
+pub const ARCH_X64: u8 = 0u8
+pub const ARCH_A64: u8 = 1u8
+
 const INVALID_POS: u32 = 0xFFFFFFFFu32
 
 // Register bitmasks for x86-64 fixed-register clobbers.
-const MASK_RAX: u16 = 1u16 << 0u16
-const MASK_RCX: u16 = 1u16 << 1u16
-const MASK_RDX: u16 = 1u16 << 2u16
-const MASK_RBX: u16 = 1u16 << 3u16
-const MASK_RSI: u16 = 1u16 << 6u16
-const MASK_RDI: u16 = 1u16 << 7u16
-const MASK_R8: u16 = 1u16 << 8u16
-const MASK_R9: u16 = 1u16 << 9u16
-const MASK_R10: u16 = 1u16 << 10u16
-const MASK_R12: u16 = 1u16 << 12u16
-const MASK_R13: u16 = 1u16 << 13u16
-const MASK_R14: u16 = 1u16 << 14u16
-const MASK_R15: u16 = 1u16 << 15u16
+const MASK_RAX: u32 = 1u32 << 0u32
+const MASK_RCX: u32 = 1u32 << 1u32
+const MASK_RDX: u32 = 1u32 << 2u32
+const MASK_RBX: u32 = 1u32 << 3u32
+const MASK_RSI: u32 = 1u32 << 6u32
+const MASK_RDI: u32 = 1u32 << 7u32
+const MASK_R8: u32 = 1u32 << 8u32
+const MASK_R9: u32 = 1u32 << 9u32
+const MASK_R10: u32 = 1u32 << 10u32
+const MASK_R12: u32 = 1u32 << 12u32
+const MASK_R13: u32 = 1u32 << 13u32
+const MASK_R14: u32 = 1u32 << 14u32
+const MASK_R15: u32 = 1u32 << 15u32
 
-const MASK_CALLER_GP: u16 = MASK_RAX | MASK_RCX | MASK_RDX | MASK_RSI | MASK_RDI | MASK_R8 | MASK_R9 | MASK_R10
-const MASK_CALLEE_GP: u16 = MASK_RBX | MASK_R12 | MASK_R13 | MASK_R14 | MASK_R15
-const MASK_ALL_XMM: u16 = 0xFFFFu16
-const MASK_XMM012: u16 = (1u16 << 0u16) | (1u16 << 1u16) | (1u16 << 2u16)
+const MASK_CALLER_GP: u32 = MASK_RAX | MASK_RCX | MASK_RDX | MASK_RSI | MASK_RDI | MASK_R8 | MASK_R9 | MASK_R10
+const MASK_CALLEE_GP: u32 = MASK_RBX | MASK_R12 | MASK_R13 | MASK_R14 | MASK_R15
+const MASK_ALL_XMM: u32 = 0xFFFFu32
+const MASK_XMM012: u32 = (1u32 << 0u32) | (1u32 << 1u32) | (1u32 << 2u32)
+
+// Register bitmasks for AArch64 AAPCS64 (X0..X14 caller-saved, X19..X28 callee-saved, V0..V7/V16..V28 caller-saved, V8..V15 callee-saved).
+const MASK_A64_CALLER_GP: u32 = 0x00007FFFu32
+const MASK_A64_CALLEE_GP: u32 = 0x1FF80000u32
+const MASK_A64_CALLER_FP: u32 = 0x1FFF00FFu32
+const MASK_A64_CALLEE_FP: u32 = 0x0000FF00u32
 
 @flat
 struct ClobberPoint {
     pos: u32,
-    gp_mask: u16,
-    xmm_mask: u16,
+    gp_mask: u32,
+    xmm_mask: u32,
 }
 
 @flat
@@ -44,7 +53,7 @@ struct LiveInterval {
     start_pos: u32,
     end_pos: u32,
     weight: u64,
-    forbid_mask: u16,
+    forbid_mask: u32,
     hint_phys: u8,
     phys: u8,
     is_remat_cand: bool,
@@ -72,7 +81,12 @@ fn bitset_get(in bits: Vec[u64], base: usize, v: u32) -> bool {
     (bits[w] & m) != 0u64
 }
 
-fn gp_abi_arg_reg(idx: u32) -> u8 {
+fn gp_abi_arg_reg(arch: u8, idx: u32) -> u8 {
+    if arch == ARCH_A64 {
+        if idx == lir.PARAM_SRET_AUX { return 8u8 }
+        if idx < 8u32 { return u8.trunc(idx) }
+        return lir.PHYS_NONE
+    }
     if idx == 0u32 { return x86_64.RDI }
     if idx == 1u32 { return x86_64.RSI }
     if idx == 2u32 { return x86_64.RDX }
@@ -91,39 +105,45 @@ fn is_const_vreg(in f: lir.LirFunc, v: u32) -> bool {
     f.inst_op[usize.from(di)] == lir.LI_CONST_I
 }
 
-fn inst_clobbers(in f: lir.LirFunc, ci: usize) -> (u16, u16) {
+fn inst_clobbers(arch: u8, in f: lir.LirFunc, ci: usize) -> (u32, u32) {
     let op = f.inst_op[ci]
+    if arch == ARCH_A64 {
+        if op == lir.LI_CALL_DIRECT {
+            return (MASK_A64_CALLER_GP, MASK_A64_CALLER_FP)
+        }
+        return (0u32, 0u32)
+    }
     if op == lir.LI_CALL_DIRECT {
         return (MASK_CALLER_GP, MASK_ALL_XMM)
     }
     if (op == lir.LI_DIV) or (op == lir.LI_REM) or (op == lir.LI_DIV_OR) or (op == lir.LI_REM_OR) {
-        return (MASK_RAX | MASK_RCX | MASK_RDX, 0u16)
+        return (MASK_RAX | MASK_RCX | MASK_RDX, 0u32)
     }
     if op == lir.LI_MUL {
         let dst = f.inst_dst[ci]
         if (dst != lir.INVALID_VREG) and (f.vreg_signed[usize.from(dst)] == 0u8) and
             ((f.inst_flags[ci] & lir.IFLAG_NO_TRAP) == 0u8) and
             (f.vreg_width[usize.from(dst)] == 64u8) {
-            return (MASK_RAX | MASK_RDX, 0u16)
+            return (MASK_RAX | MASK_RDX, 0u32)
         }
     }
     if (op == lir.LI_SAT_ADD) or (op == lir.LI_SAT_SUB) {
-        return (MASK_RAX | MASK_RDX, 0u16)
+        return (MASK_RAX | MASK_RDX, 0u32)
     }
     if (op == lir.LI_SHL) or (op == lir.LI_SHR) {
         if !is_const_vreg(f, f.inst_src1[ci]) {
-            return (MASK_RCX, 0u16)
+            return (MASK_RCX, 0u32)
         }
     }
     if op == lir.LI_INT_BITOP {
         let sub = f.inst_aux[ci]
         if (sub == lir.BITOP_POPCNT) or (sub == lir.BITOP_REVBITS) {
-            return (MASK_RAX | MASK_RCX | MASK_RDX | MASK_RDI, 0u16)
+            return (MASK_RAX | MASK_RCX | MASK_RDX | MASK_RDI, 0u32)
         }
     }
     if op == lir.LI_INT_TO_FLOAT {
         if ((f.inst_flags[ci] & lir.IFLAG_SRC_SIGNED) == 0u8) and (f.inst_aux[ci] == 64u32) {
-            return (MASK_RAX | MASK_RDX, 0u16)
+            return (MASK_RAX | MASK_RDX, 0u32)
         }
     }
     if op == lir.LI_FLOAT_TO_INT {
@@ -137,7 +157,7 @@ fn inst_clobbers(in f: lir.LirFunc, ci: usize) -> (u16, u16) {
     if op == lir.LI_FFMA {
         return (MASK_RAX | MASK_RCX | MASK_RDX, MASK_XMM012)
     }
-    (0u16, 0u16)
+    (0u32, 0u32)
 }
 
 fn loop_weight_for_depth(depth: u32) -> u64 {
@@ -208,17 +228,18 @@ fn allocate_pool(
     in avoid_vreg: Vec[u32],
     pool: view [u8],
     is_gp: bool,
+    callee_mask: u32,
     inout next_spill_bytes: u32,
 ) needs Alloc {
     sort_intervals_by_start(inout ivs)
     let n = Vec.len(ivs)
     let pn = Slice.len(pool)
     let nv = Vec.len(f.vreg_class)
-    var reg_busy = Vec.[u8].with_capacity(16usize)
-    Vec.resize(inout reg_busy, 16usize, 0u8)
+    var reg_busy = Vec.[u8].with_capacity(32usize)
+    Vec.resize(inout reg_busy, 32usize, 0u8)
     var vreg_assigned = Vec.[u8].with_capacity(nv)
     Vec.resize(inout vreg_assigned, nv, lir.PHYS_NONE)
-    var active = Vec.[usize].with_capacity(16usize)
+    var active = Vec.[usize].with_capacity(32usize)
 
     for ii in 0usize..n {
         let cur_start = ivs[ii].start_pos
@@ -230,7 +251,7 @@ fn allocate_pool(
             let a_idx = active[ai]
             if ivs[a_idx].end_pos <= cur_start {
                 let r = ivs[a_idx].phys
-                if usize.from(r) < 16usize {
+                if usize.from(r) < 32usize {
                     reg_busy[usize.from(r)] = 0u8
                 }
                 let _ = Vec.swap_remove(inout active, ai)
@@ -256,8 +277,8 @@ fn allocate_pool(
         var chosen = lir.PHYS_NONE
 
         // 2. Try ABI or coalescing hint first unless it collides with the non-commutative RHS.
-        if (hint != lir.PHYS_NONE) and (hint != avoid_r) and (usize.from(hint) < 16usize) and
-            (reg_busy[usize.from(hint)] == 0u8) and ((forbid & (1u16 << u16.from(hint))) == 0u16) {
+        if (hint != lir.PHYS_NONE) and (hint != avoid_r) and (usize.from(hint) < 32usize) and
+            (reg_busy[usize.from(hint)] == 0u8) and ((forbid & (1u32 << u32.from(hint))) == 0u32) {
             for pi in 0usize..pn {
                 if pool[pi] == hint {
                     chosen = hint
@@ -271,7 +292,7 @@ fn allocate_pool(
             var fallback_avoid = lir.PHYS_NONE
             for pi in 0usize..pn {
                 let r = pool[pi]
-                if (reg_busy[usize.from(r)] == 0u8) and ((forbid & (1u16 << u16.from(r))) == 0u16) {
+                if (reg_busy[usize.from(r)] == 0u8) and ((forbid & (1u32 << u32.from(r))) == 0u32) {
                     if r == avoid_r {
                         fallback_avoid = r
                     } else {
@@ -299,7 +320,7 @@ fn allocate_pool(
         for k in 0usize..an {
             let cand_idx = active[k]
             let cr = ivs[cand_idx].phys
-            if (forbid & (1u16 << u16.from(cr))) != 0u16 {
+            if (forbid & (1u32 << u32.from(cr))) != 0u32 {
                 continue
             }
             if best_ai == an {
@@ -324,7 +345,7 @@ fn allocate_pool(
         }
     }
 
-    // Write back assigned physical registers and callee-saved GP mask.
+    // Write back assigned physical registers and callee-saved register masks.
     for ii in 0usize..n {
         let r = ivs[ii].phys
         if r != lir.PHYS_NONE {
@@ -332,25 +353,28 @@ fn allocate_pool(
             f.vreg_phys[vi] = r
             f.vreg_spill_slot[vi] = 0
             f.vreg_is_remat[vi] = 0u8
-            if is_gp {
-                let bit = 1u16 << u16.from(r)
-                if (bit & MASK_CALLEE_GP) != 0u16 {
+            let bit = 1u32 << u32.from(r)
+            if (bit & callee_mask) != 0u32 {
+                if is_gp {
                     f.used_callee_gp_mask = f.used_callee_gp_mask | bit
+                } else {
+                    f.used_callee_fp_mask = f.used_callee_fp_mask | bit
                 }
             }
         }
     }
 }
 
-// Allocates physical x86-64 GP and XMM registers, rematerialization flags, and spill slots for f.
-pub fn allocate_registers(inout f: lir.LirFunc) needs Alloc {
+// Allocates physical GP and FP registers for the selected target ISA.
+pub fn allocate_registers_for_arch(inout f: lir.LirFunc, arch: u8) needs Alloc {
     let nv = lir.vreg_count(f)
     let nb = lir.block_count(f)
     let ni = lir.inst_count(f)
     let rpo_len = Vec.len(f.rpo_order)
 
     // Reset allocation outputs.
-    f.used_callee_gp_mask = 0u16
+    f.used_callee_gp_mask = 0u32
+    f.used_callee_fp_mask = 0u32
     f.spill_frame_bytes = 0u32
     for vi in 0usize..nv {
         f.vreg_phys[vi] = lir.PHYS_NONE
@@ -387,13 +411,13 @@ pub fn allocate_registers(inout f: lir.LirFunc) needs Alloc {
             if op == lir.LI_CALL_DIRECT {
                 has_calls = true
             }
-            let (cgp, cxmm) = inst_clobbers(f, ci)
-            if (cgp != 0u16) or (cxmm != 0u16) {
+            let (cgp, cxmm) = inst_clobbers(arch, f, ci)
+            if (cgp != 0u32) or (cxmm != 0u32) {
                 Vec.push(inout clobbers, ClobberPoint.{ pos: pos, gp_mask: cgp, xmm_mask: cxmm })
             }
             // Populate ABI hints for parameters and return values.
             if (op == lir.LI_PARAM_GP) and (f.inst_dst[ci] != lir.INVALID_VREG) {
-                let hr = gp_abi_arg_reg(f.inst_aux[ci])
+                let hr = gp_abi_arg_reg(arch, f.inst_aux[ci])
                 if hr != lir.PHYS_NONE {
                     f.vreg_hint_phys[usize.from(f.inst_dst[ci])] = hr
                 }
@@ -402,11 +426,19 @@ pub fn allocate_registers(inout f: lir.LirFunc) needs Alloc {
             } else if op == lir.LI_RET {
                 let r0 = f.inst_src0[ci]
                 if (r0 != lir.INVALID_VREG) and (f.vreg_hint_phys[usize.from(r0)] == lir.PHYS_NONE) {
-                    f.vreg_hint_phys[usize.from(r0)] = if f.vreg_class[usize.from(r0)] == lir.VCLASS_XMM { x86_64.XMM0 } else { x86_64.RAX }
+                    if arch == ARCH_A64 {
+                        f.vreg_hint_phys[usize.from(r0)] = 0u8
+                    } else {
+                        f.vreg_hint_phys[usize.from(r0)] = if f.vreg_class[usize.from(r0)] == lir.VCLASS_XMM { x86_64.XMM0 } else { x86_64.RAX }
+                    }
                 }
                 let r1 = f.inst_src1[ci]
                 if (r1 != lir.INVALID_VREG) and (f.vreg_hint_phys[usize.from(r1)] == lir.PHYS_NONE) {
-                    f.vreg_hint_phys[usize.from(r1)] = if f.vreg_class[usize.from(r1)] == lir.VCLASS_XMM { x86_64.XMM1 } else { x86_64.RDX }
+                    if arch == ARCH_A64 {
+                        f.vreg_hint_phys[usize.from(r1)] = 1u8
+                    } else {
+                        f.vreg_hint_phys[usize.from(r1)] = if f.vreg_class[usize.from(r1)] == lir.VCLASS_XMM { x86_64.XMM1 } else { x86_64.RDX }
+                    }
                 }
             }
             pos = pos + 2u32
@@ -658,8 +690,10 @@ pub fn allocate_registers(inout f: lir.LirFunc) needs Alloc {
         var e = iv_end[vi]
         if e <= s { e = s + 1u32 }
         let is_gp = f.vreg_class[vi] == lir.VCLASS_GP
-        var forbid: u16 = if is_gp and f.uses_scratch { MASK_R15 } else { 0u16 }
+        var forbid: u32 = if is_gp and (arch == ARCH_X64) and f.uses_scratch { MASK_R15 } else { 0u32 }
         var crosses_call = false
+        let call_gp_m = if arch == ARCH_A64 { MASK_A64_CALLER_GP } else { MASK_CALLER_GP }
+        let call_fp_m = if arch == ARCH_A64 { MASK_A64_CALLER_FP } else { MASK_ALL_XMM }
         for ci in 0usize..cn {
             let cp = clobbers[ci]
             if (s < cp.pos) and (cp.pos < e) {
@@ -668,7 +702,7 @@ pub fn allocate_registers(inout f: lir.LirFunc) needs Alloc {
                 } else {
                     forbid = forbid | cp.xmm_mask
                 }
-                if (cp.gp_mask == MASK_CALLER_GP) and (cp.xmm_mask == MASK_ALL_XMM) {
+                if (cp.gp_mask == call_gp_m) and (cp.xmm_mask == call_fp_m) {
                     crosses_call = true
                 }
             }
@@ -761,7 +795,7 @@ pub fn allocate_registers(inout f: lir.LirFunc) needs Alloc {
                         }
                     }
                 }
-                if (s1 != lir.INVALID_VREG) and (s1 != sv) and (s1 != dv) {
+                if (arch == ARCH_X64) and (s1 != lir.INVALID_VREG) and (s1 != sv) and (s1 != dv) {
                     avoid_vreg[usize.from(dv)] = s1
                 }
             } else if (dv != lir.INVALID_VREG) and
@@ -821,21 +855,41 @@ pub fn allocate_registers(inout f: lir.LirFunc) needs Alloc {
         }
     }
 
-    // 12 allocatable GP registers with R10 and R11 reserved as scratch. Caller-saved registers come first.
-    var gp_pool: [u8; 12] = [
-        x86_64.RAX, x86_64.RCX, x86_64.RDX, x86_64.RSI, x86_64.RDI, x86_64.R8, x86_64.R9,
-        x86_64.RBX, x86_64.R12, x86_64.R13, x86_64.R14, x86_64.R15,
-    ]
-    // 14 allocatable XMM registers (XMM14 and XMM15 reserved as scratch).
-    var xmm_pool: [u8; 14] = [
-        x86_64.XMM0, x86_64.XMM1, x86_64.XMM2, x86_64.XMM3, x86_64.XMM4, x86_64.XMM5, x86_64.XMM6,
-        x86_64.XMM7, x86_64.XMM8, x86_64.XMM9, x86_64.XMM10, x86_64.XMM11, x86_64.XMM12, x86_64.XMM13,
-    ]
-
     var next_spill_bytes: u32 = 0u32
-    allocate_pool(inout f, inout gp_ivs, peer_vreg, avoid_vreg, Slice.as_view(gp_pool), true, inout next_spill_bytes)
-    allocate_pool(inout f, inout xmm_ivs, peer_vreg, avoid_vreg, Slice.as_view(xmm_pool), false, inout next_spill_bytes)
+    if arch == ARCH_A64 {
+        // 25 allocatable AArch64 GP registers (X15..X17 reserved scratch, X18 platform-reserved, X29..X31 FP/LR/SP).
+        var a64_gp_pool: [u8; 25] = [
+            0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8,
+            19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8, 26u8, 27u8, 28u8,
+        ]
+        // 29 allocatable AArch64 FP registers (V29..V31 reserved scratch, V8..V15 callee-saved placed after caller-saved).
+        var a64_fp_pool: [u8; 29] = [
+            0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8,
+            16u8, 17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8, 26u8, 27u8, 28u8,
+            8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8,
+        ]
+        allocate_pool(inout f, inout gp_ivs, peer_vreg, avoid_vreg, Slice.as_view(a64_gp_pool), true, MASK_A64_CALLEE_GP, inout next_spill_bytes)
+        allocate_pool(inout f, inout xmm_ivs, peer_vreg, avoid_vreg, Slice.as_view(a64_fp_pool), false, MASK_A64_CALLEE_FP, inout next_spill_bytes)
+    } else {
+        // 12 allocatable x86-64 GP registers with R10 and R11 reserved as scratch. Caller-saved registers come first.
+        var gp_pool: [u8; 12] = [
+            x86_64.RAX, x86_64.RCX, x86_64.RDX, x86_64.RSI, x86_64.RDI, x86_64.R8, x86_64.R9,
+            x86_64.RBX, x86_64.R12, x86_64.R13, x86_64.R14, x86_64.R15,
+        ]
+        // 14 allocatable XMM registers (XMM14 and XMM15 reserved as scratch).
+        var xmm_pool: [u8; 14] = [
+            x86_64.XMM0, x86_64.XMM1, x86_64.XMM2, x86_64.XMM3, x86_64.XMM4, x86_64.XMM5, x86_64.XMM6,
+            x86_64.XMM7, x86_64.XMM8, x86_64.XMM9, x86_64.XMM10, x86_64.XMM11, x86_64.XMM12, x86_64.XMM13,
+        ]
+        allocate_pool(inout f, inout gp_ivs, peer_vreg, avoid_vreg, Slice.as_view(gp_pool), true, MASK_CALLEE_GP, inout next_spill_bytes)
+        allocate_pool(inout f, inout xmm_ivs, peer_vreg, avoid_vreg, Slice.as_view(xmm_pool), false, 0u32, inout next_spill_bytes)
+    }
     f.spill_frame_bytes = next_spill_bytes
+}
+
+// Allocates physical x86-64 GP and XMM registers, rematerialization flags, and spill slots for f.
+pub fn allocate_registers(inout f: lir.LirFunc) needs Alloc {
+    allocate_registers_for_arch(inout f, ARCH_X64)
 }
 
 // ============================================================================
@@ -983,7 +1037,7 @@ test "linear scan regalloc reserves R15 when uses_scratch is true" {
     for vi in 0usize..nv {
         assert(f.vreg_phys[vi] != x86_64.R15)
     }
-    assert((f.used_callee_gp_mask & (1u16 << u16.from(x86_64.R15))) == 0u16)
+    assert((f.used_callee_gp_mask & (1u32 << u32.from(x86_64.R15))) == 0u32)
 }
 
 test "linear scan retains multi-use depth-0 float constant and rematerializes single-use" {
@@ -1011,4 +1065,69 @@ test "linear scan retains multi-use depth-0 float constant and rematerializes si
     assert(f.vreg_is_remat[usize.from(vk_multi)] == 0u8)
     assert(f.vreg_phys[usize.from(vk_multi)] != lir.PHYS_NONE)
     assert(f.vreg_is_remat[usize.from(vk_single)] == 1u8)
+}
+
+test "linear scan regalloc supports AArch64 callee-saved GP and FP pools and preserves reserved regs" {
+    var f = lir.new_func(0u32, lir.LIR_RET_DEFAULT)
+    let entry = lir.new_block(inout f, 0u32)
+
+    let p0 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let _ = lir.append_inst(inout f, entry, lir.LI_PARAM_GP, p0, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let fp0 = lir.new_vreg(inout f, lir.VCLASS_XMM, 64u8, false)
+    let _ = lir.append_inst(inout f, entry, lir.LI_PARAM_XMM, fp0, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+
+    // Create 28 simultaneously live GP values (> 25 AArch64 GP regs) to exercise X19..X28 and spilling.
+    let c1 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let _ = lir.append_inst(inout f, entry, lir.LI_CONST_I, c1, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 3u64, 0u32, 0u8)
+    var live_gp = Vec.[u32].with_capacity(28usize)
+    var prev_g = p0
+    for _ in 0usize..28usize {
+        let vk = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+        let _ = lir.append_inst(inout f, entry, lir.LI_WRAP_ADD, vk, prev_g, c1, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+        Vec.push(inout live_gp, vk)
+        prev_g = vk
+    }
+
+    // Issue a call while fp0 is live across it so AArch64 assigns fp0 to callee-saved D8..D15 without spilling.
+    var empty_args = Vec.[u32].new()
+    var empty_kinds = Vec.[u8].new()
+    let cdi = lir.add_call_desc(inout f, 1u32, lir.LIR_RET_DEFAULT, Vec.as_slice(empty_args), Vec.as_slice(empty_kinds))
+    let call_res = lir.new_vreg(inout f, lir.VCLASS_XMM, 64u8, false)
+    let _ = lir.append_inst(inout f, entry, lir.LI_CALL_DIRECT, call_res, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, cdi, 0u8)
+    let fsum = lir.new_vreg(inout f, lir.VCLASS_XMM, 64u8, false)
+    let _ = lir.append_inst(inout f, entry, lir.LI_FADD, fsum, fp0, call_res, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+
+    // Consume all live GP values and fold fsum into the return.
+    var acc = live_gp[0usize]
+    for k in 1usize..Vec.len(live_gp) {
+        let nxt = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+        let _ = lir.append_inst(inout f, entry, lir.LI_WRAP_ADD, nxt, acc, live_gp[k], lir.INVALID_VREG, 0u64, 0u32, 0u8)
+        acc = nxt
+    }
+    let fi_bits = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let _ = lir.append_inst(inout f, entry, lir.LI_BITCAST_XMM_TO_GP, fi_bits, fsum, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let out_v = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let _ = lir.append_inst(inout f, entry, lir.LI_WRAP_ADD, out_v, acc, fi_bits, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_RET, lir.INVALID_VREG, out_v, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+
+    let _ = lir_opt.compute_cfg_and_doms(inout f)
+    allocate_registers_for_arch(inout f, ARCH_A64)
+
+    // Verify reserved GP (X15..X18, X29..X31) and FP (V29..V31) registers are never allocated.
+    let nv = lir.vreg_count(f)
+    for vi in 1usize..nv {
+        let r = f.vreg_phys[vi]
+        if r == lir.PHYS_NONE { continue }
+        if f.vreg_class[vi] == lir.VCLASS_GP {
+            assert((r != 15u8) and (r != 16u8) and (r != 17u8) and (r != 18u8) and (r < 29u8))
+        } else {
+            assert(r < 29u8)
+        }
+    }
+    // fp0 crosses a call and must receive a callee-saved V8..V15 register.
+    let fp0_r = f.vreg_phys[usize.from(fp0)]
+    assert((fp0_r >= 8u8) and (fp0_r <= 15u8))
+    assert((f.used_callee_fp_mask & (1u32 << u32.from(fp0_r))) != 0u32)
+    assert(f.used_callee_gp_mask != 0u32)
+    assert(f.spill_frame_bytes > 0u32)
 }
