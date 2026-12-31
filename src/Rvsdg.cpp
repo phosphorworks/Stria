@@ -3149,6 +3149,19 @@ private:
         case TargetKind::FloatSqrt:
         case TargetKind::SimdSqrt:
             return m_graph.addNode(region, RvsdgOp::FloatSqrt, ty, sp, id, argVals, 0, 0, 0, fpFlags(ty));
+        case TargetKind::FloatBitsOp:
+            if (argVals.size() == 1U) {
+                return m_graph.addNode(region, RvsdgOp::Bitcast, ty, sp, id, argVals, 0, 0, 0, kRvsdgFlagPure);
+            }
+            {
+                std::vector<RvsdgNodeId> ins;
+                ins.reserve(1 + argVals.size());
+                ins.push_back(m_state);
+                ins.insert(ins.end(), argVals.begin(), argVals.end());
+                const RvsdgNodeId on = m_graph.addNode(region, RvsdgOp::OpaqueExpr, ty, sp, id, ins);
+                m_state = on;
+                return on;
+            }
         case TargetKind::SimdExtract:
             return m_graph.addNode(region, RvsdgOp::SimdExtract, ty, sp, id, argVals, 0, 0, 0, kRvsdgFlagPure);
         case TargetKind::SimdInsert:

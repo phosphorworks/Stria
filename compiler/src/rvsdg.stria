@@ -3062,14 +3062,14 @@ fn try_lower_place_ref(
         if (ck == ast.NODE_FIELD_EXPR) and (types.kind_of(sr.types, bt) == types.TK_STRUCT) {
             let sp_idx = usize.from(types.payload_of(sr.types, bt))
             let fc = Vec.len(sr.types.structs[sp_idx].fields)
-            var fidx = INVALID_NODE
+            var fidx = sema.INVALID_INDEX
             for fi in 0usize..fc {
                 if sr.types.structs[sp_idx].fields[fi].name == pool.names[ci] {
                     fidx = u32.trunc(fi)
                     break
                 }
             }
-            if fidx == INVALID_NODE { return INVALID_NODE }
+            if fidx == sema.INVALID_INDEX { return INVALID_NODE }
             Vec.push(inout fp_rev, fidx)
         } else if ck == ast.NODE_TUPLE_INDEX_EXPR {
             match parse_int_u64(intern.get(strings, pool.names[ci])) {
@@ -3465,6 +3465,9 @@ fn lower_call_expr(
         if mn == "sqrt" {
             return add_node(inout g, region, OP_FLOAT_SQRT, ty, sp, id, Vec.as_slice(arg_vals), 0u64, 0u32, 0u32, builder_fp_flags(b, sr.types, ty))
         }
+    }
+    if (tk == sema.TGT_FLOAT_BITS_OP) and (Vec.len(arg_vals) == 1usize) {
+        return add_node(inout g, region, OP_BITCAST, ty, sp, id, Vec.as_slice(arg_vals), 0u64, 0u32, 0u32, FLAG_PURE)
     }
     if tk == sema.TGT_SIMD_OP {
         let mn = callee_method_name(pool, strings, id)
@@ -7091,4 +7094,35 @@ test "rvsdg parallel chunk merge remaps OP_CATCH catch regions" {
     }
     assert(!String.is_empty(j_s))
     assert(String.as_str(j_s) == String.as_str(j_p))
+}
+
+test "rvsdg lowers zero-index struct field place refs and float bitcasts without opaque nodes" {
+    let src = "module rv_zero_field_and_bits\nstruct Holder {\n    first_vec: Vec[u32],\n    second: u64,\n}\nfn touch_first(inout h: Holder, x: f64) -> u64 needs Alloc {\n    Vec.push(inout h.first_vec, 7u32)\n    let s = Vec.as_mut_slice(inout h.first_vec)\n    let b = f64.to_bits(x)\n    let y = f64.from_bits(b & 0x7FFF_FFFF_FFFF_FFFFu64)\n    u64.from(s[0usize]) +% f64.to_bits(y)\n}\nfn main() -> i32 { 0 }\n"
+    var sm = source.new()
+    var strings = intern.new()
+    var pool = ast.new()
+    var diags = diag.new()
+    let prog = modules.program_from_single_source("rv_zero_field_and_bits.stria", src, false, inout sm, inout strings, inout pool, inout diags)
+    let sr = sema.check_program(inout pool, prog, inout strings, inout diags)
+    assert(!diag.has_errors(diags))
+
+    let empty = Vec.[u8].new()
+    let rm = build_and_optimize_filtered(pool, strings, sr, Vec.as_slice(empty))
+    var bitcast_cnt: u32 = 0u32
+    var zero_fp_refs: u32 = 0u32
+    for ni in 1usize..Vec.len(rm.graph.node_ops) {
+        let op = rm.graph.node_ops[ni]
+        assert(op != OP_OPAQUE_EXPR)
+        assert(op != OP_OPAQUE_STMT)
+        if op == OP_BITCAST {
+            bitcast_cnt = bitcast_cnt + 1u32
+        } else if (op == OP_LOCAL_REF) and (rm.graph.node_aux2[ni] == 1u32) {
+            let fps = usize.trunc(rm.graph.node_imm_u64[ni])
+            if rm.graph.field_path_pool[fps] == 0u32 {
+                zero_fp_refs = zero_fp_refs + 1u32
+            }
+        }
+    }
+    assert(bitcast_cnt >= 3u32)
+    assert(zero_fp_refs >= 2u32)
 }

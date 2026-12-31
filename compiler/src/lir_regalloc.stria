@@ -679,8 +679,10 @@ pub fn allocate_registers(inout f: lir.LirFunc) needs Alloc {
             let dop = f.inst_op[usize.from(di)]
             if (dop == lir.LI_CONST_I) or (dop == lir.LI_CONST_F32) or (dop == lir.LI_CONST_F64) {
                 remat = true
-                // Rematerialize non-loop constants eagerly so immediate and RIP-folded uses emit no dead loads.
-                if (iv_weight[vi] <= 4u64) and (f.blk_loop_depth[usize.from(f.inst_blk[usize.from(di)])] == 0u32) {
+                // Eagerly rematerialize integer constants and single-use depth-0 float constants.
+                // Retain multi-use float constants in free XMM registers to avoid repeated memory loads.
+                let eager_limit: u64 = if dop == lir.LI_CONST_I { 4u64 } else { 2u64 }
+                if (iv_weight[vi] <= eager_limit) and (f.blk_loop_depth[usize.from(f.inst_blk[usize.from(di)])] == 0u32) {
                     f.vreg_phys[vi] = lir.PHYS_NONE
                     f.vreg_is_remat[vi] = 1u8
                     f.vreg_remat_op[vi] = dop
@@ -982,4 +984,31 @@ test "linear scan regalloc reserves R15 when uses_scratch is true" {
         assert(f.vreg_phys[vi] != x86_64.R15)
     }
     assert((f.used_callee_gp_mask & (1u16 << u16.from(x86_64.R15))) == 0u16)
+}
+
+test "linear scan retains multi-use depth-0 float constant and rematerializes single-use" {
+    var f = lir.new_func(0u32, lir.LIR_RET_DEFAULT)
+    let entry = lir.new_block(inout f, 0u32)
+
+    let vx = lir.new_vreg(inout f, lir.VCLASS_XMM, 64u8, false)
+    let vk_multi = lir.new_vreg(inout f, lir.VCLASS_XMM, 64u8, false)
+    let vk_single = lir.new_vreg(inout f, lir.VCLASS_XMM, 64u8, false)
+    let vt0 = lir.new_vreg(inout f, lir.VCLASS_XMM, 64u8, false)
+    let vt1 = lir.new_vreg(inout f, lir.VCLASS_XMM, 64u8, false)
+    let vt2 = lir.new_vreg(inout f, lir.VCLASS_XMM, 64u8, false)
+
+    let _ = lir.append_inst(inout f, entry, lir.LI_PARAM_XMM, vx, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_CONST_F64, vk_multi, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, bitcast.[u64](1.375), 0u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_CONST_F64, vk_single, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, bitcast.[u64](2.25), 0u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_FMUL, vt0, vx, vk_multi, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_FADD, vt1, vt0, vk_multi, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_FADD, vt2, vt1, vk_single, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_RET, lir.INVALID_VREG, vt2, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+
+    let _ = lir_opt.compute_cfg_and_doms(inout f)
+    allocate_registers(inout f)
+
+    assert(f.vreg_is_remat[usize.from(vk_multi)] == 0u8)
+    assert(f.vreg_phys[usize.from(vk_multi)] != lir.PHYS_NONE)
+    assert(f.vreg_is_remat[usize.from(vk_single)] == 1u8)
 }
