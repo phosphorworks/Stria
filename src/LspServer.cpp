@@ -5665,6 +5665,8 @@ private:
                 {"workgroup", "@workgroup"},
                 {"early_fragment_tests", "@early_fragment_tests"},
                 {"depth", "@depth(greater | less | unchanged)"},
+                {"spirv_ext", "@spirv_ext(\"SPV_...\")"},
+                {"spirv_cap", "@spirv_cap(Capability)"},
                 {"interp", "@interp(flat | noperspective | centroid | sample)"},
                 {"flat_interp", "@flat_interp"},
                 {"flat", "@flat"},

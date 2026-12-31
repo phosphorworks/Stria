@@ -1072,6 +1072,12 @@ public:
                             } else if ((aname == "early_fragment_tests" || aname == "depth") && !hasFragment) {
                                 m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[aitem],
                                               "'@" + std::string(aname) + "' is only valid on '@fragment' functions");
+                            } else if ((aname == "spirv_ext" || aname == "spirv_cap")
+                                       && !(hasCompute || hasVertex || hasFragment)) {
+                                m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[aitem],
+                                              "'@" + std::string(aname)
+                                                  + "' is only valid on '@compute', '@vertex' or '@fragment' shader "
+                                                    "entry points");
                             }
                         }
                     }
@@ -1486,6 +1492,7 @@ public:
             }
         }
         resolveComputeWorkgroupSizes();
+        resolveShaderSpirvAttrs();
 
         // Validate '@attr' struct definitions and evaluate custom annotations before static assertions and bodies.
         validateAndCollectCustomAttrs(realModCount);
@@ -5993,6 +6000,255 @@ private:
         }
     }
 
+    static bool isCuratedSpirvExt(std::string_view name)
+    {
+        return name == "SPV_KHR_storage_buffer_storage_class" || name == "SPV_KHR_16bit_storage"
+            || name == "SPV_KHR_8bit_storage" || name == "SPV_KHR_float_controls"
+            || name == "SPV_KHR_shader_draw_parameters" || name == "SPV_KHR_multiview" || name == "SPV_KHR_device_group"
+            || name == "SPV_KHR_variable_pointers" || name == "SPV_KHR_vulkan_memory_model"
+            || name == "SPV_KHR_non_semantic_info" || name == "SPV_KHR_physical_storage_buffer"
+            || name == "SPV_KHR_terminate_invocation" || name == "SPV_KHR_shader_ballot"
+            || name == "SPV_KHR_shader_clock" || name == "SPV_KHR_subgroup_vote"
+            || name == "SPV_EXT_descriptor_indexing" || name == "SPV_EXT_demote_to_helper_invocation"
+            || name == "SPV_EXT_shader_viewport_index_layer" || name == "SPV_EXT_shader_stencil_export"
+            || name == "SPV_EXT_fragment_shader_interlock" || name == "SPV_KHR_post_depth_coverage"
+            || name == "SPV_KHR_ray_query" || name == "SPV_KHR_ray_tracing" || name == "SPV_KHR_fragment_shading_rate"
+            || name == "SPV_KHR_integer_dot_product" || name == "SPV_KHR_maximal_reconvergence"
+            || name == "SPV_EXT_mesh_shader" || name == "SPV_KHR_fragment_shader_barycentric"
+            || name == "SPV_KHR_subgroup_rotate" || name == "SPV_KHR_workgroup_memory_explicit_layout"
+            || name == "SPV_EXT_shader_atomic_float_add" || name == "SPV_EXT_shader_atomic_float_min_max"
+            || name == "SPV_EXT_shader_image_int64" || name == "SPV_KHR_shader_atomic_counter_ops";
+    }
+
+    struct CuratedSpirvCapSpec
+    {
+        std::string_view name;
+        uint32_t capId;
+        std::string_view requiredExt;
+    };
+
+    static bool lookupCuratedSpirvCap(std::string_view name, uint32_t& outCapId, std::string_view& outRequiredExt)
+    {
+        static constexpr CuratedSpirvCapSpec kCaps[] = {
+            {"Shader", 1U, ""},
+            {"Float16", 9U, ""},
+            {"Float64", 10U, ""},
+            {"Int64", 11U, ""},
+            {"Int64Atomics", 12U, ""},
+            {"Int16", 22U, ""},
+            {"GeometryPointSize", 24U, ""},
+            {"ClipDistance", 32U, ""},
+            {"CullDistance", 33U, ""},
+            {"ImageCubeArray", 34U, ""},
+            {"SampleRateShading", 35U, ""},
+            {"Int8", 39U, ""},
+            {"MinLod", 42U, ""},
+            {"Sampled1D", 43U, ""},
+            {"Image1D", 44U, ""},
+            {"SampledCubeArray", 45U, ""},
+            {"StorageImageExtendedFormats", 49U, ""},
+            {"ImageQuery", 50U, ""},
+            {"DerivativeControl", 51U, ""},
+            {"StorageImageReadWithoutFormat", 55U, ""},
+            {"StorageImageWriteWithoutFormat", 56U, ""},
+            {"GroupNonUniform", 61U, ""},
+            {"GroupNonUniformVote", 62U, ""},
+            {"GroupNonUniformArithmetic", 63U, ""},
+            {"GroupNonUniformBallot", 64U, ""},
+            {"GroupNonUniformShuffle", 65U, ""},
+            {"GroupNonUniformShuffleRelative", 66U, ""},
+            {"GroupNonUniformClustered", 67U, ""},
+            {"GroupNonUniformQuad", 68U, ""},
+            {"ShaderLayer", 69U, ""},
+            {"ShaderViewportIndex", 70U, ""},
+            {"SubgroupBallotKHR", 4423U, "SPV_KHR_shader_ballot"},
+            {"DrawParameters", 4427U, ""},
+            {"SubgroupVoteKHR", 4431U, "SPV_KHR_subgroup_vote"},
+            {"StorageBuffer16BitAccess", 4433U, ""},
+            {"UniformAndStorageBuffer16BitAccess", 4434U, ""},
+            {"StoragePushConstant16", 4435U, ""},
+            {"DeviceGroup", 4437U, ""},
+            {"MultiView", 4439U, ""},
+            {"VariablePointersStorageBuffer", 4441U, ""},
+            {"VariablePointers", 4442U, ""},
+            {"StorageBuffer8BitAccess", 4448U, ""},
+            {"UniformAndStorageBuffer8BitAccess", 4449U, ""},
+            {"StoragePushConstant8", 4450U, ""},
+            {"DenormPreserve", 4464U, ""},
+            {"DenormFlushToZero", 4465U, ""},
+            {"SignedZeroInfNanPreserve", 4466U, ""},
+            {"RoundingModeRTE", 4467U, ""},
+            {"RoundingModeRTZ", 4468U, ""},
+            {"RayQueryKHR", 4472U, "SPV_KHR_ray_query"},
+            {"StencilExportEXT", 5013U, "SPV_EXT_shader_stencil_export"},
+            {"ShaderClockKHR", 5055U, "SPV_KHR_shader_clock"},
+            {"FragmentBarycentricKHR", 5284U, "SPV_KHR_fragment_shader_barycentric"},
+            {"ShaderNonUniform", 5301U, ""},
+            {"RuntimeDescriptorArray", 5302U, ""},
+            {"UniformBufferArrayNonUniformIndexing", 5306U, ""},
+            {"SampledImageArrayNonUniformIndexing", 5307U, ""},
+            {"StorageBufferArrayNonUniformIndexing", 5308U, ""},
+            {"StorageImageArrayNonUniformIndexing", 5309U, ""},
+            {"PhysicalStorageBufferAddresses", 5347U, ""},
+            {"FragmentShaderSampleInterlockEXT", 5363U, "SPV_EXT_fragment_shader_interlock"},
+            {"FragmentShaderPixelInterlockEXT", 5378U, "SPV_EXT_fragment_shader_interlock"},
+            {"DemoteToHelperInvocation", 5379U, "SPV_EXT_demote_to_helper_invocation"},
+            {"DotProductInputAll", 6016U, "SPV_KHR_integer_dot_product"},
+            {"DotProductInput4x8Bit", 6017U, "SPV_KHR_integer_dot_product"},
+            {"DotProductInput4x8BitPacked", 6018U, "SPV_KHR_integer_dot_product"},
+            {"DotProduct", 6019U, "SPV_KHR_integer_dot_product"},
+        };
+        for (const auto& entry : kCaps) {
+            if (entry.name == name) {
+                outCapId = entry.capId;
+                outRequiredExt = entry.requiredExt;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static void addUniqueSpirvExt(std::vector<std::string>& exts, std::string_view name)
+    {
+        for (const auto& existing : exts) {
+            if (existing == name) {
+                return;
+            }
+        }
+        exts.emplace_back(name);
+    }
+
+    static void addUniqueSpirvCap(std::vector<SpirvCapEntry>& caps, std::string_view name, uint32_t capId)
+    {
+        for (const auto& existing : caps) {
+            if (existing.capId == capId) {
+                return;
+            }
+        }
+        caps.push_back(SpirvCapEntry{std::string(name), capId});
+    }
+
+    void resolveShaderSpirvAttrs()
+    {
+        const size_t kcount = m_out.kernels.size();
+        for (size_t kidx = 0; kidx < kcount; ++kidx) {
+            const uint32_t fnIdx = m_out.kernels[kidx].fnIdx;
+            const NodeId decl = m_out.fns[fnIdx].declNode;
+            if (decl == kInvalidNode) {
+                continue;
+            }
+            const uint32_t modId = m_out.fns[fnIdx].moduleId;
+            const uint32_t ls = m_ast.a[decl];
+            const uint32_t lc = m_ast.b[decl];
+            std::vector<std::string> exts;
+            std::vector<SpirvCapEntry> caps;
+            for (uint32_t i = 0; i < lc; ++i) {
+                const NodeId item = listItem(ls, i);
+                if (item == kInvalidNode || m_ast.kinds[item] != NodeKind::Attr) {
+                    continue;
+                }
+                const std::string_view aname = m_strings.view(m_ast.names[item]);
+                if (aname == "spirv_ext") {
+                    const uint32_t as = m_ast.a[item];
+                    const uint32_t ac = m_ast.b[item];
+                    if (ac == 0U) {
+                        m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[item],
+                                      "'@spirv_ext' requires at least 1 SPIR-V extension name string");
+                        continue;
+                    }
+                    for (uint32_t j = 0; j < ac; ++j) {
+                        const NodeId arg = listItem(as, j);
+                        if (arg == kInvalidNode || m_ast.kinds[arg] != NodeKind::AttrArg
+                            || m_ast.names[arg] != kInvalidSym || m_ast.a[arg] == kInvalidNode) {
+                            m_diags.error("E_SEMA_SHADER_ATTR",
+                                          arg != kInvalidNode ? m_ast.spans[arg] : m_ast.spans[item],
+                                          "'@spirv_ext' expects positional constant 'Str' extension names");
+                            continue;
+                        }
+                        const NodeId valNode = m_ast.a[arg];
+                        const uint32_t prevMod = m_curMod;
+                        m_curMod = modId;
+                        resetFnLocalState();
+                        ensureNodeCapacity();
+                        const size_t errsBefore = m_diags.diagnostics().size();
+                        const TypeId argTy = checkExpr(valNode, kStrType);
+                        std::string extName;
+                        bool gotStr = false;
+                        if (m_diags.diagnostics().size() == errsBefore && argTy == kStrType
+                            && !exprUsesSpecConst(valNode)) {
+                            std::unordered_set<uint32_t> evalVisiting;
+                            ConstValue cv;
+                            if (evalConstValue(valNode, cv, evalVisiting)) {
+                                if (cv.kind == ConstValue::Kind::Str) {
+                                    extName = cv.strVal;
+                                    gotStr = true;
+                                } else if (cv.kind == ConstValue::Kind::Embed
+                                           && cv.unsignedVal < m_out.embeddedAssets.size()) {
+                                    const auto& bytes = m_out.embeddedAssets[static_cast<size_t>(cv.unsignedVal)].bytes;
+                                    extName.assign(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+                                    gotStr = true;
+                                }
+                            }
+                        }
+                        m_curMod = prevMod;
+                        if (!gotStr || extName.empty()) {
+                            if (m_diags.diagnostics().size() == errsBefore) {
+                                m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[valNode],
+                                              "'@spirv_ext' argument must be a non-empty compile-time constant 'Str'");
+                            }
+                            continue;
+                        }
+                        if (!isCuratedSpirvExt(extName)) {
+                            m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[valNode],
+                                          "unsupported SPIR-V extension '" + extName + "'",
+                                          "use @embed_bytes(\"shader.spv\") to bundle precompiled SPIR-V binaries for "
+                                          "uncurated extensions");
+                            continue;
+                        }
+                        addUniqueSpirvExt(exts, extName);
+                    }
+                } else if (aname == "spirv_cap") {
+                    const uint32_t as = m_ast.a[item];
+                    const uint32_t ac = m_ast.b[item];
+                    if (ac == 0U) {
+                        m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[item],
+                                      "'@spirv_cap' requires at least 1 SPIR-V capability identifier");
+                        continue;
+                    }
+                    for (uint32_t j = 0; j < ac; ++j) {
+                        const NodeId arg = listItem(as, j);
+                        if (arg == kInvalidNode || m_ast.kinds[arg] != NodeKind::AttrArg
+                            || m_ast.names[arg] != kInvalidSym || m_ast.a[arg] == kInvalidNode
+                            || m_ast.kinds[m_ast.a[arg]] != NodeKind::IdentExpr) {
+                            m_diags.error("E_SEMA_SHADER_ATTR",
+                                          arg != kInvalidNode ? m_ast.spans[arg] : m_ast.spans[item],
+                                          "'@spirv_cap' expects curated SPIR-V capability identifiers such as "
+                                          "'Float64'");
+                            continue;
+                        }
+                        const NodeId valNode = m_ast.a[arg];
+                        const std::string_view capName = m_strings.view(m_ast.names[valNode]);
+                        uint32_t capId = 0U;
+                        std::string_view reqExt;
+                        if (!lookupCuratedSpirvCap(capName, capId, reqExt)) {
+                            m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[valNode],
+                                          "unsupported SPIR-V capability '" + std::string(capName) + "'",
+                                          "use @embed_bytes(\"shader.spv\") to bundle precompiled SPIR-V binaries for "
+                                          "uncurated capabilities");
+                            continue;
+                        }
+                        addUniqueSpirvCap(caps, capName, capId);
+                        if (!reqExt.empty()) {
+                            addUniqueSpirvExt(exts, reqExt);
+                        }
+                    }
+                }
+            }
+            m_out.kernels[kidx].spirvExts = std::move(exts);
+            m_out.kernels[kidx].spirvCaps = std::move(caps);
+        }
+    }
+
     struct ParsedShaderSlotAttrs
     {
         bool hasLocation = false;
@@ -10142,7 +10398,7 @@ private:
             || name == "no_drop_alloc" || name == "cold" || name == "opt" || name == "spec_const" || name == "location"
             || name == "builtin" || name == "interp" || name == "flat_interp" || name == "binding" || name == "format"
             || name == "readonly" || name == "writeonly" || name == "index" || name == "workgroup" || name == "inline"
-            || name == "deprecated";
+            || name == "deprecated" || name == "spirv_ext" || name == "spirv_cap";
     }
 
     static bool isBuiltinAttrAllowedOnTarget(CustomAttrTargetKind targetKind, bool isImplMethod, std::string_view name)
@@ -10170,8 +10426,9 @@ private:
                     || name == "cold" || name == "opt";
             }
             return name == "extern" || name == "compute" || name == "vertex" || name == "fragment"
-                || name == "early_fragment_tests" || name == "depth" || name == "tailcall" || name == "target"
-                || name == "no_drop_alloc" || name == "export" || name == "cold" || name == "opt";
+                || name == "early_fragment_tests" || name == "depth" || name == "spirv_ext" || name == "spirv_cap"
+                || name == "tailcall" || name == "target" || name == "no_drop_alloc" || name == "export"
+                || name == "cold" || name == "opt";
         }
         return false;
     }
@@ -10350,7 +10607,8 @@ private:
             }
             if (targetKind == CustomAttrTargetKind::Fn && isImplMethod
                 && (aname == "extern" || aname == "compute" || aname == "vertex" || aname == "fragment"
-                    || aname == "early_fragment_tests" || aname == "depth")) {
+                    || aname == "early_fragment_tests" || aname == "depth" || aname == "spirv_ext"
+                    || aname == "spirv_cap")) {
                 continue;
             }
             if (isReservedBuiltinAttrName(aname)) {
@@ -10467,10 +10725,17 @@ private:
     {
         for (uint32_t i = 0; i < listCount; ++i) {
             const NodeId item = listItem(listStart, i);
-            if (item != kInvalidNode && m_ast.kinds[item] == NodeKind::Attr
-                && m_strings.view(m_ast.names[item]) == "attr") {
+            if (item == kInvalidNode || m_ast.kinds[item] != NodeKind::Attr) {
+                continue;
+            }
+            const std::string_view aname = m_strings.view(m_ast.names[item]);
+            if (aname == "attr") {
                 m_diags.error("E_SEMA_ATTR_INVALID", m_ast.spans[item],
                               "'@attr' is only valid on 'struct' declarations");
+            } else if (aname == "spirv_ext" || aname == "spirv_cap") {
+                m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[item],
+                              "'@" + std::string(aname)
+                                  + "' is only valid on '@compute', '@vertex' or '@fragment' shader entry points");
             }
         }
     }
@@ -10744,7 +11009,17 @@ private:
                     }
                 } else if (dk == NodeKind::TypeDecl || dk == NodeKind::CapDecl || dk == NodeKind::CapsetDecl
                            || dk == NodeKind::TraitDecl) {
-                    rejectAttrOnDeclList(m_ast.a[decl], m_ast.b[decl]);
+                    const uint32_t ls = m_ast.a[decl];
+                    const uint32_t lc = m_ast.b[decl];
+                    rejectAttrOnDeclList(ls, lc);
+                    if (dk == NodeKind::CapDecl || dk == NodeKind::TraitDecl) {
+                        for (uint32_t j = 0; j < lc; ++j) {
+                            const NodeId item = listItem(ls, j);
+                            if (item != kInvalidNode && m_ast.kinds[item] == NodeKind::FnDecl) {
+                                rejectAttrOnDeclList(m_ast.a[item], m_ast.b[item]);
+                            }
+                        }
+                    }
                 } else if (dk == NodeKind::TestDecl || dk == NodeKind::OverlayDecl || dk == NodeKind::ImportDecl
                            || dk == NodeKind::CImportDecl || dk == NodeKind::CppImportDecl
                            || dk == NodeKind::StaticAssertDecl) {
@@ -12599,7 +12874,8 @@ private:
                             }
                             const std::string_view aname = m_strings.view(m_ast.names[ait]);
                             if (aname == "extern" || aname == "compute" || aname == "vertex" || aname == "fragment"
-                                || aname == "early_fragment_tests" || aname == "depth") {
+                                || aname == "early_fragment_tests" || aname == "depth" || aname == "spirv_ext"
+                                || aname == "spirv_cap") {
                                 m_diags.error("E_SEMA_IMPL_ATTR_UNSUPPORTED", m_ast.spans[ait],
                                               "method '" + std::string(m_strings.view(mname))
                                                   + "' inside 'impl' cannot use '@extern' or shader attributes");
