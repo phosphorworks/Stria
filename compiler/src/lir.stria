@@ -42,13 +42,17 @@ pub const BITOP_REVBITS: u32 = 3u32
 // Low 3 bits (0x07) hold CMP_* on LI_BR_CMP and non-branch flags elsewhere.
 pub const CMP_MASK: u8 = 0x07u8
 pub const IFLAG_READONLY: u8 = 1u8
+pub const IFLAG_PUSH_BY_PTR: u8 = 1u8
+pub const IFLAG_RESERVE_ADD_LEN: u8 = 1u8
 pub const IFLAG_SRC_SIGNED: u8 = 2u8
+pub const IFLAG_STACK_BUF: u8 = 2u8
 pub const IFLAG_SIMD_COPY: u8 = 4u8
 pub const IFLAG_SIGNED: u8 = 8u8
 pub const IFLAG_NO_TRAP: u8 = 16u8
 pub const IFLAG_SAT: u8 = 32u8
 pub const IFLAG_FLOAT: u8 = 64u8
 pub const IFLAG_IMMUTABLE: u8 = 128u8
+pub const IFLAG_RODATA_STR: u8 = 128u8
 
 // Call argument ABI kinds stored in call_arg_kind_pool.
 pub const CARG_GP: u8 = 0u8
@@ -142,6 +146,14 @@ pub const LI_RET: u16 = 76u16
 pub const LI_TRAP: u16 = 77u16
 pub const LI_CALL_RET3: u16 = 78u16
 pub const LI_FAIL_RET: u16 = 79u16
+pub const LI_DROP_SLOT: u16 = 80u16
+pub const LI_VEC_RESERVE: u16 = 81u16
+pub const LI_STRING_APPEND: u16 = 82u16
+pub const LI_STRING_PUSH_CHAR: u16 = 83u16
+pub const LI_WITH_ALLOC_ENTER: u16 = 84u16
+pub const LI_WITH_ALLOC_EXIT: u16 = 85u16
+pub const LI_MEMCPY_DYN: u16 = 86u16
+pub const LI_MEMSET_DYN: u16 = 87u16
 
 // Flat Structure-of-Arrays SSA LIR function representation.
 pub struct LirFunc {
@@ -214,6 +226,9 @@ pub struct LirFunc {
     stack_alloc_aligns: Vec[u32],
     stack_alloc_offsets: Vec[i32],
 
+    // Decoded string literal pool for LI_RODATA_ADDR with IFLAG_RODATA_STR.
+    str_lit_pool: Vec[String],
+
     // Computed RPO order and register allocator outputs.
     rpo_order: Vec[u32],
     used_callee_gp_mask: u32,
@@ -277,6 +292,7 @@ pub fn new_func(fn_idx: u32, ret_abi: u8) -> LirFunc needs Alloc {
         stack_alloc_sizes: Vec.[u32].new(),
         stack_alloc_aligns: Vec.[u32].new(),
         stack_alloc_offsets: Vec.[i32].new(),
+        str_lit_pool: Vec.[String].new(),
         rpo_order: Vec.[u32].with_capacity(16usize),
         used_callee_gp_mask: 0u32,
         used_callee_fp_mask: 0u32,
@@ -307,6 +323,12 @@ pub fn block_count(in f: LirFunc) -> usize {
 
 pub fn inst_count(in f: LirFunc) -> usize {
     Vec.len(f.inst_op)
+}
+
+pub fn add_str_lit(inout f: LirFunc, s: String) -> u32 needs Alloc {
+    let id = u32.trunc(Vec.len(f.str_lit_pool))
+    Vec.push(inout f.str_lit_pool, move s)
+    id
 }
 
 pub fn new_vreg(inout f: LirFunc, vclass: u8, width: u8, is_signed: bool) -> u32 needs Alloc {
@@ -930,6 +952,14 @@ pub fn op_name(op: u16) -> Str {
     if op == LI_RET { return "ret" }
     if op == LI_FAIL_RET { return "fail_ret" }
     if op == LI_TRAP { return "trap" }
+    if op == LI_DROP_SLOT { return "drop_slot" }
+    if op == LI_VEC_RESERVE { return "vec_reserve" }
+    if op == LI_STRING_APPEND { return "string_append" }
+    if op == LI_STRING_PUSH_CHAR { return "string_push_char" }
+    if op == LI_WITH_ALLOC_ENTER { return "with_alloc_enter" }
+    if op == LI_WITH_ALLOC_EXIT { return "with_alloc_exit" }
+    if op == LI_MEMCPY_DYN { return "memcpy_dyn" }
+    if op == LI_MEMSET_DYN { return "memset_dyn" }
     "invalid"
 }
 
@@ -1001,8 +1031,15 @@ fn verify_regclass_inst(in f: LirFunc, ii: usize) -> bool {
     if (op == LI_CONST_F32) or (op == LI_CONST_F64) or (op == LI_PARAM_XMM) {
         return (dst != INVALID_VREG) and (f.vreg_class[usize.from(dst)] == VCLASS_XMM)
     }
-    if (op == LI_CONST_I) or (op == LI_PARAM_GP) or (op == LI_RODATA_ADDR) {
+    if (op == LI_CONST_I) or (op == LI_PARAM_GP) {
         return (dst != INVALID_VREG) and (f.vreg_class[usize.from(dst)] == VCLASS_GP)
+    }
+    if op == LI_RODATA_ADDR {
+        if (dst == INVALID_VREG) or (f.vreg_class[usize.from(dst)] != VCLASS_GP) { return false }
+        if (f.inst_flags[ii] & IFLAG_RODATA_STR) != 0u8 {
+            return usize.from(f.inst_aux[ii]) < Vec.len(f.str_lit_pool)
+        }
+        return true
     }
     if op == LI_STACK_ADDR {
         return (dst != INVALID_VREG) and (f.vreg_class[usize.from(dst)] == VCLASS_GP) and
@@ -1104,12 +1141,52 @@ fn verify_regclass_inst(in f: LirFunc, ii: usize) -> bool {
     if op == LI_VEC_PUSH {
         if (dst != INVALID_VREG) or (s0 == INVALID_VREG) or (s1 == INVALID_VREG) { return false }
         if f.vreg_class[usize.from(s0)] != VCLASS_GP { return false }
+        if ((f.inst_flags[ii] & IFLAG_STACK_BUF) != 0u8) and (usize.from(u32.trunc(f.inst_imm[ii])) >= Vec.len(f.stack_alloc_sizes)) {
+            return false
+        }
+        if (f.inst_flags[ii] & IFLAG_PUSH_BY_PTR) != 0u8 {
+            return (f.inst_aux[ii] > 0u32) and (f.vreg_class[usize.from(s1)] == VCLASS_GP)
+        }
         let aux = f.inst_aux[ii]
         let esz = aux & 0xFFFFu32
         if (esz != 1u32) and (esz != 2u32) and (esz != 4u32) and (esz != 8u32) { return false }
         let want_xmm = (aux >> 16u32) != 0u32
         let want_cls = if want_xmm { VCLASS_XMM } else { VCLASS_GP }
         return f.vreg_class[usize.from(s1)] == want_cls
+    }
+    if op == LI_DROP_SLOT {
+        if ((f.inst_flags[ii] & IFLAG_STACK_BUF) != 0u8) and (usize.from(u32.trunc(f.inst_imm[ii])) >= Vec.len(f.stack_alloc_sizes)) {
+            return false
+        }
+        return (dst == INVALID_VREG) and (s0 != INVALID_VREG) and (f.vreg_class[usize.from(s0)] == VCLASS_GP)
+    }
+    if op == LI_VEC_RESERVE {
+        if ((f.inst_flags[ii] & IFLAG_STACK_BUF) != 0u8) and (usize.from(f.inst_aux[ii]) >= Vec.len(f.stack_alloc_sizes)) {
+            return false
+        }
+        return (dst == INVALID_VREG) and (s0 != INVALID_VREG) and (s1 != INVALID_VREG) and
+            (f.inst_imm[ii] > 0u64) and (f.vreg_class[usize.from(s0)] == VCLASS_GP) and
+            (f.vreg_class[usize.from(s1)] == VCLASS_GP)
+    }
+    if (op == LI_STRING_APPEND) or (op == LI_MEMCPY_DYN) or (op == LI_MEMSET_DYN) {
+        if (op == LI_STRING_APPEND) and ((f.inst_flags[ii] & IFLAG_STACK_BUF) != 0u8) and
+            (usize.from(f.inst_aux[ii]) >= Vec.len(f.stack_alloc_sizes)) {
+            return false
+        }
+        return (dst == INVALID_VREG) and (s0 != INVALID_VREG) and (s1 != INVALID_VREG) and (s2 != INVALID_VREG) and
+            (f.vreg_class[usize.from(s0)] == VCLASS_GP) and (f.vreg_class[usize.from(s1)] == VCLASS_GP) and
+            (f.vreg_class[usize.from(s2)] == VCLASS_GP)
+    }
+    if (op == LI_STRING_PUSH_CHAR) or (op == LI_WITH_ALLOC_ENTER) {
+        if (op == LI_STRING_PUSH_CHAR) and ((f.inst_flags[ii] & IFLAG_STACK_BUF) != 0u8) and
+            (usize.from(f.inst_aux[ii]) >= Vec.len(f.stack_alloc_sizes)) {
+            return false
+        }
+        return (dst == INVALID_VREG) and (s0 != INVALID_VREG) and (s1 != INVALID_VREG) and
+            (f.vreg_class[usize.from(s0)] == VCLASS_GP) and (f.vreg_class[usize.from(s1)] == VCLASS_GP)
+    }
+    if op == LI_WITH_ALLOC_EXIT {
+        return (dst == INVALID_VREG) and (s0 != INVALID_VREG) and (f.vreg_class[usize.from(s0)] == VCLASS_GP)
     }
     if op == LI_CALL_RET3 {
         let prev = f.inst_prev[ii]
@@ -1568,5 +1645,60 @@ test "verify_lir accepts valid loop with block parameters and rejects malformed 
 
     // Break regclass consistency and confirm verify_lir rejects it.
     f.vreg_class[usize.from(v_acc2)] = VCLASS_XMM
+    assert(!verify_lir(f))
+}
+
+test "verify_lir validates drop, container, alloc, bulk, and stack-promoted ops" {
+    var f = new_func(1u32, LIR_RET_DEFAULT)
+    let entry = new_block(inout f, 0u32)
+    let vec_aid = add_stack_alloc(inout f, 24u32, 8u32)
+    let buf_aid = add_stack_alloc(inout f, 256u32, 16u32)
+    let save_aid = add_stack_alloc(inout f, 40u32, 8u32)
+    let str_idx = add_str_lit(inout f, String.from_str("hello"))
+
+    let v_ctx = new_vreg(inout f, VCLASS_GP, 64u8, false)
+    let v_save = new_vreg(inout f, VCLASS_GP, 64u8, false)
+    let v_vec = new_vreg(inout f, VCLASS_GP, 64u8, false)
+    let v_str = new_vreg(inout f, VCLASS_GP, 64u8, false)
+    let v_len = new_vreg(inout f, VCLASS_GP, 64u8, false)
+    let v_byte = new_vreg(inout f, VCLASS_GP, 8u8, false)
+    let v_cp = new_vreg(inout f, VCLASS_GP, 32u8, false)
+
+    let _ = append_inst(inout f, entry, LI_PARAM_GP, v_ctx, INVALID_VREG, INVALID_VREG, INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = append_inst(inout f, entry, LI_STACK_ADDR, v_save, INVALID_VREG, INVALID_VREG, INVALID_VREG, 0u64, save_aid, 0u8)
+    let _ = append_inst(inout f, entry, LI_STACK_ADDR, v_vec, INVALID_VREG, INVALID_VREG, INVALID_VREG, 0u64, vec_aid, 0u8)
+    let ro_inst = append_inst(inout f, entry, LI_RODATA_ADDR, v_str, INVALID_VREG, INVALID_VREG, INVALID_VREG, 0u64, str_idx, IFLAG_RODATA_STR)
+    let _ = append_inst(inout f, entry, LI_CONST_I, v_len, INVALID_VREG, INVALID_VREG, INVALID_VREG, 5u64, 0u32, 0u8)
+    let _ = append_inst(inout f, entry, LI_CONST_I, v_byte, INVALID_VREG, INVALID_VREG, INVALID_VREG, 65u64, 0u32, 0u8)
+    let _ = append_inst(inout f, entry, LI_CONST_I, v_cp, INVALID_VREG, INVALID_VREG, INVALID_VREG, 97u64, 0u32, 0u8)
+    let _ = append_inst(inout f, entry, LI_WITH_ALLOC_ENTER, INVALID_VREG, v_ctx, v_save, INVALID_VREG, 0u64, 0u32, 0u8)
+    let res_inst = append_inst(inout f, entry, LI_VEC_RESERVE, INVALID_VREG, v_vec, v_len, INVALID_VREG, 1u64, buf_aid, IFLAG_RESERVE_ADD_LEN | IFLAG_STACK_BUF)
+    let _ = append_inst(inout f, entry, LI_VEC_PUSH, INVALID_VREG, v_vec, v_byte, INVALID_VREG, u64.from(buf_aid), 1u32, IFLAG_STACK_BUF)
+    let _ = append_inst(inout f, entry, LI_STRING_APPEND, INVALID_VREG, v_vec, v_str, v_len, 0u64, buf_aid, IFLAG_STACK_BUF)
+    let _ = append_inst(inout f, entry, LI_STRING_PUSH_CHAR, INVALID_VREG, v_vec, v_cp, INVALID_VREG, 0u64, buf_aid, IFLAG_STACK_BUF)
+    let _ = append_inst(inout f, entry, LI_MEMCPY_DYN, INVALID_VREG, v_vec, v_str, v_len, 0u64, 0u32, 0u8)
+    let _ = append_inst(inout f, entry, LI_MEMSET_DYN, INVALID_VREG, v_vec, v_byte, v_len, 0u64, 0u32, 0u8)
+    let drop_inst = append_inst(inout f, entry, LI_DROP_SLOT, INVALID_VREG, v_vec, INVALID_VREG, INVALID_VREG, u64.from(buf_aid), 0u32, IFLAG_STACK_BUF)
+    let _ = append_inst(inout f, entry, LI_WITH_ALLOC_EXIT, INVALID_VREG, v_save, INVALID_VREG, INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = append_inst(inout f, entry, LI_RET, INVALID_VREG, v_len, INVALID_VREG, INVALID_VREG, 0u64, 0u32, 0u8)
+
+    assert(verify_lir(f))
+    let text = format_lir_human(f)
+    assert(String.len(text) > 80usize)
+
+    // Reject out-of-range IFLAG_RODATA_STR pool index.
+    f.inst_aux[usize.from(ro_inst)] = 99u32
+    assert(!verify_lir(f))
+    f.inst_aux[usize.from(ro_inst)] = str_idx
+    assert(verify_lir(f))
+
+    // Reject zero element size on LI_VEC_RESERVE.
+    f.inst_imm[usize.from(res_inst)] = 0u64
+    assert(!verify_lir(f))
+    f.inst_imm[usize.from(res_inst)] = 1u64
+    assert(verify_lir(f))
+
+    // Reject out-of-range IFLAG_STACK_BUF stack allocation index on LI_DROP_SLOT.
+    f.inst_imm[usize.from(drop_inst)] = 77u64
     assert(!verify_lir(f))
 }

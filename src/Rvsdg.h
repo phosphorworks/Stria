@@ -29,6 +29,10 @@ enum class RvsdgRegionKind : uint8_t {
     Theta,
     Switch,
     Catch,
+    Scope,
+    Defer,
+    ErrDefer,
+    WithAlloc,
 };
 
 enum class RvsdgOp : uint16_t {
@@ -136,13 +140,31 @@ enum class RvsdgOp : uint16_t {
     LocalLoad,
     LocalStore,
     LocalRef,
+    MoveLocal,
+    DropValue,
     IndexLoad,
     IndexStore,
     ConstAddr,
+    ConstStr,
+    VecNew,
+    VecWithCap,
+    VecCap,
+    VecReserve,
+    VecClear,
+    VecTruncate,
+    VecPop,
     VecAsSlice,
     VecAsMutSlice,
     VecLen,
     VecPush,
+    StringNew,
+    StringWithCap,
+    StringFromStr,
+    StringPushStr,
+    StringPushChar,
+    StringClear,
+    StringCap,
+    StringReserve,
     StringLen,
     StringAsStr,
     SliceSub,
@@ -153,6 +175,10 @@ enum class RvsdgOp : uint16_t {
     Try,
     Fail,
     Catch,
+    Scope,
+    Defer,
+    ErrDefer,
+    WithAlloc,
     Return,
     Break,
     Continue,
@@ -165,6 +191,8 @@ inline constexpr uint8_t kRvsdgFlagProvenInBounds = 1U << 1U;
 inline constexpr uint8_t kRvsdgFlagDead = 1U << 2U;
 inline constexpr uint8_t kRvsdgFlagNoContraction = 1U << 3U;
 inline constexpr uint8_t kRvsdgFlagSigned = 1U << 4U;
+inline constexpr uint8_t kRvsdgFlagInit = 1U << 5U;
+inline constexpr uint8_t kRvsdgFlagDestructure = 1U << 6U;
 
 // Flat Structure-of-Arrays Regionalized Value State Dependence Graph.
 struct RvsdgGraph

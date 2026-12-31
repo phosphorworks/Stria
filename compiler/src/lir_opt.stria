@@ -2686,7 +2686,10 @@ fn can_dce_inst(op: u16, flags: u8) -> bool {
     if lir.is_terminator_op(op) or (op == lir.LI_STORE) or (op == lir.LI_STORE_SIB) or
         (op == lir.LI_BOUNDS_CHECK) or (op == lir.LI_CALL_DIRECT) or (op == lir.LI_CALL_RET2) or
         (op == lir.LI_CALL_RET3) or (op == lir.LI_MEMCPY) or (op == lir.LI_MEMZERO) or
-        (op == lir.LI_VEC_PUSH) or (op == lir.LI_PARAM_GP) or (op == lir.LI_PARAM_XMM) {
+        (op == lir.LI_VEC_PUSH) or (op == lir.LI_PARAM_GP) or (op == lir.LI_PARAM_XMM) or
+        (op == lir.LI_DROP_SLOT) or (op == lir.LI_VEC_RESERVE) or (op == lir.LI_STRING_APPEND) or
+        (op == lir.LI_STRING_PUSH_CHAR) or (op == lir.LI_WITH_ALLOC_ENTER) or
+        (op == lir.LI_WITH_ALLOC_EXIT) or (op == lir.LI_MEMCPY_DYN) or (op == lir.LI_MEMSET_DYN) {
         return false
     }
     if ((op == lir.LI_ADD) or (op == lir.LI_SUB) or (op == lir.LI_MUL) or (op == lir.LI_DIV) or
@@ -3222,8 +3225,16 @@ pub fn promote_local_stack_slots(inout f: lir.LirFunc, in cfg: CfgDomInfo) needs
 
     // Check every use of every stack-derived vreg and collect fixed scalar field descriptors.
     var raw_fields = Vec.[PromotedField].new()
+    var alloc_first_blk = Vec.[u32].with_capacity(n_allocs)
+    Vec.resize(inout alloc_first_blk, n_allocs, lir.INVALID_BLK)
+    var alloc_multi_blk = Vec.[u8].with_capacity(n_allocs)
+    Vec.resize(inout alloc_multi_blk, n_allocs, 0u8)
+    var alloc_max_depth = Vec.[u32].with_capacity(n_allocs)
+    Vec.resize(inout alloc_max_depth, n_allocs, 0u32)
+    var fn_has_loop_call = false
     for ri in 0usize..rpo_len {
         let b = f.rpo_order[ri]
+        let b_depth = f.blk_loop_depth[usize.from(b)]
         var cur = f.blk_first_inst[usize.from(b)]
         loop {
             if cur == lir.INVALID_INST { break }
@@ -3233,6 +3244,11 @@ pub fn promote_local_stack_slots(inout f: lir.LirFunc, in cfg: CfgDomInfo) needs
             let s0 = f.inst_src0[ci]
             let s1 = f.inst_src1[ci]
             let s2 = f.inst_src2[ci]
+            if (b_depth > 0u32) and ((op == lir.LI_CALL_DIRECT) or (op == lir.LI_DROP_SLOT) or
+                (op == lir.LI_VEC_RESERVE) or (op == lir.LI_STRING_APPEND) or (op == lir.LI_STRING_PUSH_CHAR) or
+                (op == lir.LI_MEMCPY_DYN) or (op == lir.LI_MEMSET_DYN)) {
+                fn_has_loop_call = true
+            }
 
             let s0_aid = if s0 != lir.INVALID_VREG { vreg_alloc[usize.from(s0)] } else { lir.INVALID_INST }
             let s1_aid = if (op != lir.LI_SWITCH) and (s1 != lir.INVALID_VREG) { vreg_alloc[usize.from(s1)] } else { lir.INVALID_INST }
@@ -3262,6 +3278,12 @@ pub fn promote_local_stack_slots(inout f: lir.LirFunc, in cfg: CfgDomInfo) needs
                     (vreg_alloc[usize.from(dst)] == s0_aid) {
                     // Constant field-offset arithmetic already tracked above.
                 } else if op == lir.LI_LOAD {
+                    if alloc_first_blk[ai] == lir.INVALID_BLK {
+                        alloc_first_blk[ai] = b
+                    } else if alloc_first_blk[ai] != b {
+                        alloc_multi_blk[ai] = 1u8
+                    }
+                    if b_depth > alloc_max_depth[ai] { alloc_max_depth[ai] = b_depth }
                     let ew = f.inst_aux[ci] & 0xFFu32
                     let disp = f.inst_imm[ci]
                     let ew_ok = (ew == 1u32) or (ew == 2u32) or (ew == 4u32) or (ew == 8u32)
@@ -3288,6 +3310,12 @@ pub fn promote_local_stack_slots(inout f: lir.LirFunc, in cfg: CfgDomInfo) needs
                         }
                     }
                 } else if op == lir.LI_STORE {
+                    if alloc_first_blk[ai] == lir.INVALID_BLK {
+                        alloc_first_blk[ai] = b
+                    } else if alloc_first_blk[ai] != b {
+                        alloc_multi_blk[ai] = 1u8
+                    }
+                    if b_depth > alloc_max_depth[ai] { alloc_max_depth[ai] = b_depth }
                     let ew = f.inst_aux[ci] & 0xFFu32
                     let disp = f.inst_imm[ci]
                     let ew_ok = (ew == 1u32) or (ew == 2u32) or (ew == 4u32) or (ew == 8u32)
@@ -3313,6 +3341,12 @@ pub fn promote_local_stack_slots(inout f: lir.LirFunc, in cfg: CfgDomInfo) needs
                         }
                     }
                 } else if op == lir.LI_MEMZERO {
+                    if alloc_first_blk[ai] == lir.INVALID_BLK {
+                        alloc_first_blk[ai] = b
+                    } else if alloc_first_blk[ai] != b {
+                        alloc_multi_blk[ai] = 1u8
+                    }
+                    if b_depth > alloc_max_depth[ai] { alloc_max_depth[ai] = b_depth }
                     if (base_off != 0u64) or (f.inst_imm[ci] != alloc_sz) {
                         alloc_ok[ai] = 0u8
                     }
@@ -3337,54 +3371,106 @@ pub fn promote_local_stack_slots(inout f: lir.LirFunc, in cfg: CfgDomInfo) needs
     }
 
     // Filter fields to surviving promotable allocations within the per-function budget.
-    var fields = Vec.[PromotedField].new()
     var alloc_field_cnt = Vec.[u32].with_capacity(n_allocs)
     Vec.resize(inout alloc_field_cnt, n_allocs, 0u32)
+    var alloc_has_xmm = Vec.[u8].with_capacity(n_allocs)
+    Vec.resize(inout alloc_has_xmm, n_allocs, 0u8)
     for ri in 0usize..Vec.len(raw_fields) {
         let ai = usize.from(raw_fields[ri].alloc_id)
         if alloc_ok[ai] != 0u8 {
             alloc_field_cnt[ai] = alloc_field_cnt[ai] + 1u32
-        }
-    }
-    for ai in 0usize..n_allocs {
-        if (alloc_field_cnt[ai] == 0u32) or (alloc_field_cnt[ai] > 32u32) {
-            alloc_ok[ai] = 0u8
-        }
-    }
-    for ri in 0usize..Vec.len(raw_fields) {
-        let faid = raw_fields[ri].alloc_id
-        if alloc_ok[usize.from(faid)] != 0u8 {
-            if Vec.len(fields) >= 64usize {
-                alloc_ok[usize.from(faid)] = 0u8
-            } else {
-                Vec.push(
-                    inout fields,
-                    PromotedField.{
-                        alloc_id: faid,
-                        off: raw_fields[ri].off,
-                        byte_w: raw_fields[ri].byte_w,
-                        vclass: raw_fields[ri].vclass,
-                        bit_w: raw_fields[ri].bit_w,
-                        vsigned: raw_fields[ri].vsigned,
-                    },
-                )
+            if raw_fields[ri].vclass == lir.VCLASS_XMM {
+                alloc_has_xmm[ai] = 1u8
             }
         }
     }
-    // Re-filter in case the 64-field cap disabled the last allocation partially.
+    for ai in 0usize..n_allocs {
+        // Treat a single-block self-loop as multi-block so back-edges carry promoted values.
+        if alloc_max_depth[ai] > 0u32 {
+            alloc_multi_blk[ai] = 1u8
+        }
+        if (alloc_field_cnt[ai] == 0u32) or (alloc_field_cnt[ai] > 32u32) {
+            alloc_ok[ai] = 0u8
+        } else if (alloc_multi_blk[ai] != 0u8) and fn_has_loop_call and (alloc_has_xmm[ai] != 0u8) and (alloc_max_depth[ai] > 0u32) {
+            // Keep loop-carried XMM structs in their stack slot across calls to avoid edge-copy storms.
+            alloc_ok[ai] = 0u8
+        } else if (alloc_multi_blk[ai] != 0u8) and (nb > 400usize) {
+            // Avoid O(nb * nf) multi-block phi insertion in very large functions.
+            alloc_ok[ai] = 0u8
+        }
+    }
+    var multi_fields = Vec.[PromotedField].new()
+    var local_fields = Vec.[PromotedField].new()
+    for ri in 0usize..Vec.len(raw_fields) {
+        let faid = raw_fields[ri].alloc_id
+        let ai = usize.from(faid)
+        if alloc_ok[ai] != 0u8 {
+            if alloc_multi_blk[ai] != 0u8 {
+                if Vec.len(multi_fields) >= 48usize {
+                    alloc_ok[ai] = 0u8
+                } else {
+                    Vec.push(
+                        inout multi_fields,
+                        PromotedField.{
+                            alloc_id: faid,
+                            off: raw_fields[ri].off,
+                            byte_w: raw_fields[ri].byte_w,
+                            vclass: raw_fields[ri].vclass,
+                            bit_w: raw_fields[ri].bit_w,
+                            vsigned: raw_fields[ri].vsigned,
+                        },
+                    )
+                }
+            } else {
+                if Vec.len(local_fields) >= 64usize {
+                    alloc_ok[ai] = 0u8
+                } else {
+                    Vec.push(
+                        inout local_fields,
+                        PromotedField.{
+                            alloc_id: faid,
+                            off: raw_fields[ri].off,
+                            byte_w: raw_fields[ri].byte_w,
+                            vclass: raw_fields[ri].vclass,
+                            bit_w: raw_fields[ri].bit_w,
+                            vsigned: raw_fields[ri].vsigned,
+                        },
+                    )
+                }
+            }
+        }
+    }
+    // Place multi-block fields first [0..nmf), followed by single-block fields [nmf..nf) needing zero phis.
     var final_fields = Vec.[PromotedField].new()
-    for fi in 0usize..Vec.len(fields) {
-        let faid = fields[fi].alloc_id
+    for fi in 0usize..Vec.len(multi_fields) {
+        let faid = multi_fields[fi].alloc_id
         if alloc_ok[usize.from(faid)] != 0u8 {
             Vec.push(
                 inout final_fields,
                 PromotedField.{
                     alloc_id: faid,
-                    off: fields[fi].off,
-                    byte_w: fields[fi].byte_w,
-                    vclass: fields[fi].vclass,
-                    bit_w: fields[fi].bit_w,
-                    vsigned: fields[fi].vsigned,
+                    off: multi_fields[fi].off,
+                    byte_w: multi_fields[fi].byte_w,
+                    vclass: multi_fields[fi].vclass,
+                    bit_w: multi_fields[fi].bit_w,
+                    vsigned: multi_fields[fi].vsigned,
+                },
+            )
+        }
+    }
+    let nmf = Vec.len(final_fields)
+    for fi in 0usize..Vec.len(local_fields) {
+        let faid = local_fields[fi].alloc_id
+        if alloc_ok[usize.from(faid)] != 0u8 {
+            Vec.push(
+                inout final_fields,
+                PromotedField.{
+                    alloc_id: faid,
+                    off: local_fields[fi].off,
+                    byte_w: local_fields[fi].byte_w,
+                    vclass: local_fields[fi].vclass,
+                    bit_w: local_fields[fi].bit_w,
+                    vsigned: local_fields[fi].vsigned,
                 },
             )
         }
@@ -3410,39 +3496,48 @@ pub fn promote_local_stack_slots(inout f: lir.LirFunc, in cfg: CfgDomInfo) needs
         Vec.push(inout zero_vregs, zv)
     }
 
-    // Allocate block parameters at every multi-predecessor reachable block.
-    var mp_params = Vec.[u32].with_capacity(nb * nf)
-    Vec.resize(inout mp_params, nb * nf, lir.INVALID_VREG)
-    var extra_p = Vec.[u32].with_capacity(nf)
-    for ri in 1usize..rpo_len {
-        let b = f.rpo_order[ri]
-        let bi = usize.from(b)
-        if cfg.pred_count[bi] <= 1u32 { continue }
-        Vec.clear(inout extra_p)
-        for fi in 0usize..nf {
-            let pv = lir.new_vreg(inout f, final_fields[fi].vclass, final_fields[fi].bit_w, final_fields[fi].vsigned != 0u8)
-            mp_params[bi * nf + fi] = pv
-            Vec.push(inout extra_p, pv)
+    // Allocate block parameters at multi-predecessor reachable blocks only for multi-block fields [0..nmf).
+    var mp_params = Vec.[u32].with_capacity(nb * nmf)
+    if nmf > 0usize {
+        Vec.resize(inout mp_params, nb * nmf, lir.INVALID_VREG)
+        var extra_p = Vec.[u32].with_capacity(nmf)
+        for ri in 1usize..rpo_len {
+            let b = f.rpo_order[ri]
+            let bi = usize.from(b)
+            if cfg.pred_count[bi] <= 1u32 { continue }
+            Vec.clear(inout extra_p)
+            for fi in 0usize..nmf {
+                let pv = lir.new_vreg(inout f, final_fields[fi].vclass, final_fields[fi].bit_w, final_fields[fi].vsigned != 0u8)
+                mp_params[bi * nmf + fi] = pv
+                Vec.push(inout extra_p, pv)
+            }
+            lir.append_block_params(inout f, b, Vec.as_slice(extra_p))
         }
-        lir.append_block_params(inout f, b, Vec.as_slice(extra_p))
     }
 
     // Run one RPO SSA Mem2Reg sweep across all reachable blocks.
-    var blk_out = Vec.[u32].with_capacity(nb * nf)
-    Vec.resize(inout blk_out, nb * nf, lir.INVALID_VREG)
+    var blk_out = Vec.[u32].with_capacity(nb * nmf)
+    if nmf > 0usize {
+        Vec.resize(inout blk_out, nb * nmf, lir.INVALID_VREG)
+    }
     var state = Vec.[u32].with_capacity(nf)
     Vec.resize(inout state, nf, lir.INVALID_VREG)
 
     for ri in 0usize..rpo_len {
         let b = f.rpo_order[ri]
         let bi = usize.from(b)
-        if b == 0u32 {
-            for fi in 0usize..nf { state[fi] = zero_vregs[fi] }
-        } else if cfg.pred_count[bi] == 1u32 {
-            let p = usize.from(cfg.pred_pool[usize.from(cfg.pred_start[bi])])
-            for fi in 0usize..nf { state[fi] = blk_out[p * nf + fi] }
-        } else {
-            for fi in 0usize..nf { state[fi] = mp_params[bi * nf + fi] }
+        if nmf > 0usize {
+            if b == 0u32 {
+                for fi in 0usize..nmf { state[fi] = zero_vregs[fi] }
+            } else if cfg.pred_count[bi] == 1u32 {
+                let p = usize.from(cfg.pred_pool[usize.from(cfg.pred_start[bi])])
+                for fi in 0usize..nmf { state[fi] = blk_out[p * nmf + fi] }
+            } else {
+                for fi in 0usize..nmf { state[fi] = mp_params[bi * nmf + fi] }
+            }
+        }
+        for fi in nmf..nf {
+            state[fi] = zero_vregs[fi]
         }
 
         var cur = f.blk_first_inst[bi]
@@ -3492,26 +3587,28 @@ pub fn promote_local_stack_slots(inout f: lir.LirFunc, in cfg: CfgDomInfo) needs
             cur = next
         }
 
-        for fi in 0usize..nf {
-            blk_out[bi * nf + fi] = state[fi]
+        for fi in 0usize..nmf {
+            blk_out[bi * nmf + fi] = state[fi]
         }
     }
 
-    // Append outgoing promoted field values to every edge targeting a multi-predecessor block.
-    var extra_args = Vec.[u32].with_capacity(nf)
-    for ri in 0usize..rpo_len {
-        let b = f.rpo_order[ri]
-        let bi = usize.from(b)
-        let ec = lir.blk_out_edge_count(f, b)
-        for ei in 0usize..ec {
-            let e = lir.blk_out_edge_at(f, b, ei)
-            let tgt = f.edge_target[usize.from(e)]
-            if (tgt != 0u32) and (cfg.pred_count[usize.from(tgt)] > 1u32) {
-                Vec.clear(inout extra_args)
-                for fi in 0usize..nf {
-                    Vec.push(inout extra_args, blk_out[bi * nf + fi])
+    // Append outgoing multi-block promoted field values to every edge targeting a multi-predecessor block.
+    if nmf > 0usize {
+        var extra_args = Vec.[u32].with_capacity(nmf)
+        for ri in 0usize..rpo_len {
+            let b = f.rpo_order[ri]
+            let bi = usize.from(b)
+            let ec = lir.blk_out_edge_count(f, b)
+            for ei in 0usize..ec {
+                let e = lir.blk_out_edge_at(f, b, ei)
+                let tgt = f.edge_target[usize.from(e)]
+                if (tgt != 0u32) and (cfg.pred_count[usize.from(tgt)] > 1u32) {
+                    Vec.clear(inout extra_args)
+                    for fi in 0usize..nmf {
+                        Vec.push(inout extra_args, blk_out[bi * nmf + fi])
+                    }
+                    lir.append_edge_args(inout f, e, Vec.as_slice(extra_args))
                 }
-                lir.append_edge_args(inout f, e, Vec.as_slice(extra_args))
             }
         }
     }
@@ -4281,7 +4378,11 @@ fn unswitch_zero_lt_loops_tracked(inout f: lir.LirFunc, inout cfg: CfgDomInfo) -
                         let op = f.inst_op[ci]
                         if (op == lir.LI_CALL_DIRECT) or (op == lir.LI_VEC_PUSH) or
                             (op == lir.LI_SWITCH) or (op == lir.LI_STACK_ADDR) or
-                            (op == lir.LI_MEMCPY) or (op == lir.LI_MEMZERO) {
+                            (op == lir.LI_MEMCPY) or (op == lir.LI_MEMZERO) or
+                            (op == lir.LI_DROP_SLOT) or (op == lir.LI_VEC_RESERVE) or
+                            (op == lir.LI_STRING_APPEND) or (op == lir.LI_STRING_PUSH_CHAR) or
+                            (op == lir.LI_WITH_ALLOC_ENTER) or (op == lir.LI_WITH_ALLOC_EXIT) or
+                            (op == lir.LI_MEMCPY_DYN) or (op == lir.LI_MEMSET_DYN) {
                             ok_ops = false
                             break
                         }
