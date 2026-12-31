@@ -4919,6 +4919,13 @@ private:
             spec.calleeFnIdx = calleeFnIdx;
             spec.imgFormats.reserve(calleeInfo.params.size());
             spec.nonUniformParams.reserve(calleeInfo.params.size());
+            struct InoutFieldWriteback
+            {
+                uint32_t tmpVarId = 0U;
+                uint32_t fieldPtrId = 0U;
+                uint32_t fieldSpvTy = 0U;
+            };
+            std::vector<InoutFieldWriteback> inoutWritebacks;
             std::vector<uint32_t> argSpvIds;
             argSpvIds.reserve(ic > 0U ? (ic - 1U) : 0U);
             for (uint32_t i = 1U; i < ic; ++i) {
@@ -4930,9 +4937,45 @@ private:
                         return;
                     }
                     const uint32_t lid = m_graph.nodeAux[argNode];
-                    const TypeId varTy =
-                        m_localVarType.contains(lid) ? m_localVarType[lid] : m_graph.nodeTypes[argNode];
-                    argSpvIds.push_back(ensureLocalVar(lid, varTy));
+                    const uint32_t fpCount = m_graph.nodeAux2[argNode];
+                    if (fpCount == 0U) {
+                        const TypeId varTy =
+                            m_localVarType.contains(lid) ? m_localVarType[lid] : m_graph.nodeTypes[argNode];
+                        argSpvIds.push_back(ensureLocalVar(lid, varTy));
+                    } else {
+                        const TypeId varTy = m_localVarType.contains(lid)
+                            ? m_localVarType[lid]
+                            : (lid < m_sema.locals.size() ? m_sema.locals[lid].type : m_graph.nodeTypes[argNode]);
+                        const uint32_t varId = ensureLocalVar(lid, varTy);
+                        if (!m_error.empty()) {
+                            return;
+                        }
+                        const uint32_t fieldSpvTy = getValueType(m_graph.nodeTypes[argNode]);
+                        if (!m_error.empty()) {
+                            return;
+                        }
+                        const uint32_t fieldPtrTy = getPointerType(localStorageClass(lid), fieldSpvTy);
+                        const uint32_t fieldPtrId = nextId();
+                        const uint32_t fpStart = static_cast<uint32_t>(m_graph.nodeImmU64[argNode]);
+                        std::vector<uint32_t> chainOps;
+                        chainOps.reserve(3U + fpCount);
+                        chainOps.push_back(fieldPtrTy);
+                        chainOps.push_back(fieldPtrId);
+                        chainOps.push_back(varId);
+                        for (uint32_t fi = 0U; fi < fpCount; ++fi) {
+                            chainOps.push_back(getConstU32(m_graph.fieldPathPool[fpStart + fi]));
+                        }
+                        emitInst(m_fnBody, kOpAccessChain, chainOps);
+                        // SPIR-V Logical Addressing requires a memory object declaration for OpFunctionCall.
+                        const uint32_t tmpPtrTy = getPointerType(kStorageFunction, fieldSpvTy);
+                        const uint32_t tmpVarId = nextId();
+                        emitInst(m_fnVars, kOpVariable, {tmpPtrTy, tmpVarId, kStorageFunction});
+                        const uint32_t inValId = nextId();
+                        emitInst(m_fnBody, kOpLoad, {fieldSpvTy, inValId, fieldPtrId});
+                        emitInst(m_fnBody, kOpStore, {tmpVarId, inValId});
+                        argSpvIds.push_back(tmpVarId);
+                        inoutWritebacks.push_back({tmpVarId, fieldPtrId, fieldSpvTy});
+                    }
                     spec.imgFormats.push_back(0U);
                     spec.nonUniformParams.push_back(0U);
                 } else if (const auto dit = m_descByNode.find(argNode); dit != m_descByNode.end()) {
@@ -4966,6 +5009,11 @@ private:
             ops.push_back(calleeSpvId);
             ops.insert(ops.end(), argSpvIds.begin(), argSpvIds.end());
             emitInst(m_fnBody, kOpFunctionCall, ops);
+            for (const auto& wb : inoutWritebacks) {
+                const uint32_t outValId = nextId();
+                emitInst(m_fnBody, kOpLoad, {wb.fieldSpvTy, outValId, wb.tmpVarId});
+                emitInst(m_fnBody, kOpStore, {wb.fieldPtrId, outValId});
+            }
             m_nodeSpvId[n] = resId;
             return;
         }

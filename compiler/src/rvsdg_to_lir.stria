@@ -66,14 +66,91 @@ fn is_lir_scalar(in tp: types.TypePool, ty: u32) -> bool {
     is_lir_scalar_gp(tp, ty) or is_lir_scalar_float(tp, ty)
 }
 
-fn is_lir_struct_layout_ok(in tp: types.TypePool, u: u32) -> bool {
-    if types.kind_of(tp, u) != types.TK_STRUCT { return false }
-    if types.is_linear(tp, u) { return false }
-    let sp = usize.from(types.payload_of(tp, u))
-    if tp.structs[sp].is_union or tp.structs[sp].is_opaque or (tp.structs[sp].layout_kind == types.LAYOUT_PACKED) {
-        return false
+// Checks recursively that a type uses only native-supported concrete layouts.
+fn is_lir_type_layout_ok(in tp: types.TypePool, ty: u32, depth: u32) -> bool needs Alloc {
+    if depth >= 16u32 { return false }
+    let u = emit_native_model.unwrap_distinct(tp, ty)
+    let k = types.kind_of(tp, u)
+    if k == types.TK_BIT_UINT { return false }
+    if k == types.TK_STRUCT {
+        let sp = usize.from(types.payload_of(tp, u))
+        if tp.structs[sp].is_union or tp.structs[sp].is_opaque or (tp.structs[sp].layout_kind == types.LAYOUT_PACKED) {
+            return false
+        }
+        if types.struct_has_strided_std140_array(tp, u) { return false }
+        if !types.layout_of(tp, u).valid { return false }
+        let n = Vec.len(tp.structs[sp].fields)
+        for fi in 0usize..n {
+            if !is_lir_type_layout_ok(tp, tp.structs[sp].fields[fi].ty, depth + 1u32) {
+                return false
+            }
+        }
+        return true
+    }
+    if k == types.TK_ARRAY {
+        let et = tp.arrays[usize.from(types.payload_of(tp, u))].elem
+        return is_lir_type_layout_ok(tp, et, depth + 1u32)
+    }
+    if k == types.TK_TUPLE {
+        let p = usize.from(types.payload_of(tp, u))
+        let n = Vec.len(tp.tuples[p].elems)
+        for i in 0usize..n {
+            if !is_lir_type_layout_ok(tp, tp.tuples[p].elems[i], depth + 1u32) {
+                return false
+            }
+        }
+        return true
+    }
+    if k == types.TK_OPTION {
+        let inner = tp.options[usize.from(types.payload_of(tp, u))]
+        return is_lir_type_layout_ok(tp, inner, depth + 1u32)
+    }
+    if k == types.TK_VIEW_SLICE {
+        let et = tp.view_slices[usize.from(types.payload_of(tp, u))].elem
+        return is_lir_type_layout_ok(tp, et, depth + 1u32)
+    }
+    if k == types.TK_VEC {
+        let et = tp.vecs[usize.from(types.payload_of(tp, u))]
+        return is_lir_type_layout_ok(tp, et, depth + 1u32)
+    }
+    if k == types.TK_TEMP_VEC {
+        let et = tp.temp_vecs[usize.from(types.payload_of(tp, u))]
+        return is_lir_type_layout_ok(tp, et, depth + 1u32)
+    }
+    if k == types.TK_ENUM {
+        let ep = usize.from(types.payload_of(tp, u))
+        let vn = Vec.len(tp.enums[ep].variants)
+        for vi in 0usize..vn {
+            let pn = Vec.len(tp.enums[ep].variants[vi].payloads)
+            for pi in 0usize..pn {
+                if !is_lir_type_layout_ok(tp, tp.enums[ep].variants[vi].payloads[pi], depth + 1u32) {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+    if k == types.TK_TABLE {
+        let p = usize.from(types.payload_of(tp, u))
+        let cn = Vec.len(tp.tables[p].cols)
+        for ci in 0usize..cn {
+            if !is_lir_type_layout_ok(tp, tp.tables[p].cols[ci].ty, depth + 1u32) {
+                return false
+            }
+        }
+        return true
+    }
+    if k == types.TK_TABLE_ROW {
+        let tbl_ty = tp.table_row_targets[usize.from(types.payload_of(tp, u))]
+        return is_lir_type_layout_ok(tp, tbl_ty, depth + 1u32)
     }
     true
+}
+
+fn is_lir_struct_layout_ok(in tp: types.TypePool, u: u32) -> bool needs Alloc {
+    if types.kind_of(tp, u) != types.TK_STRUCT { return false }
+    if types.is_linear(tp, u) { return false }
+    is_lir_type_layout_ok(tp, u, 0u32)
 }
 
 // Returns true for non-drop, non-linear aggregate types that copy by value without drop hooks.
@@ -84,8 +161,9 @@ fn is_lir_byval_agg(in tp: types.TypePool, ty: u32) -> bool needs Alloc {
     let ok_kind = if k == types.TK_STRUCT {
         is_lir_struct_layout_ok(tp, u)
     } else {
-        (k == types.TK_TUPLE) or (k == types.TK_ARRAY) or (k == types.TK_OPTION) or
-            ((k == types.TK_ENUM) and types.enum_has_payload(tp, u))
+        ((k == types.TK_TUPLE) or (k == types.TK_ARRAY) or (k == types.TK_OPTION) or
+            ((k == types.TK_ENUM) and types.enum_has_payload(tp, u))) and
+            is_lir_type_layout_ok(tp, u, 0u32)
     }
     if !ok_kind { return false }
     let sz = emit_native_model.type_size(tp, u)
@@ -156,6 +234,7 @@ fn is_lir_ret_pair_type(in tp: types.TypePool, ty: u32, ret_abi: u8) -> bool nee
         return is_lir_scalar_float(tp, t0) and is_lir_scalar_float(tp, t1)
     }
     if k == types.TK_STRUCT {
+        if !is_lir_struct_layout_ok(tp, u) { return false }
         let p = usize.from(types.payload_of(tp, u))
         if Vec.len(tp.structs[p].fields) != 2usize { return false }
         let t0 = tp.structs[p].fields[0usize].ty
