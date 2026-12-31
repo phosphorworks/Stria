@@ -5954,7 +5954,7 @@ fn merge_rvsdg_chunk(
             if aux2 > 0u32 {
                 imm = imm + u64.from(sc_off)
             }
-        } else if (op == OP_WORKGROUP_REF) or (op == OP_LOCAL_STORE) {
+        } else if (op == OP_WORKGROUP_REF) or (op == OP_LOCAL_STORE) or (op == OP_LOCAL_REF) {
             if aux2 > 0u32 {
                 imm = imm + u64.from(fp_off)
             }
@@ -6907,4 +6907,63 @@ test "rvsdg build_and_optimize_filtered_parallel matches serial graph identicall
         }
         assert(String.as_str(jf_j) == String.as_str(jf_s))
     }
+}
+
+test "rvsdg parallel chunk merge remaps OP_LOCAL_REF field paths" {
+    var src = String.with_capacity(8192usize)
+    String.push_str(inout src, "module rv_par_ref\nstruct Bag { head: usize, a: Vec[u8], b: Vec[u32], tail: Vec[u32] }\n")
+    for i in 0u32..40u32 {
+        let field_name = if i < 20u32 { "b" } else { "tail" }
+        let f = String.fmt(
+            "fn push_bag_{}(inout bag: Bag, v: u32) needs Alloc {{\n    bag.head = usize.from(v)\n    Vec.push(inout bag.{}, v +% {}u32)\n}}\n",
+            i,
+            field_name,
+            i,
+        )
+        String.push_str(inout src, String.as_str(f))
+    }
+    String.push_str(inout src, "fn main() -> i32 { 0 }\n")
+
+    var sm = source.new()
+    var strings = intern.new()
+    var pool = ast.new()
+    var diags = diag.new()
+    let prog = modules.program_from_single_source("rv_par_ref.stria", String.as_str(src), false, inout sm, inout strings, inout pool, inout diags)
+    let sr = sema.check_program(inout pool, prog, inout strings, inout diags)
+    assert(!diag.has_errors(diags))
+
+    let empty = Vec.[u8].new()
+    let rm_s = build_and_optimize_filtered(pool, strings, sr, Vec.as_slice(empty))
+    let rm_p = build_and_optimize_filtered_parallel(pool, strings, sr, Vec.as_slice(empty))
+
+    assert(Vec.len(rm_p.graph.node_ops) == Vec.len(rm_s.graph.node_ops))
+    assert(Vec.len(rm_p.graph.field_path_pool) == Vec.len(rm_s.graph.field_path_pool))
+    var b_ref_count: u32 = 0u32
+    var tail_ref_count: u32 = 0u32
+    for ni in 1usize..Vec.len(rm_s.graph.node_ops) {
+        assert(rm_p.graph.node_ops[ni] == rm_s.graph.node_ops[ni])
+        if rm_s.graph.node_ops[ni] == OP_LOCAL_REF {
+            let c_s = rm_s.graph.node_aux2[ni]
+            let c_p = rm_p.graph.node_aux2[ni]
+            assert(c_p == c_s)
+            if c_s > 0u32 {
+                let fp_s = usize.trunc(rm_s.graph.node_imm_u64[ni])
+                let fp_p = usize.trunc(rm_p.graph.node_imm_u64[ni])
+                assert(fp_p == fp_s)
+                for k in 0usize..usize.from(c_s) {
+                    let fv = rm_p.graph.field_path_pool[fp_p + k]
+                    assert(fv == rm_s.graph.field_path_pool[fp_s + k])
+                    if fv == 2u32 {
+                        b_ref_count = b_ref_count + 1u32
+                    } else if fv == 3u32 {
+                        tail_ref_count = tail_ref_count + 1u32
+                    } else {
+                        assert(false)
+                    }
+                }
+            }
+        }
+    }
+    assert(b_ref_count == 20u32)
+    assert(tail_ref_count == 20u32)
 }
