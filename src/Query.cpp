@@ -3677,7 +3677,7 @@ QueryResult queryIr(const IrQueryOptions& opts)
                     for (uint32_t si = 0; si < sc; ++si) {
                         self(self, g.subregionPool[ss + si]);
                     }
-                } else if (g.nodeOps[n] == RvsdgOp::Theta) {
+                } else if (g.nodeOps[n] == RvsdgOp::Theta || g.nodeOps[n] == RvsdgOp::Catch) {
                     self(self, g.nodeAux[n]);
                 }
             }

@@ -103,7 +103,7 @@ fn inst_clobbers(in f: lir.LirFunc, ci: usize) -> (u16, u16) {
         let dst = f.inst_dst[ci]
         if (dst != lir.INVALID_VREG) and (f.vreg_signed[usize.from(dst)] == 0u8) and
             ((f.inst_flags[ci] & lir.IFLAG_NO_TRAP) == 0u8) and
-            (f.vreg_width[usize.from(dst)] >= 32u8) {
+            (f.vreg_width[usize.from(dst)] == 64u8) {
             return (MASK_RAX | MASK_RDX, 0u16)
         }
     }
@@ -205,6 +205,7 @@ fn allocate_pool(
     inout f: lir.LirFunc,
     inout ivs: Vec[LiveInterval],
     in peer_vreg: Vec[u32],
+    in avoid_vreg: Vec[u32],
     pool: view [u8],
     is_gp: bool,
     inout next_spill_bytes: u32,
@@ -239,17 +240,23 @@ fn allocate_pool(
         }
 
         let forbid = ivs[ii].forbid_mask
+        let cur_v = usize.from(ivs[ii].vreg)
         var hint = ivs[ii].hint_phys
         if hint == lir.PHYS_NONE {
-            let pv = peer_vreg[usize.from(ivs[ii].vreg)]
+            let pv = peer_vreg[cur_v]
             if (pv != lir.INVALID_VREG) and (usize.from(pv) < nv) {
                 hint = vreg_assigned[usize.from(pv)]
             }
         }
+        var avoid_r = lir.PHYS_NONE
+        let av_v = avoid_vreg[cur_v]
+        if (av_v != lir.INVALID_VREG) and (usize.from(av_v) < nv) {
+            avoid_r = vreg_assigned[usize.from(av_v)]
+        }
         var chosen = lir.PHYS_NONE
 
-        // 2. Try ABI or coalescing hint first.
-        if (hint != lir.PHYS_NONE) and (usize.from(hint) < 16usize) and
+        // 2. Try ABI or coalescing hint first unless it collides with the non-commutative RHS.
+        if (hint != lir.PHYS_NONE) and (hint != avoid_r) and (usize.from(hint) < 16usize) and
             (reg_busy[usize.from(hint)] == 0u8) and ((forbid & (1u16 << u16.from(hint))) == 0u16) {
             for pi in 0usize..pn {
                 if pool[pi] == hint {
@@ -259,14 +266,22 @@ fn allocate_pool(
             }
         }
 
-        // 3. Pick first available register in pool preference order.
+        // 3. Pick first available register in pool preference order, skipping avoid_r first.
         if chosen == lir.PHYS_NONE {
+            var fallback_avoid = lir.PHYS_NONE
             for pi in 0usize..pn {
                 let r = pool[pi]
                 if (reg_busy[usize.from(r)] == 0u8) and ((forbid & (1u16 << u16.from(r))) == 0u16) {
-                    chosen = r
-                    break
+                    if r == avoid_r {
+                        fallback_avoid = r
+                    } else {
+                        chosen = r
+                        break
+                    }
                 }
+            }
+            if chosen == lir.PHYS_NONE {
+                chosen = fallback_avoid
             }
         }
 
@@ -643,7 +658,7 @@ pub fn allocate_registers(inout f: lir.LirFunc) needs Alloc {
         var e = iv_end[vi]
         if e <= s { e = s + 1u32 }
         let is_gp = f.vreg_class[vi] == lir.VCLASS_GP
-        var forbid: u16 = if is_gp and has_calls { MASK_R15 } else { 0u16 }
+        var forbid: u16 = if is_gp and f.uses_scratch { MASK_R15 } else { 0u16 }
         var crosses_call = false
         for ci in 0usize..cn {
             let cp = clobbers[ci]
@@ -664,8 +679,8 @@ pub fn allocate_registers(inout f: lir.LirFunc) needs Alloc {
             let dop = f.inst_op[usize.from(di)]
             if (dop == lir.LI_CONST_I) or (dop == lir.LI_CONST_F32) or (dop == lir.LI_CONST_F64) {
                 remat = true
-                // Rematerialize non-loop integer constants eagerly so immediate-folded uses never emit dead moves.
-                if (dop == lir.LI_CONST_I) and (iv_weight[vi] <= 4u64) and (f.blk_loop_depth[usize.from(f.inst_blk[usize.from(di)])] == 0u32) {
+                // Rematerialize non-loop constants eagerly so immediate and RIP-folded uses emit no dead loads.
+                if (iv_weight[vi] <= 4u64) and (f.blk_loop_depth[usize.from(f.inst_blk[usize.from(di)])] == 0u32) {
                     f.vreg_phys[vi] = lir.PHYS_NONE
                     f.vreg_is_remat[vi] = 1u8
                     f.vreg_remat_op[vi] = dop
@@ -698,11 +713,13 @@ pub fn allocate_registers(inout f: lir.LirFunc) needs Alloc {
         }
     }
 
-    // Record copy and CFG edge-arg coalescing peer hints (later-starting vreg prefers earlier peer's reg).
+    // Record copy, edge-arg, and two-address coalescing peer hints and non-commutative RHS avoidances.
     var peer_vreg = Vec.[u32].with_capacity(nv)
     var peer_pri = Vec.[u32].with_capacity(nv)
+    var avoid_vreg = Vec.[u32].with_capacity(nv)
     Vec.resize(inout peer_vreg, nv, lir.INVALID_VREG)
     Vec.resize(inout peer_pri, nv, 0u32)
+    Vec.resize(inout avoid_vreg, nv, lir.INVALID_VREG)
     for ri in 0usize..rpo_len {
         let b = f.rpo_order[ri]
         let bi = usize.from(b)
@@ -711,16 +728,53 @@ pub fn allocate_registers(inout f: lir.LirFunc) needs Alloc {
         loop {
             if cur == lir.INVALID_INST { break }
             let ci = usize.from(cur)
-            if f.inst_op[ci] == lir.LI_COPY {
-                let dv = f.inst_dst[ci]
-                let sv = f.inst_src0[ci]
-                if (dv != lir.INVALID_VREG) and (sv != lir.INVALID_VREG) and (dv != sv) {
-                    let pri = (depth + 1u32) * 2u32
-                    let ds = iv_start[usize.from(dv)]
-                    let ss = iv_start[usize.from(sv)]
-                    if (ss != INVALID_POS) and (ds != INVALID_POS) and (ss < ds) and (pri > peer_pri[usize.from(dv)]) {
+            let op = f.inst_op[ci]
+            let dv = f.inst_dst[ci]
+            let sv = f.inst_src0[ci]
+            let s1 = f.inst_src1[ci]
+            if (op == lir.LI_COPY) and (dv != lir.INVALID_VREG) and (sv != lir.INVALID_VREG) and (dv != sv) {
+                let ds = iv_start[usize.from(dv)]
+                let ss = iv_start[usize.from(sv)]
+                let se = iv_end[usize.from(sv)]
+                if (ss != INVALID_POS) and (ds != INVALID_POS) and (ss < ds) {
+                    let non_ov = if se <= ds { 16u32 } else { 0u32 }
+                    let pri = non_ov + ((depth + 1u32) * 2u32)
+                    if pri > peer_pri[usize.from(dv)] {
                         peer_vreg[usize.from(dv)] = sv
                         peer_pri[usize.from(dv)] = pri
+                    }
+                }
+            } else if (dv != lir.INVALID_VREG) and
+                ((op == lir.LI_SUB) or (op == lir.LI_WRAP_SUB) or (op == lir.LI_FSUB) or (op == lir.LI_FDIV) or
+                    (op == lir.LI_SHL) or (op == lir.LI_SHR)) {
+                if (sv != lir.INVALID_VREG) and (sv != dv) {
+                    let ds = iv_start[usize.from(dv)]
+                    let ss = iv_start[usize.from(sv)]
+                    let se = iv_end[usize.from(sv)]
+                    if (ss != INVALID_POS) and (ds != INVALID_POS) and (ss < ds) and (se <= ds) {
+                        let pri = 16u32 + (depth + 1u32)
+                        if pri > peer_pri[usize.from(dv)] {
+                            peer_vreg[usize.from(dv)] = sv
+                            peer_pri[usize.from(dv)] = pri
+                        }
+                    }
+                }
+                if (s1 != lir.INVALID_VREG) and (s1 != sv) and (s1 != dv) {
+                    avoid_vreg[usize.from(dv)] = s1
+                }
+            } else if (dv != lir.INVALID_VREG) and
+                ((op == lir.LI_ADD) or (op == lir.LI_WRAP_ADD) or (op == lir.LI_FADD) or (op == lir.LI_FMUL) or
+                    (op == lir.LI_BIT_AND) or (op == lir.LI_BIT_OR) or (op == lir.LI_BIT_XOR)) {
+                if (sv != lir.INVALID_VREG) and (sv != dv) {
+                    let ds = iv_start[usize.from(dv)]
+                    let ss = iv_start[usize.from(sv)]
+                    let se = iv_end[usize.from(sv)]
+                    if (ss != INVALID_POS) and (ds != INVALID_POS) and (ss < ds) and (se <= ds) {
+                        let pri = 16u32 + (depth + 1u32)
+                        if pri > peer_pri[usize.from(dv)] {
+                            peer_vreg[usize.from(dv)] = sv
+                            peer_pri[usize.from(dv)] = pri
+                        }
                     }
                 }
             }
@@ -733,7 +787,7 @@ pub fn allocate_registers(inout f: lir.LirFunc) needs Alloc {
             let tgt = f.edge_target[eidx]
             let ti = usize.from(tgt)
             let is_back = f.blk_rpo_idx[ti] <= f.blk_rpo_idx[bi]
-            let pri = ((depth + 1u32) * 2u32) + (if is_back { 1u32 } else { 0u32 })
+            let base_pri = ((depth + 1u32) * 2u32) + (if is_back { 2u32 } else { 0u32 })
             let as_ = usize.from(f.edge_arg_start[eidx])
             let ac = usize.from(f.edge_arg_count[eidx])
             let ps = usize.from(f.blk_param_start[ti])
@@ -744,14 +798,18 @@ pub fn allocate_registers(inout f: lir.LirFunc) needs Alloc {
                 let pv = f.blk_param_vregs[ps + ai]
                 if (av == lir.INVALID_VREG) or (pv == lir.INVALID_VREG) or (av == pv) { continue }
                 let sa = iv_start[usize.from(av)]
+                let ea = iv_end[usize.from(av)]
                 let sp = iv_start[usize.from(pv)]
+                let ep = iv_end[usize.from(pv)]
                 if (sa == INVALID_POS) or (sp == INVALID_POS) { continue }
                 if sa < sp {
+                    let pri = base_pri + (if ea <= sp { 16u32 } else { 0u32 })
                     if pri > peer_pri[usize.from(pv)] {
                         peer_vreg[usize.from(pv)] = av
                         peer_pri[usize.from(pv)] = pri
                     }
                 } else if sp < sa {
+                    let pri = base_pri + (if ep <= sa { 16u32 } else { 0u32 })
                     if pri > peer_pri[usize.from(av)] {
                         peer_vreg[usize.from(av)] = pv
                         peer_pri[usize.from(av)] = pri
@@ -773,8 +831,8 @@ pub fn allocate_registers(inout f: lir.LirFunc) needs Alloc {
     ]
 
     var next_spill_bytes: u32 = 0u32
-    allocate_pool(inout f, inout gp_ivs, peer_vreg, Slice.as_view(gp_pool), true, inout next_spill_bytes)
-    allocate_pool(inout f, inout xmm_ivs, peer_vreg, Slice.as_view(xmm_pool), false, inout next_spill_bytes)
+    allocate_pool(inout f, inout gp_ivs, peer_vreg, avoid_vreg, Slice.as_view(gp_pool), true, inout next_spill_bytes)
+    allocate_pool(inout f, inout xmm_ivs, peer_vreg, avoid_vreg, Slice.as_view(xmm_pool), false, inout next_spill_bytes)
     f.spill_frame_bytes = next_spill_bytes
 }
 
@@ -888,4 +946,40 @@ test "linear scan regalloc handles high XMM pressure spills and rematerializatio
     assert(remat_count >= 1usize)
     assert(spill_count >= 1usize)
     assert(f.spill_frame_bytes > 0u32)
+}
+
+test "linear scan regalloc reserves R15 when uses_scratch is true" {
+    var f = lir.new_func(0u32, lir.LIR_RET_DEFAULT)
+    f.uses_scratch = true
+    let entry = lir.new_block(inout f, 0u32)
+
+    let p0 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let _ = lir.append_inst(inout f, entry, lir.LI_PARAM_GP, p0, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let c1 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let _ = lir.append_inst(inout f, entry, lir.LI_CONST_I, c1, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 7u64, 0u32, 0u8)
+
+    var live_gp = Vec.[u32].with_capacity(16usize)
+    var prev = p0
+    for _ in 0usize..16usize {
+        let vk = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+        let _ = lir.append_inst(inout f, entry, lir.LI_WRAP_ADD, vk, prev, c1, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+        Vec.push(inout live_gp, vk)
+        prev = vk
+    }
+    var acc = live_gp[0usize]
+    for k in 1usize..Vec.len(live_gp) {
+        let nxt = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+        let _ = lir.append_inst(inout f, entry, lir.LI_WRAP_ADD, nxt, acc, live_gp[k], lir.INVALID_VREG, 0u64, 0u32, 0u8)
+        acc = nxt
+    }
+    let _ = lir.append_inst(inout f, entry, lir.LI_RET, lir.INVALID_VREG, acc, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+
+    let _ = lir_opt.compute_cfg_and_doms(inout f)
+    allocate_registers(inout f)
+
+    let nv = lir.vreg_count(f)
+    for vi in 0usize..nv {
+        assert(f.vreg_phys[vi] != x86_64.R15)
+    }
+    assert((f.used_callee_gp_mask & (1u16 << u16.from(x86_64.R15))) == 0u16)
 }

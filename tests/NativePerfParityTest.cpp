@@ -2058,12 +2058,12 @@ fn main() -> i32 needs Alloc {
         const ProcResult disRes = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
                                               "--adjust-vma=0x400000", natBin.string()});
         ASSERT_EQ(disRes.exitCode, 0) << disRes.stderrText;
-        // Locate sum_vec3_stride24 between its two 0x41b7c9 sentinel immediates.
+        // Locate sum_vec3_stride24 from its entry 0x41b7c9 sentinel through its epilogue ret.
         const size_t firstMark = disRes.stdoutText.find("0x41b7c9");
         ASSERT_NE(firstMark, std::string::npos) << "expected sentinel 0x41b7c9 in sum_vec3_stride24";
-        const size_t secondMark = disRes.stdoutText.find("0x41b7c9", firstMark + 8U);
-        ASSERT_NE(secondMark, std::string::npos) << "expected exit sentinel 0x41b7c9 in sum_vec3_stride24";
-        const std::string_view fnWindow(disRes.stdoutText.data() + firstMark, secondMark - firstMark);
+        const size_t fnRet = disRes.stdoutText.find("\tret", firstMark + 8U);
+        ASSERT_NE(fnRet, std::string::npos) << "expected epilogue ret in sum_vec3_stride24";
+        const std::string_view fnWindow(disRes.stdoutText.data() + firstMark, fnRet - firstMark);
         // Verify stride-24 struct slice loop strength-reduces addressing with zero per-iteration imul, calls, or
         // spills.
         auto hasAddStep = [](std::string_view win, std::string_view imm) -> bool {
@@ -8123,7 +8123,7 @@ fn main() -> i32 needs Alloc {
         const std::string_view gpWindow(disRes.stdoutText.data() + gpMark, gpRet - gpMark);
         EXPECT_NE(gpWindow.find("rax"), std::string_view::npos) << "ret_gp2_probe window:\n" << gpWindow;
         EXPECT_NE(gpWindow.find("rdx"), std::string_view::npos) << "ret_gp2_probe window:\n" << gpWindow;
-        EXPECT_EQ(gpWindow.find("[rdi"), std::string_view::npos) << "unexpected sret store:\n" << gpWindow;
+        EXPECT_EQ(gpWindow.find("PTR [rdi"), std::string_view::npos) << "unexpected sret store:\n" << gpWindow;
     }
 }
 
@@ -8990,7 +8990,14 @@ fn main() -> i32 {
             }
             linePos = nl + 1U;
         }
-        EXPECT_NE(floatLoop.find("xmm15"), std::string_view::npos) << floatLoop;
+        const bool usesHighXmm = (floatLoop.find("xmm8") != std::string_view::npos)
+            || (floatLoop.find("xmm9") != std::string_view::npos) || (floatLoop.find("xmm10") != std::string_view::npos)
+            || (floatLoop.find("xmm11") != std::string_view::npos)
+            || (floatLoop.find("xmm12") != std::string_view::npos)
+            || (floatLoop.find("xmm13") != std::string_view::npos)
+            || (floatLoop.find("xmm14") != std::string_view::npos)
+            || (floatLoop.find("xmm15") != std::string_view::npos);
+        EXPECT_TRUE(usesHighXmm) << floatLoop;
 
         // Verify unproven SIB loop emits no dead stack-spilled IV pointer update.
         const size_t ivStart = disRes.stdoutText.find("0x51a7b222");

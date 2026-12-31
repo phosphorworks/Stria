@@ -401,6 +401,8 @@ const char* rvsdgOpName(RvsdgOp op)
         return "Try";
     case RvsdgOp::Fail:
         return "Fail";
+    case RvsdgOp::Catch:
+        return "Catch";
     case RvsdgOp::Return:
         return "Return";
     case RvsdgOp::Break:
@@ -428,6 +430,8 @@ const char* rvsdgRegionKindName(RvsdgRegionKind kind)
         return "Theta";
     case RvsdgRegionKind::Switch:
         return "Switch";
+    case RvsdgRegionKind::Catch:
+        return "Catch";
     }
     return "Invalid";
 }
@@ -2000,6 +2004,50 @@ private:
             const RvsdgNodeId tn = m_graph.addNode(region, RvsdgOp::Try, ty, sp, id, {m_state, iv}, 0, errTy, 0, 0);
             m_state = tn;
             return tn;
+        }
+        case NodeKind::CatchExpr: {
+            const uint32_t catchIdx = m_sema.nodeTargets[id];
+            if (catchIdx >= m_sema.catches.size()) {
+                return m_graph.addNode(region, RvsdgOp::OpaqueExpr, ty, sp, id, {m_state});
+            }
+            const auto& ci = m_sema.catches[catchIdx];
+            if (ci.traceLocalId != 0U) {
+                return m_graph.addNode(region, RvsdgOp::OpaqueExpr, ty, sp, id, {m_state});
+            }
+            const RvsdgNodeId lhsVal = lowerExpr(region, m_ast.a[id]);
+            if (lhsVal == kInvalidRvsdgNode) {
+                return kInvalidRvsdgNode;
+            }
+            const RvsdgNodeId savedState = m_state;
+            const RvsdgRegionId catchReg = m_graph.addRegion(RvsdgRegionKind::Catch, region);
+            const size_t ssaMark = m_ssaTrail.size();
+            const RvsdgNodeId cSt = m_graph.addNode(catchReg, RvsdgOp::StateToken, kUnitType, sp, id, {});
+            m_graph.setRegionArgs(catchReg, {cSt});
+            m_state = cSt;
+            if (ci.errLocalId != 0U) {
+                (void)ensureLocalAlloc(ci.errLocalId, ci.errType, sp, id);
+            }
+            const NodeId handler = m_ast.b[id];
+            RvsdgNodeId hVal = kInvalidRvsdgNode;
+            if (handler != kInvalidNode) {
+                if (m_ast.kinds[handler] == NodeKind::Block) {
+                    hVal = lowerBlock(catchReg, handler);
+                } else {
+                    hVal = lowerExpr(catchReg, handler);
+                }
+            }
+            std::vector<RvsdgNodeId> cRes = {m_state};
+            if (ty != kUnitType && ty != kNeverType && hVal != kInvalidRvsdgNode) {
+                cRes.push_back(hVal);
+            }
+            m_graph.setRegionResults(catchReg, cRes);
+            unwindLocalSsa(ssaMark);
+            const RvsdgNodeId catchNode =
+                m_graph.addNode(region, RvsdgOp::Catch, ty, sp, id, {savedState, lhsVal},
+                                static_cast<uint64_t>(ci.errType), catchReg, ci.errLocalId, 0);
+            m_graph.regionOwnerNodes[catchReg] = catchNode;
+            m_state = catchNode;
+            return catchNode;
         }
         case NodeKind::MatchExpr:
             return lowerMatchExpr(region, id);
@@ -4677,6 +4725,13 @@ private:
                 cur = next;
                 continue;
             }
+            if (op == RvsdgOp::Catch) {
+                const RvsdgRegionId catchReg = m_graph.nodeAux[cur];
+                rewriteRegionPorts(catchReg);
+                visitRegion(catchReg, scopes, cseEliminated, constFolded);
+                cur = next;
+                continue;
+            }
 
             // 2. Constant folding and algebraic rewrites for pure simple nodes.
             const bool wasConst = isConstOp(op);
@@ -5168,6 +5223,15 @@ private:
                 unwindNonNeg(nmark);
                 continue;
             }
+            if (op == RvsdgOp::Catch) {
+                const RvsdgRegionId catchReg = m_graph.nodeAux[cur];
+                const size_t fmark = m_facts.size();
+                const size_t nmark = m_nonNegTrail.size();
+                visitRegion(catchReg, bceEliminated);
+                m_facts.resize(fmark);
+                unwindNonNeg(nmark);
+                continue;
+            }
         }
         m_facts.resize(savedFactSize);
         unwindNonNeg(savedNnSize);
@@ -5234,7 +5298,7 @@ void runDce(RvsdgGraph& graph, const TypePool& types, RvsdgRegionId root, size_t
                 for (uint32_t si = 0; si < sc; ++si) {
                     self(self, graph.subregionPool[ss + si]);
                 }
-            } else if (op == RvsdgOp::Theta) {
+            } else if (op == RvsdgOp::Theta || op == RvsdgOp::Catch) {
                 self(self, graph.nodeAux[n]);
             }
         }

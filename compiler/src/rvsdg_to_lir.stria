@@ -432,7 +432,7 @@ fn region_has_calls(in g: rvsdg.RvsdgGraph, reg: u32) -> bool {
             for k in 0usize..sc {
                 if region_has_calls(g, g.subregion_pool[ss + k]) { return true }
             }
-        } else if op == rvsdg.OP_THETA {
+        } else if (op == rvsdg.OP_THETA) or (op == rvsdg.OP_CATCH) {
             if region_has_calls(g, g.node_aux[ci]) { return true }
         }
         cur = g.node_next_in_region[ci]
@@ -955,15 +955,17 @@ fn gate_check_region(
                 gc.ok = false
                 return
             }
-            // If callee is an inline candidate, keep LIR only when callee is itself LIR-eligible for LIR inlining.
+            // Defer to AST inlining only for non-LIR leaf inline candidates (intrinsic wrappers without calls).
             if (!gc.allow_inline_callees) and (callee_fi < Vec.len(em.inline_candidates)) and
-                (em.inline_candidates[callee_fi] != 0u8) and (callee_fi != gc.fn_idx) {
-                let callee_lir_ok = (callee_fi < Vec.len(em.fn_to_rvsdg_idx)) and
-                    (em.fn_to_rvsdg_idx[callee_fi] != sema.INVALID_INDEX) and
-                    can_lower_fn_to_lir_inner(em, g, rm, rm.functions[usize.from(em.fn_to_rvsdg_idx[callee_fi])], pool, strings, sr, callee_fi, true)
-                if !callee_lir_ok {
-                    gc.ok = false
-                    return
+                (em.inline_candidates[callee_fi] != 0u8) and (callee_fi != gc.fn_idx) and
+                (callee_fi < Vec.len(em.fn_to_rvsdg_idx)) and (em.fn_to_rvsdg_idx[callee_fi] != sema.INVALID_INDEX) {
+                let callee_rf = rm.functions[usize.from(em.fn_to_rvsdg_idx[callee_fi])]
+                if !region_has_calls(g, callee_rf.root_region) {
+                    let callee_lir_ok = can_lower_fn_to_lir_inner(em, g, rm, callee_rf, pool, strings, sr, callee_fi, true)
+                    if !callee_lir_ok {
+                        gc.ok = false
+                        return
+                    }
                 }
             }
             // Defer tail-position infallible calls unless the callee is an inlinable non-recursive leaf helper.
@@ -981,14 +983,6 @@ fn gate_check_region(
             if usize.from(ic) != (1usize + expected_args) {
                 gc.ok = false
                 return
-            }
-            // Require fallible calls to match the caller error type so OP_TRY propagates cleanly.
-            if sr.fns[callee_fi].error_type != types.TY_ERROR {
-                if (gc.fn_err_ty == types.TY_ERROR) or
-                    (emit_native_model.unwrap_distinct(sr.types, sr.fns[callee_fi].error_type) != emit_native_model.unwrap_distinct(sr.types, gc.fn_err_ty)) {
-                    gc.ok = false
-                    return
-                }
             }
             cur = g.node_next_in_region[ci]
             continue
@@ -1025,6 +1019,32 @@ fn gate_check_region(
                 gc.ok = false
                 return
             }
+            cur = g.node_next_in_region[ci]
+            continue
+        }
+        if op == rvsdg.OP_CATCH {
+            if ic != 2u32 {
+                gc.ok = false
+                return
+            }
+            let iv = g.input_pool[is_ + 1usize]
+            if g.node_ops[usize.from(iv)] != rvsdg.OP_CALL {
+                gc.ok = false
+                return
+            }
+            let cfi = usize.from(g.node_aux[usize.from(iv)])
+            if (cfi >= Vec.len(sr.fns)) or (sr.fns[cfi].error_type == types.TY_ERROR) {
+                gc.ok = false
+                return
+            }
+            let err_ty = u32.trunc(g.node_imm_u64[ci])
+            if (!is_lir_value_type(sr.types, ty)) or (!is_lir_value_type(sr.types, err_ty)) {
+                gc.ok = false
+                return
+            }
+            let catch_reg = g.node_aux[ci]
+            gate_check_region(inout gc, em, g, rm, pool, strings, sr, catch_reg, in_tail and (cur == r_res_val))
+            if !gc.ok { return }
             cur = g.node_next_in_region[ci]
             continue
         }
@@ -1291,6 +1311,9 @@ struct Lowerer {
     // Active pre-loop versioned Vec headers for counted-for BCE fast loops.
     ver_vecs: Vec[VersionedVec],
 
+    // Deferred aggregate construct node initialized directly into the next OP_LOCAL_STORE slot.
+    direct_init_node: u32,
+
     loop_stack: Vec[ActiveLoop],
 }
 
@@ -1365,7 +1388,7 @@ fn collect_written_scalar_slots(
             for k in 0usize..sc {
                 collect_written_scalar_slots(lo, g, g.subregion_pool[ss + k], inout out_slots)
             }
-        } else if op == rvsdg.OP_THETA {
+        } else if (op == rvsdg.OP_THETA) or (op == rvsdg.OP_CATCH) {
             collect_written_scalar_slots(lo, g, g.node_aux[ci], inout out_slots)
         }
         cur = g.node_next_in_region[ci]
@@ -1726,7 +1749,7 @@ fn region_tree_uses_node(in g: rvsdg.RvsdgGraph, reg: u32, target: u32) -> bool 
             for k in 0usize..sc {
                 if region_tree_uses_node(g, g.subregion_pool[ss + k], target) { return true }
             }
-        } else if op == rvsdg.OP_THETA {
+        } else if (op == rvsdg.OP_THETA) or (op == rvsdg.OP_CATCH) {
             if region_tree_uses_node(g, g.node_aux[ci], target) { return true }
         }
         cur = g.node_next_in_region[ci]
@@ -1776,7 +1799,7 @@ fn can_borrow_live_sub_ptr(in g: rvsdg.RvsdgGraph, in tp: types.TypePool, reg: u
             cur = g.node_next_in_region[ci]
             continue
         }
-        if op == rvsdg.OP_THETA {
+        if (op == rvsdg.OP_THETA) or (op == rvsdg.OP_CATCH) {
             if used or region_tree_uses_node(g, g.node_aux[ci], target) { return false }
             saw_write = true
             cur = g.node_next_in_region[ci]
@@ -1918,7 +1941,7 @@ fn collect_versionable_counted_vecs(
         if cur == rvsdg.INVALID_NODE { break }
         let ci = usize.from(cur)
         let op = g.node_ops[ci]
-        if (op == rvsdg.OP_GAMMA) or (op == rvsdg.OP_SWITCH) or (op == rvsdg.OP_THETA) or
+        if (op == rvsdg.OP_GAMMA) or (op == rvsdg.OP_SWITCH) or (op == rvsdg.OP_THETA) or (op == rvsdg.OP_CATCH) or
             (op == rvsdg.OP_CALL) or (op == rvsdg.OP_TRY) or (op == rvsdg.OP_VEC_PUSH) or
             (op == rvsdg.OP_VEC_AS_MUT_SLICE) or (op == rvsdg.OP_LOCAL_REF) or
             (op == rvsdg.OP_RETURN) or (op == rvsdg.OP_BREAK) or (op == rvsdg.OP_CONTINUE) or
@@ -1978,6 +2001,400 @@ fn find_versioned_vec(
     (false, lir.INVALID_VREG, lir.INVALID_VREG)
 }
 
+// Computes the exclusive unsigned upper bound for a constant 1D array in rodata, or (0, 0).
+fn compute_const_array_elem_ub(
+    in em: emit_native_model.NativeEmitter,
+    in tp: types.TypePool,
+    ty: u32,
+    const_idx: u32,
+) -> (u64, u8) {
+    let u = emit_native_model.unwrap_distinct(tp, ty)
+    if types.kind_of(tp, u) != types.TK_ARRAY { return (0u64, 0u8) }
+    let ap = usize.from(types.payload_of(tp, u))
+    let alen = tp.arrays[ap].length
+    if (alen == 0u64) or (alen > 256u64) { return (0u64, 0u8) }
+    let ety = emit_native_model.unwrap_distinct(tp, tp.arrays[ap].elem)
+    let ek = types.kind_of(tp, ety)
+    var ew: usize = 0usize
+    if ek == types.TK_U8 { ew = 1usize }
+    else if ek == types.TK_U16 { ew = 2usize }
+    else if ek == types.TK_U32 { ew = 4usize }
+    else if (ek == types.TK_U64) or (ek == types.TK_USIZE) { ew = 8usize }
+    else { return (0u64, 0u8) }
+    let ci = usize.from(const_idx)
+    if ci >= Vec.len(em.const_rodata_offs) { return (0u64, 0u8) }
+    let ro_off = usize.from(em.const_rodata_offs[ci])
+    let total_bytes = usize.trunc(alen) * ew
+    if (ro_off > Vec.len(em.rodata)) or ((Vec.len(em.rodata) - ro_off) < total_bytes) {
+        return (0u64, 0u8)
+    }
+    var max_v: u64 = 0u64
+    let n_elem = usize.trunc(alen)
+    for k in 0usize..n_elem {
+        let base = ro_off + (k * ew)
+        var v: u64 = 0u64
+        for bi in 0usize..ew {
+            v = v | (u64.from(em.rodata[base + bi]) << u64.from(bi * 8usize))
+        }
+        if v > max_v { max_v = v }
+    }
+    if max_v == 0xFFFF_FFFF_FFFF_FFFFu64 { return (0u64, 0u8) }
+    (max_v + 1u64, u8.trunc(ew))
+}
+
+// Returns true when construct node cur is consumed exclusively by a following OP_LOCAL_STORE without aliasing.
+fn can_direct_init_into_next_store(
+    in lo: Lowerer,
+    in g: rvsdg.RvsdgGraph,
+    reg: u32,
+    cur: u32,
+) -> bool {
+    let ci = usize.from(cur)
+    var next_n = g.node_next_in_region[ci]
+    var hops: u32 = 0u32
+    loop {
+        if (next_n == rvsdg.INVALID_NODE) or (hops >= 8u32) { return false }
+        let ni = usize.from(next_n)
+        let nop = g.node_ops[ni]
+        if nop == rvsdg.OP_LOCAL_STORE { break }
+        // Only skip pure non-writing nodes that do not consume cur.
+        if (nop != rvsdg.OP_CONST_INT) and (nop != rvsdg.OP_CONST_FLOAT) and (nop != rvsdg.OP_CONST_BOOL) and
+            (nop != rvsdg.OP_CONST_ADDR) and (nop != rvsdg.OP_LOCAL_LOAD) and (nop != rvsdg.OP_STATE_TOKEN) {
+            return false
+        }
+        let nis0 = usize.from(g.node_input_start[ni])
+        let nic0 = usize.from(g.node_input_count[ni])
+        for k in 0usize..nic0 {
+            if g.input_pool[nis0 + k] == cur { return false }
+        }
+        next_n = g.node_next_in_region[ni]
+        hops = hops + 1u32
+    }
+    let ni = usize.from(next_n)
+    if g.node_input_count[ni] < 2u32 { return false }
+    let nis = usize.from(g.node_input_start[ni])
+    if g.input_pool[nis + 1usize] != cur { return false }
+    let si = find_slot(lo, g.node_aux[ni])
+    if si >= Vec.len(lo.slot_kinds) { return false }
+    let sk = lo.slot_kinds[si]
+    if (sk != LSLOT_FIXED_ARRAY) and (sk != LSLOT_AGG) and (sk != LSLOT_INOUT_PTR) { return false }
+    // Verify no input of cur is a VAL_PTR that could alias the target slot.
+    let is_ = usize.from(g.node_input_start[ci])
+    let ic = usize.from(g.node_input_count[ci])
+    for k in 0usize..ic {
+        let (ek, _, _) = get_node_val(lo, g.input_pool[is_ + k])
+        if ek == VAL_PTR { return false }
+    }
+    // Verify cur has no other uses after next_n in reg or in region results.
+    let ri = usize.from(reg)
+    let rs = usize.from(g.region_result_start[ri])
+    let rc = usize.from(g.region_result_count[ri])
+    for k in 0usize..rc {
+        if g.port_pool[rs + k] == cur { return false }
+    }
+    var scan = g.node_next_in_region[ni]
+    loop {
+        if scan == rvsdg.INVALID_NODE { break }
+        let sci = usize.from(scan)
+        let sis = usize.from(g.node_input_start[sci])
+        let sic = usize.from(g.node_input_count[sci])
+        for k in 0usize..sic {
+            if g.input_pool[sis + k] == cur { return false }
+        }
+        let sop = g.node_ops[sci]
+        if (sop == rvsdg.OP_GAMMA) or (sop == rvsdg.OP_SWITCH) {
+            let greg = g.node_aux[sci]
+            let ss = usize.from(g.region_sub_start[usize.from(greg)])
+            let sc = usize.from(g.region_sub_count[usize.from(greg)])
+            for k in 0usize..sc {
+                if region_tree_uses_node(g, g.subregion_pool[ss + k], cur) { return false }
+            }
+        } else if (sop == rvsdg.OP_THETA) or (sop == rvsdg.OP_CATCH) {
+            if region_tree_uses_node(g, g.node_aux[sci], cur) { return false }
+        }
+        scan = g.node_next_in_region[sci]
+    }
+    true
+}
+
+// Emits zero-fill or packed 64-bit stores for constant integer arrays to eliminate STLF stalls.
+fn try_emit_const_array_fill(
+    inout f: lir.LirFunc,
+    blk: u32,
+    in tp: types.TypePool,
+    u_ty: u32,
+    dst_ptr: u32,
+    off: u64,
+    in g: rvsdg.RvsdgGraph,
+    is_: usize,
+    ic: u32,
+) -> bool needs Alloc {
+    if ic == 0u32 { return false }
+    var all_const_int = true
+    var all_zero = true
+    for k in 0u32..ic {
+        let inp = usize.from(g.input_pool[is_ + usize.from(k)])
+        if g.node_ops[inp] != rvsdg.OP_CONST_INT {
+            all_const_int = false
+            all_zero = false
+            break
+        }
+        if g.node_imm_u64[inp] != 0u64 {
+            all_zero = false
+        }
+    }
+    if all_zero {
+        let sz = emit_native_model.type_size(tp, u_ty)
+        let base_p = emit_ptr_add_const(inout f, blk, dst_ptr, off)
+        let _ = lir.append_inst(inout f, blk, lir.LI_MEMZERO, lir.INVALID_VREG, base_p, lir.INVALID_VREG, lir.INVALID_VREG, sz, 0u32, 0u8)
+        return true
+    }
+    if !all_const_int { return false }
+    let ap = usize.from(types.payload_of(tp, u_ty))
+    let ety = tp.arrays[ap].elem
+    let ew = emit_native_model.type_size(tp, ety)
+    if (ew == 4u64) and ((ic & 1u32) == 0u32) {
+        let pairs = ic >> 1u32
+        for k in 0u32..pairs {
+            let v0 = g.node_imm_u64[usize.from(g.input_pool[is_ + usize.from(k * 2u32)])] & 0xFFFF_FFFFu64
+            let v1 = g.node_imm_u64[usize.from(g.input_pool[is_ + usize.from((k * 2u32) + 1u32)])] & 0xFFFF_FFFFu64
+            let packed = v0 | (v1 << 32u64)
+            let cv = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+            let _ = lir.append_inst(inout f, blk, lir.LI_CONST_I, cv, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, packed, 0u32, 0u8)
+            let _ = lir.append_inst(inout f, blk, lir.LI_STORE, lir.INVALID_VREG, dst_ptr, cv, lir.INVALID_VREG, off + (u64.from(k) * 8u64), 8u32, 0u8)
+        }
+        return true
+    }
+    false
+}
+
+// Stores struct, tuple, or array construction inputs directly into dst_ptr + off.
+fn emit_construct_into_mem(
+    inout f: lir.LirFunc,
+    in lo: Lowerer,
+    in tp: types.TypePool,
+    in g: rvsdg.RvsdgGraph,
+    cnode: u32,
+    dst_ptr: u32,
+    off: u64,
+) needs Alloc {
+    let ci = usize.from(cnode)
+    let cop = g.node_ops[ci]
+    let u_ty = emit_native_model.unwrap_distinct(tp, g.node_types[ci])
+    let is_ = usize.from(g.node_input_start[ci])
+    let ic = g.node_input_count[ci]
+    if cop == rvsdg.OP_ARRAY_CONSTRUCT {
+        if try_emit_const_array_fill(inout f, lo.cur_blk, tp, u_ty, dst_ptr, off, g, is_, ic) {
+            return
+        }
+        let ap = usize.from(types.payload_of(tp, u_ty))
+        let ety = tp.arrays[ap].elem
+        let ew = emit_native_model.type_size(tp, ety)
+        for k in 0u32..ic {
+            let (ek, ev0, ev1) = get_node_val(lo, g.input_pool[is_ + usize.from(k)])
+            emit_store_val_to_mem(inout f, lo.cur_blk, tp, ety, dst_ptr, off + (u64.from(k) * ew), ek, ev0, ev1)
+        }
+        return
+    }
+    if cop == rvsdg.OP_STRUCT_CONSTRUCT {
+        let sl = types.struct_layout_of(tp, u_ty)
+        let sp = usize.from(types.payload_of(tp, u_ty))
+        for k in 0usize..usize.from(ic) {
+            let (fk, fv0, fv1) = get_node_val(lo, g.input_pool[is_ + k])
+            emit_store_val_to_mem(inout f, lo.cur_blk, tp, tp.structs[sp].fields[k].ty, dst_ptr, off + sl.fields[k].byte_offset, fk, fv0, fv1)
+        }
+        return
+    }
+    let tpi = usize.from(types.payload_of(tp, u_ty))
+    for k in 0usize..usize.from(ic) {
+        let (fk, fv0, fv1) = get_node_val(lo, g.input_pool[is_ + k])
+        let foff = emit_native_model.tuple_elem_offset(tp, u_ty, k)
+        emit_store_val_to_mem(inout f, lo.cur_blk, tp, tp.tuples[tpi].elems[k], dst_ptr, off + foff, fk, fv0, fv1)
+    }
+}
+
+@flat
+struct FixedByteCopyMatch {
+    valid: bool,
+    copy_n: u64,
+    dst_base_n: u32,
+    src_base_n: u32,
+    dst_off_n: u32,
+    src_off_n: u32,
+}
+
+fn is_loop_invariant_offset_node(in lo: Lowerer, in g: rvsdg.RvsdgGraph, treg: u32, n: u32) -> bool {
+    let ni = usize.from(n)
+    if g.node_regions[ni] != treg { return true }
+    if g.node_ops[ni] == rvsdg.OP_LOCAL_LOAD {
+        let si = find_slot(lo, g.node_aux[ni])
+        return (si < Vec.len(lo.slot_kinds)) and (lo.slot_kinds[si] == LSLOT_SCALAR)
+    }
+    false
+}
+
+fn match_ind_offset_expr(in lo: Lowerer, in g: rvsdg.RvsdgGraph, treg: u32, ind_node: u32, idx_n: u32) -> (bool, u32) {
+    if idx_n == ind_node { return (true, rvsdg.INVALID_NODE) }
+    let ii = usize.from(idx_n)
+    let op = g.node_ops[ii]
+    if ((op != rvsdg.OP_ADD) and (op != rvsdg.OP_WRAP_ADD)) or (g.node_input_count[ii] != 2u32) {
+        return (false, rvsdg.INVALID_NODE)
+    }
+    let is_ = usize.from(g.node_input_start[ii])
+    let a = g.input_pool[is_]
+    let b = g.input_pool[is_ + 1usize]
+    if (b == ind_node) and is_loop_invariant_offset_node(lo, g, treg, a) {
+        return (true, a)
+    }
+    if (a == ind_node) and is_loop_invariant_offset_node(lo, g, treg, b) {
+        return (true, b)
+    }
+    (false, rvsdg.INVALID_NODE)
+}
+
+fn classify_copy_base_disjoint(in lo: Lowerer, in g: rvsdg.RvsdgGraph, treg: u32, base_n: u32) -> (bool, u8, usize) {
+    // Returns (ok, kind: 1=local_fixed_array, 2=param_slice_or_vec, 3=const_rodata, slot_idx).
+    let bi = usize.from(base_n)
+    let op = g.node_ops[bi]
+    if op == rvsdg.OP_LOCAL_LOAD {
+        let si = find_slot(lo, g.node_aux[bi])
+        if si >= Vec.len(lo.slot_kinds) { return (false, 0u8, 0usize) }
+        let sk = lo.slot_kinds[si]
+        if sk == LSLOT_FIXED_ARRAY { return (true, 1u8, si) }
+        if sk == LSLOT_INOUT_SLICE { return (true, 2u8, si) }
+        return (false, 0u8, 0usize)
+    }
+    if g.node_regions[bi] == treg { return (false, 0u8, 0usize) }
+    if op == rvsdg.OP_CONST_ADDR { return (true, 3u8, 0usize) }
+    if op == rvsdg.OP_REGION_ARG { return (true, 2u8, 0usize) }
+    (false, 0u8, 0usize)
+}
+
+// Matches a straight-line counted loop copying 8, 16, 32, or 64 bytes between proven-disjoint buffers.
+fn try_match_fixed_byte_copy_loop(
+    in lo: Lowerer,
+    in g: rvsdg.RvsdgGraph,
+    in tp: types.TypePool,
+    treg: u32,
+    ind_node: u32,
+    copy_n: u64,
+) -> FixedByteCopyMatch needs Alloc {
+    let none = FixedByteCopyMatch.{
+        valid: false,
+        copy_n: 0u64,
+        dst_base_n: rvsdg.INVALID_NODE,
+        src_base_n: rvsdg.INVALID_NODE,
+        dst_off_n: rvsdg.INVALID_NODE,
+        src_off_n: rvsdg.INVALID_NODE,
+    }
+    if (copy_n != 8u64) and (copy_n != 16u64) and (copy_n != 32u64) and (copy_n != 64u64) {
+        return none
+    }
+    var ld_n = rvsdg.INVALID_NODE
+    var st_n = rvsdg.INVALID_NODE
+    var cur = g.region_first_node[usize.from(treg)]
+    loop {
+        if cur == rvsdg.INVALID_NODE { break }
+        let ci = usize.from(cur)
+        let op = g.node_ops[ci]
+        if op == rvsdg.OP_INDEX_LOAD {
+            if ld_n != rvsdg.INVALID_NODE { return none }
+            ld_n = cur
+        } else if op == rvsdg.OP_INDEX_STORE {
+            if st_n != rvsdg.INVALID_NODE { return none }
+            st_n = cur
+        } else if (op != rvsdg.OP_STATE_TOKEN) and (op != rvsdg.OP_REGION_ARG) and (op != rvsdg.OP_LOCAL_LOAD) and
+            (op != rvsdg.OP_CONST_INT) and (op != rvsdg.OP_ADD) and (op != rvsdg.OP_WRAP_ADD) {
+            return none
+        }
+        cur = g.node_next_in_region[ci]
+    }
+    if (ld_n == rvsdg.INVALID_NODE) or (st_n == rvsdg.INVALID_NODE) { return none }
+    let li = usize.from(ld_n)
+    let si = usize.from(st_n)
+    if (g.node_aux2[si] != 0u32) or (g.node_input_count[si] != 4u32) or (g.node_input_count[li] != 3u32) {
+        return none
+    }
+    let st_is = usize.from(g.node_input_start[si])
+    let ld_is = usize.from(g.node_input_start[li])
+    if g.input_pool[st_is + 3usize] != ld_n { return none }
+    let ety = emit_native_model.unwrap_distinct(tp, g.node_types[li])
+    if emit_native_model.type_size(tp, ety) != 1u64 { return none }
+    let dst_base_n = g.input_pool[st_is + 1usize]
+    let dst_idx_n = g.input_pool[st_is + 2usize]
+    let src_base_n = g.input_pool[ld_is + 1usize]
+    let src_idx_n = g.input_pool[ld_is + 2usize]
+    let (dok, dst_off_n) = match_ind_offset_expr(lo, g, treg, ind_node, dst_idx_n)
+    let (sok, src_off_n) = match_ind_offset_expr(lo, g, treg, ind_node, src_idx_n)
+    if (!dok) or (!sok) { return none }
+    // Reject any extra OP_ADD or OP_WRAP_ADD in treg so unrelated trapping additions stay intact.
+    var chk_n = g.region_first_node[usize.from(treg)]
+    loop {
+        if chk_n == rvsdg.INVALID_NODE { break }
+        let cki = usize.from(chk_n)
+        let cop = g.node_ops[cki]
+        if ((cop == rvsdg.OP_ADD) or (cop == rvsdg.OP_WRAP_ADD)) and (chk_n != dst_idx_n) and (chk_n != src_idx_n) {
+            return none
+        }
+        chk_n = g.node_next_in_region[cki]
+    }
+    let (db_ok, dk, dslot) = classify_copy_base_disjoint(lo, g, treg, dst_base_n)
+    let (sb_ok, sk, sslot) = classify_copy_base_disjoint(lo, g, treg, src_base_n)
+    if (!db_ok) or (!sb_ok) { return none }
+    // Proven disjoint when one buffer is a local fixed array and the other is a distinct array, param, or rodata.
+    let disjoint = ((dk == 1u8) and (sk == 1u8) and (dslot != sslot)) or
+        ((dk == 1u8) and (sk != 1u8)) or
+        ((sk == 1u8) and (dk != 1u8)) or
+        (sk == 3u8)
+    if !disjoint { return none }
+    FixedByteCopyMatch.{
+        valid: true,
+        copy_n: copy_n,
+        dst_base_n: dst_base_n,
+        src_base_n: src_base_n,
+        dst_off_n: dst_off_n,
+        src_off_n: src_off_n,
+    }
+}
+
+fn resolve_copy_base_ptr_len(
+    inout f: lir.LirFunc,
+    in lo: Lowerer,
+    in tp: types.TypePool,
+    in g: rvsdg.RvsdgGraph,
+    treg: u32,
+    base_n: u32,
+) -> (u32, u32) needs Alloc {
+    let bi = usize.from(base_n)
+    if (g.node_regions[bi] == treg) and (g.node_ops[bi] == rvsdg.OP_LOCAL_LOAD) {
+        let si = find_slot(lo, g.node_aux[bi])
+        let sk = lo.slot_kinds[si]
+        if sk == LSLOT_INOUT_SLICE {
+            return (lo.slot_cur_v0[si], lo.slot_cur_v1[si])
+        }
+        let len_v = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+        let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_CONST_I, len_v, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, lo.slot_arr_len[si], 0u32, 0u8)
+        return (lo.slot_cur_v0[si], len_v)
+    }
+    let (bk, bv0, bv1) = get_node_val(lo, base_n)
+    if bk == VAL_PAIR {
+        return (bv0, bv1)
+    }
+    let bty = emit_native_model.unwrap_distinct(tp, g.node_types[bi])
+    let bkind = types.kind_of(tp, bty)
+    if bkind == types.TK_VEC {
+        let pv = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+        let lv = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+        let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_LOAD, pv, bv0, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 8u32, 0u8)
+        let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_LOAD, lv, bv0, lir.INVALID_VREG, lir.INVALID_VREG, 8u64, 8u32, 0u8)
+        return (pv, lv)
+    }
+    let alen = tp.arrays[usize.from(types.payload_of(tp, bty))].length
+    let len_v = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_CONST_I, len_v, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, alen, 0u32, 0u8)
+    (bv0, len_v)
+}
+
 fn lower_region(
     inout f: lir.LirFunc,
     inout lo: Lowerer,
@@ -2005,7 +2422,9 @@ fn lower_region(
 
         if op == rvsdg.OP_CONST_ADDR {
             let dst = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
-            let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_RODATA_ADDR, dst, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, g.node_aux[ci], 0u8)
+            let cidx = g.node_aux[ci]
+            let (elem_ub, elem_ew) = compute_const_array_elem_ub(em, sr.types, ty, cidx)
+            let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_RODATA_ADDR, dst, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, elem_ub, cidx, elem_ew)
             set_node_val(inout lo, cur, VAL_PTR, dst, lir.INVALID_VREG)
             cur = g.node_next_in_region[ci]
             continue
@@ -2396,7 +2815,7 @@ fn lower_region(
                     let field_ptr = emit_ptr_add_const(inout f, lo.cur_blk, bv0, foff)
                     let keep_live_ptr = is_ro or types.needs_drop(sr.types, u_ty) or
                         (bop == rvsdg.OP_STRUCT_CONSTRUCT) or (bop == rvsdg.OP_TUPLE_CONSTRUCT) or
-                        (bop == rvsdg.OP_CALL) or (bop == rvsdg.OP_TRY) or
+                        (bop == rvsdg.OP_CALL) or (bop == rvsdg.OP_TRY) or (bop == rvsdg.OP_CATCH) or
                         is_used_as_index_store_base(g, reg, cur, 0u32) or
                         can_borrow_live_sub_ptr(g, sr.types, reg, cur, 0u32)
                     if keep_live_ptr {
@@ -2419,27 +2838,15 @@ fn lower_region(
                 let (_, v0, _) = get_node_val(lo, g.input_pool[is_])
                 let (_, v1, _) = get_node_val(lo, g.input_pool[is_ + 1usize])
                 set_node_val(inout lo, cur, VAL_PAIR, v0, v1)
+            } else if can_direct_init_into_next_store(lo, g, reg, cur) {
+                lo.direct_init_node = cur
             } else {
                 let sz = u32.trunc(emit_native_model.type_size(sr.types, u_ty))
                 let al = u32.trunc(emit_native_model.type_align(sr.types, u_ty))
                 let aid = lir.add_stack_alloc(inout f, if sz == 0u32 { 8u32 } else { sz }, if al == 0u32 { 8u32 } else { al })
                 let ptr_v = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
                 let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_STACK_ADDR, ptr_v, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, aid, 0u8)
-                if op == rvsdg.OP_STRUCT_CONSTRUCT {
-                    let sl = types.struct_layout_of(sr.types, u_ty)
-                    let sp = usize.from(types.payload_of(sr.types, u_ty))
-                    for k in 0usize..usize.from(ic) {
-                        let (fk, fv0, fv1) = get_node_val(lo, g.input_pool[is_ + k])
-                        emit_store_val_to_mem(inout f, lo.cur_blk, sr.types, sr.types.structs[sp].fields[k].ty, ptr_v, sl.fields[k].byte_offset, fk, fv0, fv1)
-                    }
-                } else {
-                    let tpi = usize.from(types.payload_of(sr.types, u_ty))
-                    for k in 0usize..usize.from(ic) {
-                        let (fk, fv0, fv1) = get_node_val(lo, g.input_pool[is_ + k])
-                        let foff = emit_native_model.tuple_elem_offset(sr.types, u_ty, k)
-                        emit_store_val_to_mem(inout f, lo.cur_blk, sr.types, sr.types.tuples[tpi].elems[k], ptr_v, foff, fk, fv0, fv1)
-                    }
-                }
+                emit_construct_into_mem(inout f, lo, sr.types, g, cur, ptr_v, 0u64)
                 set_node_val(inout lo, cur, VAL_PTR, ptr_v, lir.INVALID_VREG)
             }
             cur = g.node_next_in_region[ci]
@@ -2542,20 +2949,18 @@ fn lower_region(
         }
 
         if op == rvsdg.OP_ARRAY_CONSTRUCT {
-            let u_ty = emit_native_model.unwrap_distinct(sr.types, ty)
-            let sz = u32.trunc(emit_native_model.type_size(sr.types, u_ty))
-            let al = u32.trunc(emit_native_model.type_align(sr.types, u_ty))
-            let aid = lir.add_stack_alloc(inout f, sz, al)
-            let ptr_v = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
-            let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_STACK_ADDR, ptr_v, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, aid, 0u8)
-            let ap = usize.from(types.payload_of(sr.types, u_ty))
-            let ety = sr.types.arrays[ap].elem
-            let ew = emit_native_model.type_size(sr.types, ety)
-            for k in 0u32..ic {
-                let (ek, ev0, ev1) = get_node_val(lo, g.input_pool[is_ + usize.from(k)])
-                emit_store_val_to_mem(inout f, lo.cur_blk, sr.types, ety, ptr_v, u64.from(k) * ew, ek, ev0, ev1)
+            if can_direct_init_into_next_store(lo, g, reg, cur) {
+                lo.direct_init_node = cur
+            } else {
+                let u_ty = emit_native_model.unwrap_distinct(sr.types, ty)
+                let sz = u32.trunc(emit_native_model.type_size(sr.types, u_ty))
+                let al = u32.trunc(emit_native_model.type_align(sr.types, u_ty))
+                let aid = lir.add_stack_alloc(inout f, sz, al)
+                let ptr_v = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_STACK_ADDR, ptr_v, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, aid, 0u8)
+                emit_construct_into_mem(inout f, lo, sr.types, g, cur, ptr_v, 0u64)
+                set_node_val(inout lo, cur, VAL_PTR, ptr_v, lir.INVALID_VREG)
             }
-            set_node_val(inout lo, cur, VAL_PTR, ptr_v, lir.INVALID_VREG)
             cur = g.node_next_in_region[ci]
             continue
         }
@@ -2625,8 +3030,13 @@ fn lower_region(
                     off = foff
                     target_ty = fty
                 }
-                let (rk, rv0, rv1) = get_node_val(lo, rhs_n)
-                emit_store_val_to_mem(inout f, lo.cur_blk, sr.types, target_ty, dst_ptr, off, rk, rv0, rv1)
+                if lo.direct_init_node == rhs_n {
+                    lo.direct_init_node = rvsdg.INVALID_NODE
+                    emit_construct_into_mem(inout f, lo, sr.types, g, rhs_n, dst_ptr, off)
+                } else {
+                    let (rk, rv0, rv1) = get_node_val(lo, rhs_n)
+                    emit_store_val_to_mem(inout f, lo.cur_blk, sr.types, target_ty, dst_ptr, off, rk, rv0, rv1)
+                }
             }
             cur = g.node_next_in_region[ci]
             continue
@@ -2928,6 +3338,194 @@ fn lower_region(
             emit_fn_fail_return(inout f, lo, sr.types, ek, ev0, ev1)
             lo.cur_terminated = true
             return
+        }
+        if op == rvsdg.OP_CATCH {
+            let iv = g.input_pool[is_ + 1usize]
+            let (ik, iv0, iv1, iv2) = get_node_val3(lo, iv)
+            let catch_reg = g.node_aux[ci]
+            let err_lid = g.node_aux2[ci]
+            let err_ty = emit_native_model.unwrap_distinct(sr.types, u32.trunc(g.node_imm_u64[ci]))
+            let u_ty = emit_native_model.unwrap_distinct(sr.types, ty)
+
+            var wslots = Vec.[usize].new()
+            collect_written_scalar_slots(lo, g, catch_reg, inout wslots)
+            let wn = Vec.len(wslots)
+            var pre_vals = Vec.[u32].with_capacity(wn)
+            for k in 0usize..wn { Vec.push(inout pre_vals, lo.slot_cur_v0[wslots[k]]) }
+
+            let val_kind: u8 = if emit_native_model.is_unit_or_never(sr.types, u_ty) {
+                VAL_NONE
+            } else if is_lir_scalar(sr.types, u_ty) {
+                VAL_SCALAR
+            } else if is_lir_slice(sr.types, u_ty) or is_two_scalar_pair_agg(sr.types, u_ty) {
+                VAL_PAIR
+            } else {
+                VAL_PTR
+            }
+
+            var agg_res_ptr = lir.INVALID_VREG
+            if val_kind == VAL_PTR {
+                let sz = u32.trunc(emit_native_model.type_size(sr.types, u_ty))
+                let al = u32.trunc(emit_native_model.type_align(sr.types, u_ty))
+                let aid = lir.add_stack_alloc(inout f, if sz == 0u32 { 8u32 } else { sz }, if al == 0u32 { 8u32 } else { al })
+                agg_res_ptr = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_STACK_ADDR, agg_res_ptr, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, aid, 0u8)
+            }
+
+            let ok_blk = lir.new_block(inout f, lo.cur_depth)
+            let err_blk = lir.new_block(inout f, lo.cur_depth)
+            let merge_blk = lir.new_block(inout f, lo.cur_depth)
+
+            var mparams = Vec.[u32].with_capacity(wn + 2usize)
+            var m_res0 = agg_res_ptr
+            var m_res1 = lir.INVALID_VREG
+            if val_kind == VAL_SCALAR {
+                let (vc, w, sgn) = scalar_type_meta(sr.types, u_ty)
+                m_res0 = lir.new_vreg(inout f, vc, w, sgn)
+                Vec.push(inout mparams, m_res0)
+            } else if val_kind == VAL_PAIR {
+                let (t0, t1) = pair_elem_types(sr.types, u_ty)
+                let (vc0, w0, s0) = scalar_type_meta(sr.types, t0)
+                let (vc1, w1, s1) = scalar_type_meta(sr.types, t1)
+                m_res0 = lir.new_vreg(inout f, vc0, w0, s0)
+                m_res1 = lir.new_vreg(inout f, vc1, w1, s1)
+                Vec.push(inout mparams, m_res0)
+                Vec.push(inout mparams, m_res1)
+            }
+            for k in 0usize..wn {
+                let (vc, w, sgn) = scalar_type_meta(sr.types, lo.slot_types[wslots[k]])
+                Vec.push(inout mparams, lir.new_vreg(inout f, vc, w, sgn))
+            }
+            if Vec.len(mparams) > 0usize {
+                lir.set_block_params(inout f, merge_blk, Vec.as_slice(mparams))
+            }
+
+            let cfi = usize.from(g.node_aux[usize.from(iv)])
+            let callee_ok_ty = emit_native_model.unwrap_distinct(sr.types, sr.fns[cfi].return_type)
+            let callee_ok_never = types.kind_of(sr.types, callee_ok_ty) == types.TK_NEVER
+            var is_err_v = iv1
+            var res_poff: u64 = 0u64
+            if ik == VAL_RESULT_SRET {
+                res_poff = emit_native_model.result_payload_offset(sr.types, callee_ok_ty, err_ty)
+                is_err_v = lir.new_vreg(inout f, lir.VCLASS_GP, 8u8, false)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_LOAD, is_err_v, iv0, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 1u32, 0u8)
+            }
+            let empty = Vec.[u32].new()
+            let e_err = lir.add_edge(inout f, err_blk, Vec.as_slice(empty))
+            let e_ok = lir.add_edge(inout f, ok_blk, Vec.as_slice(empty))
+            let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_BR_COND, lir.INVALID_VREG, is_err_v, lir.INVALID_VREG, lir.INVALID_VREG, u64.from(e_ok), e_err, 0u8)
+
+            // Ok block: trap when callee Ok type is Never, otherwise extract Ok payload and branch to merge_blk.
+            lo.cur_blk = ok_blk
+            lo.cur_terminated = false
+            var ok_reaches = false
+            if callee_ok_never {
+                let _ = lir.append_inst(inout f, ok_blk, lir.LI_TRAP, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, lir.TRAP_OOB, 0u8)
+            } else {
+                var ok_args = Vec.[u32].with_capacity(Vec.len(mparams))
+                if val_kind == VAL_SCALAR {
+                    if ik == VAL_RESULT_GP {
+                        let (ovc, ow, osgn) = scalar_type_meta(sr.types, u_ty)
+                        let ok_val = lir.new_vreg(inout f, ovc, ow, osgn)
+                        let _ = lir.append_inst(inout f, ok_blk, lir.LI_TRUNC, ok_val, iv0, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+                        Vec.push(inout ok_args, ok_val)
+                    } else if ik == VAL_RESULT_XMM {
+                        Vec.push(inout ok_args, iv0)
+                    } else {
+                        let (ovc, ow, osgn) = scalar_type_meta(sr.types, u_ty)
+                        let o_fl = if osgn { lir.IFLAG_SIGNED } else { 0u8 }
+                        let obytes: u32 = if ow <= 8u8 { 1u32 } else { u32.from(ow >> 3u8) }
+                        let ok_val = lir.new_vreg(inout f, ovc, ow, osgn)
+                        let _ = lir.append_inst(inout f, ok_blk, lir.LI_LOAD, ok_val, iv0, lir.INVALID_VREG, lir.INVALID_VREG, res_poff, obytes, o_fl)
+                        Vec.push(inout ok_args, ok_val)
+                    }
+                } else if val_kind == VAL_PAIR {
+                    let op_ptr = emit_ptr_add_const(inout f, ok_blk, iv0, res_poff)
+                    let (p0, p1) = load_pair_from_ptr(inout f, ok_blk, sr.types, u_ty, op_ptr)
+                    Vec.push(inout ok_args, p0)
+                    Vec.push(inout ok_args, p1)
+                } else if val_kind == VAL_PTR {
+                    let op_ptr = emit_ptr_add_const(inout f, ok_blk, iv0, res_poff)
+                    emit_store_val_to_mem(inout f, ok_blk, sr.types, u_ty, agg_res_ptr, 0u64, VAL_PTR, op_ptr, lir.INVALID_VREG)
+                }
+                for k in 0usize..wn { Vec.push(inout ok_args, pre_vals[k]) }
+                let e_ok_m = lir.add_edge(inout f, merge_blk, Vec.as_slice(ok_args))
+                let _ = lir.append_inst(inout f, ok_blk, lir.LI_JMP, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, e_ok_m, 0u8)
+                ok_reaches = true
+            }
+
+            // Err block: bind caught error local and lower catch handler region.
+            lo.cur_blk = err_blk
+            lo.cur_terminated = false
+            for k in 0usize..wn { lo.slot_cur_v0[wslots[k]] = pre_vals[k] }
+            if err_lid != 0u32 {
+                let esi = find_slot(lo, err_lid)
+                if esi < Vec.len(lo.slot_kinds) {
+                    let esk = lo.slot_kinds[esi]
+                    if (ik == VAL_RESULT_GP) or (ik == VAL_RESULT_XMM) {
+                        let (evc, ew, esgn) = scalar_type_meta(sr.types, err_ty)
+                        let ev = lir.new_vreg(inout f, evc, ew, esgn)
+                        let src_ev = if ik == VAL_RESULT_GP { iv0 } else { iv2 }
+                        let _ = lir.append_inst(inout f, err_blk, lir.LI_TRUNC, ev, src_ev, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+                        if esk == LSLOT_SCALAR {
+                            lo.slot_cur_v0[esi] = ev
+                        } else {
+                            emit_store_val_to_mem(inout f, err_blk, sr.types, err_ty, lo.slot_cur_v0[esi], 0u64, VAL_SCALAR, ev, lir.INVALID_VREG)
+                        }
+                    } else if esk == LSLOT_SCALAR {
+                        let (evc, ew, esgn) = scalar_type_meta(sr.types, err_ty)
+                        let e_fl = if esgn { lir.IFLAG_SIGNED } else { 0u8 }
+                        let ebytes: u32 = if ew <= 8u8 { 1u32 } else { u32.from(ew >> 3u8) }
+                        let ev = lir.new_vreg(inout f, evc, ew, esgn)
+                        let _ = lir.append_inst(inout f, err_blk, lir.LI_LOAD, ev, iv0, lir.INVALID_VREG, lir.INVALID_VREG, res_poff, ebytes, e_fl)
+                        lo.slot_cur_v0[esi] = ev
+                    } else if (esk == LSLOT_AGG) or (esk == LSLOT_FIXED_ARRAY) {
+                        let ep = emit_ptr_add_const(inout f, err_blk, iv0, res_poff)
+                        emit_store_val_to_mem(inout f, err_blk, sr.types, err_ty, lo.slot_cur_v0[esi], 0u64, VAL_PTR, ep, lir.INVALID_VREG)
+                    }
+                }
+            }
+            lower_region(inout f, inout lo, em, g, pool, strings, sr, catch_reg)
+            var err_reaches = false
+            if !lo.cur_terminated {
+                var eargs = Vec.[u32].with_capacity(Vec.len(mparams))
+                if val_kind == VAL_SCALAR {
+                    let rs = usize.from(g.region_result_start[usize.from(catch_reg)])
+                    let (_, rv0, _) = get_node_val(lo, g.port_pool[rs + 1usize])
+                    Vec.push(inout eargs, rv0)
+                } else if val_kind == VAL_PAIR {
+                    let rs = usize.from(g.region_result_start[usize.from(catch_reg)])
+                    let (rk, rv0, rv1) = get_node_val(lo, g.port_pool[rs + 1usize])
+                    if rk == VAL_PAIR {
+                        Vec.push(inout eargs, rv0)
+                        Vec.push(inout eargs, rv1)
+                    } else {
+                        let (p0, p1) = load_pair_from_ptr(inout f, lo.cur_blk, sr.types, u_ty, rv0)
+                        Vec.push(inout eargs, p0)
+                        Vec.push(inout eargs, p1)
+                    }
+                } else if val_kind == VAL_PTR {
+                    let rs = usize.from(g.region_result_start[usize.from(catch_reg)])
+                    let (rk, rv0, rv1) = get_node_val(lo, g.port_pool[rs + 1usize])
+                    emit_store_val_to_mem(inout f, lo.cur_blk, sr.types, u_ty, agg_res_ptr, 0u64, rk, rv0, rv1)
+                }
+                for k in 0usize..wn { Vec.push(inout eargs, lo.slot_cur_v0[wslots[k]]) }
+                let e_em = lir.add_edge(inout f, merge_blk, Vec.as_slice(eargs))
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_JMP, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, e_em, 0u8)
+                err_reaches = true
+            }
+
+            if (!ok_reaches) and (!err_reaches) {
+                lo.cur_terminated = true
+                return
+            }
+            lo.cur_blk = merge_blk
+            lo.cur_terminated = false
+            let res_slots: usize = if val_kind == VAL_SCALAR { 1usize } else if val_kind == VAL_PAIR { 2usize } else { 0usize }
+            for k in 0usize..wn { lo.slot_cur_v0[wslots[k]] = mparams[res_slots + k] }
+            set_node_val(inout lo, cur, val_kind, m_res0, m_res1)
+            cur = g.node_next_in_region[ci]
+            continue
         }
 
         // Control-flow terminators: OP_RETURN, OP_BREAK, OP_CONTINUE.
@@ -3286,6 +3884,122 @@ fn lower_region(
                 let idx_ty = g.node_types[usize.from(sv_node)]
                 let (ivc, iw, isgn) = scalar_type_meta(sr.types, idx_ty)
 
+                // Widen disjoint fixed-count 8/16/32/64-byte copy loops into a guarded LI_MEMCPY fast path.
+                let start_is_zero = (g.node_ops[usize.from(sv_node)] == rvsdg.OP_CONST_INT) and (g.node_imm_u64[usize.from(sv_node)] == 0u64)
+                let end_is_const = g.node_ops[usize.from(ev_node)] == rvsdg.OP_CONST_INT
+                let fbc = if (!inclusive) and (!isgn) and (iw == 64u8) and (wn == 0usize) and start_is_zero and end_is_const {
+                    try_match_fixed_byte_copy_loop(lo, g, sr.types, treg, ind_node, g.node_imm_u64[usize.from(ev_node)])
+                } else {
+                    FixedByteCopyMatch.{
+                        valid: false,
+                        copy_n: 0u64,
+                        dst_base_n: rvsdg.INVALID_NODE,
+                        src_base_n: rvsdg.INVALID_NODE,
+                        dst_off_n: rvsdg.INVALID_NODE,
+                        src_off_n: rvsdg.INVALID_NODE,
+                    }
+                }
+                if fbc.valid {
+                    let (dst_ptr, dst_len) = resolve_copy_base_ptr_len(inout f, lo, sr.types, g, treg, fbc.dst_base_n)
+                    let (src_ptr, src_len) = resolve_copy_base_ptr_len(inout f, lo, sr.types, g, treg, fbc.src_base_n)
+                    let d_off_v = if fbc.dst_off_n == rvsdg.INVALID_NODE {
+                        let zv = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                        let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_CONST_I, zv, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+                        zv
+                    } else if (g.node_regions[usize.from(fbc.dst_off_n)] == treg) and (g.node_ops[usize.from(fbc.dst_off_n)] == rvsdg.OP_LOCAL_LOAD) {
+                        lo.slot_cur_v0[find_slot(lo, g.node_aux[usize.from(fbc.dst_off_n)])]
+                    } else {
+                        let (_, dv, _) = get_node_val(lo, fbc.dst_off_n)
+                        dv
+                    }
+                    let s_off_v = if fbc.src_off_n == rvsdg.INVALID_NODE {
+                        let zv = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                        let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_CONST_I, zv, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+                        zv
+                    } else if (g.node_regions[usize.from(fbc.src_off_n)] == treg) and (g.node_ops[usize.from(fbc.src_off_n)] == rvsdg.OP_LOCAL_LOAD) {
+                        lo.slot_cur_v0[find_slot(lo, g.node_aux[usize.from(fbc.src_off_n)])]
+                    } else {
+                        let (_, sv, _) = get_node_val(lo, fbc.src_off_n)
+                        sv
+                    }
+                    let cn_v = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                    let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_CONST_I, cn_v, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, fbc.copy_n, 0u32, 0u8)
+
+                    let chk2_blk = lir.new_block(inout f, lo.cur_depth)
+                    let chk3_blk = lir.new_block(inout f, lo.cur_depth)
+                    let chk4_blk = lir.new_block(inout f, lo.cur_depth)
+                    let fast_blk = lir.new_block(inout f, lo.cur_depth)
+                    let slow_hdr = hdr_blk
+                    let slow_body = lir.new_block(inout f, inner_depth)
+                    let empty = Vec.[u32].new()
+
+                    var s_init_args: [u32; 1] = [start_v]
+                    let e_s1 = lir.add_edge(inout f, slow_hdr, Slice.as_view(s_init_args))
+                    let e_c2 = lir.add_edge(inout f, chk2_blk, Vec.as_slice(empty))
+                    let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_BR_CMP, lir.INVALID_VREG, dst_len, cn_v, lir.INVALID_VREG, u64.from(e_s1), e_c2, lir.CMP_GE)
+
+                    let dst_max = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                    let _ = lir.append_inst(inout f, chk2_blk, lir.LI_WRAP_SUB, dst_max, dst_len, cn_v, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+                    let e_s2 = lir.add_edge(inout f, slow_hdr, Slice.as_view(s_init_args))
+                    let e_c3 = lir.add_edge(inout f, chk3_blk, Vec.as_slice(empty))
+                    let _ = lir.append_inst(inout f, chk2_blk, lir.LI_BR_CMP, lir.INVALID_VREG, d_off_v, dst_max, lir.INVALID_VREG, u64.from(e_s2), e_c3, lir.CMP_LE)
+
+                    let e_s3 = lir.add_edge(inout f, slow_hdr, Slice.as_view(s_init_args))
+                    let e_c4 = lir.add_edge(inout f, chk4_blk, Vec.as_slice(empty))
+                    let _ = lir.append_inst(inout f, chk3_blk, lir.LI_BR_CMP, lir.INVALID_VREG, src_len, cn_v, lir.INVALID_VREG, u64.from(e_s3), e_c4, lir.CMP_GE)
+
+                    let src_max = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                    let _ = lir.append_inst(inout f, chk4_blk, lir.LI_WRAP_SUB, src_max, src_len, cn_v, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+                    let e_s4 = lir.add_edge(inout f, slow_hdr, Slice.as_view(s_init_args))
+                    let e_fast = lir.add_edge(inout f, fast_blk, Vec.as_slice(empty))
+                    let _ = lir.append_inst(inout f, chk4_blk, lir.LI_BR_CMP, lir.INVALID_VREG, s_off_v, src_max, lir.INVALID_VREG, u64.from(e_s4), e_fast, lir.CMP_LE)
+
+                    let d_addr = if fbc.dst_off_n != rvsdg.INVALID_NODE {
+                        let a = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                        let _ = lir.append_inst(inout f, fast_blk, lir.LI_WRAP_ADD, a, dst_ptr, d_off_v, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+                        a
+                    } else {
+                        dst_ptr
+                    }
+                    let s_addr = if fbc.src_off_n != rvsdg.INVALID_NODE {
+                        let a = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                        let _ = lir.append_inst(inout f, fast_blk, lir.LI_WRAP_ADD, a, src_ptr, s_off_v, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+                        a
+                    } else {
+                        src_ptr
+                    }
+                    let _ = lir.append_inst(inout f, fast_blk, lir.LI_MEMCPY, lir.INVALID_VREG, d_addr, s_addr, lir.INVALID_VREG, fbc.copy_n, 0u32, lir.IFLAG_SIMD_COPY)
+                    let e_fex = lir.add_edge(inout f, exit_blk, Vec.as_slice(empty))
+                    let _ = lir.append_inst(inout f, fast_blk, lir.LI_JMP, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, e_fex, 0u8)
+
+                    // Cold fallback loop preserves exact byte-by-byte bounds and overflow trap semantics.
+                    let s_ind_v = lir.new_vreg(inout f, ivc, iw, isgn)
+                    var sparams: [u32; 1] = [s_ind_v]
+                    lir.set_block_params(inout f, slow_hdr, Slice.as_view(sparams))
+                    let e_sb = lir.add_edge(inout f, slow_body, Vec.as_slice(empty))
+                    let e_sx = lir.add_edge(inout f, exit_blk, Vec.as_slice(empty))
+                    let _ = lir.append_inst(inout f, slow_hdr, lir.LI_BR_CMP, lir.INVALID_VREG, s_ind_v, end_v, lir.INVALID_VREG, u64.from(e_sx), e_sb, lir.CMP_LT)
+                    let saved_depth = lo.cur_depth
+                    set_node_val(inout lo, ind_node, VAL_SCALAR, s_ind_v, lir.INVALID_VREG)
+                    lo.cur_depth = inner_depth
+                    lo.cur_blk = slow_body
+                    lo.cur_terminated = false
+                    lower_region(inout f, inout lo, em, g, pool, strings, sr, treg)
+                    let s_one = lir.new_vreg(inout f, ivc, iw, isgn)
+                    let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_CONST_I, s_one, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 1u64, 0u32, 0u8)
+                    let s_next = lir.new_vreg(inout f, ivc, iw, isgn)
+                    let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_WRAP_ADD, s_next, s_ind_v, s_one, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+                    var sb_args: [u32; 1] = [s_next]
+                    let e_sback = lir.add_edge(inout f, slow_hdr, Slice.as_view(sb_args))
+                    let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_JMP, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, e_sback, 0u8)
+
+                    lo.cur_depth = saved_depth
+                    lo.cur_blk = exit_blk
+                    lo.cur_terminated = false
+                    cur = g.node_next_in_region[ci]
+                    continue
+                }
+
                 // Version straight-line unsigned counted loops over invariant Vec headers with a rotated fast path.
                 var ver_lids = Vec.[u32].new()
                 var ver_fidxs = Vec.[u32].new()
@@ -3598,7 +4312,7 @@ fn scan_region_node_bounds(in g: rvsdg.RvsdgGraph, reg: u32, inout min_n: usize,
             for si in 0usize..sc {
                 scan_region_node_bounds(g, g.subregion_pool[ss + si], inout min_n, inout max_n)
             }
-        } else if op == rvsdg.OP_THETA {
+        } else if (op == rvsdg.OP_THETA) or (op == rvsdg.OP_CATCH) {
             scan_region_node_bounds(g, g.node_aux[ci], inout min_n, inout max_n)
         }
         cur = g.node_next_in_region[ci]
@@ -3642,6 +4356,13 @@ fn lower_rvsdg_to_lir_with_gate(
     Vec.extend_from_slice(inout in_agg_copy, Vec.as_slice(gc.in_agg_lids))
 
     var f = lir.new_func(u32.trunc(fidx), lir_ret_abi)
+    let cap_n = Vec.len(sr.fns[fidx].needs_caps)
+    for ci_cap in 0usize..cap_n {
+        if sr.fns[fidx].needs_caps[ci_cap] == sema.CAP_SCRATCH {
+            f.uses_scratch = true
+            break
+        }
+    }
     var lo = Lowerer.{
         cur_blk: 0u32,
         cur_depth: 0u32,
@@ -3665,6 +4386,7 @@ fn lower_rvsdg_to_lir_with_gate(
         slot_arr_len: Vec.[u64].new(),
         in_agg_lids: move in_agg_copy,
         ver_vecs: Vec.[VersionedVec].new(),
+        direct_init_node: rvsdg.INVALID_NODE,
         loop_stack: Vec.[ActiveLoop].new(),
     }
     Vec.resize(inout lo.node_vkind, span_len, VAL_NONE)
@@ -3912,6 +4634,9 @@ fn inline_one_lir_call(
     let ci = usize.from(call_inst)
     if (caller.inst_dead[ci] != 0u8) or (caller.inst_op[ci] != lir.LI_CALL_DIRECT) {
         return false
+    }
+    if callee.uses_scratch {
+        caller.uses_scratch = true
     }
     let call_blk = caller.inst_blk[ci]
     let cdi = usize.from(caller.inst_aux[ci])
@@ -4259,6 +4984,10 @@ fn rvsdg_callee_quick_reject(in g: rvsdg.RvsdgGraph, reg: u32, max_nodes: u32, i
                 if rvsdg_callee_quick_reject(g, g.subregion_pool[ss + k], max_nodes, inout count) {
                     return true
                 }
+            }
+        } else if op == rvsdg.OP_CATCH {
+            if rvsdg_callee_quick_reject(g, g.node_aux[ci], max_nodes, inout count) {
+                return true
             }
         }
         cur = g.node_next_in_region[ci]
