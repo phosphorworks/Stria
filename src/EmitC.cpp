@@ -5780,6 +5780,26 @@ private:
 
     void emitConsts()
     {
+        for (size_t ri = 0; ri < m_sema.reflectSlices.size(); ++ri) {
+            const auto& rs = m_sema.reflectSlices[ri];
+            if (rs.elements.empty()) {
+                continue;
+            }
+            const std::string elemCty = cType(rs.elemType);
+            m_out << "STRIA_MAYBE_UNUSED static const " << elemCty << " stria_reflect_" << ri << "["
+                  << rs.elements.size() << "] = {\n";
+            for (size_t ei = 0; ei < rs.elements.size(); ++ei) {
+                m_out << "    " << formatFoldedConst(rs.elements[ei], rs.elemType);
+                if (ei + 1U < rs.elements.size()) {
+                    m_out << ",";
+                }
+                m_out << "\n";
+            }
+            m_out << "};\n";
+        }
+        if (!m_sema.reflectSlices.empty()) {
+            m_out << '\n';
+        }
         for (uint32_t cid = 0; cid < m_sema.consts.size(); ++cid) {
             const auto& ci = m_sema.consts[cid];
             const std::string cname = constCName(cid);
@@ -6090,6 +6110,17 @@ private:
             }
             if (tk == TargetKind::BuiltinAbiHash) {
                 return "((uint64_t)" + std::to_string(m_sema.constBuiltinValues[target]) + "ULL)";
+            }
+            if (tk == TargetKind::BuiltinHasAttr) {
+                return (target != 0U) ? "true" : "false";
+            }
+            if (tk == TargetKind::BuiltinReflectSlice && target < m_sema.reflectSlices.size()) {
+                const auto& rs = m_sema.reflectSlices[target];
+                if (rs.elements.empty()) {
+                    return "{ .data = NULL, .len = 0ULL }";
+                }
+                return "{ .data = stria_reflect_" + std::to_string(target)
+                    + ", .len = " + std::to_string(rs.elements.size()) + "ULL }";
             }
             if ((tk == TargetKind::BuiltinCastFrom || tk == TargetKind::BuiltinCastTrunc) && m_ast.b[id] == 1) {
                 const std::string inner = emitConstExpr(m_ast.a[listItem(m_ast.a[id], 0)], visiting);
@@ -15624,6 +15655,17 @@ private:
         }
         if (tk == TargetKind::BuiltinAbiHash) {
             return "((uint64_t)" + std::to_string(m_sema.constBuiltinValues[target]) + "ULL)";
+        }
+        if (tk == TargetKind::BuiltinHasAttr) {
+            return (target != 0U) ? "true" : "false";
+        }
+        if (tk == TargetKind::BuiltinReflectSlice && target < m_sema.reflectSlices.size()) {
+            const auto& rs = m_sema.reflectSlices[target];
+            if (rs.elements.empty()) {
+                return "((" + cType(ty) + "){ .data = NULL, .len = 0ULL })";
+            }
+            return "((" + cType(ty) + "){ .data = stria_reflect_" + std::to_string(target)
+                + ", .len = " + std::to_string(rs.elements.size()) + "ULL })";
         }
         if (tk == TargetKind::SimdNew) {
             std::vector<std::string> vals;

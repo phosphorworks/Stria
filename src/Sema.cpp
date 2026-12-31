@@ -551,6 +551,7 @@ public:
         initBuiltinCaps();
         initBuiltinFfiTypes();
         initBuiltinTargetTypes();
+        initBuiltinReflectionTypes();
     }
 
     void checkProgram(const Program& program)
@@ -1486,7 +1487,10 @@ public:
         }
         resolveComputeWorkgroupSizes();
 
-        // Check top-level `static_assert(cond)` declarations after layouts and constants are resolved.
+        // Validate '@attr' struct definitions and evaluate custom annotations before static assertions and bodies.
+        validateAndCollectCustomAttrs(realModCount);
+
+        // Check top-level `static_assert(cond)` declarations after layouts, constants, and custom attributes resolve.
         for (uint32_t modId = 0; modId < realModCount; ++modId) {
             m_curMod = modId;
             for (NodeId decl : m_modules[modId].topDecls) {
@@ -1498,9 +1502,6 @@ public:
                 }
             }
         }
-
-        // Validate '@attr' struct definitions and evaluate custom annotations on all supported targets.
-        validateAndCollectCustomAttrs(realModCount);
 
         const uint32_t nonGenericFnCount = static_cast<uint32_t>(m_out.fns.size());
         for (uint32_t fnIdx = 0; fnIdx < nonGenericFnCount; ++fnIdx) {
@@ -2242,6 +2243,9 @@ private:
     std::vector<TypeId> m_cppOpaqueTypes;
 
     std::vector<ModuleEnv> m_modules;
+    std::vector<CustomAttrInstance> m_templateCustomAttrs;
+    std::unordered_map<uint32_t, uint64_t> m_preCollectionReflectCounts;
+    bool m_customAttrsCollected = false;
     std::unordered_map<FileId, uint32_t> m_fileIdToMod;
     std::unordered_set<NodeId> m_embedFailedNodes;
     uint32_t m_curMod = 0;
@@ -3111,7 +3115,13 @@ private:
 
     bool isCopyableView(TypeId tid) const
     {
+        if (tid == m_out.fieldInfoType || tid == m_out.variantInfoType) {
+            return true;
+        }
         const TypeKind k = m_out.types.kindOf(tid);
+        if (k == TypeKind::Struct && m_out.types.structInfo(tid).isAttr) {
+            return true;
+        }
         if (k == TypeKind::CStr || k == TypeKind::Sampler2D || k == TypeKind::Sampler2DArray
             || k == TypeKind::StorageImage2D || k == TypeKind::Texture2D || k == TypeKind::Sampler
             || k == TypeKind::Sampler3D || k == TypeKind::SamplerCube || k == TypeKind::Sampler2DShadow
@@ -8093,6 +8103,7 @@ private:
         case TargetKind::BuiltinAlignOf:
         case TargetKind::BuiltinOffsetOf:
         case TargetKind::BuiltinStaticAssert:
+        case TargetKind::BuiltinHasAttr:
         case TargetKind::DistinctNew:
         case TargetKind::DistinctRaw:
         case TargetKind::GpuMath:
@@ -10110,6 +10121,10 @@ private:
                 m_diags.error("E_SEMA_ATTR_INVALID", m_ast.spans[decl],
                               "'@attr' struct cannot be generic, 'view', or 'linear'");
             }
+            if (info.layoutKind == StructLayoutKind::Packed) {
+                m_diags.error("E_SEMA_ATTR_INVALID", packedSpan.length > 0 ? packedSpan : m_ast.spans[decl],
+                              "'@attr' struct cannot be '@packed'");
+            }
             const std::string_view sname = m_strings.view(info.name);
             if (isReservedBuiltinAttrName(sname)) {
                 m_diags.error("E_SEMA_ATTR_RESERVED", m_ast.spans[decl],
@@ -10197,7 +10212,8 @@ private:
                 return false;
             }
             const auto& si = m_out.types.structInfo(tid);
-            bool valid = !(si.isView || si.isLinear || si.isUnion || si.isOpaque || si.isCppOpaque || si.isExternC);
+            bool valid = !(si.isView || si.isLinear || si.isUnion || si.isOpaque || si.isCppOpaque || si.isExternC
+                           || si.layoutKind == StructLayoutKind::Packed);
             if (valid) {
                 for (const auto& f : si.fields) {
                     if (!isValidAttrFieldType(f.type, visiting, validMemo)) {
@@ -10251,7 +10267,8 @@ private:
         return true;
     }
 
-    TypeId resolveCustomAttrType(uint32_t modId, std::string_view aname, Span sp, bool& reportedErr)
+    TypeId resolveCustomAttrType(uint32_t modId, std::string_view aname, Span sp, bool& reportedErr,
+                                 bool reportErrors = true)
     {
         reportedErr = false;
         const size_t dot = aname.find('.');
@@ -10280,9 +10297,11 @@ private:
             if (targetMod != modId) {
                 const auto pubIt = tenv.typeIsPub.find(sym);
                 if (pubIt == tenv.typeIsPub.end() || !pubIt->second) {
-                    m_diags.error("E_SEMA_PRIVATE", sp,
-                                  "attribute type '" + std::string(aname) + "' is private to its module");
-                    reportedErr = true;
+                    if (reportErrors) {
+                        m_diags.error("E_SEMA_PRIVATE", sp,
+                                      "attribute type '" + std::string(aname) + "' is private to its module");
+                        reportedErr = true;
+                    }
                     return kErrorType;
                 }
             }
@@ -10302,7 +10321,8 @@ private:
 
     void validateCustomAttrList(uint32_t modId, CustomAttrTargetKind targetKind, uint32_t targetId,
                                 uint32_t memberIndex, uint32_t listStart, uint32_t listCount, bool isImplMethod,
-                                bool recordInstance, const std::unordered_map<uint64_t, ConstValue>& attrFieldDefaults)
+                                bool recordInstance, const std::unordered_map<uint64_t, ConstValue>& attrFieldDefaults,
+                                std::vector<CustomAttrInstance>* recordDst = nullptr)
     {
         for (uint32_t i = 0; i < listCount; ++i) {
             const NodeId item = listItem(listStart, i);
@@ -10437,7 +10457,8 @@ private:
                     fv.value = std::move(fieldVals[fi]);
                     inst.fields.push_back(std::move(fv));
                 }
-                m_out.customAttrs.push_back(std::move(inst));
+                auto& dstVec = (recordDst != nullptr) ? *recordDst : m_out.customAttrs;
+                dstVec.push_back(std::move(inst));
             }
         }
     }
@@ -10664,8 +10685,10 @@ private:
                 if (dk == NodeKind::StructDecl && hasGenParams(decl)) {
                     const uint32_t ls = m_ast.a[decl];
                     const uint32_t lc = m_ast.b[decl];
-                    validateCustomAttrList(modId, CustomAttrTargetKind::Struct, 0U, 0U, ls, lc, false, false,
-                                           attrFieldDefaults);
+                    validateCustomAttrList(modId, CustomAttrTargetKind::Struct, decl, 0U, ls, lc, false, true,
+                                           attrFieldDefaults, &m_templateCustomAttrs);
+                    std::unordered_set<SymId> seenGenFields;
+                    uint32_t genFieldIdx = 0U;
                     for (uint32_t i = 0; i < lc; ++i) {
                         const NodeId item = listItem(ls, i);
                         if (item != kInvalidNode && m_ast.kinds[item] == NodeKind::FieldDecl) {
@@ -10673,20 +10696,32 @@ private:
                                 m_diags.error("E_SEMA_ATTR_INVALID", m_ast.spans[m_ast.d[item]],
                                               "field default values are only supported on '@attr' structs");
                             }
-                            validateCustomAttrList(modId, CustomAttrTargetKind::StructField, 0U, 0U, m_ast.b[item],
-                                                   m_ast.c[item], false, false, attrFieldDefaults);
+                            if (!seenGenFields.insert(m_ast.names[item]).second) {
+                                continue;
+                            }
+                            validateCustomAttrList(modId, CustomAttrTargetKind::StructField, decl, genFieldIdx,
+                                                   m_ast.b[item], m_ast.c[item], false, true, attrFieldDefaults,
+                                                   &m_templateCustomAttrs);
+                            ++genFieldIdx;
                         }
                     }
                 } else if (dk == NodeKind::EnumDecl && hasGenParams(decl)) {
                     const uint32_t ls = m_ast.a[decl];
                     const uint32_t lc = m_ast.b[decl];
-                    validateCustomAttrList(modId, CustomAttrTargetKind::Enum, 0U, 0U, ls, lc, false, false,
-                                           attrFieldDefaults);
+                    validateCustomAttrList(modId, CustomAttrTargetKind::Enum, decl, 0U, ls, lc, false, true,
+                                           attrFieldDefaults, &m_templateCustomAttrs);
+                    std::unordered_set<SymId> seenGenVars;
+                    uint32_t genVarIdx = 0U;
                     for (uint32_t i = 0; i < lc; ++i) {
                         const NodeId item = listItem(ls, i);
                         if (item != kInvalidNode && m_ast.kinds[item] == NodeKind::Variant) {
-                            validateCustomAttrList(modId, CustomAttrTargetKind::EnumVariant, 0U, 0U, m_ast.c[item],
-                                                   m_ast.d[item], false, false, attrFieldDefaults);
+                            if (!seenGenVars.insert(m_ast.names[item]).second) {
+                                continue;
+                            }
+                            validateCustomAttrList(modId, CustomAttrTargetKind::EnumVariant, decl, genVarIdx,
+                                                   m_ast.c[item], m_ast.d[item], false, true, attrFieldDefaults,
+                                                   &m_templateCustomAttrs);
+                            ++genVarIdx;
                         }
                     }
                 } else if (dk == NodeKind::FnDecl && (hasGenParams(decl) || fnDeclHasPolyEffects(decl))) {
@@ -10717,6 +10752,7 @@ private:
                 }
             }
         }
+        m_customAttrsCollected = true;
     }
 
     void validateStructLayout(TypeId tid, Span fallbackSpan, bool useFieldSpans)
@@ -11598,6 +11634,10 @@ private:
                     concreteTy = tit->second;
                 } else if (env.pendingAliases.contains(sym)) {
                     concreteTy = resolveAliasInModule(modId, sym);
+                } else if (name == "FieldInfo") {
+                    concreteTy = m_out.fieldInfoType;
+                } else if (name == "VariantInfo") {
+                    concreteTy = m_out.variantInfoType;
                 } else if (reportErrors) {
                     m_diags.error("E_SEMA_UNKNOWN_TYPE", m_ast.spans[node], "unknown type '" + std::string(name) + "'");
                     return finish(TypePattern{});
@@ -14782,9 +14822,30 @@ private:
                 out.unsignedVal = m_out.constBuiltinValues[m_out.nodeTargets[id]];
                 return true;
             }
+            if (tk == TargetKind::BuiltinHasAttr) {
+                out.kind = ConstValue::Kind::Bool;
+                out.boolVal = (m_out.nodeTargets[id] != 0U);
+                return true;
+            }
             if (tk == TargetKind::SliceLen && m_ast.b[id] == 1) {
+                const NodeId sliceArg = m_ast.a[listItem(m_ast.a[id], 0)];
+                if (sliceArg != kInvalidNode && m_ast.kinds[sliceArg] == NodeKind::CallExpr
+                    && m_out.nodeTargetKinds[sliceArg] == TargetKind::BuiltinReflectSlice) {
+                    const uint32_t sidx = m_out.nodeTargets[sliceArg];
+                    if (const auto pit = m_preCollectionReflectCounts.find(sidx);
+                        pit != m_preCollectionReflectCounts.end()) {
+                        out.kind = ConstValue::Kind::Unsigned;
+                        out.unsignedVal = pit->second;
+                        return true;
+                    }
+                    if (sidx < m_out.reflectSlices.size()) {
+                        out.kind = ConstValue::Kind::Unsigned;
+                        out.unsignedVal = static_cast<uint64_t>(m_out.reflectSlices[sidx].elements.size());
+                        return true;
+                    }
+                }
                 ConstValue inner;
-                if (!evalConstValue(m_ast.a[listItem(m_ast.a[id], 0)], inner, visiting)) {
+                if (!evalConstValue(sliceArg, inner, visiting)) {
                     return false;
                 }
                 if (inner.kind == ConstValue::Kind::Embed && inner.unsignedVal < m_out.embeddedAssets.size()) {
@@ -16302,6 +16363,15 @@ private:
                 }
                 setNode(node, tid, TargetKind::TypeName, tid);
                 return tid;
+            }
+            if (name == "FieldInfo" || name == "VariantInfo") {
+                if (argCount != 0) {
+                    m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[node],
+                                  "'" + std::string(name) + "' takes no generic arguments");
+                }
+                const TypeId rtid = (name == "FieldInfo") ? m_out.fieldInfoType : m_out.variantInfoType;
+                setNode(node, rtid, TargetKind::TypeName, rtid);
+                return rtid;
             }
             m_diags.error("E_SEMA_UNKNOWN_TYPE", m_ast.spans[node], "unknown type '" + std::string(name) + "'");
             return kErrorType;
@@ -18794,7 +18864,7 @@ private:
                                                   m_ast.spans[iter]);
                         recordMutatedLocal(arrLid, m_ast.spans[iter]);
                         recordLambdaCapture(arrLid, CaptureMode::Inout, m_ast.spans[iter]);
-                    } else if (elemTy != kErrorType && !m_out.types.isPlain(elemTy)) {
+                    } else if (elemTy != kErrorType && !m_out.types.isPlain(elemTy) && !isCopyableView(elemTy)) {
                         m_diags.error("E_SEMA_FOR_NON_PLAIN", m_ast.spans[iter],
                                       "cannot iterate by value over array of non-Plain type '"
                                           + m_out.types.format(elemTy, m_strings) + "'");
@@ -18826,7 +18896,7 @@ private:
                                 }
                             }
                         }
-                    } else if (elemTy != kErrorType && !m_out.types.isPlain(elemTy)) {
+                    } else if (elemTy != kErrorType && !m_out.types.isPlain(elemTy) && !isCopyableView(elemTy)) {
                         m_diags.error("E_SEMA_FOR_NON_PLAIN", m_ast.spans[iter],
                                       "cannot iterate by value over slice of non-Plain type '"
                                           + m_out.types.format(elemTy, m_strings) + "'");
@@ -19317,6 +19387,12 @@ private:
         }
         if (const auto pit = curMod().pendingAliasByStr.find(text); pit != curMod().pendingAliasByStr.end()) {
             return resolveAliasInModule(m_curMod, pit->second);
+        }
+        if (text == "FieldInfo" && m_out.fieldInfoType != kErrorType) {
+            return m_out.fieldInfoType;
+        }
+        if (text == "VariantInfo" && m_out.variantInfoType != kErrorType) {
+            return m_out.variantInfoType;
         }
         return kErrorType;
     }
@@ -29019,6 +29095,433 @@ private:
                     setNode(id, kU64Type, TargetKind::BuiltinAbiHash, idx);
                     return kU64Type;
                 }
+                if (bname == "fields_of") {
+                    const TypeId sliceTy = m_out.types.internViewSlice(m_out.fieldInfoType, /*isMut=*/false);
+                    if (gc != 1) {
+                        m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[callee],
+                                      "'fields_of' requires 1 type argument");
+                        return sliceTy;
+                    }
+                    if (c != 0) {
+                        m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id], "'fields_of' takes no value arguments");
+                    }
+                    const TypeId targetTy = resolveType(listItem(gs, 0));
+                    std::vector<ConstValue> elems;
+                    if (targetTy != kErrorType) {
+                        const TypeKind tk = m_out.types.kindOf(targetTy);
+                        if (tk == TypeKind::Struct) {
+                            const auto& si = m_out.types.structInfo(targetTy);
+                            if (si.isUnion || si.isOpaque || si.isCppOpaque) {
+                                m_diags.error("E_SEMA_REFLECT_TARGET", m_ast.spans[listItem(gs, 0)],
+                                              "'fields_of' does not support union or opaque struct '"
+                                                  + m_out.types.format(targetTy, m_strings) + "'");
+                            } else {
+                                const StructLayout sl = m_out.types.structLayoutOf(targetTy);
+                                if (!sl.valid || sl.fields.size() != si.fields.size()) {
+                                    m_diags.error("E_SEMA_REFLECT_TARGET", m_ast.spans[id],
+                                                  "cannot compute layout for struct '"
+                                                      + m_out.types.format(targetTy, m_strings) + "'");
+                                } else {
+                                    bool packedOk = true;
+                                    for (size_t fi = 0; fi < si.fields.size(); ++fi) {
+                                        if (si.layoutKind == StructLayoutKind::Packed
+                                            && (sl.fields[fi].bitOffset % 8ULL) != 0ULL) {
+                                            m_diags.error(
+                                                "E_SEMA_REFLECT_TARGET", m_ast.spans[id],
+                                                "'fields_of' requires byte-aligned fields in '@packed' struct '"
+                                                    + m_out.types.format(targetTy, m_strings) + "'");
+                                            packedOk = false;
+                                            break;
+                                        }
+                                    }
+                                    if (packedOk) {
+                                        elems.reserve(si.fields.size());
+                                        for (size_t fi = 0; fi < si.fields.size(); ++fi) {
+                                            const auto& f = si.fields[fi];
+                                            const TypeLayout fl = m_out.types.layoutOf(f.type);
+                                            const uint64_t foff = (si.layoutKind == StructLayoutKind::Packed)
+                                                ? (sl.fields[fi].bitOffset / 8ULL)
+                                                : sl.fields[fi].byteOffset;
+                                            ConstValue sv;
+                                            sv.kind = ConstValue::Kind::Struct;
+                                            sv.elements.push_back(makeReflectStr(std::string(m_strings.view(f.name))));
+                                            sv.elements.push_back(
+                                                makeReflectStr(m_out.types.format(f.type, m_strings)));
+                                            sv.elements.push_back(makeReflectU64(reflectTypeId(f.type)));
+                                            sv.elements.push_back(makeReflectU64(foff));
+                                            sv.elements.push_back(makeReflectU64(fl.valid ? fl.size : 0ULL));
+                                            sv.elements.push_back(makeReflectU64(fl.valid ? fl.align : 1ULL));
+                                            sv.elements.push_back(makeReflectBool(si.isPub));
+                                            elems.push_back(std::move(sv));
+                                        }
+                                    }
+                                }
+                            }
+                        } else if (tk == TypeKind::Table) {
+                            const auto& ti = m_out.types.tableInfo(targetTy);
+                            elems.reserve(ti.cols.size());
+                            for (const auto& col : ti.cols) {
+                                const TypeLayout cl = m_out.types.layoutOf(col.type);
+                                ConstValue sv;
+                                sv.kind = ConstValue::Kind::Struct;
+                                sv.elements.push_back(makeReflectStr(std::string(m_strings.view(col.name))));
+                                sv.elements.push_back(makeReflectStr(m_out.types.format(col.type, m_strings)));
+                                sv.elements.push_back(makeReflectU64(reflectTypeId(col.type)));
+                                sv.elements.push_back(makeReflectU64(0ULL));
+                                sv.elements.push_back(makeReflectU64(cl.valid ? cl.size : 0ULL));
+                                sv.elements.push_back(makeReflectU64(cl.valid ? cl.align : 1ULL));
+                                sv.elements.push_back(makeReflectBool(ti.isPub));
+                                elems.push_back(std::move(sv));
+                            }
+                        } else {
+                            m_diags.error("E_SEMA_REFLECT_TARGET", m_ast.spans[listItem(gs, 0)],
+                                          "'fields_of' requires a struct or table type, got '"
+                                              + m_out.types.format(targetTy, m_strings) + "'");
+                        }
+                    }
+                    const uint32_t sidx = addStaticReflectSlice(m_out.fieldInfoType, std::move(elems));
+                    setNode(id, sliceTy, TargetKind::BuiltinReflectSlice, sidx);
+                    return sliceTy;
+                }
+                if (bname == "variants_of") {
+                    const TypeId sliceTy = m_out.types.internViewSlice(m_out.variantInfoType, /*isMut=*/false);
+                    if (gc != 1) {
+                        m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[callee],
+                                      "'variants_of' requires 1 type argument");
+                        return sliceTy;
+                    }
+                    if (c != 0) {
+                        m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id], "'variants_of' takes no value arguments");
+                    }
+                    const TypeId targetTy = resolveType(listItem(gs, 0));
+                    std::vector<ConstValue> elems;
+                    if (targetTy != kErrorType) {
+                        if (m_out.types.kindOf(targetTy) != TypeKind::Enum) {
+                            m_diags.error("E_SEMA_REFLECT_TARGET", m_ast.spans[listItem(gs, 0)],
+                                          "'variants_of' requires an enum type, got '"
+                                              + m_out.types.format(targetTy, m_strings) + "'");
+                        } else {
+                            const auto& ei = m_out.types.enumInfo(targetTy);
+                            if (ei.isOpenExternC) {
+                                m_diags.error("E_SEMA_REFLECT_TARGET", m_ast.spans[listItem(gs, 0)],
+                                              "'variants_of' does not support open extern C enum '"
+                                                  + m_out.types.format(targetTy, m_strings) + "'");
+                            } else {
+                                elems.reserve(ei.variants.size());
+                                for (size_t vi = 0; vi < ei.variants.size(); ++vi) {
+                                    const auto& v = ei.variants[vi];
+                                    const bool hasPay = !v.payloads.empty();
+                                    std::string payName;
+                                    uint64_t paySize = 0ULL;
+                                    if (v.payloads.size() == 1U) {
+                                        payName = m_out.types.format(v.payloads[0], m_strings);
+                                        const TypeLayout pl = m_out.types.layoutOf(v.payloads[0]);
+                                        paySize = pl.valid ? pl.size : 0ULL;
+                                    } else if (v.payloads.size() > 1U) {
+                                        payName = "(";
+                                        uint64_t off = 0ULL;
+                                        uint64_t maxAl = 1ULL;
+                                        for (size_t pi = 0; pi < v.payloads.size(); ++pi) {
+                                            if (pi > 0U) {
+                                                payName += ", ";
+                                            }
+                                            payName += m_out.types.format(v.payloads[pi], m_strings);
+                                            const TypeLayout pl = m_out.types.layoutOf(v.payloads[pi]);
+                                            const uint64_t al = (pl.valid && pl.align > 0ULL) ? pl.align : 1ULL;
+                                            const uint64_t sz = pl.valid ? pl.size : 0ULL;
+                                            off = (off + al - 1ULL) & ~(al - 1ULL);
+                                            off += sz;
+                                            if (al > maxAl) {
+                                                maxAl = al;
+                                            }
+                                        }
+                                        payName += ")";
+                                        paySize = (off + maxAl - 1ULL) & ~(maxAl - 1ULL);
+                                    }
+                                    const uint32_t tagVal =
+                                        v.hasExplicitValue ? static_cast<uint32_t>(v.value) : static_cast<uint32_t>(vi);
+                                    ConstValue sv;
+                                    sv.kind = ConstValue::Kind::Struct;
+                                    sv.elements.push_back(makeReflectStr(std::string(m_strings.view(v.name))));
+                                    sv.elements.push_back(makeReflectU64(static_cast<uint64_t>(tagVal)));
+                                    sv.elements.push_back(makeReflectStr(std::move(payName)));
+                                    sv.elements.push_back(makeReflectU64(paySize));
+                                    sv.elements.push_back(makeReflectBool(hasPay));
+                                    elems.push_back(std::move(sv));
+                                }
+                            }
+                        }
+                    }
+                    const uint32_t sidx = addStaticReflectSlice(m_out.variantInfoType, std::move(elems));
+                    setNode(id, sliceTy, TargetKind::BuiltinReflectSlice, sidx);
+                    return sliceTy;
+                }
+                if (bname == "attrs_of") {
+                    if (gc != 2) {
+                        m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[callee],
+                                      "'attrs_of' requires 2 type arguments: `attrs_of.[T, A]()`");
+                        return kErrorType;
+                    }
+                    if (c != 0) {
+                        m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id], "'attrs_of' takes no value arguments");
+                    }
+                    const TypeId targetTy = resolveType(listItem(gs, 0));
+                    const TypeId attrTy = resolveType(listItem(gs, 1));
+                    const bool attrOk = validateReflectAttrTypeArg(attrTy, m_ast.spans[listItem(gs, 1)]);
+                    const TypeId sliceTy =
+                        (attrTy != kErrorType) ? m_out.types.internViewSlice(attrTy, /*isMut=*/false) : kErrorType;
+                    std::vector<ConstValue> elems;
+                    bool hasPreCount = false;
+                    uint64_t preCount = 0ULL;
+                    if (targetTy != kErrorType) {
+                        const TypeKind tk = m_out.types.kindOf(targetTy);
+                        if (tk == TypeKind::Struct) {
+                            if (attrOk) {
+                                if (!m_customAttrsCollected) {
+                                    hasPreCount = true;
+                                    preCount =
+                                        countAttrsBeforeCollection(targetTy, CustomAttrTargetKind::Struct, 0U, attrTy);
+                                } else {
+                                    collectReflectAttrValues(targetTy, CustomAttrTargetKind::Struct, 0U, attrTy, elems);
+                                }
+                            }
+                        } else if (tk == TypeKind::Enum) {
+                            if (attrOk) {
+                                if (!m_customAttrsCollected) {
+                                    hasPreCount = true;
+                                    preCount =
+                                        countAttrsBeforeCollection(targetTy, CustomAttrTargetKind::Enum, 0U, attrTy);
+                                } else {
+                                    collectReflectAttrValues(targetTy, CustomAttrTargetKind::Enum, 0U, attrTy, elems);
+                                }
+                            }
+                        } else if (tk == TypeKind::Table) {
+                            if (attrOk) {
+                                if (!m_customAttrsCollected) {
+                                    hasPreCount = true;
+                                    preCount =
+                                        countAttrsBeforeCollection(targetTy, CustomAttrTargetKind::Table, 0U, attrTy);
+                                } else {
+                                    collectReflectAttrValues(targetTy, CustomAttrTargetKind::Table, 0U, attrTy, elems);
+                                }
+                            }
+                        } else {
+                            m_diags.error("E_SEMA_REFLECT_TARGET", m_ast.spans[listItem(gs, 0)],
+                                          "'attrs_of' requires a struct, enum, or table type, got '"
+                                              + m_out.types.format(targetTy, m_strings) + "'");
+                        }
+                    }
+                    if (sliceTy == kErrorType) {
+                        return kErrorType;
+                    }
+                    const uint32_t sidx = addStaticReflectSlice(attrTy, std::move(elems));
+                    if (hasPreCount) {
+                        m_preCollectionReflectCounts[sidx] = preCount;
+                    }
+                    setNode(id, sliceTy, TargetKind::BuiltinReflectSlice, sidx);
+                    return sliceTy;
+                }
+                if (bname == "field_attrs_of") {
+                    if (gc != 2) {
+                        m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[callee],
+                                      "'field_attrs_of' requires 2 type arguments: `field_attrs_of.[T, A](\"field\")`");
+                        return kErrorType;
+                    }
+                    const TypeId targetTy = resolveType(listItem(gs, 0));
+                    const TypeId attrTy = resolveType(listItem(gs, 1));
+                    const bool attrOk = validateReflectAttrTypeArg(attrTy, m_ast.spans[listItem(gs, 1)]);
+                    const TypeId sliceTy =
+                        (attrTy != kErrorType) ? m_out.types.internViewSlice(attrTy, /*isMut=*/false) : kErrorType;
+                    std::string fieldName;
+                    bool nameOk = false;
+                    if (c != 1) {
+                        m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                      "'field_attrs_of' requires 1 constant 'Str' field name argument");
+                    } else {
+                        nameOk = evalReflectNameArg(listItem(s, 0), fieldName);
+                    }
+                    std::vector<ConstValue> elems;
+                    bool hasPreCount = false;
+                    uint64_t preCount = 0ULL;
+                    if (targetTy != kErrorType) {
+                        const TypeKind tk = m_out.types.kindOf(targetTy);
+                        if (tk == TypeKind::Struct) {
+                            const auto& si = m_out.types.structInfo(targetTy);
+                            if (si.isUnion || si.isOpaque || si.isCppOpaque) {
+                                m_diags.error("E_SEMA_REFLECT_TARGET", m_ast.spans[listItem(gs, 0)],
+                                              "'field_attrs_of' does not support union or opaque struct '"
+                                                  + m_out.types.format(targetTy, m_strings) + "'");
+                            } else if (nameOk) {
+                                uint32_t matchIdx = UINT32_MAX;
+                                for (size_t fi = 0; fi < si.fields.size(); ++fi) {
+                                    if (m_strings.view(si.fields[fi].name) == fieldName) {
+                                        matchIdx = static_cast<uint32_t>(fi);
+                                        break;
+                                    }
+                                }
+                                if (matchIdx == UINT32_MAX) {
+                                    m_diags.error("E_SEMA_UNKNOWN_FIELD", m_ast.spans[listItem(s, 0)],
+                                                  "struct '" + m_out.types.format(targetTy, m_strings)
+                                                      + "' has no field '" + fieldName + "'");
+                                } else if (attrOk) {
+                                    if (!m_customAttrsCollected) {
+                                        hasPreCount = true;
+                                        preCount = countAttrsBeforeCollection(
+                                            targetTy, CustomAttrTargetKind::StructField, matchIdx, attrTy);
+                                    } else {
+                                        collectReflectAttrValues(targetTy, CustomAttrTargetKind::StructField, matchIdx,
+                                                                 attrTy, elems);
+                                    }
+                                }
+                            }
+                        } else if (tk == TypeKind::Table) {
+                            if (nameOk) {
+                                const auto& ti = m_out.types.tableInfo(targetTy);
+                                uint32_t matchIdx = UINT32_MAX;
+                                for (size_t ci = 0; ci < ti.cols.size(); ++ci) {
+                                    if (m_strings.view(ti.cols[ci].name) == fieldName) {
+                                        matchIdx = static_cast<uint32_t>(ci);
+                                        break;
+                                    }
+                                }
+                                if (matchIdx == UINT32_MAX) {
+                                    m_diags.error("E_SEMA_UNKNOWN_FIELD", m_ast.spans[listItem(s, 0)],
+                                                  "table '" + m_out.types.format(targetTy, m_strings)
+                                                      + "' has no column '" + fieldName + "'");
+                                } else if (attrOk) {
+                                    if (!m_customAttrsCollected) {
+                                        hasPreCount = true;
+                                        preCount = countAttrsBeforeCollection(targetTy, CustomAttrTargetKind::TableCol,
+                                                                              matchIdx, attrTy);
+                                    } else {
+                                        collectReflectAttrValues(targetTy, CustomAttrTargetKind::TableCol, matchIdx,
+                                                                 attrTy, elems);
+                                    }
+                                }
+                            }
+                        } else {
+                            m_diags.error("E_SEMA_REFLECT_TARGET", m_ast.spans[listItem(gs, 0)],
+                                          "'field_attrs_of' requires a struct or table type, got '"
+                                              + m_out.types.format(targetTy, m_strings) + "'");
+                        }
+                    }
+                    if (sliceTy == kErrorType) {
+                        return kErrorType;
+                    }
+                    const uint32_t sidx = addStaticReflectSlice(attrTy, std::move(elems));
+                    if (hasPreCount) {
+                        m_preCollectionReflectCounts[sidx] = preCount;
+                    }
+                    setNode(id, sliceTy, TargetKind::BuiltinReflectSlice, sidx);
+                    return sliceTy;
+                }
+                if (bname == "variant_attrs_of") {
+                    if (gc != 2) {
+                        m_diags.error(
+                            "E_SEMA_GENERIC_ARITY", m_ast.spans[callee],
+                            "'variant_attrs_of' requires 2 type arguments: `variant_attrs_of.[T, A](\"Variant\")`");
+                        return kErrorType;
+                    }
+                    const TypeId targetTy = resolveType(listItem(gs, 0));
+                    const TypeId attrTy = resolveType(listItem(gs, 1));
+                    const bool attrOk = validateReflectAttrTypeArg(attrTy, m_ast.spans[listItem(gs, 1)]);
+                    const TypeId sliceTy =
+                        (attrTy != kErrorType) ? m_out.types.internViewSlice(attrTy, /*isMut=*/false) : kErrorType;
+                    std::string varName;
+                    bool nameOk = false;
+                    if (c != 1) {
+                        m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                      "'variant_attrs_of' requires 1 constant 'Str' variant name argument");
+                    } else {
+                        nameOk = evalReflectNameArg(listItem(s, 0), varName);
+                    }
+                    std::vector<ConstValue> elems;
+                    bool hasPreCount = false;
+                    uint64_t preCount = 0ULL;
+                    if (targetTy != kErrorType) {
+                        if (m_out.types.kindOf(targetTy) == TypeKind::Enum) {
+                            const auto& ei = m_out.types.enumInfo(targetTy);
+                            if (ei.isOpenExternC) {
+                                m_diags.error("E_SEMA_REFLECT_TARGET", m_ast.spans[listItem(gs, 0)],
+                                              "'variant_attrs_of' does not support open extern C enum '"
+                                                  + m_out.types.format(targetTy, m_strings) + "'");
+                            } else if (nameOk) {
+                                uint32_t matchIdx = UINT32_MAX;
+                                for (size_t vi = 0; vi < ei.variants.size(); ++vi) {
+                                    if (m_strings.view(ei.variants[vi].name) == varName) {
+                                        matchIdx = static_cast<uint32_t>(vi);
+                                        break;
+                                    }
+                                }
+                                if (matchIdx == UINT32_MAX) {
+                                    m_diags.error("E_SEMA_UNKNOWN_VARIANT", m_ast.spans[listItem(s, 0)],
+                                                  "enum '" + m_out.types.format(targetTy, m_strings)
+                                                      + "' has no variant '" + varName + "'");
+                                } else if (attrOk) {
+                                    if (!m_customAttrsCollected) {
+                                        hasPreCount = true;
+                                        preCount = countAttrsBeforeCollection(
+                                            targetTy, CustomAttrTargetKind::EnumVariant, matchIdx, attrTy);
+                                    } else {
+                                        collectReflectAttrValues(targetTy, CustomAttrTargetKind::EnumVariant, matchIdx,
+                                                                 attrTy, elems);
+                                    }
+                                }
+                            }
+                        } else {
+                            m_diags.error("E_SEMA_REFLECT_TARGET", m_ast.spans[listItem(gs, 0)],
+                                          "'variant_attrs_of' requires an enum type, got '"
+                                              + m_out.types.format(targetTy, m_strings) + "'");
+                        }
+                    }
+                    if (sliceTy == kErrorType) {
+                        return kErrorType;
+                    }
+                    const uint32_t sidx = addStaticReflectSlice(attrTy, std::move(elems));
+                    if (hasPreCount) {
+                        m_preCollectionReflectCounts[sidx] = preCount;
+                    }
+                    setNode(id, sliceTy, TargetKind::BuiltinReflectSlice, sidx);
+                    return sliceTy;
+                }
+                if (bname == "has_attr") {
+                    if (gc != 2) {
+                        m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[callee],
+                                      "'has_attr' requires 2 type arguments: `has_attr.[T, A]()`");
+                        return kBoolType;
+                    }
+                    if (c != 0) {
+                        m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id], "'has_attr' takes no value arguments");
+                    }
+                    const TypeId targetTy = resolveType(listItem(gs, 0));
+                    const TypeId attrTy = resolveType(listItem(gs, 1));
+                    const bool attrOk = validateReflectAttrTypeArg(attrTy, m_ast.spans[listItem(gs, 1)]);
+                    bool found = false;
+                    if (targetTy != kErrorType) {
+                        const TypeKind tk = m_out.types.kindOf(targetTy);
+                        if (tk == TypeKind::Struct || tk == TypeKind::Enum || tk == TypeKind::Table) {
+                            if (attrOk) {
+                                if (!m_customAttrsCollected) {
+                                    found = hasAttrBeforeCollection(targetTy, attrTy);
+                                } else {
+                                    const CustomAttrTargetKind ckKind = (tk == TypeKind::Struct)
+                                        ? CustomAttrTargetKind::Struct
+                                        : (tk == TypeKind::Enum ? CustomAttrTargetKind::Enum
+                                                                : CustomAttrTargetKind::Table);
+                                    std::vector<ConstValue> elems;
+                                    collectReflectAttrValues(targetTy, ckKind, 0U, attrTy, elems);
+                                    found = !elems.empty();
+                                }
+                            }
+                        } else {
+                            m_diags.error("E_SEMA_REFLECT_TARGET", m_ast.spans[listItem(gs, 0)],
+                                          "'has_attr' requires a struct, enum, or table type, got '"
+                                              + m_out.types.format(targetTy, m_strings) + "'");
+                        }
+                    }
+                    setNode(id, kBoolType, TargetKind::BuiltinHasAttr, found ? 1U : 0U);
+                    return kBoolType;
+                }
                 if (bname == "vec") {
                     const TypeId vecTy = resolveSimdVecType(callee, gs, gc, /*reportErrors=*/true);
                     if (vecTy == kErrorType) {
@@ -33292,6 +33795,477 @@ private:
             archEnum.variants.push_back(VariantInfo{m_strings.intern("Wasm64"), {}, 3, false});
             m_out.targetArchType = m_out.types.addEnum(std::move(archEnum));
         }
+    }
+
+    void initBuiltinReflectionTypes()
+    {
+        // Built-in prelude `FieldInfo` view struct returned by `fields_of.[T]()`.
+        {
+            StructInfo fi;
+            fi.name = m_strings.intern("FieldInfo");
+            fi.isPub = true;
+            fi.isView = true;
+            fi.fields.push_back(FieldInfo{m_strings.intern("name"), kStrType, false});
+            fi.fields.push_back(FieldInfo{m_strings.intern("type_name"), kStrType, false});
+            fi.fields.push_back(FieldInfo{m_strings.intern("type_id"), kU64Type, false});
+            fi.fields.push_back(FieldInfo{m_strings.intern("offset"), kUSizeType, false});
+            fi.fields.push_back(FieldInfo{m_strings.intern("size"), kUSizeType, false});
+            fi.fields.push_back(FieldInfo{m_strings.intern("align"), kUSizeType, false});
+            fi.fields.push_back(FieldInfo{m_strings.intern("is_pub"), kBoolType, false});
+            m_out.fieldInfoType = m_out.types.addStruct(std::move(fi));
+        }
+        // Built-in prelude `VariantInfo` view struct returned by `variants_of.[T]()`.
+        {
+            StructInfo vi;
+            vi.name = m_strings.intern("VariantInfo");
+            vi.isPub = true;
+            vi.isView = true;
+            vi.fields.push_back(FieldInfo{m_strings.intern("name"), kStrType, false});
+            vi.fields.push_back(FieldInfo{m_strings.intern("tag"), kU32Type, false});
+            vi.fields.push_back(FieldInfo{m_strings.intern("payload_type_name"), kStrType, false});
+            vi.fields.push_back(FieldInfo{m_strings.intern("payload_size"), kUSizeType, false});
+            vi.fields.push_back(FieldInfo{m_strings.intern("has_payload"), kBoolType, false});
+            m_out.variantInfoType = m_out.types.addStruct(std::move(vi));
+        }
+    }
+
+    static void fnv1a64Feed(uint64_t& h, std::string_view s)
+    {
+        for (unsigned char c : s) {
+            h ^= static_cast<uint64_t>(c);
+            h *= 1099511628211ULL;
+        }
+    }
+
+    static void fnv1a64FeedU64(uint64_t& h, uint64_t v)
+    {
+        for (int i = 0; i < 8; ++i) {
+            h ^= (v >> (i * 8)) & 0xFFULL;
+            h *= 1099511628211ULL;
+        }
+    }
+
+    void hashReflectType(uint64_t& h, TypeId tid, uint32_t depth) const
+    {
+        if (depth > 64U) {
+            fnv1a64Feed(h, "...");
+            return;
+        }
+        const TypeKind tk = m_out.types.kindOf(tid);
+        if (tk == TypeKind::Struct) {
+            const auto& si = m_out.types.structInfo(tid);
+            fnv1a64Feed(h, "struct:");
+            if (si.moduleId < m_modules.size()) {
+                fnv1a64Feed(h, m_modules[si.moduleId].pathStr);
+                fnv1a64Feed(h, "::");
+            }
+            fnv1a64Feed(h, m_strings.view(si.name));
+            if (!si.genericArgs.empty()) {
+                fnv1a64Feed(h, "[");
+                for (size_t i = 0; i < si.genericArgs.size(); ++i) {
+                    if (i > 0U) {
+                        fnv1a64Feed(h, ",");
+                    }
+                    if (si.genericArgs[i].isConst) {
+                        fnv1a64Feed(h, "#");
+                        fnv1a64FeedU64(h, si.genericArgs[i].constVal);
+                    } else {
+                        hashReflectType(h, si.genericArgs[i].typeVal, depth + 1U);
+                    }
+                }
+                fnv1a64Feed(h, "]");
+            }
+            return;
+        }
+        if (tk == TypeKind::Enum) {
+            const auto& ei = m_out.types.enumInfo(tid);
+            fnv1a64Feed(h, "enum:");
+            if (ei.moduleId < m_modules.size()) {
+                fnv1a64Feed(h, m_modules[ei.moduleId].pathStr);
+                fnv1a64Feed(h, "::");
+            }
+            fnv1a64Feed(h, m_strings.view(ei.name));
+            if (!ei.genericArgs.empty()) {
+                fnv1a64Feed(h, "[");
+                for (size_t i = 0; i < ei.genericArgs.size(); ++i) {
+                    if (i > 0U) {
+                        fnv1a64Feed(h, ",");
+                    }
+                    if (ei.genericArgs[i].isConst) {
+                        fnv1a64Feed(h, "#");
+                        fnv1a64FeedU64(h, ei.genericArgs[i].constVal);
+                    } else {
+                        hashReflectType(h, ei.genericArgs[i].typeVal, depth + 1U);
+                    }
+                }
+                fnv1a64Feed(h, "]");
+            }
+            return;
+        }
+        if (tk == TypeKind::Table) {
+            const auto& ti = m_out.types.tableInfo(tid);
+            fnv1a64Feed(h, "table:");
+            if (ti.moduleId < m_modules.size()) {
+                fnv1a64Feed(h, m_modules[ti.moduleId].pathStr);
+                fnv1a64Feed(h, "::");
+            }
+            fnv1a64Feed(h, m_strings.view(ti.name));
+            return;
+        }
+        if (tk == TypeKind::TableRow) {
+            fnv1a64Feed(h, "row:");
+            hashReflectType(h, m_out.types.tableRowTarget(tid), depth + 1U);
+            return;
+        }
+        if (tk == TypeKind::Distinct) {
+            const auto& di = m_out.types.distinctInfo(tid);
+            fnv1a64Feed(h, "distinct:");
+            if (di.moduleId < m_modules.size()) {
+                fnv1a64Feed(h, m_modules[di.moduleId].pathStr);
+                fnv1a64Feed(h, "::");
+            }
+            fnv1a64Feed(h, m_strings.view(di.name));
+            return;
+        }
+        if (tk == TypeKind::Id) {
+            fnv1a64Feed(h, "Id[");
+            hashReflectType(h, m_out.types.idInfo(tid).tableType, depth + 1U);
+            fnv1a64Feed(h, "]");
+            return;
+        }
+        if (tk == TypeKind::Tuple) {
+            const auto& ti = m_out.types.tupleInfo(tid);
+            fnv1a64Feed(h, "(");
+            for (size_t i = 0; i < ti.elems.size(); ++i) {
+                if (i > 0U) {
+                    fnv1a64Feed(h, ",");
+                }
+                hashReflectType(h, ti.elems[i], depth + 1U);
+            }
+            fnv1a64Feed(h, ")");
+            return;
+        }
+        if (tk == TypeKind::Array) {
+            const auto& ai = m_out.types.arrayInfo(tid);
+            fnv1a64Feed(h, "[");
+            hashReflectType(h, ai.elem, depth + 1U);
+            fnv1a64Feed(h, ";");
+            fnv1a64FeedU64(h, ai.length);
+            fnv1a64Feed(h, "]");
+            return;
+        }
+        if (tk == TypeKind::Option) {
+            fnv1a64Feed(h, "Option[");
+            hashReflectType(h, m_out.types.optionInfo(tid).inner, depth + 1U);
+            fnv1a64Feed(h, "]");
+            return;
+        }
+        if (tk == TypeKind::ViewSlice) {
+            const auto& vi = m_out.types.viewSliceInfo(tid);
+            fnv1a64Feed(h, vi.isMut ? "view mut [" : "view [");
+            hashReflectType(h, vi.elem, depth + 1U);
+            fnv1a64Feed(h, "]");
+            return;
+        }
+        if (tk == TypeKind::Vec) {
+            fnv1a64Feed(h, "Vec[");
+            hashReflectType(h, m_out.types.vecInfo(tid).elem, depth + 1U);
+            fnv1a64Feed(h, "]");
+            return;
+        }
+        if (tk == TypeKind::TempVec) {
+            fnv1a64Feed(h, "TempVec[");
+            hashReflectType(h, m_out.types.tempVecInfo(tid).elem, depth + 1U);
+            fnv1a64Feed(h, "]");
+            return;
+        }
+        if (tk == TypeKind::Uniform) {
+            fnv1a64Feed(h, "Uniform[");
+            hashReflectType(h, m_out.types.uniformInfo(tid).inner, depth + 1U);
+            fnv1a64Feed(h, "]");
+            return;
+        }
+        if (tk == TypeKind::Atomic) {
+            fnv1a64Feed(h, "Atomic[");
+            hashReflectType(h, m_out.types.atomicInfo(tid).elem, depth + 1U);
+            fnv1a64Feed(h, "]");
+            return;
+        }
+        if (tk == TypeKind::WeakLock) {
+            fnv1a64Feed(h, "WeakLock[");
+            hashReflectType(h, m_out.types.weakLockInfo(tid).inner, depth + 1U);
+            fnv1a64Feed(h, "]");
+            return;
+        }
+        if (tk == TypeKind::Task) {
+            const auto& ti = m_out.types.taskInfo(tid);
+            fnv1a64Feed(h, "Task[");
+            hashReflectType(h, ti.ret, depth + 1U);
+            fnv1a64Feed(h, ",");
+            hashReflectType(h, ti.err, depth + 1U);
+            fnv1a64Feed(h, "]");
+            return;
+        }
+        if (tk == TypeKind::JoinHandle) {
+            const auto& ji = m_out.types.joinHandleInfo(tid);
+            fnv1a64Feed(h, "JoinHandle[");
+            hashReflectType(h, ji.ret, depth + 1U);
+            fnv1a64Feed(h, ",");
+            hashReflectType(h, ji.err, depth + 1U);
+            fnv1a64Feed(h, "]");
+            return;
+        }
+        if (tk == TypeKind::ArcBox) {
+            fnv1a64Feed(h, "ArcBox[");
+            hashReflectType(h, m_out.types.arcBoxInfo(tid).inner, depth + 1U);
+            fnv1a64Feed(h, "]");
+            return;
+        }
+        if (tk == TypeKind::WeakBox) {
+            fnv1a64Feed(h, "WeakBox[");
+            hashReflectType(h, m_out.types.weakBoxInfo(tid).inner, depth + 1U);
+            fnv1a64Feed(h, "]");
+            return;
+        }
+        if (tk == TypeKind::CPtr) {
+            const auto& cp = m_out.types.cPtrInfo(tid);
+            fnv1a64Feed(h, cp.isMut ? "CPtr[mut " : "CPtr[");
+            hashReflectType(h, cp.pointee, depth + 1U);
+            fnv1a64Feed(h, "]");
+            return;
+        }
+        if (tk == TypeKind::CFn) {
+            fnv1a64Feed(h, "CFn[");
+            hashReflectType(h, m_out.types.cFnInfo(tid).fnType, depth + 1U);
+            fnv1a64Feed(h, "]");
+            return;
+        }
+        if (tk == TypeKind::ErrorUnion) {
+            const auto& eu = m_out.types.errorUnionInfo(tid);
+            fnv1a64Feed(h, "err(");
+            for (size_t i = 0; i < eu.variants.size(); ++i) {
+                if (i > 0U) {
+                    fnv1a64Feed(h, "|");
+                }
+                hashReflectType(h, eu.variants[i], depth + 1U);
+            }
+            fnv1a64Feed(h, ")");
+            return;
+        }
+        if (tk == TypeKind::FnType) {
+            const auto& fi = m_out.types.fnTypeInfo(tid);
+            fnv1a64Feed(h, "fn(");
+            fnv1a64FeedU64(h, static_cast<uint64_t>(fi.kind));
+            fnv1a64Feed(h, ":");
+            for (size_t i = 0; i < fi.paramTypes.size(); ++i) {
+                if (i > 0U) {
+                    fnv1a64Feed(h, ",");
+                }
+                if (i < fi.paramModes.size()) {
+                    fnv1a64FeedU64(h, static_cast<uint64_t>(fi.paramModes[i]));
+                }
+                fnv1a64Feed(h, ":");
+                hashReflectType(h, fi.paramTypes[i], depth + 1U);
+            }
+            fnv1a64Feed(h, "->");
+            hashReflectType(h, fi.retType, depth + 1U);
+            fnv1a64Feed(h, ")");
+            return;
+        }
+        const std::string formatted = m_out.types.format(tid, m_strings);
+        fnv1a64Feed(h, formatted);
+    }
+
+    uint64_t reflectTypeId(TypeId tid) const
+    {
+        uint64_t h = 14695981039346656037ULL;
+        hashReflectType(h, tid, 0U);
+        return h;
+    }
+
+    static ConstValue makeReflectStr(std::string s)
+    {
+        ConstValue cv;
+        cv.kind = ConstValue::Kind::Str;
+        cv.strVal = std::move(s);
+        return cv;
+    }
+
+    static ConstValue makeReflectU64(uint64_t v)
+    {
+        ConstValue cv;
+        cv.kind = ConstValue::Kind::Unsigned;
+        cv.unsignedVal = v;
+        return cv;
+    }
+
+    static ConstValue makeReflectBool(bool v)
+    {
+        ConstValue cv;
+        cv.kind = ConstValue::Kind::Bool;
+        cv.boolVal = v;
+        return cv;
+    }
+
+    bool evalReflectNameArg(NodeId argNode, std::string& outName)
+    {
+        outName.clear();
+        const NodeId valNode = m_ast.a[argNode];
+        const TypeId argTy = checkExpr(valNode, kStrType);
+        checkAssignable(kStrType, argTy, m_ast.spans[valNode], "reflection member name");
+        if (argTy == kErrorType || argTy != kStrType) {
+            return false;
+        }
+        std::unordered_set<uint32_t> evalVisiting;
+        ConstValue cv;
+        if (!evalConstValue(valNode, cv, evalVisiting)) {
+            m_diags.error("E_SEMA_CONST_EXPR", m_ast.spans[valNode],
+                          "reflection member name must be a compile-time constant 'Str'");
+            return false;
+        }
+        if (cv.kind == ConstValue::Kind::Str) {
+            outName = cv.strVal;
+            return true;
+        }
+        if (cv.kind == ConstValue::Kind::Embed && cv.unsignedVal < m_out.embeddedAssets.size()) {
+            const auto& bytes = m_out.embeddedAssets[static_cast<size_t>(cv.unsignedVal)].bytes;
+            outName.assign(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+            return true;
+        }
+        m_diags.error("E_SEMA_CONST_EXPR", m_ast.spans[valNode],
+                      "reflection member name must be a compile-time constant 'Str'");
+        return false;
+    }
+
+    bool validateReflectAttrTypeArg(TypeId attrTy, Span sp)
+    {
+        if (attrTy == kErrorType) {
+            return false;
+        }
+        if (m_out.types.kindOf(attrTy) != TypeKind::Struct || !m_out.types.structInfo(attrTy).isAttr) {
+            m_diags.error("E_SEMA_NOT_ATTR_STRUCT", sp,
+                          "'" + m_out.types.format(attrTy, m_strings) + "' is not an '@attr' struct");
+            return false;
+        }
+        return true;
+    }
+
+    void collectReflectAttrValues(TypeId targetTy, CustomAttrTargetKind kind, uint32_t memberIndex, TypeId attrTy,
+                                  std::vector<ConstValue>& outElems) const
+    {
+        const TypeKind tk = m_out.types.kindOf(targetTy);
+        bool useTemplates = false;
+        uint32_t matchTargetId = targetTy;
+        if (tk == TypeKind::Struct && m_out.types.structInfo(targetTy).isGenericInst) {
+            useTemplates = true;
+            matchTargetId = m_out.types.structInfo(targetTy).declNode;
+        } else if (tk == TypeKind::Enum && m_out.types.enumInfo(targetTy).isGenericInst) {
+            useTemplates = true;
+            matchTargetId = m_out.types.enumInfo(targetTy).declNode;
+        }
+        const auto& srcVec = useTemplates ? m_templateCustomAttrs : m_out.customAttrs;
+        for (const auto& ca : srcVec) {
+            if (ca.targetKind != kind || ca.targetId != matchTargetId || ca.memberIndex != memberIndex
+                || ca.attrType != attrTy) {
+                continue;
+            }
+            ConstValue sv;
+            sv.kind = ConstValue::Kind::Struct;
+            sv.elements.reserve(ca.fields.size());
+            for (const auto& f : ca.fields) {
+                sv.elements.push_back(f.value);
+            }
+            outElems.push_back(std::move(sv));
+        }
+    }
+
+    uint64_t countAttrsInListBeforeCollection(uint32_t modId, uint32_t ls, uint32_t lc, TypeId attrTy)
+    {
+        uint64_t count = 0ULL;
+        for (uint32_t i = 0; i < lc; ++i) {
+            const NodeId item = listItem(ls, i);
+            if (item == kInvalidNode || m_ast.kinds[item] != NodeKind::Attr) {
+                continue;
+            }
+            const std::string_view aname = m_strings.view(m_ast.names[item]);
+            if (isReservedBuiltinAttrName(aname)) {
+                continue;
+            }
+            bool reportedErr = false;
+            const TypeId resolved =
+                resolveCustomAttrType(modId, aname, m_ast.spans[item], reportedErr, /*reportErrors=*/false);
+            if (!reportedErr && resolved == attrTy) {
+                ++count;
+            }
+        }
+        return count;
+    }
+
+    uint64_t countAttrsBeforeCollection(TypeId targetTy, CustomAttrTargetKind kind, uint32_t memberIndex, TypeId attrTy)
+    {
+        const TypeKind tk = m_out.types.kindOf(targetTy);
+        NodeId declNode = kInvalidNode;
+        uint32_t modId = 0U;
+        if (tk == TypeKind::Struct) {
+            const auto& si = m_out.types.structInfo(targetTy);
+            declNode = si.declNode;
+            modId = si.moduleId;
+        } else if (tk == TypeKind::Enum) {
+            const auto& ei = m_out.types.enumInfo(targetTy);
+            declNode = ei.declNode;
+            modId = ei.moduleId;
+        } else if (tk == TypeKind::Table) {
+            const auto& ti = m_out.types.tableInfo(targetTy);
+            declNode = ti.declNode;
+            modId = ti.moduleId;
+        }
+        if (declNode == kInvalidNode) {
+            return 0ULL;
+        }
+        const uint32_t ls = m_ast.a[declNode];
+        const uint32_t lc = m_ast.b[declNode];
+        if (kind == CustomAttrTargetKind::Struct || kind == CustomAttrTargetKind::Enum
+            || kind == CustomAttrTargetKind::Table) {
+            return countAttrsInListBeforeCollection(modId, ls, lc, attrTy);
+        }
+        const NodeKind wantKind = (kind == CustomAttrTargetKind::StructField) ? NodeKind::FieldDecl
+            : (kind == CustomAttrTargetKind::TableCol)                        ? NodeKind::ColDecl
+                                                                              : NodeKind::Variant;
+        std::unordered_set<SymId> seen;
+        uint32_t idx = 0U;
+        for (uint32_t i = 0; i < lc; ++i) {
+            const NodeId item = listItem(ls, i);
+            if (item == kInvalidNode || m_ast.kinds[item] != wantKind) {
+                continue;
+            }
+            if (!seen.insert(m_ast.names[item]).second) {
+                continue;
+            }
+            if (idx == memberIndex) {
+                if (kind == CustomAttrTargetKind::EnumVariant) {
+                    return countAttrsInListBeforeCollection(modId, m_ast.c[item], m_ast.d[item], attrTy);
+                }
+                return countAttrsInListBeforeCollection(modId, m_ast.b[item], m_ast.c[item], attrTy);
+            }
+            ++idx;
+        }
+        return 0ULL;
+    }
+
+    bool hasAttrBeforeCollection(TypeId targetTy, TypeId attrTy)
+    {
+        const TypeKind tk = m_out.types.kindOf(targetTy);
+        const CustomAttrTargetKind kind = (tk == TypeKind::Struct) ? CustomAttrTargetKind::Struct
+            : (tk == TypeKind::Enum)                               ? CustomAttrTargetKind::Enum
+                                                                   : CustomAttrTargetKind::Table;
+        return countAttrsBeforeCollection(targetTy, kind, 0U, attrTy) > 0ULL;
+    }
+
+    uint32_t addStaticReflectSlice(TypeId elemTy, std::vector<ConstValue> elements)
+    {
+        const auto idx = static_cast<uint32_t>(m_out.reflectSlices.size());
+        m_out.reflectSlices.push_back(StaticReflectSlice{elemTy, std::move(elements)});
+        return idx;
     }
 
     TypeId resolveCTypeRef(const CTypeRef& tr, const ImportedHeaderRef& hdr, bool isParam)

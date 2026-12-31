@@ -5240,6 +5240,10 @@ private:
             ptrConst(m_sema.constBuiltinValues[target]);
             return true;
         }
+        if (tk == TargetKind::BuiltinHasAttr) {
+            i32Const(target != 0U ? 1 : 0);
+            return true;
+        }
         if ((tk == TargetKind::DistinctNew || tk == TargetKind::DistinctRaw) && argCount == 1U) {
             return emitExpr(m_ast.a[m_ast.listPool[argStart]], true);
         }

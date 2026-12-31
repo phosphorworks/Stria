@@ -11,6 +11,7 @@ import diag
 import emit_native_model
 import escape
 import intern
+import obj_formats
 import rvsdg_native
 import sema
 import source
@@ -1732,4 +1733,157 @@ pub fn get_or_emit_const_str_array_rodata(
     }
     em.const_str_arr_rodata_offs[const_idx] = tbl_off
     (tbl_off, arr.length)
+}
+
+fn serialize_const_for_rodata_table(
+    inout em: emit_native_model.NativeEmitter,
+    in sr: sema.SemaResult,
+    val_idx: u32,
+    ty: u32,
+    inout out: Vec[u8],
+    inout local_relocs: Vec[obj_formats.RodataPtrReloc],
+) -> bool needs Alloc {
+    let u = emit_native_model.unwrap_distinct(sr.types, ty)
+    let sz = usize.trunc(emit_native_model.type_size(sr.types, u))
+    if usize.from(val_idx) >= Vec.len(sr.const_vals) {
+        for _ in 0usize..sz { Vec.push(inout out, 0u8) }
+        return true
+    }
+    let cv = sr.const_vals[usize.from(val_idx)]
+    if cv.kind == sema.CV_ZEROED {
+        for _ in 0usize..sz { Vec.push(inout out, 0u8) }
+        return true
+    }
+    let k = types.kind_of(sr.types, u)
+    if cv.kind == sema.CV_STR {
+        let s_idx = usize.from(cv.str_idx)
+        let s = if s_idx < Vec.len(sr.const_strs) { String.as_str(sr.const_strs[s_idx]) } else { "" }
+        let ro = emit_native_model.add_rodata_cstr(inout em, s)
+        let ptr_off = u32.trunc(Vec.len(out))
+        Vec.push(inout local_relocs, obj_formats.RodataPtrReloc.{ patch_offset: ptr_off, target_offset: ro.off })
+        write_le_bytes(inout out, 0u64, 8usize)
+        if k == types.TK_STR {
+            write_le_bytes(inout out, u64.from(ro.len), 8usize)
+        }
+        return true
+    }
+    if cv.kind == sema.CV_EMBED {
+        let ro = emit_native_model.add_rodata_embed(inout em, sr, cv.str_idx)
+        let ptr_off = u32.trunc(Vec.len(out))
+        Vec.push(inout local_relocs, obj_formats.RodataPtrReloc.{ patch_offset: ptr_off, target_offset: ro.off })
+        write_le_bytes(inout out, 0u64, 8usize)
+        write_le_bytes(inout out, u64.from(ro.len), 8usize)
+        return true
+    }
+    if cv.kind == sema.CV_BOOL {
+        Vec.push(inout out, if cv.bool_val { 1u8 } else { 0u8 })
+        return true
+    }
+    if cv.kind == sema.CV_SIGNED {
+        write_le_bytes(inout out, bitcast.[u64](cv.signed_val), sz)
+        return true
+    }
+    if cv.kind == sema.CV_UNSIGNED {
+        write_le_bytes(inout out, cv.unsigned_val, sz)
+        return true
+    }
+    if cv.kind == sema.CV_FLOAT {
+        if k == types.TK_F32 {
+            let f32v = f32.trunc(cv.float_val)
+            write_le_bytes(inout out, u64.from(bitcast.[u32](f32v)), 4usize)
+        } else {
+            write_le_bytes(inout out, bitcast.[u64](cv.float_val), 8usize)
+        }
+        return true
+    }
+    if cv.kind == sema.CV_ENUM {
+        write_le_bytes(inout out, emit_native_model.enum_variant_gp_u64(sr.types, ty, u32.trunc(cv.unsigned_val)), sz)
+        return true
+    }
+    if (cv.kind == sema.CV_STRUCT) and (k == types.TK_STRUCT) {
+        let p = usize.from(types.payload_of(sr.types, u))
+        let sl = types.struct_layout_of(sr.types, u)
+        let fn_len = Vec.len(sr.types.structs[p].fields)
+        if fn_len == 0usize {
+            for _ in 0usize..sz { Vec.push(inout out, 0u8) }
+            return true
+        }
+        if (!sl.valid) or sr.types.structs[p].is_union or (sr.types.structs[p].layout_kind == types.LAYOUT_PACKED) or
+            (Vec.len(sl.fields) != fn_len) {
+            return false
+        }
+        let has_order = Vec.len(sl.physical_order) == fn_len
+        let start = Vec.len(out)
+        for pi in 0usize..fn_len {
+            let idx = if has_order { usize.from(sl.physical_order[pi]) } else { pi }
+            if idx >= usize.from(cv.elem_count) { continue }
+            let ft = sr.types.structs[p].fields[idx].ty
+            let foff = usize.trunc(sl.fields[idx].byte_offset)
+            loop {
+                if Vec.len(out) >= (start + foff) { break }
+                Vec.push(inout out, 0u8)
+            }
+            let ev = sr.const_elems[usize.from(cv.elem_start) + idx]
+            if !serialize_const_for_rodata_table(inout em, sr, ev, ft, inout out, inout local_relocs) {
+                return false
+            }
+        }
+        loop {
+            if Vec.len(out) >= (start + sz) { break }
+            Vec.push(inout out, 0u8)
+        }
+        return true
+    }
+    serialize_const_bytes(sr, val_idx, ty, inout out)
+}
+
+// Emits or retrieves a static .rodata array for a compile-time reflection slice.
+pub fn get_or_emit_reflect_slice_rodata(
+    inout em: emit_native_model.NativeEmitter,
+    in sr: sema.SemaResult,
+    slice_idx: usize,
+) -> (bool, u32, u64) needs Alloc {
+    if (slice_idx >= Vec.len(sr.reflect_slices)) or (slice_idx >= Vec.len(em.reflect_slice_rodata_offs)) {
+        return (false, 0u32, 0u64)
+    }
+    let rs = sr.reflect_slices[slice_idx]
+    if rs.elem_count == 0u32 {
+        return (true, 0u32, 0u64)
+    }
+    let cached = em.reflect_slice_rodata_offs[slice_idx]
+    if cached != x86_64.INVALID_POS {
+        return (true, cached, u64.from(rs.elem_count))
+    }
+    let esz = usize.trunc(emit_native_model.type_size(sr.types, rs.elem_type))
+    var eal = usize.trunc(emit_native_model.type_align(sr.types, rs.elem_type))
+    if eal < 8usize { eal = 8usize }
+    let elem_n = usize.from(rs.elem_count)
+    var elem_buf = Vec.[u8].with_capacity(elem_n * esz)
+    var local_relocs = Vec.[obj_formats.RodataPtrReloc].new()
+    for i in 0usize..elem_n {
+        let ev = sr.const_elems[usize.from(rs.elem_start) + i]
+        if !serialize_const_for_rodata_table(inout em, sr, ev, rs.elem_type, inout elem_buf, inout local_relocs) {
+            return (false, 0u32, 0u64)
+        }
+        let want = (i + 1usize) * esz
+        loop {
+            if Vec.len(elem_buf) >= want { break }
+            Vec.push(inout elem_buf, 0u8)
+        }
+    }
+    emit_native_model.align_rodata(inout em, eal)
+    let tbl_off = emit_native_model.rodata_pos(em)
+    Vec.extend_from_slice(inout em.rodata, Vec.as_slice(elem_buf))
+    for ri in 0usize..Vec.len(local_relocs) {
+        let lr = local_relocs[ri]
+        Vec.push(
+            inout em.rodata_ptr_relocs,
+            obj_formats.RodataPtrReloc.{
+                patch_offset: tbl_off + lr.patch_offset,
+                target_offset: lr.target_offset,
+            },
+        )
+    }
+    em.reflect_slice_rodata_offs[slice_idx] = tbl_off
+    (true, tbl_off, u64.from(rs.elem_count))
 }

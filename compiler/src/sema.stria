@@ -52,6 +52,8 @@ pub const TGT_BUILTIN_SIZE_OF: u8 = sema_model.TGT_BUILTIN_SIZE_OF
 pub const TGT_BUILTIN_ALIGN_OF: u8 = sema_model.TGT_BUILTIN_ALIGN_OF
 pub const TGT_BUILTIN_OFFSET_OF: u8 = sema_model.TGT_BUILTIN_OFFSET_OF
 pub const TGT_BUILTIN_ABI_HASH: u8 = sema_model.TGT_BUILTIN_ABI_HASH
+pub const TGT_BUILTIN_REFLECT_SLICE: u8 = sema_model.TGT_BUILTIN_REFLECT_SLICE
+pub const TGT_BUILTIN_HAS_ATTR: u8 = sema_model.TGT_BUILTIN_HAS_ATTR
 pub const TGT_BUILTIN_DIV_OR: u8 = sema_model.TGT_BUILTIN_DIV_OR
 pub const TGT_BUILTIN_REM_OR: u8 = sema_model.TGT_BUILTIN_REM_OR
 pub const TGT_MODULE_ALIAS: u8 = sema_model.TGT_MODULE_ALIAS
@@ -1278,7 +1280,8 @@ fn check_stmt(
             diag.error(inout diags, "E_SEMA_NOT_ITERABLE", ast.span_of(pool, iter), "expression is not iterable in 'for' loop")
         }
         if (ik != ast.NODE_RANGE_EXPR) and (!is_inout) and (elem_ty != types.TY_ERROR) and
-            (!types.is_plain(ck.out[0usize].types, elem_ty)) and (!types.is_interior_mut(ck.out[0usize].types, elem_ty)) {
+            (!types.is_plain(ck.out[0usize].types, elem_ty)) and (!types.is_interior_mut(ck.out[0usize].types, elem_ty)) and
+            (!sema_model.is_copyable_view(ck.out[0usize], elem_ty)) {
             diag.error(inout diags, "E_SEMA_FOR_NON_PLAIN", ast.span_of(pool, pat), "'for' loop by value requires a Plain element type")
         }
 
@@ -4964,6 +4967,24 @@ fn check_call_expr(
                     sema_model.set_node(inout ck, expr, types.TY_U64, sema_model.TGT_BUILTIN_ABI_HASH, idx)
                     return types.TY_U64
                 }
+            }
+            if gname == "fields_of" {
+                return check_reflect_fields_of(inout ck, pool, prog, expr, callee, gstart, gcount, arg_count, sp, inout strings, inout diags)
+            }
+            if gname == "variants_of" {
+                return check_reflect_variants_of(inout ck, pool, prog, expr, callee, gstart, gcount, arg_count, sp, inout strings, inout diags)
+            }
+            if gname == "attrs_of" {
+                return check_reflect_attrs_of(inout ck, pool, prog, expr, callee, gstart, gcount, arg_count, sp, inout strings, inout diags)
+            }
+            if gname == "field_attrs_of" {
+                return check_reflect_field_attrs_of(inout ck, pool, prog, expr, callee, gstart, gcount, arg_start, arg_count, sp, inout strings, inout diags)
+            }
+            if gname == "variant_attrs_of" {
+                return check_reflect_variant_attrs_of(inout ck, pool, prog, expr, callee, gstart, gcount, arg_start, arg_count, sp, inout strings, inout diags)
+            }
+            if gname == "has_attr" {
+                return check_reflect_has_attr(inout ck, pool, prog, expr, callee, gstart, gcount, arg_count, sp, inout strings, inout diags)
             }
             if gname == "bitcast" {
                 if (gcount != 1u32) or (arg_count != 1u32) {
@@ -15305,7 +15326,8 @@ fn is_valid_attr_field_type(in tpool: types.TypePool, tid: u32, inout visiting: 
         }
         let sp = usize.from(types.payload_of(tpool, tid))
         var ok = !(tpool.structs[sp].is_view or tpool.structs[sp].is_linear or tpool.structs[sp].is_union or
-            tpool.structs[sp].is_opaque or tpool.structs[sp].is_extern_c)
+            tpool.structs[sp].is_opaque or tpool.structs[sp].is_extern_c or
+            (tpool.structs[sp].layout_kind == types.LAYOUT_PACKED))
         if ok {
             Vec.push(inout visiting, tid)
             let fn_cnt = Vec.len(tpool.structs[sp].fields)
@@ -15465,6 +15487,40 @@ fn validate_custom_attr_list(
     inout strings: intern.StringInterner,
     inout diags: diag.DiagBag,
 ) needs Alloc {
+    validate_custom_attr_list_mode(
+        inout ck,
+        pool,
+        prog,
+        mod_id,
+        target_kind,
+        target_id,
+        member_index,
+        list_start,
+        list_count,
+        is_impl_method,
+        if record_instance { 1u8 } else { 0u8 },
+        defaults,
+        inout strings,
+        inout diags,
+    )
+}
+
+fn validate_custom_attr_list_mode(
+    inout ck: sema_model.Checker,
+    in pool: ast.AstPool,
+    in prog: modules.Program,
+    mod_id: u32,
+    target_kind: u8,
+    target_id: u32,
+    member_index: u32,
+    list_start: u32,
+    list_count: u32,
+    is_impl_method: bool,
+    record_mode: u8,
+    in defaults: Vec[AttrFieldDefaultEntry],
+    inout strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) needs Alloc {
     for i in 0u32..list_count {
         let item = sema_model.list_item(pool, list_start, i)
         if (item == ast.INVALID_NODE) or (pool.kinds[usize.from(item)] != ast.NODE_ATTR) { continue }
@@ -15580,7 +15636,7 @@ fn validate_custom_attr_list(
             }
         }
 
-        if ok and record_instance {
+        if ok and (record_mode != 0u8) {
             var inst_fields = Vec.[sema_model.CustomAttrFieldVal].with_capacity(fcount)
             for fi in 0usize..fcount {
                 let f = ck.out[0usize].types.structs[sp_idx].fields[fi]
@@ -15589,18 +15645,20 @@ fn validate_custom_attr_list(
                     sema_model.CustomAttrFieldVal.{ name: f.name, ty: f.ty, val_idx: field_vids[fi] },
                 )
             }
-            Vec.push(
-                inout ck.out[0usize].custom_attrs,
-                sema_model.CustomAttrInstance.{
-                    target_kind: target_kind,
-                    target_id: target_id,
-                    member_index: member_index,
-                    module_id: mod_id,
-                    attr_node: item,
-                    attr_type: attr_tid,
-                    fields: move inst_fields,
-                },
-            )
+            let inst = sema_model.CustomAttrInstance.{
+                target_kind: target_kind,
+                target_id: target_id,
+                member_index: member_index,
+                module_id: mod_id,
+                attr_node: item,
+                attr_type: attr_tid,
+                fields: move inst_fields,
+            }
+            if record_mode == 2u8 {
+                Vec.push(inout ck.template_custom_attrs, move inst)
+            } else {
+                Vec.push(inout ck.out[0usize].custom_attrs, move inst)
+            }
         }
     }
 }
@@ -15795,24 +15853,36 @@ fn validate_and_collect_custom_attrs(
             if (dk == ast.NODE_STRUCT_DECL) and sema_model.has_gen_params(pool, decl) {
                 let ls = pool.a[usize.from(decl)]
                 let lc = pool.b[usize.from(decl)]
-                validate_custom_attr_list(inout ck, pool, prog, mod_id, sema_model.CATTR_TARGET_STRUCT, 0u32, 0u32, ls, lc, false, false, defaults, inout strings, inout diags)
+                validate_custom_attr_list_mode(inout ck, pool, prog, mod_id, sema_model.CATTR_TARGET_STRUCT, decl, 0u32, ls, lc, false, 2u8, defaults, inout strings, inout diags)
+                var seen_gf = Vec.[u32].new()
+                var gf_idx: u32 = 0u32
                 for j in 0u32..lc {
                     let item = sema_model.list_item(pool, ls, j)
                     if (item != ast.INVALID_NODE) and (pool.kinds[usize.from(item)] == ast.NODE_FIELD_DECL) {
                         if pool.extra[usize.from(item)] != ast.INVALID_NODE {
                             diag.error(inout diags, "E_SEMA_ATTR_INVALID", ast.span_of(pool, pool.extra[usize.from(item)]), "field default values are only supported on '@attr' structs")
                         }
-                        validate_custom_attr_list(inout ck, pool, prog, mod_id, sema_model.CATTR_TARGET_STRUCT_FIELD, 0u32, 0u32, pool.b[usize.from(item)], pool.c[usize.from(item)], false, false, defaults, inout strings, inout diags)
+                        let fnm = pool.names[usize.from(item)]
+                        if sema_model.vec_contains_u32(seen_gf, fnm) { continue }
+                        Vec.push(inout seen_gf, fnm)
+                        validate_custom_attr_list_mode(inout ck, pool, prog, mod_id, sema_model.CATTR_TARGET_STRUCT_FIELD, decl, gf_idx, pool.b[usize.from(item)], pool.c[usize.from(item)], false, 2u8, defaults, inout strings, inout diags)
+                        gf_idx = gf_idx + 1u32
                     }
                 }
             } else if (dk == ast.NODE_ENUM_DECL) and sema_model.has_gen_params(pool, decl) {
                 let ls = pool.a[usize.from(decl)]
                 let lc = pool.b[usize.from(decl)]
-                validate_custom_attr_list(inout ck, pool, prog, mod_id, sema_model.CATTR_TARGET_ENUM, 0u32, 0u32, ls, lc, false, false, defaults, inout strings, inout diags)
+                validate_custom_attr_list_mode(inout ck, pool, prog, mod_id, sema_model.CATTR_TARGET_ENUM, decl, 0u32, ls, lc, false, 2u8, defaults, inout strings, inout diags)
+                var seen_gv = Vec.[u32].new()
+                var gv_idx: u32 = 0u32
                 for j in 0u32..lc {
                     let item = sema_model.list_item(pool, ls, j)
                     if (item != ast.INVALID_NODE) and (pool.kinds[usize.from(item)] == ast.NODE_VARIANT) {
-                        validate_custom_attr_list(inout ck, pool, prog, mod_id, sema_model.CATTR_TARGET_ENUM_VARIANT, 0u32, 0u32, pool.c[usize.from(item)], pool.extra[usize.from(item)], false, false, defaults, inout strings, inout diags)
+                        let vnm = pool.names[usize.from(item)]
+                        if sema_model.vec_contains_u32(seen_gv, vnm) { continue }
+                        Vec.push(inout seen_gv, vnm)
+                        validate_custom_attr_list_mode(inout ck, pool, prog, mod_id, sema_model.CATTR_TARGET_ENUM_VARIANT, decl, gv_idx, pool.c[usize.from(item)], pool.extra[usize.from(item)], false, 2u8, defaults, inout strings, inout diags)
+                        gv_idx = gv_idx + 1u32
                     }
                 }
             } else if (dk == ast.NODE_FN_DECL) and (sema_model.has_gen_params(pool, decl) or sema_model.fn_decl_has_poly_effects(pool, decl)) {
@@ -15840,6 +15910,935 @@ fn validate_and_collect_custom_attrs(
             }
         }
     }
+    ck.custom_attrs_collected = true
+}
+
+fn fnv1a_64_feed(inout h: u64, s: Str) {
+    let n = Slice.len(s)
+    for i in 0usize..n {
+        h = (h ^ u64.from(s[i])) *% 1099511628211u64
+    }
+}
+
+fn fnv1a_64_feed_u64(inout h: u64, v: u64) {
+    var i: u64 = 0u64
+    loop {
+        if i >= 8u64 { break }
+        h = (h ^ ((v >> (i * 8u64)) & 0xFFu64)) *% 1099511628211u64
+        i = i + 1u64
+    }
+}
+
+fn hash_reflect_type(in ck: sema_model.Checker, in prog: modules.Program, in strings: intern.StringInterner, inout h: u64, tid: u32, depth: u32) needs Alloc {
+    if depth > 64u32 {
+        fnv1a_64_feed(inout h, "...")
+        return
+    }
+    let tk = types.kind_of(ck.out[0usize].types, tid)
+    if tk == types.TK_STRUCT {
+        let p = usize.from(types.payload_of(ck.out[0usize].types, tid))
+        fnv1a_64_feed(inout h, "struct:")
+        let mid = usize.from(ck.out[0usize].types.structs[p].module_id)
+        if mid < Vec.len(prog.modules) {
+            fnv1a_64_feed(inout h, String.as_str(prog.modules[mid].path_str))
+            fnv1a_64_feed(inout h, "::")
+        }
+        fnv1a_64_feed(inout h, intern.get(strings, ck.out[0usize].types.structs[p].name))
+        let gn = Vec.len(ck.out[0usize].types.structs[p].generic_args)
+        if gn > 0usize {
+            fnv1a_64_feed(inout h, "[")
+            for i in 0usize..gn {
+                if i > 0usize { fnv1a_64_feed(inout h, ",") }
+                let ga = ck.out[0usize].types.structs[p].generic_args[i]
+                if ga.is_const {
+                    fnv1a_64_feed(inout h, "#")
+                    fnv1a_64_feed_u64(inout h, ga.const_val)
+                } else {
+                    hash_reflect_type(ck, prog, strings, inout h, ga.type_val, depth + 1u32)
+                }
+            }
+            fnv1a_64_feed(inout h, "]")
+        }
+        return
+    }
+    if tk == types.TK_ENUM {
+        let p = usize.from(types.payload_of(ck.out[0usize].types, tid))
+        fnv1a_64_feed(inout h, "enum:")
+        let mid = usize.from(ck.out[0usize].types.enums[p].module_id)
+        if mid < Vec.len(prog.modules) {
+            fnv1a_64_feed(inout h, String.as_str(prog.modules[mid].path_str))
+            fnv1a_64_feed(inout h, "::")
+        }
+        fnv1a_64_feed(inout h, intern.get(strings, ck.out[0usize].types.enums[p].name))
+        let gn = Vec.len(ck.out[0usize].types.enums[p].generic_args)
+        if gn > 0usize {
+            fnv1a_64_feed(inout h, "[")
+            for i in 0usize..gn {
+                if i > 0usize { fnv1a_64_feed(inout h, ",") }
+                let ga = ck.out[0usize].types.enums[p].generic_args[i]
+                if ga.is_const {
+                    fnv1a_64_feed(inout h, "#")
+                    fnv1a_64_feed_u64(inout h, ga.const_val)
+                } else {
+                    hash_reflect_type(ck, prog, strings, inout h, ga.type_val, depth + 1u32)
+                }
+            }
+            fnv1a_64_feed(inout h, "]")
+        }
+        return
+    }
+    if tk == types.TK_TABLE {
+        let p = usize.from(types.payload_of(ck.out[0usize].types, tid))
+        fnv1a_64_feed(inout h, "table:")
+        let mid = usize.from(ck.out[0usize].types.tables[p].module_id)
+        if mid < Vec.len(prog.modules) {
+            fnv1a_64_feed(inout h, String.as_str(prog.modules[mid].path_str))
+            fnv1a_64_feed(inout h, "::")
+        }
+        fnv1a_64_feed(inout h, intern.get(strings, ck.out[0usize].types.tables[p].name))
+        return
+    }
+    if tk == types.TK_TABLE_ROW {
+        let tbl_ty = ck.out[0usize].types.table_row_targets[usize.from(types.payload_of(ck.out[0usize].types, tid))]
+        fnv1a_64_feed(inout h, "row:")
+        hash_reflect_type(ck, prog, strings, inout h, tbl_ty, depth + 1u32)
+        return
+    }
+    if tk == types.TK_DISTINCT {
+        let p = usize.from(types.payload_of(ck.out[0usize].types, tid))
+        fnv1a_64_feed(inout h, "distinct:")
+        let mid = usize.from(ck.out[0usize].types.distincts[p].module_id)
+        if mid < Vec.len(prog.modules) {
+            fnv1a_64_feed(inout h, String.as_str(prog.modules[mid].path_str))
+            fnv1a_64_feed(inout h, "::")
+        }
+        fnv1a_64_feed(inout h, intern.get(strings, ck.out[0usize].types.distincts[p].name))
+        return
+    }
+    if tk == types.TK_ID {
+        let tbl_ty = ck.out[0usize].types.ids[usize.from(types.payload_of(ck.out[0usize].types, tid))]
+        fnv1a_64_feed(inout h, "Id[")
+        hash_reflect_type(ck, prog, strings, inout h, tbl_ty, depth + 1u32)
+        fnv1a_64_feed(inout h, "]")
+        return
+    }
+    if tk == types.TK_TUPLE {
+        let p = usize.from(types.payload_of(ck.out[0usize].types, tid))
+        let en = Vec.len(ck.out[0usize].types.tuples[p].elems)
+        fnv1a_64_feed(inout h, "(")
+        for i in 0usize..en {
+            if i > 0usize { fnv1a_64_feed(inout h, ",") }
+            hash_reflect_type(ck, prog, strings, inout h, ck.out[0usize].types.tuples[p].elems[i], depth + 1u32)
+        }
+        fnv1a_64_feed(inout h, ")")
+        return
+    }
+    if tk == types.TK_ARRAY {
+        let ai = ck.out[0usize].types.arrays[usize.from(types.payload_of(ck.out[0usize].types, tid))]
+        fnv1a_64_feed(inout h, "[")
+        hash_reflect_type(ck, prog, strings, inout h, ai.elem, depth + 1u32)
+        fnv1a_64_feed(inout h, ";")
+        fnv1a_64_feed_u64(inout h, ai.length)
+        fnv1a_64_feed(inout h, "]")
+        return
+    }
+    if tk == types.TK_OPTION {
+        let inner = ck.out[0usize].types.options[usize.from(types.payload_of(ck.out[0usize].types, tid))]
+        fnv1a_64_feed(inout h, "Option[")
+        hash_reflect_type(ck, prog, strings, inout h, inner, depth + 1u32)
+        fnv1a_64_feed(inout h, "]")
+        return
+    }
+    if tk == types.TK_VIEW_SLICE {
+        let vi = ck.out[0usize].types.view_slices[usize.from(types.payload_of(ck.out[0usize].types, tid))]
+        fnv1a_64_feed(inout h, if vi.is_mut { "view mut [" } else { "view [" })
+        hash_reflect_type(ck, prog, strings, inout h, vi.elem, depth + 1u32)
+        fnv1a_64_feed(inout h, "]")
+        return
+    }
+    if tk == types.TK_VEC {
+        let elem = ck.out[0usize].types.vecs[usize.from(types.payload_of(ck.out[0usize].types, tid))]
+        fnv1a_64_feed(inout h, "Vec[")
+        hash_reflect_type(ck, prog, strings, inout h, elem, depth + 1u32)
+        fnv1a_64_feed(inout h, "]")
+        return
+    }
+    if tk == types.TK_TEMP_VEC {
+        let elem = ck.out[0usize].types.temp_vecs[usize.from(types.payload_of(ck.out[0usize].types, tid))]
+        fnv1a_64_feed(inout h, "TempVec[")
+        hash_reflect_type(ck, prog, strings, inout h, elem, depth + 1u32)
+        fnv1a_64_feed(inout h, "]")
+        return
+    }
+    if tk == types.TK_UNIFORM {
+        let inner = ck.out[0usize].types.uniforms[usize.from(types.payload_of(ck.out[0usize].types, tid))]
+        fnv1a_64_feed(inout h, "Uniform[")
+        hash_reflect_type(ck, prog, strings, inout h, inner, depth + 1u32)
+        fnv1a_64_feed(inout h, "]")
+        return
+    }
+    if tk == types.TK_ATOMIC {
+        let elem = ck.out[0usize].types.atomics[usize.from(types.payload_of(ck.out[0usize].types, tid))]
+        fnv1a_64_feed(inout h, "Atomic[")
+        hash_reflect_type(ck, prog, strings, inout h, elem, depth + 1u32)
+        fnv1a_64_feed(inout h, "]")
+        return
+    }
+    if tk == types.TK_WEAK_LOCK {
+        let inner = ck.out[0usize].types.weak_locks[usize.from(types.payload_of(ck.out[0usize].types, tid))]
+        fnv1a_64_feed(inout h, "WeakLock[")
+        hash_reflect_type(ck, prog, strings, inout h, inner, depth + 1u32)
+        fnv1a_64_feed(inout h, "]")
+        return
+    }
+    if tk == types.TK_TASK {
+        let ti = ck.out[0usize].types.tasks[usize.from(types.payload_of(ck.out[0usize].types, tid))]
+        fnv1a_64_feed(inout h, "Task[")
+        hash_reflect_type(ck, prog, strings, inout h, ti.ret, depth + 1u32)
+        fnv1a_64_feed(inout h, ",")
+        hash_reflect_type(ck, prog, strings, inout h, ti.err_ty, depth + 1u32)
+        fnv1a_64_feed(inout h, "]")
+        return
+    }
+    if tk == types.TK_JOIN_HANDLE {
+        let ji = ck.out[0usize].types.join_handles[usize.from(types.payload_of(ck.out[0usize].types, tid))]
+        fnv1a_64_feed(inout h, "JoinHandle[")
+        hash_reflect_type(ck, prog, strings, inout h, ji.ret, depth + 1u32)
+        fnv1a_64_feed(inout h, ",")
+        hash_reflect_type(ck, prog, strings, inout h, ji.err_ty, depth + 1u32)
+        fnv1a_64_feed(inout h, "]")
+        return
+    }
+    if tk == types.TK_ARC_BOX {
+        let inner = ck.out[0usize].types.arc_boxes[usize.from(types.payload_of(ck.out[0usize].types, tid))]
+        fnv1a_64_feed(inout h, "ArcBox[")
+        hash_reflect_type(ck, prog, strings, inout h, inner, depth + 1u32)
+        fnv1a_64_feed(inout h, "]")
+        return
+    }
+    if tk == types.TK_WEAK_BOX {
+        let inner = ck.out[0usize].types.weak_boxes[usize.from(types.payload_of(ck.out[0usize].types, tid))]
+        fnv1a_64_feed(inout h, "WeakBox[")
+        hash_reflect_type(ck, prog, strings, inout h, inner, depth + 1u32)
+        fnv1a_64_feed(inout h, "]")
+        return
+    }
+    if tk == types.TK_CPTR {
+        let cp = ck.out[0usize].types.c_ptrs[usize.from(types.payload_of(ck.out[0usize].types, tid))]
+        fnv1a_64_feed(inout h, if cp.is_mut { "CPtr[mut " } else { "CPtr[" })
+        hash_reflect_type(ck, prog, strings, inout h, cp.pointee, depth + 1u32)
+        fnv1a_64_feed(inout h, "]")
+        return
+    }
+    if tk == types.TK_CFN {
+        let fty = ck.out[0usize].types.c_fns[usize.from(types.payload_of(ck.out[0usize].types, tid))]
+        fnv1a_64_feed(inout h, "CFn[")
+        hash_reflect_type(ck, prog, strings, inout h, fty, depth + 1u32)
+        fnv1a_64_feed(inout h, "]")
+        return
+    }
+    if tk == types.TK_ERROR_UNION {
+        let p = usize.from(types.payload_of(ck.out[0usize].types, tid))
+        let vn = Vec.len(ck.out[0usize].types.error_unions[p].variants)
+        fnv1a_64_feed(inout h, "err(")
+        for i in 0usize..vn {
+            if i > 0usize { fnv1a_64_feed(inout h, "|") }
+            hash_reflect_type(ck, prog, strings, inout h, ck.out[0usize].types.error_unions[p].variants[i], depth + 1u32)
+        }
+        fnv1a_64_feed(inout h, ")")
+        return
+    }
+    if tk == types.TK_FN_TYPE {
+        let p = usize.from(types.payload_of(ck.out[0usize].types, tid))
+        fnv1a_64_feed(inout h, "fn(")
+        fnv1a_64_feed_u64(inout h, u64.from(ck.out[0usize].types.fn_types[p].kind))
+        fnv1a_64_feed(inout h, ":")
+        let pn = Vec.len(ck.out[0usize].types.fn_types[p].param_types)
+        let mn = Vec.len(ck.out[0usize].types.fn_types[p].param_modes)
+        for i in 0usize..pn {
+            if i > 0usize { fnv1a_64_feed(inout h, ",") }
+            if i < mn {
+                fnv1a_64_feed_u64(inout h, u64.from(ck.out[0usize].types.fn_types[p].param_modes[i]))
+            }
+            fnv1a_64_feed(inout h, ":")
+            hash_reflect_type(ck, prog, strings, inout h, ck.out[0usize].types.fn_types[p].param_types[i], depth + 1u32)
+        }
+        fnv1a_64_feed(inout h, "->")
+        hash_reflect_type(ck, prog, strings, inout h, ck.out[0usize].types.fn_types[p].ret_type, depth + 1u32)
+        fnv1a_64_feed(inout h, ")")
+        return
+    }
+    let formatted = types.format_type(ck.out[0usize].types, tid, strings)
+    fnv1a_64_feed(inout h, String.as_str(formatted))
+}
+
+fn reflect_type_id(in ck: sema_model.Checker, in prog: modules.Program, in strings: intern.StringInterner, tid: u32) -> u64 needs Alloc {
+    var h: u64 = 14695981039346656037u64
+    hash_reflect_type(ck, prog, strings, inout h, tid, 0u32)
+    h
+}
+
+fn push_reflect_str_val(inout ck: sema_model.Checker, s: Str) -> u32 needs Alloc {
+    let sidx = u32.trunc(Vec.len(ck.out[0usize].const_strs))
+    Vec.push(inout ck.out[0usize].const_strs, String.from_str(s))
+    var cv = sema_model.empty_const_val()
+    cv.kind = sema_model.CV_STR
+    cv.str_idx = sidx
+    let vid = u32.trunc(Vec.len(ck.out[0usize].const_vals))
+    Vec.push(inout ck.out[0usize].const_vals, cv)
+    vid
+}
+
+fn push_reflect_u64_val(inout ck: sema_model.Checker, v: u64) -> u32 needs Alloc {
+    var cv = sema_model.empty_const_val()
+    cv.kind = sema_model.CV_UNSIGNED
+    cv.unsigned_val = v
+    cv.signed_val = i64.trunc(v)
+    let vid = u32.trunc(Vec.len(ck.out[0usize].const_vals))
+    Vec.push(inout ck.out[0usize].const_vals, cv)
+    vid
+}
+
+fn push_reflect_bool_val(inout ck: sema_model.Checker, v: bool) -> u32 needs Alloc {
+    var cv = sema_model.empty_const_val()
+    cv.kind = sema_model.CV_BOOL
+    cv.bool_val = v
+    let vid = u32.trunc(Vec.len(ck.out[0usize].const_vals))
+    Vec.push(inout ck.out[0usize].const_vals, cv)
+    vid
+}
+
+fn add_static_reflect_slice(inout ck: sema_model.Checker, elem_ty: u32, in elem_vids: Vec[u32]) -> u32 needs Alloc {
+    let estart = u32.trunc(Vec.len(ck.out[0usize].const_elems))
+    let ecnt = u32.trunc(Vec.len(elem_vids))
+    Vec.extend_from_slice(inout ck.out[0usize].const_elems, Vec.as_slice(elem_vids))
+    let sidx = u32.trunc(Vec.len(ck.out[0usize].reflect_slices))
+    Vec.push(
+        inout ck.out[0usize].reflect_slices,
+        sema_model.StaticReflectSlice.{ elem_type: elem_ty, elem_start: estart, elem_count: ecnt },
+    )
+    sidx
+}
+
+fn validate_reflect_attr_type_arg(
+    in ck: sema_model.Checker,
+    attr_ty: u32,
+    sp: source.Span,
+    in strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) -> bool needs Alloc {
+    if attr_ty == types.TY_ERROR {
+        return false
+    }
+    if (types.kind_of(ck.out[0usize].types, attr_ty) != types.TK_STRUCT) or
+        (!ck.out[0usize].types.structs[usize.from(types.payload_of(ck.out[0usize].types, attr_ty))].is_attr) {
+        let tname = types.format_type(ck.out[0usize].types, attr_ty, strings)
+        let msg = String.fmt("'{}' is not an '@attr' struct", String.as_str(tname))
+        diag.error(inout diags, "E_SEMA_NOT_ATTR_STRUCT", sp, String.as_str(msg))
+        return false
+    }
+    true
+}
+
+fn eval_reflect_name_arg(
+    inout ck: sema_model.Checker,
+    in pool: ast.AstPool,
+    in prog: modules.Program,
+    arg_node: u32,
+    inout strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+    inout out_name: String,
+) -> bool needs Alloc {
+    String.clear(inout out_name)
+    let val_node = pool.a[usize.from(arg_node)]
+    let arg_ty = check_expr(inout ck, pool, prog, val_node, types.TY_STR, inout strings, inout diags)
+    sema_model.check_assignable(ck, types.TY_STR, arg_ty, ast.span_of(pool, val_node), "reflection member name", strings, inout diags)
+    if (arg_ty == types.TY_ERROR) or (arg_ty != types.TY_STR) {
+        return false
+    }
+    let cv = sema_decls.eval_const_expr(inout ck, pool, prog, val_node, types.TY_STR, inout strings, inout diags)
+    if (cv.kind == sema_model.CV_STR) and (usize.from(cv.str_idx) < Vec.len(ck.out[0usize].const_strs)) {
+        String.push_str(inout out_name, String.as_str(ck.out[0usize].const_strs[usize.from(cv.str_idx)]))
+        return true
+    }
+    if (cv.kind == sema_model.CV_EMBED) and (usize.from(cv.str_idx) < Vec.len(ck.out[0usize].embedded_assets)) {
+        String.push_str(inout out_name, Vec.as_slice(ck.out[0usize].embedded_assets[usize.from(cv.str_idx)].bytes))
+        return true
+    }
+    diag.error(inout diags, "E_SEMA_CONST_EXPR", ast.span_of(pool, val_node), "reflection member name must be a compile-time constant 'Str'")
+    false
+}
+
+fn collect_reflect_attr_vids(
+    inout ck: sema_model.Checker,
+    target_ty: u32,
+    kind: u8,
+    member_index: u32,
+    attr_ty: u32,
+    inout out_vids: Vec[u32],
+) needs Alloc {
+    let tk = types.kind_of(ck.out[0usize].types, target_ty)
+    var use_templates = false
+    var match_target_id = target_ty
+    if tk == types.TK_STRUCT {
+        let sp = usize.from(types.payload_of(ck.out[0usize].types, target_ty))
+        if ck.out[0usize].types.structs[sp].is_generic_inst {
+            use_templates = true
+            match_target_id = ck.out[0usize].types.structs[sp].decl_node
+        }
+    } else if tk == types.TK_ENUM {
+        let ep = usize.from(types.payload_of(ck.out[0usize].types, target_ty))
+        if ck.out[0usize].types.enums[ep].is_generic_inst {
+            use_templates = true
+            match_target_id = ck.out[0usize].types.enums[ep].decl_node
+        }
+    }
+    let src_len = if use_templates { Vec.len(ck.template_custom_attrs) } else { Vec.len(ck.out[0usize].custom_attrs) }
+    for i in 0usize..src_len {
+        let ok_match = if use_templates {
+            (ck.template_custom_attrs[i].target_kind == kind) and
+                (ck.template_custom_attrs[i].target_id == match_target_id) and
+                (ck.template_custom_attrs[i].member_index == member_index) and
+                (ck.template_custom_attrs[i].attr_type == attr_ty)
+        } else {
+            (ck.out[0usize].custom_attrs[i].target_kind == kind) and
+                (ck.out[0usize].custom_attrs[i].target_id == match_target_id) and
+                (ck.out[0usize].custom_attrs[i].member_index == member_index) and
+                (ck.out[0usize].custom_attrs[i].attr_type == attr_ty)
+        }
+        if !ok_match { continue }
+        let fc = if use_templates {
+            Vec.len(ck.template_custom_attrs[i].fields)
+        } else {
+            Vec.len(ck.out[0usize].custom_attrs[i].fields)
+        }
+        let estart = u32.trunc(Vec.len(ck.out[0usize].const_elems))
+        for fi in 0usize..fc {
+            let fvid = if use_templates {
+                ck.template_custom_attrs[i].fields[fi].val_idx
+            } else {
+                ck.out[0usize].custom_attrs[i].fields[fi].val_idx
+            }
+            Vec.push(inout ck.out[0usize].const_elems, fvid)
+        }
+        var sv = sema_model.empty_const_val()
+        sv.kind = sema_model.CV_STRUCT
+        sv.elem_start = estart
+        sv.elem_count = u32.trunc(fc)
+        let svid = u32.trunc(Vec.len(ck.out[0usize].const_vals))
+        Vec.push(inout ck.out[0usize].const_vals, sv)
+        Vec.push(inout out_vids, svid)
+    }
+}
+
+fn check_reflect_fields_of(
+    inout ck: sema_model.Checker,
+    in pool: ast.AstPool,
+    in prog: modules.Program,
+    expr: u32,
+    callee: u32,
+    gstart: u32,
+    gcount: u32,
+    arg_count: u32,
+    sp: source.Span,
+    inout strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) -> u32 needs Alloc {
+    let fi_ty = ck.out[0usize].field_info_type
+    let slice_ty = types.intern_view_slice(inout ck.out[0usize].types, fi_ty, false)
+    if gcount != 1u32 {
+        diag.error(inout diags, "E_SEMA_GENERIC_ARITY", ast.span_of(pool, callee), "'fields_of' requires 1 type argument")
+        return slice_ty
+    }
+    if arg_count != 0u32 {
+        diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "'fields_of' takes no value arguments")
+    }
+    let targ_node = sema_model.list_item(pool, gstart, 0u32)
+    let target_ty = sema_decls.resolve_type(inout ck, pool, prog, targ_node, inout strings, inout diags)
+    var elem_vids = Vec.[u32].new()
+    if target_ty != types.TY_ERROR {
+        let tk = types.kind_of(ck.out[0usize].types, target_ty)
+        if tk == types.TK_STRUCT {
+            let sp_idx = usize.from(types.payload_of(ck.out[0usize].types, target_ty))
+            if ck.out[0usize].types.structs[sp_idx].is_union or ck.out[0usize].types.structs[sp_idx].is_opaque {
+                let tname = types.format_type(ck.out[0usize].types, target_ty, strings)
+                let msg = String.fmt("'fields_of' does not support union or opaque struct '{}'", String.as_str(tname))
+                diag.error(inout diags, "E_SEMA_REFLECT_TARGET", ast.span_of(pool, targ_node), String.as_str(msg))
+            } else {
+                let sl = types.struct_layout_of(ck.out[0usize].types, target_ty)
+                let fn_len = Vec.len(ck.out[0usize].types.structs[sp_idx].fields)
+                if (!sl.valid) or (Vec.len(sl.fields) != fn_len) {
+                    let tname = types.format_type(ck.out[0usize].types, target_ty, strings)
+                    let msg = String.fmt("cannot compute layout for struct '{}'", String.as_str(tname))
+                    diag.error(inout diags, "E_SEMA_REFLECT_TARGET", sp, String.as_str(msg))
+                } else {
+                    let is_packed = ck.out[0usize].types.structs[sp_idx].layout_kind == types.LAYOUT_PACKED
+                    var packed_ok = true
+                    for fi in 0usize..fn_len {
+                        if is_packed and ((sl.fields[fi].bit_offset % 8u64) != 0u64) {
+                            let tname = types.format_type(ck.out[0usize].types, target_ty, strings)
+                            let msg = String.fmt("'fields_of' requires byte-aligned fields in '@packed' struct '{}'", String.as_str(tname))
+                            diag.error(inout diags, "E_SEMA_REFLECT_TARGET", sp, String.as_str(msg))
+                            packed_ok = false
+                            break
+                        }
+                    }
+                    if packed_ok {
+                        let is_pub = ck.out[0usize].types.structs[sp_idx].is_pub
+                        for fi in 0usize..fn_len {
+                            let fname_sym = ck.out[0usize].types.structs[sp_idx].fields[fi].name
+                            let fty = ck.out[0usize].types.structs[sp_idx].fields[fi].ty
+                            let fl = types.layout_of(ck.out[0usize].types, fty)
+                            let foff = if is_packed { sl.fields[fi].bit_offset / 8u64 } else { sl.fields[fi].byte_offset }
+                            let ftname = types.format_type(ck.out[0usize].types, fty, strings)
+                            let ftid = reflect_type_id(ck, prog, strings, fty)
+                            let v_name = push_reflect_str_val(inout ck, intern.get(strings, fname_sym))
+                            let v_tname = push_reflect_str_val(inout ck, String.as_str(ftname))
+                            let v_tid = push_reflect_u64_val(inout ck, ftid)
+                            let v_off = push_reflect_u64_val(inout ck, foff)
+                            let v_sz = push_reflect_u64_val(inout ck, if fl.valid { fl.size } else { 0u64 })
+                            let v_al = push_reflect_u64_val(inout ck, if fl.valid { fl.align } else { 1u64 })
+                            let v_pub = push_reflect_bool_val(inout ck, is_pub)
+                            let estart = u32.trunc(Vec.len(ck.out[0usize].const_elems))
+                            Vec.push(inout ck.out[0usize].const_elems, v_name)
+                            Vec.push(inout ck.out[0usize].const_elems, v_tname)
+                            Vec.push(inout ck.out[0usize].const_elems, v_tid)
+                            Vec.push(inout ck.out[0usize].const_elems, v_off)
+                            Vec.push(inout ck.out[0usize].const_elems, v_sz)
+                            Vec.push(inout ck.out[0usize].const_elems, v_al)
+                            Vec.push(inout ck.out[0usize].const_elems, v_pub)
+                            var sv = sema_model.empty_const_val()
+                            sv.kind = sema_model.CV_STRUCT
+                            sv.elem_start = estart
+                            sv.elem_count = 7u32
+                            let svid = u32.trunc(Vec.len(ck.out[0usize].const_vals))
+                            Vec.push(inout ck.out[0usize].const_vals, sv)
+                            Vec.push(inout elem_vids, svid)
+                        }
+                    }
+                }
+            }
+        } else if tk == types.TK_TABLE {
+            let tp_idx = usize.from(types.payload_of(ck.out[0usize].types, target_ty))
+            let cn = Vec.len(ck.out[0usize].types.tables[tp_idx].cols)
+            let is_pub = ck.out[0usize].types.tables[tp_idx].is_pub
+            for ci in 0usize..cn {
+                let cname_sym = ck.out[0usize].types.tables[tp_idx].cols[ci].name
+                let cty = ck.out[0usize].types.tables[tp_idx].cols[ci].ty
+                let cl = types.layout_of(ck.out[0usize].types, cty)
+                let ctname = types.format_type(ck.out[0usize].types, cty, strings)
+                let ctid = reflect_type_id(ck, prog, strings, cty)
+                let v_name = push_reflect_str_val(inout ck, intern.get(strings, cname_sym))
+                let v_tname = push_reflect_str_val(inout ck, String.as_str(ctname))
+                let v_tid = push_reflect_u64_val(inout ck, ctid)
+                let v_off = push_reflect_u64_val(inout ck, 0u64)
+                let v_sz = push_reflect_u64_val(inout ck, if cl.valid { cl.size } else { 0u64 })
+                let v_al = push_reflect_u64_val(inout ck, if cl.valid { cl.align } else { 1u64 })
+                let v_pub = push_reflect_bool_val(inout ck, is_pub)
+                let estart = u32.trunc(Vec.len(ck.out[0usize].const_elems))
+                Vec.push(inout ck.out[0usize].const_elems, v_name)
+                Vec.push(inout ck.out[0usize].const_elems, v_tname)
+                Vec.push(inout ck.out[0usize].const_elems, v_tid)
+                Vec.push(inout ck.out[0usize].const_elems, v_off)
+                Vec.push(inout ck.out[0usize].const_elems, v_sz)
+                Vec.push(inout ck.out[0usize].const_elems, v_al)
+                Vec.push(inout ck.out[0usize].const_elems, v_pub)
+                var sv = sema_model.empty_const_val()
+                sv.kind = sema_model.CV_STRUCT
+                sv.elem_start = estart
+                sv.elem_count = 7u32
+                let svid = u32.trunc(Vec.len(ck.out[0usize].const_vals))
+                Vec.push(inout ck.out[0usize].const_vals, sv)
+                Vec.push(inout elem_vids, svid)
+            }
+        } else {
+            let tname = types.format_type(ck.out[0usize].types, target_ty, strings)
+            let msg = String.fmt("'fields_of' requires a struct or table type, got '{}'", String.as_str(tname))
+            diag.error(inout diags, "E_SEMA_REFLECT_TARGET", ast.span_of(pool, targ_node), String.as_str(msg))
+        }
+    }
+    let sidx = add_static_reflect_slice(inout ck, fi_ty, elem_vids)
+    sema_model.set_node(inout ck, expr, slice_ty, sema_model.TGT_BUILTIN_REFLECT_SLICE, sidx)
+    slice_ty
+}
+
+fn check_reflect_variants_of(
+    inout ck: sema_model.Checker,
+    in pool: ast.AstPool,
+    in prog: modules.Program,
+    expr: u32,
+    callee: u32,
+    gstart: u32,
+    gcount: u32,
+    arg_count: u32,
+    sp: source.Span,
+    inout strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) -> u32 needs Alloc {
+    let vi_ty = ck.out[0usize].variant_info_type
+    let slice_ty = types.intern_view_slice(inout ck.out[0usize].types, vi_ty, false)
+    if gcount != 1u32 {
+        diag.error(inout diags, "E_SEMA_GENERIC_ARITY", ast.span_of(pool, callee), "'variants_of' requires 1 type argument")
+        return slice_ty
+    }
+    if arg_count != 0u32 {
+        diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "'variants_of' takes no value arguments")
+    }
+    let targ_node = sema_model.list_item(pool, gstart, 0u32)
+    let target_ty = sema_decls.resolve_type(inout ck, pool, prog, targ_node, inout strings, inout diags)
+    var elem_vids = Vec.[u32].new()
+    if target_ty != types.TY_ERROR {
+        if types.kind_of(ck.out[0usize].types, target_ty) != types.TK_ENUM {
+            let tname = types.format_type(ck.out[0usize].types, target_ty, strings)
+            let msg = String.fmt("'variants_of' requires an enum type, got '{}'", String.as_str(tname))
+            diag.error(inout diags, "E_SEMA_REFLECT_TARGET", ast.span_of(pool, targ_node), String.as_str(msg))
+        } else {
+            let ep_idx = usize.from(types.payload_of(ck.out[0usize].types, target_ty))
+            if ck.out[0usize].types.enums[ep_idx].is_open_extern_c {
+                let tname = types.format_type(ck.out[0usize].types, target_ty, strings)
+                let msg = String.fmt("'variants_of' does not support open extern C enum '{}'", String.as_str(tname))
+                diag.error(inout diags, "E_SEMA_REFLECT_TARGET", ast.span_of(pool, targ_node), String.as_str(msg))
+            } else {
+                let vn = Vec.len(ck.out[0usize].types.enums[ep_idx].variants)
+                for vi in 0usize..vn {
+                    let vname_sym = ck.out[0usize].types.enums[ep_idx].variants[vi].name
+                    let pcount = Vec.len(ck.out[0usize].types.enums[ep_idx].variants[vi].payloads)
+                    let has_pay = pcount > 0usize
+                    var pay_name = String.new()
+                    var pay_size: u64 = 0u64
+                    if pcount == 1usize {
+                        let pty = ck.out[0usize].types.enums[ep_idx].variants[vi].payloads[0usize]
+                        let pfmt = types.format_type(ck.out[0usize].types, pty, strings)
+                        String.push_str(inout pay_name, String.as_str(pfmt))
+                        let pl = types.layout_of(ck.out[0usize].types, pty)
+                        pay_size = if pl.valid { pl.size } else { 0u64 }
+                    } else if pcount > 1usize {
+                        String.push_str(inout pay_name, "(")
+                        var off: u64 = 0u64
+                        var max_al: u64 = 1u64
+                        for pi in 0usize..pcount {
+                            if pi > 0usize { String.push_str(inout pay_name, ", ") }
+                            let pty = ck.out[0usize].types.enums[ep_idx].variants[vi].payloads[pi]
+                            let pfmt = types.format_type(ck.out[0usize].types, pty, strings)
+                            String.push_str(inout pay_name, String.as_str(pfmt))
+                            let pl = types.layout_of(ck.out[0usize].types, pty)
+                            let al = if pl.valid and (pl.align > 0u64) { pl.align } else { 1u64 }
+                            let sz = if pl.valid { pl.size } else { 0u64 }
+                            off = (off + al - 1u64) & (~(al - 1u64))
+                            off = off + sz
+                            if al > max_al { max_al = al }
+                        }
+                        String.push_str(inout pay_name, ")")
+                        pay_size = (off + max_al - 1u64) & (~(max_al - 1u64))
+                    }
+                    let tag_val = if ck.out[0usize].types.enums[ep_idx].variants[vi].has_explicit_value {
+                        u64.from(u32.trunc(ck.out[0usize].types.enums[ep_idx].variants[vi].value))
+                    } else {
+                        u64.from(u32.trunc(vi))
+                    }
+                    let v_name = push_reflect_str_val(inout ck, intern.get(strings, vname_sym))
+                    let v_tag = push_reflect_u64_val(inout ck, tag_val)
+                    let v_pname = push_reflect_str_val(inout ck, String.as_str(pay_name))
+                    let v_psz = push_reflect_u64_val(inout ck, pay_size)
+                    let v_hpay = push_reflect_bool_val(inout ck, has_pay)
+                    let estart = u32.trunc(Vec.len(ck.out[0usize].const_elems))
+                    Vec.push(inout ck.out[0usize].const_elems, v_name)
+                    Vec.push(inout ck.out[0usize].const_elems, v_tag)
+                    Vec.push(inout ck.out[0usize].const_elems, v_pname)
+                    Vec.push(inout ck.out[0usize].const_elems, v_psz)
+                    Vec.push(inout ck.out[0usize].const_elems, v_hpay)
+                    var sv = sema_model.empty_const_val()
+                    sv.kind = sema_model.CV_STRUCT
+                    sv.elem_start = estart
+                    sv.elem_count = 5u32
+                    let svid = u32.trunc(Vec.len(ck.out[0usize].const_vals))
+                    Vec.push(inout ck.out[0usize].const_vals, sv)
+                    Vec.push(inout elem_vids, svid)
+                }
+            }
+        }
+    }
+    let sidx = add_static_reflect_slice(inout ck, vi_ty, elem_vids)
+    sema_model.set_node(inout ck, expr, slice_ty, sema_model.TGT_BUILTIN_REFLECT_SLICE, sidx)
+    slice_ty
+}
+
+fn check_reflect_attrs_of(
+    inout ck: sema_model.Checker,
+    in pool: ast.AstPool,
+    in prog: modules.Program,
+    expr: u32,
+    callee: u32,
+    gstart: u32,
+    gcount: u32,
+    arg_count: u32,
+    sp: source.Span,
+    inout strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) -> u32 needs Alloc {
+    if gcount != 2u32 {
+        diag.error(inout diags, "E_SEMA_GENERIC_ARITY", ast.span_of(pool, callee), "'attrs_of' requires 2 type arguments: `attrs_of.[T, A]()`")
+        return types.TY_ERROR
+    }
+    if arg_count != 0u32 {
+        diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "'attrs_of' takes no value arguments")
+    }
+    let targ_node = sema_model.list_item(pool, gstart, 0u32)
+    let attr_node = sema_model.list_item(pool, gstart, 1u32)
+    let target_ty = sema_decls.resolve_type(inout ck, pool, prog, targ_node, inout strings, inout diags)
+    let attr_ty = sema_decls.resolve_type(inout ck, pool, prog, attr_node, inout strings, inout diags)
+    let attr_ok = validate_reflect_attr_type_arg(ck, attr_ty, ast.span_of(pool, attr_node), strings, inout diags)
+    let slice_ty = if attr_ty != types.TY_ERROR {
+        types.intern_view_slice(inout ck.out[0usize].types, attr_ty, false)
+    } else {
+        types.TY_ERROR
+    }
+    var elem_vids = Vec.[u32].new()
+    if target_ty != types.TY_ERROR {
+        let tk = types.kind_of(ck.out[0usize].types, target_ty)
+        if tk == types.TK_STRUCT {
+            if attr_ok {
+                collect_reflect_attr_vids(inout ck, target_ty, sema_model.CATTR_TARGET_STRUCT, 0u32, attr_ty, inout elem_vids)
+            }
+        } else if tk == types.TK_ENUM {
+            if attr_ok {
+                collect_reflect_attr_vids(inout ck, target_ty, sema_model.CATTR_TARGET_ENUM, 0u32, attr_ty, inout elem_vids)
+            }
+        } else if tk == types.TK_TABLE {
+            if attr_ok {
+                collect_reflect_attr_vids(inout ck, target_ty, sema_model.CATTR_TARGET_TABLE, 0u32, attr_ty, inout elem_vids)
+            }
+        } else {
+            let tname = types.format_type(ck.out[0usize].types, target_ty, strings)
+            let msg = String.fmt("'attrs_of' requires a struct, enum, or table type, got '{}'", String.as_str(tname))
+            diag.error(inout diags, "E_SEMA_REFLECT_TARGET", ast.span_of(pool, targ_node), String.as_str(msg))
+        }
+    }
+    if slice_ty == types.TY_ERROR {
+        return types.TY_ERROR
+    }
+    let sidx = add_static_reflect_slice(inout ck, attr_ty, elem_vids)
+    sema_model.set_node(inout ck, expr, slice_ty, sema_model.TGT_BUILTIN_REFLECT_SLICE, sidx)
+    slice_ty
+}
+
+fn check_reflect_field_attrs_of(
+    inout ck: sema_model.Checker,
+    in pool: ast.AstPool,
+    in prog: modules.Program,
+    expr: u32,
+    callee: u32,
+    gstart: u32,
+    gcount: u32,
+    arg_start: u32,
+    arg_count: u32,
+    sp: source.Span,
+    inout strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) -> u32 needs Alloc {
+    if gcount != 2u32 {
+        diag.error(inout diags, "E_SEMA_GENERIC_ARITY", ast.span_of(pool, callee), "'field_attrs_of' requires 2 type arguments: `field_attrs_of.[T, A](\"field\")`")
+        return types.TY_ERROR
+    }
+    let targ_node = sema_model.list_item(pool, gstart, 0u32)
+    let attr_node = sema_model.list_item(pool, gstart, 1u32)
+    let target_ty = sema_decls.resolve_type(inout ck, pool, prog, targ_node, inout strings, inout diags)
+    let attr_ty = sema_decls.resolve_type(inout ck, pool, prog, attr_node, inout strings, inout diags)
+    let attr_ok = validate_reflect_attr_type_arg(ck, attr_ty, ast.span_of(pool, attr_node), strings, inout diags)
+    let slice_ty = if attr_ty != types.TY_ERROR {
+        types.intern_view_slice(inout ck.out[0usize].types, attr_ty, false)
+    } else {
+        types.TY_ERROR
+    }
+    var fname_buf = String.new()
+    var name_ok = false
+    if arg_count != 1u32 {
+        diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "'field_attrs_of' requires 1 constant 'Str' field name argument")
+    } else {
+        name_ok = eval_reflect_name_arg(inout ck, pool, prog, sema_model.list_item(pool, arg_start, 0u32), inout strings, inout diags, inout fname_buf)
+    }
+    var elem_vids = Vec.[u32].new()
+    if target_ty != types.TY_ERROR {
+        let tk = types.kind_of(ck.out[0usize].types, target_ty)
+        if tk == types.TK_STRUCT {
+            let sp_idx = usize.from(types.payload_of(ck.out[0usize].types, target_ty))
+            if ck.out[0usize].types.structs[sp_idx].is_union or ck.out[0usize].types.structs[sp_idx].is_opaque {
+                let tname = types.format_type(ck.out[0usize].types, target_ty, strings)
+                let msg = String.fmt("'field_attrs_of' does not support union or opaque struct '{}'", String.as_str(tname))
+                diag.error(inout diags, "E_SEMA_REFLECT_TARGET", ast.span_of(pool, targ_node), String.as_str(msg))
+            } else if name_ok {
+                let fn_len = Vec.len(ck.out[0usize].types.structs[sp_idx].fields)
+                var match_idx = sema_model.INVALID_INDEX
+                for fi in 0usize..fn_len {
+                    if intern.get(strings, ck.out[0usize].types.structs[sp_idx].fields[fi].name) == String.as_str(fname_buf) {
+                        match_idx = u32.trunc(fi)
+                        break
+                    }
+                }
+                if match_idx == sema_model.INVALID_INDEX {
+                    let tname = types.format_type(ck.out[0usize].types, target_ty, strings)
+                    let msg = String.fmt("struct '{}' has no field '{}'", String.as_str(tname), String.as_str(fname_buf))
+                    diag.error(inout diags, "E_SEMA_UNKNOWN_FIELD", ast.span_of(pool, sema_model.list_item(pool, arg_start, 0u32)), String.as_str(msg))
+                } else if attr_ok {
+                    collect_reflect_attr_vids(inout ck, target_ty, sema_model.CATTR_TARGET_STRUCT_FIELD, match_idx, attr_ty, inout elem_vids)
+                }
+            }
+        } else if tk == types.TK_TABLE {
+            if name_ok {
+                let tp_idx = usize.from(types.payload_of(ck.out[0usize].types, target_ty))
+                let cn = Vec.len(ck.out[0usize].types.tables[tp_idx].cols)
+                var match_idx = sema_model.INVALID_INDEX
+                for ci in 0usize..cn {
+                    if intern.get(strings, ck.out[0usize].types.tables[tp_idx].cols[ci].name) == String.as_str(fname_buf) {
+                        match_idx = u32.trunc(ci)
+                        break
+                    }
+                }
+                if match_idx == sema_model.INVALID_INDEX {
+                    let tname = types.format_type(ck.out[0usize].types, target_ty, strings)
+                    let msg = String.fmt("table '{}' has no column '{}'", String.as_str(tname), String.as_str(fname_buf))
+                    diag.error(inout diags, "E_SEMA_UNKNOWN_FIELD", ast.span_of(pool, sema_model.list_item(pool, arg_start, 0u32)), String.as_str(msg))
+                } else if attr_ok {
+                    collect_reflect_attr_vids(inout ck, target_ty, sema_model.CATTR_TARGET_TABLE_COL, match_idx, attr_ty, inout elem_vids)
+                }
+            }
+        } else {
+            let tname = types.format_type(ck.out[0usize].types, target_ty, strings)
+            let msg = String.fmt("'field_attrs_of' requires a struct or table type, got '{}'", String.as_str(tname))
+            diag.error(inout diags, "E_SEMA_REFLECT_TARGET", ast.span_of(pool, targ_node), String.as_str(msg))
+        }
+    }
+    if slice_ty == types.TY_ERROR {
+        return types.TY_ERROR
+    }
+    let sidx = add_static_reflect_slice(inout ck, attr_ty, elem_vids)
+    sema_model.set_node(inout ck, expr, slice_ty, sema_model.TGT_BUILTIN_REFLECT_SLICE, sidx)
+    slice_ty
+}
+
+fn check_reflect_variant_attrs_of(
+    inout ck: sema_model.Checker,
+    in pool: ast.AstPool,
+    in prog: modules.Program,
+    expr: u32,
+    callee: u32,
+    gstart: u32,
+    gcount: u32,
+    arg_start: u32,
+    arg_count: u32,
+    sp: source.Span,
+    inout strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) -> u32 needs Alloc {
+    if gcount != 2u32 {
+        diag.error(inout diags, "E_SEMA_GENERIC_ARITY", ast.span_of(pool, callee), "'variant_attrs_of' requires 2 type arguments: `variant_attrs_of.[T, A](\"Variant\")`")
+        return types.TY_ERROR
+    }
+    let targ_node = sema_model.list_item(pool, gstart, 0u32)
+    let attr_node = sema_model.list_item(pool, gstart, 1u32)
+    let target_ty = sema_decls.resolve_type(inout ck, pool, prog, targ_node, inout strings, inout diags)
+    let attr_ty = sema_decls.resolve_type(inout ck, pool, prog, attr_node, inout strings, inout diags)
+    let attr_ok = validate_reflect_attr_type_arg(ck, attr_ty, ast.span_of(pool, attr_node), strings, inout diags)
+    let slice_ty = if attr_ty != types.TY_ERROR {
+        types.intern_view_slice(inout ck.out[0usize].types, attr_ty, false)
+    } else {
+        types.TY_ERROR
+    }
+    var vname_buf = String.new()
+    var name_ok = false
+    if arg_count != 1u32 {
+        diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "'variant_attrs_of' requires 1 constant 'Str' variant name argument")
+    } else {
+        name_ok = eval_reflect_name_arg(inout ck, pool, prog, sema_model.list_item(pool, arg_start, 0u32), inout strings, inout diags, inout vname_buf)
+    }
+    var elem_vids = Vec.[u32].new()
+    if target_ty != types.TY_ERROR {
+        if types.kind_of(ck.out[0usize].types, target_ty) == types.TK_ENUM {
+            let ep_idx = usize.from(types.payload_of(ck.out[0usize].types, target_ty))
+            if ck.out[0usize].types.enums[ep_idx].is_open_extern_c {
+                let tname = types.format_type(ck.out[0usize].types, target_ty, strings)
+                let msg = String.fmt("'variant_attrs_of' does not support open extern C enum '{}'", String.as_str(tname))
+                diag.error(inout diags, "E_SEMA_REFLECT_TARGET", ast.span_of(pool, targ_node), String.as_str(msg))
+            } else if name_ok {
+                let vn = Vec.len(ck.out[0usize].types.enums[ep_idx].variants)
+                var match_idx = sema_model.INVALID_INDEX
+                for vi in 0usize..vn {
+                    if intern.get(strings, ck.out[0usize].types.enums[ep_idx].variants[vi].name) == String.as_str(vname_buf) {
+                        match_idx = u32.trunc(vi)
+                        break
+                    }
+                }
+                if match_idx == sema_model.INVALID_INDEX {
+                    let tname = types.format_type(ck.out[0usize].types, target_ty, strings)
+                    let msg = String.fmt("enum '{}' has no variant '{}'", String.as_str(tname), String.as_str(vname_buf))
+                    diag.error(inout diags, "E_SEMA_UNKNOWN_VARIANT", ast.span_of(pool, sema_model.list_item(pool, arg_start, 0u32)), String.as_str(msg))
+                } else if attr_ok {
+                    collect_reflect_attr_vids(inout ck, target_ty, sema_model.CATTR_TARGET_ENUM_VARIANT, match_idx, attr_ty, inout elem_vids)
+                }
+            }
+        } else {
+            let tname = types.format_type(ck.out[0usize].types, target_ty, strings)
+            let msg = String.fmt("'variant_attrs_of' requires an enum type, got '{}'", String.as_str(tname))
+            diag.error(inout diags, "E_SEMA_REFLECT_TARGET", ast.span_of(pool, targ_node), String.as_str(msg))
+        }
+    }
+    if slice_ty == types.TY_ERROR {
+        return types.TY_ERROR
+    }
+    let sidx = add_static_reflect_slice(inout ck, attr_ty, elem_vids)
+    sema_model.set_node(inout ck, expr, slice_ty, sema_model.TGT_BUILTIN_REFLECT_SLICE, sidx)
+    slice_ty
+}
+
+fn check_reflect_has_attr(
+    inout ck: sema_model.Checker,
+    in pool: ast.AstPool,
+    in prog: modules.Program,
+    expr: u32,
+    callee: u32,
+    gstart: u32,
+    gcount: u32,
+    arg_count: u32,
+    sp: source.Span,
+    inout strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) -> u32 needs Alloc {
+    if gcount != 2u32 {
+        diag.error(inout diags, "E_SEMA_GENERIC_ARITY", ast.span_of(pool, callee), "'has_attr' requires 2 type arguments: `has_attr.[T, A]()`")
+        return types.TY_BOOL
+    }
+    if arg_count != 0u32 {
+        diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "'has_attr' takes no value arguments")
+    }
+    let targ_node = sema_model.list_item(pool, gstart, 0u32)
+    let attr_node = sema_model.list_item(pool, gstart, 1u32)
+    let target_ty = sema_decls.resolve_type(inout ck, pool, prog, targ_node, inout strings, inout diags)
+    let attr_ty = sema_decls.resolve_type(inout ck, pool, prog, attr_node, inout strings, inout diags)
+    let attr_ok = validate_reflect_attr_type_arg(ck, attr_ty, ast.span_of(pool, attr_node), strings, inout diags)
+    var found = false
+    if target_ty != types.TY_ERROR {
+        let tk = types.kind_of(ck.out[0usize].types, target_ty)
+        if (tk == types.TK_STRUCT) or (tk == types.TK_ENUM) or (tk == types.TK_TABLE) {
+            if attr_ok {
+                let ck_kind = if tk == types.TK_STRUCT {
+                    sema_model.CATTR_TARGET_STRUCT
+                } else if tk == types.TK_ENUM {
+                    sema_model.CATTR_TARGET_ENUM
+                } else {
+                    sema_model.CATTR_TARGET_TABLE
+                }
+                var elem_vids = Vec.[u32].new()
+                collect_reflect_attr_vids(inout ck, target_ty, ck_kind, 0u32, attr_ty, inout elem_vids)
+                found = Vec.len(elem_vids) > 0usize
+            }
+        } else {
+            let tname = types.format_type(ck.out[0usize].types, target_ty, strings)
+            let msg = String.fmt("'has_attr' requires a struct, enum, or table type, got '{}'", String.as_str(tname))
+            diag.error(inout diags, "E_SEMA_REFLECT_TARGET", ast.span_of(pool, targ_node), String.as_str(msg))
+        }
+    }
+    sema_model.set_node(inout ck, expr, types.TY_BOOL, sema_model.TGT_BUILTIN_HAS_ATTR, if found { 1u32 } else { 0u32 })
+    types.TY_BOOL
 }
 
 pub fn check_program(
@@ -15980,6 +16979,10 @@ pub fn check_program(
         sema_ownership.reset_fn_local_state(inout ck)
         let _ = sema_decls.eval_const_decl(inout ck, pool, prog, u32.trunc(ci), inout strings, inout diags)
     }
+
+    // Validate '@attr' struct definitions and evaluate custom annotations before static assertions and bodies.
+    validate_and_collect_custom_attrs(inout ck, pool, prog, inout strings, inout diags)
+
     for mi in 0usize..mod_count {
         ck.cur_mod = u32.trunc(mi)
         let root = prog.modules[mi].file_root
@@ -16001,9 +17004,6 @@ pub fn check_program(
             }
         }
     }
-
-    // Validate '@attr' struct definitions and evaluate custom annotations on all supported targets.
-    validate_and_collect_custom_attrs(inout ck, pool, prog, inout strings, inout diags)
 
     // Pre-populate property bitfields for non-generic types so body checking hits O(1) cache.
     types.populate_prop_bits(inout ck.out[0usize].types)
