@@ -3778,20 +3778,19 @@ fn main() -> i32 needs Alloc {
     constexpr std::string_view kZeroHeapSrc = R"(module zero_heap_proof
 
 fn escape_control(flag: bool) -> i64 needs Alloc {
-    var emark: u64 = 0x6b82d4u64
+    var emark: i64 = 0x6b82d4i64
     var ev = Vec.[i64].new()
     if flag {
         Vec.push(inout ev, 7i64)
         ev = Vec.[i64].new()
+        emark = emark +% 1i64
     }
-    let out = i64.trunc(Vec.len(ev))
-    emark = emark ^ 0x6b82d4u64
-    out +% bitcast.[i64](emark)
+    let out = i64.trunc(Vec.len(ev)) +% emark
+    out -% 0x6b82d4i64 -% (if flag { 1i64 } else { 0i64 })
 }
 
 fn main() -> i32 needs Alloc {
-    var mark: u64 = 0x5a71c3u64
-    var acc: i64 = 0i64
+    var acc: i64 = 0x5a71c3i64
     for i in 0i64..10000i64 {
         var v = Vec.[i64].new()
         for j in 0i64..16i64 {
@@ -3801,8 +3800,7 @@ fn main() -> i32 needs Alloc {
         String.push_str(inout s, "heap_alloc")
         acc = acc +% v[0usize] +% v[15usize] +% i64.trunc(String.len(s))
     }
-    mark = mark ^ 0x5a71c3u64
-    acc = acc +% bitcast.[i64](mark) +% escape_control(false)
+    acc = (acc -% 0x5a71c3i64) +% escape_control(false)
     if acc == 100290000i64 { 0 } else { 1 }
 }
 )";
@@ -3906,8 +3904,9 @@ __attribute__((destructor)) static void check_zero_allocs(void) {
 
         const size_t p1 = disRes.stdoutText.find("0x5a71c3");
         ASSERT_NE(p1, std::string::npos) << "expected entry sentinel 0x5a71c3 in zero_heap_proof";
-        const size_t p2 = disRes.stdoutText.find("0x5a71c3", p1 + 8U);
+        const size_t p2 = disRes.stdoutText.rfind("0x5a71c3");
         ASSERT_NE(p2, std::string::npos) << "expected exit sentinel 0x5a71c3 in zero_heap_proof";
+        ASSERT_GT(p2, p1) << "expected distinct entry and exit sentinels 0x5a71c3 in zero_heap_proof";
         const std::string_view promoWin(disRes.stdoutText.data() + p1, p2 - p1);
         EXPECT_NE(promoWin.find("lea    rdx,[rbp-"), std::string_view::npos)
             << "expected stack_buf_ptr in rdx for rt.vec_push_slot_stack:\n"
@@ -3917,8 +3916,9 @@ __attribute__((destructor)) static void check_zero_allocs(void) {
 
         const size_t e1 = disRes.stdoutText.find("0x6b82d4");
         ASSERT_NE(e1, std::string::npos) << "expected entry sentinel 0x6b82d4 in escape_control";
-        const size_t e2 = disRes.stdoutText.find("0x6b82d4", e1 + 8U);
+        const size_t e2 = disRes.stdoutText.rfind("0x6b82d4");
         ASSERT_NE(e2, std::string::npos) << "expected exit sentinel 0x6b82d4 in escape_control";
+        ASSERT_GT(e2, e1) << "expected distinct entry and exit sentinels 0x6b82d4 in escape_control";
         const std::string_view escWin(disRes.stdoutText.data() + e1, e2 - e1);
         EXPECT_EQ(escWin.find("lea    rdx,[rbp-"), std::string_view::npos)
             << "escaping Vec must not pass a stack buffer to vec_push_slot_stack:\n"
@@ -4505,7 +4505,7 @@ trait Scorer {
 impl Scorer for Item {
     fn score(in self: Self, bonus: i32) -> i32 {
         let s = "LIVE_TRAIT_6606"
-        self.base + bonus + i32.trunc(Slice.len(s))
+        self.base + bonus + i32.trunc(Slice.len(s)) + i32.from(s[0usize])
     }
 }
 
@@ -4521,27 +4521,27 @@ fn dead_generic[T](x: T) -> T {
 
 fn direct_live(x: i32) -> i32 {
     let s = "LIVE_DIRECT_1101"
-    x + i32.trunc(Slice.len(s)) + i32.from(LIVE_CONST_TABLE[0usize])
+    x + i32.trunc(Slice.len(s)) + i32.from(s[0usize]) + i32.from(LIVE_CONST_TABLE[0usize])
 }
 
 fn fnptr_live(x: i32) -> i32 {
     let s = "LIVE_FNPTR_2202"
-    x + i32.trunc(Slice.len(s))
+    x + i32.trunc(Slice.len(s)) + i32.from(s[0usize])
 }
 
 fn fnptr_field_live(x: i32) -> i32 {
     let s = "LIVE_FIELD_FNPTR_3303"
-    x + i32.trunc(Slice.len(s))
+    x + i32.trunc(Slice.len(s)) + i32.from(s[0usize])
 }
 
 fn closure_target(x: i32) -> i32 {
     let s = "LIVE_CLOSURE_4404"
-    x + i32.trunc(Slice.len(s))
+    x + i32.trunc(Slice.len(s)) + i32.from(s[0usize])
 }
 
 fn generic_live[T](x: T, tag: i32) -> (T, i32) {
     let s = "LIVE_GENERIC_5505"
-    (x, tag + i32.trunc(Slice.len(s)))
+    (x, tag + i32.trunc(Slice.len(s)) + i32.from(s[0usize]))
 }
 
 fn apply_scorer[S: Scorer](in s: S, bonus: i32) -> i32 {
@@ -4580,7 +4580,7 @@ fn dead_obj_helper() -> i32 {
 
 fn live_obj_helper(x: i32) -> i32 {
     let s = "LIVE_OBJ_PRIV_4411"
-    x + i32.trunc(Slice.len(s))
+    x + i32.trunc(Slice.len(s)) + (i32.from(s[0usize]) & 1)
 }
 
 pub fn api_add(a: i32, b: i32) -> i32 {
@@ -8828,11 +8828,11 @@ fn test_vec_push_and_iv(sib_src: view [u32], wide_src: view [WideItem], limit: u
     var acc: u64 = 0u64
 
     // Unproven SIB loop must not allocate or update a stack-spilled IV pointer.
-    var m0: u64 = 0x51a7b222u64
+    acc = 0x51a7b222u64
     for i in 0usize..limit {
         acc = acc +% u64.from(sib_src[i])
     }
-    m0 = m0 ^ 0x51a7b222u64
+    acc = acc -% 0x51a7b222u64
 
     for i in 0usize..limit {
         let v = sib_src[i]
@@ -8856,7 +8856,7 @@ fn test_vec_push_and_iv(sib_src: view [u32], wide_src: view [WideItem], limit: u
     for i in 0usize..Vec.len(holder.out) {
         acc = acc +% u64.from(holder.out[i])
     }
-    acc ^ m0
+    acc
 }
 
 fn main() -> i32 needs Alloc {

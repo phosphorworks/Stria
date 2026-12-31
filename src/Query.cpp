@@ -4065,7 +4065,9 @@ QueryResult queryIr(const IrQueryOptions& opts)
                     for (uint32_t si = 0; si < sc; ++si) {
                         self(self, g.subregionPool[ss + si]);
                     }
-                } else if (g.nodeOps[n] == RvsdgOp::Theta || g.nodeOps[n] == RvsdgOp::Catch) {
+                } else if (g.nodeOps[n] == RvsdgOp::Theta || g.nodeOps[n] == RvsdgOp::Catch
+                           || g.nodeOps[n] == RvsdgOp::Scope || g.nodeOps[n] == RvsdgOp::Defer
+                           || g.nodeOps[n] == RvsdgOp::ErrDefer || g.nodeOps[n] == RvsdgOp::WithAlloc) {
                     self(self, g.nodeAux[n]);
                 }
             }
