@@ -938,7 +938,8 @@ bool collectEmbedAssetPathsRange(const Program& program, size_t startMod, size_t
                     pushList(ast.a[nid], ast.b[nid]);
                     pushList(ast.c[nid], ast.d[nid]);
                     break;
-                case NodeKind::ImplDecl: {
+                case NodeKind::ImplDecl:
+                case NodeKind::CapHandlerDecl: {
                     const uint32_t start = ast.a[nid];
                     const uint32_t count = ast.b[nid];
                     for (uint32_t i = 0; i < count; ++i) {
@@ -957,7 +958,9 @@ bool collectEmbedAssetPathsRange(const Program& program, size_t startMod, size_t
                         pushNode(child);
                     }
                     pushNode(ast.c[nid]);
-                    pushNode(ast.d[nid]);
+                    if (ast.kinds[nid] == NodeKind::ImplDecl) {
+                        pushNode(ast.d[nid]);
+                    }
                     break;
                 }
                 case NodeKind::FnDecl:
@@ -1025,12 +1028,12 @@ bool collectEmbedAssetPathsRange(const Program& program, size_t startMod, size_t
                 case NodeKind::FieldExpr:
                 case NodeKind::TupleIndexExpr:
                 case NodeKind::FieldInit:
-                case NodeKind::CapBind:
                 case NodeKind::Contract:
                 case NodeKind::TypeView:
                 case NodeKind::AttrArg:
                     pushNode(ast.a[nid]);
                     break;
+                case NodeKind::CapBind:
                 case NodeKind::FieldDecl:
                     pushNode(ast.a[nid]);
                     pushList(ast.b[nid], ast.c[nid]);

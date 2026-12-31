@@ -1042,9 +1042,86 @@ private:
     {
         const Span start = curSpan();
         expect(TokenKind::KwImpl, "at impl declaration");
+        const size_t beforeGen = m_scratch.size();
         parseGenParamsIntoScratch();
+        const bool hadGenParams = (m_scratch.size() > beforeGen);
 
         const NodeId firstType = parseType(false);
+        if (match(TokenKind::KwAs)) {
+            if (hadGenParams) {
+                errorHere("E_PARSE_UNEXPECTED", "named capability handlers do not support generic parameters");
+            }
+            const SymId handlerName = expectIdent("as capability handler name");
+            if (match(TokenKind::LParen)) {
+                ++m_groupDepth;
+                while (!check(TokenKind::RParen) && !atEof()) {
+                    const Span pStart = curSpan();
+                    NodeList pAttrs{0, 0};
+                    if (check(TokenKind::At)) {
+                        ScratchFrame attrFrame(m_scratch);
+                        parseAttrsIntoScratch();
+                        pAttrs = flushScratch(attrFrame.mark);
+                    }
+                    uint32_t pFlags = 0;
+                    if (match(TokenKind::KwIn)) {
+                        pFlags |= kFlagIn;
+                    } else if (match(TokenKind::KwInout)) {
+                        pFlags |= kFlagInout;
+                    } else if (match(TokenKind::KwMove)) {
+                        pFlags |= kFlagMove;
+                    }
+                    const SymId pName = expectIdent("as handler parameter name");
+                    if (pName == kInvalidSym) {
+                        break;
+                    }
+                    expect(TokenKind::Colon, "after handler parameter name");
+                    const NodeId pTy = parseType(false);
+                    m_scratch.push_back(m_ast.add(NodeKind::Param, mergeSpans(pStart, prevSpan()), pName, pFlags, pTy,
+                                                  pAttrs.start, pAttrs.count));
+                    if (!match(TokenKind::Comma)) {
+                        break;
+                    }
+                }
+                --m_groupDepth;
+                expect(TokenKind::RParen, "closing capability handler parameter list");
+            }
+            parseNeedsClause();
+            if (expect(TokenKind::LBrace, "opening capability handler body")) {
+                while (!check(TokenKind::RBrace) && !atEof()) {
+                    NodeId mfn = kInvalidNode;
+                    {
+                        ScratchFrame mFrame(m_scratch);
+                        parseAttrsIntoScratch();
+                        const size_t mAttrEnd = m_scratch.size();
+                        uint32_t mFlags = 0;
+                        if (match(TokenKind::KwPub)) {
+                            mFlags |= kFlagPub;
+                        }
+                        if (match(TokenKind::KwMut)) {
+                            mFlags |= kFlagMut;
+                        } else if (match(TokenKind::KwPar)) {
+                            mFlags |= kFlagPar;
+                        }
+                        if (check(TokenKind::KwFn)) {
+                            mfn = parseFnDecl(mFlags, true, mFrame.mark, mAttrEnd);
+                        } else {
+                            errorHere("E_PARSE_EXPECTED_FN", "expected method declaration inside capability handler");
+                            if (!check(TokenKind::RBrace) && !atEof()) {
+                                advance();
+                            }
+                        }
+                    }
+                    if (mfn != kInvalidNode) {
+                        m_scratch.push_back(mfn);
+                    }
+                }
+                expect(TokenKind::RBrace, "closing capability handler body");
+            }
+            const NodeList list = flushScratch(itemMark);
+            return m_ast.add(NodeKind::CapHandlerDecl, mergeSpans(start, prevSpan()), handlerName, flagBits, list.start,
+                             list.count, firstType);
+        }
+
         NodeId traitNode = kInvalidNode;
         NodeId targetType = firstType;
         if (match(TokenKind::KwFor)) {
@@ -1484,13 +1561,44 @@ private:
             do {
                 Span sp{};
                 const SymId cap = parseQualifiedPath(sp);
-                expect(TokenKind::Eq, "in 'with' capability binding");
-                uint32_t bf = 0;
-                if (match(TokenKind::KwInout)) {
-                    bf |= kFlagInout;
+                if (match(TokenKind::Eq)) {
+                    uint32_t bf = 0;
+                    if (match(TokenKind::KwInout)) {
+                        bf |= kFlagInout;
+                    }
+                    const NodeId val = parseExpr(false);
+                    m_scratch.push_back(m_ast.add(NodeKind::CapBind, mergeSpans(sp, prevSpan()), cap, bf, val));
+                } else {
+                    uint32_t bf = kFlagNamedHandler;
+                    NodeList argList{0, 0};
+                    if (match(TokenKind::LParen)) {
+                        bf |= kFlagHasParens;
+                        ++m_groupDepth;
+                        ScratchFrame argsFrame(m_scratch);
+                        while (!check(TokenKind::RParen) && !atEof()) {
+                            const Span aStart = curSpan();
+                            uint32_t af = 0;
+                            if (match(TokenKind::KwIn)) {
+                                af |= kFlagIn;
+                            } else if (match(TokenKind::KwInout)) {
+                                af |= kFlagInout;
+                            }
+                            const NodeId av = parseExpr(false);
+                            m_scratch.push_back(
+                                m_ast.add(NodeKind::CallArg, mergeSpans(aStart, prevSpan()), kInvalidSym, af, av));
+                            if (!match(TokenKind::Comma)) {
+                                break;
+                            }
+                        }
+                        --m_groupDepth;
+                        expect(TokenKind::RParen, "closing capability handler arguments");
+                        argList = flushScratch(argsFrame.mark);
+                    } else if (cap != kInvalidSym && m_strings.view(cap).find('.') == std::string_view::npos) {
+                        errorHere("E_PARSE_EXPECTED_TOKEN", "expected '=' or '.Handler' in 'with' capability binding");
+                    }
+                    m_scratch.push_back(m_ast.add(NodeKind::CapBind, mergeSpans(sp, prevSpan()), cap, bf, kInvalidNode,
+                                                  argList.start, argList.count));
                 }
-                const NodeId val = parseExpr(false);
-                m_scratch.push_back(m_ast.add(NodeKind::CapBind, mergeSpans(sp, prevSpan()), cap, bf, val));
             } while (match(TokenKind::Comma));
             const NodeId body = parseBlock();
             const NodeList list = flushScratch(bindsFrame.mark);

@@ -236,6 +236,7 @@ public:
                 for (uint32_t i = 0; i < c; ++i) {
                     const NodeId b = m_ast.listPool[s + i];
                     if (b != kInvalidNode && b < m_ast.kinds.size()) {
+                        self(self, m_ast.d[b]);
                         self(self, m_ast.a[b]);
                     }
                 }

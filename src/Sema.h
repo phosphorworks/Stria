@@ -506,6 +506,22 @@ struct CapsetDeclInfo
     std::vector<CapId> caps;
 };
 
+struct CapHandlerDeclInfo
+{
+    uint32_t id = 0;
+    SymId name = kInvalidSym;
+    std::string nameStr;
+    NodeId declNode = kInvalidNode;
+    uint32_t moduleId = 0;
+    bool isPub = false;
+    CapId capId = std::numeric_limits<CapId>::max();
+    std::vector<FnParamInfo> params;
+    std::vector<NodeId> paramTypeNodes;
+    std::vector<CapId> needsCaps;
+    std::vector<uint32_t> methodFnIds;
+    std::vector<NodeId> methodDeclNodes;
+};
+
 struct TraitMethodParamSig
 {
     SymId name = kInvalidSym;
@@ -718,6 +734,9 @@ struct ConstValue
         IdNull,
         Zeroed,
         Embed,
+        CapHandler,
+        FnRef,
+        LambdaRef,
     };
     Kind kind = Kind::Invalid;
     bool boolVal = false;
@@ -788,6 +807,7 @@ struct FnDeclInfo
     bool hasBody = false;
     bool isGenericInst = false;
     bool isImplMethod = false;
+    bool isSyntheticCapHandlerMethod = false;
     TypeId implOwnerType = kErrorType;
     bool isExternC = false;
     bool isFromHeader = false;
@@ -1089,6 +1109,7 @@ struct SemaResult
     std::vector<uint64_t> constBuiltinValues; // Indexed by nodeTargets for offset_of / abi_hash.
     std::vector<CapInfo> caps; // Built-in caps 0..7 followed by user-defined caps.
     std::vector<CapsetDeclInfo> capsets;
+    std::vector<CapHandlerDeclInfo> capHandlerDecls;
     std::vector<TraitInfo> traits;
     std::vector<TypeAliasInfo> typeAliases;
     std::vector<CapCallInfo> capCalls; // Indexed by nodeTargets when TargetKind::CapCall.

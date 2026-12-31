@@ -700,6 +700,7 @@ int nodePriority(NodeKind k)
     case NodeKind::CapsetDecl:
     case NodeKind::TraitDecl:
     case NodeKind::ImplDecl:
+    case NodeKind::CapHandlerDecl:
     case NodeKind::ConstDecl:
     case NodeKind::VarStmt:
     case NodeKind::LetStmt:
@@ -4436,6 +4437,20 @@ private:
                 } else {
                     name = "impl " + targetName;
                 }
+                hasChildren = true;
+                childKind = NodeKind::FnDecl;
+                childLspKind = 6; // Method
+            } else if (dk == NodeKind::CapHandlerDecl) {
+                lspKind = 23; // Struct
+                const NodeId capNode = doc.ast.c[decl];
+                const std::string capName =
+                    (capNode != kInvalidNode && capNode < doc.ast.names.size() && doc.ast.names[capNode] != kInvalidSym)
+                    ? std::string(doc.strings.view(doc.ast.names[capNode]))
+                    : std::string("Cap");
+                const std::string hname = (doc.ast.names[decl] != kInvalidSym)
+                    ? std::string(doc.strings.view(doc.ast.names[decl]))
+                    : std::string("Handler");
+                name = "impl " + capName + " as " + hname;
                 hasChildren = true;
                 childKind = NodeKind::FnDecl;
                 childLspKind = 6; // Method

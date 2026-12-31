@@ -376,6 +376,7 @@ inline void declAttrList(const AstPool& ast, NodeId decl, uint32_t& startOut, ui
     case NodeKind::CapsetDecl:
     case NodeKind::TraitDecl:
     case NodeKind::ImplDecl:
+    case NodeKind::CapHandlerDecl:
         startOut = ast.a[decl];
         countOut = ast.b[decl];
         return;

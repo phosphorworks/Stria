@@ -1256,9 +1256,118 @@ fn parse_impl_decl(
 ) -> u32 needs Alloc {
     let start = cur_span(st, tokens)
     let _ = expect_tok(inout st, tokens, inout diags, token.TOK_KW_IMPL, "at impl declaration")
+    let before_gen = Vec.len(st.scratch)
     parse_gen_params_into_scratch(inout st, tokens, sm, inout strings, inout pool, inout diags)
+    let had_gen = Vec.len(st.scratch) > before_gen
 
     let first_type = parse_type(inout st, tokens, sm, inout strings, inout pool, inout diags, false)
+    if match_tok(inout st, tokens, token.TOK_KW_AS) {
+        if had_gen {
+            error_here(st, tokens, inout diags, "E_PARSE_UNEXPECTED", "named capability handlers do not support generic parameters")
+        }
+        let handler_name = expect_ident(inout st, tokens, inout diags, "as capability handler name")
+        if match_tok(inout st, tokens, token.TOK_LPAREN) {
+            st.group_depth = st.group_depth + 1u32
+            loop {
+                if check(st, tokens, token.TOK_RPAREN) or at_eof(st, tokens) {
+                    break
+                }
+                let p_start = cur_span(st, tokens)
+                var p_attrs = ast.NodeList.{ start: 0u32, count: 0u32 }
+                if check(st, tokens, token.TOK_AT) {
+                    let am = Vec.len(st.scratch)
+                    parse_attrs_into_scratch(inout st, tokens, sm, inout strings, inout pool, inout diags)
+                    p_attrs = flush_scratch(inout st, inout pool, am)
+                }
+                var p_flags: u32 = 0u32
+                if match_tok(inout st, tokens, token.TOK_KW_IN) {
+                    p_flags = p_flags | ast.FLAG_IN
+                } else if match_tok(inout st, tokens, token.TOK_KW_INOUT) {
+                    p_flags = p_flags | ast.FLAG_INOUT
+                } else if match_tok(inout st, tokens, token.TOK_KW_MOVE) {
+                    p_flags = p_flags | ast.FLAG_MOVE
+                }
+                let p_name = expect_ident(inout st, tokens, inout diags, "as handler parameter name")
+                if p_name == intern.INVALID_SYM {
+                    break
+                }
+                let _ = expect_tok(inout st, tokens, inout diags, token.TOK_COLON, "after handler parameter name")
+                let p_ty = parse_type(inout st, tokens, sm, inout strings, inout pool, inout diags, false)
+                let p_node = ast.add(
+                    inout pool,
+                    ast.NODE_PARAM,
+                    source.span_merge(p_start, prev_span(st, tokens)),
+                    p_name,
+                    p_flags,
+                    p_ty,
+                    p_attrs.start,
+                    p_attrs.count,
+                    0u32,
+                )
+                Vec.push(inout st.scratch, p_node)
+                if !match_tok(inout st, tokens, token.TOK_COMMA) {
+                    break
+                }
+            }
+            st.group_depth = st.group_depth - 1u32
+            let _ = expect_tok(inout st, tokens, inout diags, token.TOK_RPAREN, "closing capability handler parameter list")
+        }
+        parse_needs_clause(inout st, tokens, inout strings, inout pool, inout diags)
+        if expect_tok(inout st, tokens, inout diags, token.TOK_LBRACE, "opening capability handler body") {
+            loop {
+                if check(st, tokens, token.TOK_RBRACE) or at_eof(st, tokens) {
+                    break
+                }
+                let m_mark = Vec.len(st.scratch)
+                parse_attrs_into_scratch(inout st, tokens, sm, inout strings, inout pool, inout diags)
+                let m_attr_end = Vec.len(st.scratch)
+                var m_flags: u32 = 0u32
+                if match_tok(inout st, tokens, token.TOK_KW_PUB) {
+                    m_flags = m_flags | ast.FLAG_PUB
+                }
+                if match_tok(inout st, tokens, token.TOK_KW_MUT) {
+                    m_flags = m_flags | ast.FLAG_MUT
+                } else if match_tok(inout st, tokens, token.TOK_KW_PAR) {
+                    m_flags = m_flags | ast.FLAG_PAR
+                }
+                if check(st, tokens, token.TOK_KW_FN) {
+                    let mfn = parse_fn_decl(
+                        inout st,
+                        tokens,
+                        sm,
+                        inout strings,
+                        inout pool,
+                        inout diags,
+                        m_flags,
+                        true,
+                        m_mark,
+                        m_attr_end,
+                    )
+                    Vec.push(inout st.scratch, mfn)
+                } else {
+                    truncate_scratch(inout st, m_mark)
+                    error_here(st, tokens, inout diags, "E_PARSE_EXPECTED_FN", "expected method declaration inside capability handler")
+                    if (!check(st, tokens, token.TOK_RBRACE)) and (!at_eof(st, tokens)) {
+                        let _ = advance(inout st, tokens)
+                    }
+                }
+            }
+            let _ = expect_tok(inout st, tokens, inout diags, token.TOK_RBRACE, "closing capability handler body")
+        }
+        let list = flush_scratch(inout st, inout pool, item_mark)
+        return ast.add(
+            inout pool,
+            ast.NODE_CAP_HANDLER_DECL,
+            source.span_merge(start, prev_span(st, tokens)),
+            handler_name,
+            flag_bits,
+            list.start,
+            list.count,
+            first_type,
+            ast.INVALID_NODE,
+        )
+    }
+
     var trait_node: u32 = ast.INVALID_NODE
     var target_type: u32 = first_type
     if match_tok(inout st, tokens, token.TOK_KW_FOR) {
@@ -2232,24 +2341,88 @@ fn parse_stmt(
         let binds_mark = Vec.len(st.scratch)
         loop {
             let cap_path = parse_qualified_path(inout st, tokens, inout strings, inout diags)
-            let _ = expect_tok(inout st, tokens, inout diags, token.TOK_EQ, "in 'with' capability binding")
-            var bf: u32 = 0u32
-            if match_tok(inout st, tokens, token.TOK_KW_INOUT) {
-                bf = bf | ast.FLAG_INOUT
+            if match_tok(inout st, tokens, token.TOK_EQ) {
+                var bf: u32 = 0u32
+                if match_tok(inout st, tokens, token.TOK_KW_INOUT) {
+                    bf = bf | ast.FLAG_INOUT
+                }
+                let val = parse_expr(inout st, tokens, sm, inout strings, inout pool, inout diags, false)
+                let bind_node = ast.add(
+                    inout pool,
+                    ast.NODE_CAP_BIND,
+                    source.span_merge(cap_path.span, prev_span(st, tokens)),
+                    cap_path.sym,
+                    bf,
+                    val,
+                    0u32,
+                    0u32,
+                    0u32,
+                )
+                Vec.push(inout st.scratch, bind_node)
+            } else {
+                var bf: u32 = ast.FLAG_NAMED_HANDLER
+                var arg_list = ast.NodeList.{ start: 0u32, count: 0u32 }
+                if match_tok(inout st, tokens, token.TOK_LPAREN) {
+                    bf = bf | ast.FLAG_HAS_PARENS
+                    st.group_depth = st.group_depth + 1u32
+                    let args_mark = Vec.len(st.scratch)
+                    loop {
+                        if check(st, tokens, token.TOK_RPAREN) or at_eof(st, tokens) {
+                            break
+                        }
+                        let a_start = cur_span(st, tokens)
+                        var af: u32 = 0u32
+                        if match_tok(inout st, tokens, token.TOK_KW_IN) {
+                            af = af | ast.FLAG_IN
+                        } else if match_tok(inout st, tokens, token.TOK_KW_INOUT) {
+                            af = af | ast.FLAG_INOUT
+                        }
+                        let av = parse_expr(inout st, tokens, sm, inout strings, inout pool, inout diags, false)
+                        let arg_node = ast.add(
+                            inout pool,
+                            ast.NODE_CALL_ARG,
+                            source.span_merge(a_start, prev_span(st, tokens)),
+                            intern.INVALID_SYM,
+                            af,
+                            av,
+                            0u32,
+                            0u32,
+                            0u32,
+                        )
+                        Vec.push(inout st.scratch, arg_node)
+                        if !match_tok(inout st, tokens, token.TOK_COMMA) {
+                            break
+                        }
+                    }
+                    st.group_depth = st.group_depth - 1u32
+                    let _ = expect_tok(inout st, tokens, inout diags, token.TOK_RPAREN, "closing capability handler arguments")
+                    arg_list = flush_scratch(inout st, inout pool, args_mark)
+                } else if cap_path.sym != intern.INVALID_SYM {
+                    let cps = intern.get(strings, cap_path.sym)
+                    var has_dot = false
+                    for ci in 0usize..Slice.len(cps) {
+                        if cps[ci] == '.' {
+                            has_dot = true
+                            break
+                        }
+                    }
+                    if !has_dot {
+                        error_here(st, tokens, inout diags, "E_PARSE_EXPECTED_TOKEN", "expected '=' or '.Handler' in 'with' capability binding")
+                    }
+                }
+                let bind_node = ast.add(
+                    inout pool,
+                    ast.NODE_CAP_BIND,
+                    source.span_merge(cap_path.span, prev_span(st, tokens)),
+                    cap_path.sym,
+                    bf,
+                    ast.INVALID_NODE,
+                    arg_list.start,
+                    arg_list.count,
+                    ast.INVALID_NODE,
+                )
+                Vec.push(inout st.scratch, bind_node)
             }
-            let val = parse_expr(inout st, tokens, sm, inout strings, inout pool, inout diags, false)
-            let bind_node = ast.add(
-                inout pool,
-                ast.NODE_CAP_BIND,
-                source.span_merge(cap_path.span, prev_span(st, tokens)),
-                cap_path.sym,
-                bf,
-                val,
-                0u32,
-                0u32,
-                0u32,
-            )
-            Vec.push(inout st.scratch, bind_node)
             if !match_tok(inout st, tokens, token.TOK_COMMA) {
                 break
             }

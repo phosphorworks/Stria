@@ -469,6 +469,9 @@ pub const CV_STRUCT: u8 = 8u8
 pub const CV_ENUM: u8 = 9u8
 pub const CV_ZEROED: u8 = 10u8
 pub const CV_EMBED: u8 = 11u8
+pub const CV_CAP_HANDLER: u8 = 12u8
+pub const CV_FN_REF: u8 = 13u8
+pub const CV_LAMBDA_REF: u8 = 14u8
 
 // Overlay parameter map kinds.
 pub const OMAP_PASS_VAL: u8 = 0u8
@@ -538,6 +541,7 @@ pub struct FnInfo {
     has_body: bool,
     is_generic_inst: bool,
     is_impl_method: bool,
+    is_synthetic_cap_handler_method: bool,
     impl_owner_type: u32,
     is_extern_c: bool,
     is_from_header: bool,
@@ -611,6 +615,20 @@ pub struct CapsetInfo {
     module_id: u32,
     is_pub: bool,
     caps: Vec[u32],
+}
+
+pub struct CapHandlerDeclInfo {
+    id: u32,
+    name: u32,
+    name_str: String,
+    decl_node: u32,
+    module_id: u32,
+    is_pub: bool,
+    cap_id: u32,
+    params: Vec[FnParamInfo],
+    needs_caps: Vec[u32],
+    method_fn_ids: Vec[u32],
+    method_decl_nodes: Vec[u32],
 }
 
 @flat
@@ -980,6 +998,7 @@ pub struct SemaResult {
     locals: stable_vec.StableVec[LocalInfo],
     caps: Vec[CapInfo],
     capsets: Vec[CapsetInfo],
+    cap_handler_decls: Vec[CapHandlerDeclInfo],
     traits: Vec[TraitInfo],
     type_aliases: Vec[TypeAliasInfo],
     c_overlay_infos: stable_vec.StableVec[COverlayWrapperInfo],
@@ -1107,6 +1126,7 @@ pub fn make_sema_result(node_count: usize, entry_mod: u32) -> SemaResult needs A
         locals: move locals,
         caps: Vec.[CapInfo].new(),
         capsets: Vec.[CapsetInfo].new(),
+        cap_handler_decls: Vec.[CapHandlerDeclInfo].new(),
         traits: Vec.[TraitInfo].new(),
         type_aliases: Vec.[TypeAliasInfo].new(),
         c_overlay_infos: stable_vec.StableVec.[COverlayWrapperInfo].new(),
@@ -1278,6 +1298,7 @@ pub struct ModEnv {
     generic_types: Vec[GenericDeclEntry],
     c_imports: Vec[CImportBinding],
     import_map: SymU32Map,
+    cap_handler_ids: Vec[u32],
 }
 
 fn new_mod_env() -> ModEnv needs Alloc {
@@ -1306,6 +1327,7 @@ fn new_mod_env() -> ModEnv needs Alloc {
         generic_types: Vec.[GenericDeclEntry].new(),
         c_imports: Vec.[CImportBinding].new(),
         import_map: sym_map_new(),
+        cap_handler_ids: Vec.[u32].new(),
     }
 }
 
@@ -1563,6 +1585,8 @@ pub struct Checker {
     cap_origin_nodes: Vec[u32],
     cap_origin_lids: Vec[u32],
     cap_origin_muts: Vec[u8],
+    active_cap_origin_cids: Vec[u32],
+    active_cap_origin_lids: Vec[u32],
     active_scratch_region: u32,
     next_scratch_region: u32,
     scratch_region_depth: Vec[u32],
@@ -1628,6 +1652,10 @@ pub struct Checker {
     builtin_sym_tag: Vec[u8],
     template_custom_attrs: Vec[CustomAttrInstance],
     custom_attrs_collected: bool,
+    in_synthetic_cap_handler_lit: bool,
+    cap_bind_tmp_counter: u32,
+    synthetic_cap_handler_fn_syms: Vec[u32],
+    synthetic_cap_handler_fn_ids: Vec[u32],
 }
 
 const BUILTIN_TAG_COUNT: usize = 46usize
@@ -1969,6 +1997,8 @@ pub fn new_checker(node_count: usize, mod_count: usize, entry_mod: u32, inout st
         cap_origin_nodes: Vec.[u32].new(),
         cap_origin_lids: Vec.[u32].new(),
         cap_origin_muts: Vec.[u8].new(),
+        active_cap_origin_cids: Vec.[u32].new(),
+        active_cap_origin_lids: Vec.[u32].new(),
         active_scratch_region: 0u32,
         next_scratch_region: 1u32,
         scratch_region_depth: move scratch_region_depth,
@@ -2022,7 +2052,20 @@ pub fn new_checker(node_count: usize, mod_count: usize, entry_mod: u32, inout st
         builtin_sym_tag: move builtin_sym_tag,
         template_custom_attrs: Vec.[CustomAttrInstance].new(),
         custom_attrs_collected: false,
+        in_synthetic_cap_handler_lit: false,
+        cap_bind_tmp_counter: 0u32,
+        synthetic_cap_handler_fn_syms: Vec.[u32].new(),
+        synthetic_cap_handler_fn_ids: Vec.[u32].new(),
     }
+}
+
+pub fn find_synthetic_cap_handler_fn(in ck: Checker, sym: u32) -> Option[u32] {
+    for i in 0usize..Vec.len(ck.synthetic_cap_handler_fn_syms) {
+        if ck.synthetic_cap_handler_fn_syms[i] == sym {
+            return Option.[u32].Some(ck.synthetic_cap_handler_fn_ids[i])
+        }
+    }
+    Option.[u32].None
 }
 
 pub fn ensure_node_slots(inout ck: Checker, node: u32) needs Alloc {

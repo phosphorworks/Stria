@@ -2534,6 +2534,9 @@ inline void invalidateMutatedInBlock(RangeState& st, const AstPool& ast, const S
                             st.clear();
                         }
                     }
+                    if (ast.d[bind] != kInvalidNode) {
+                        invalidateMutatedInBlock(st, ast, sema, ast.d[bind], hasClosures);
+                    }
                     invalidateMutatedInExpr(st, ast, sema, ast.a[bind], hasClosures);
                 }
             }

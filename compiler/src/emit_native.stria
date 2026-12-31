@@ -14054,7 +14054,7 @@ fn emit_call_expr_inner(
             emit_native_model.fail_native(inout em, ast.span_of(pool, id), "unsupported builtin capability call in native backend", inout diags)
             return false
         }
-        if sr.caps[ci].is_par {
+        if sr.caps[ci].is_par and em.need_mt_tls {
             emit_native_model.fail_native(inout em, ast.span_of(pool, id), "parallel user capabilities are not supported in native backend", inout diags)
             return false
         }
@@ -21361,7 +21361,9 @@ fn node_uses_cap(in pool: ast.AstPool, in sr: sema.SemaResult, node: u32, cid: u
         let c = pool.b[idx]
         for i in 0u32..c {
             let b = emit_native_model.list_item(pool, s, i)
-            if (b != ast.INVALID_NODE) and node_uses_cap(pool, sr, pool.a[usize.from(b)], cid) {
+            if (b != ast.INVALID_NODE) and
+                (node_uses_cap(pool, sr, pool.extra[usize.from(b)], cid) or
+                    node_uses_cap(pool, sr, pool.a[usize.from(b)], cid)) {
                 return true
             }
         }
@@ -22988,9 +22990,31 @@ fn emit_stmt_inner(
         var staged_user_cap_ids = Vec.[u32].new()
         var staged_user_cap_slots = Vec.[i32].new()
         var bound_mut_lids = Vec.[u32].new()
+        var pre_diverged = false
         for bi in 0u32..bc {
             let bind = emit_native_model.list_item(pool, bs, bi)
             if (bind == ast.INVALID_NODE) or (pool.kinds[usize.from(bind)] != ast.NODE_CAP_BIND) { continue }
+            let pre_block = pool.extra[usize.from(bind)]
+            if (pre_block != ast.INVALID_NODE) and (pool.kinds[usize.from(pre_block)] == ast.NODE_BLOCK) {
+                let ps = pool.a[usize.from(pre_block)]
+                let pc = pool.b[usize.from(pre_block)]
+                for pi in 0u32..pc {
+                    let pst = emit_native_model.list_item(pool, ps, pi)
+                    if pst != ast.INVALID_NODE {
+                        if !emit_stmt(inout em, pool, sr, rm, strings, pst, false, inout diags) {
+                            emit_native_model.pop_scope_discard(inout em)
+                            return false
+                        }
+                        if emit_native_model.node_ty(sr, pst) == types.TY_NEVER {
+                            pre_diverged = true
+                            break
+                        }
+                    }
+                }
+                if pre_diverged {
+                    break
+                }
+            }
             let btk = emit_native_model.node_tk(sr, bind)
             let cid = emit_native_model.node_tgt(sr, bind)
             let vnode = pool.a[usize.from(bind)]
@@ -23026,7 +23050,7 @@ fn emit_stmt_inner(
                     Vec.push(inout bound_mut_lids, rlid)
                 }
             } else if (usize.from(cid) < Vec.len(sr.caps)) and ((!sr.caps[usize.from(cid)].is_builtin) or (cid == sema.CAP_CLOCK) or (cid == sema.CAP_RNG)) {
-                if sr.caps[usize.from(cid)].is_par and (cid != sema.CAP_CLOCK) {
+                if sr.caps[usize.from(cid)].is_par and (cid != sema.CAP_CLOCK) and em.need_mt_tls {
                     emit_native_model.fail_native(inout em, ast.span_of(pool, bind), "parallel user capabilities are not supported in native backend", inout diags)
                     emit_native_model.pop_scope_discard(inout em)
                     return false
@@ -23053,6 +23077,11 @@ fn emit_stmt_inner(
                 emit_native_model.pop_scope_discard(inout em)
                 return false
             }
+        }
+        if pre_diverged {
+            emit_native_model.pop_scope_discard(inout em)
+            emit_native_analysis.gvn_invalidate_mem_and_caller_regs(inout em)
+            return true
         }
         for si2 in 0usize..Vec.len(staged_scratch_slots) {
             let arena_slot = staged_scratch_slots[si2]

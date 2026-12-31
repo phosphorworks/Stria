@@ -960,6 +960,7 @@ private:
                             markMutLocal(root);
                         }
                     }
+                    collectMutatedLocals(m_ast.d[bind]);
                     collectMutatedLocals(m_ast.a[bind]);
                 }
             }

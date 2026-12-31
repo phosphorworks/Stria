@@ -53,6 +53,7 @@ enum class NodeKind : uint8_t {
     CapsetDecl,
     TraitDecl,
     ImplDecl,
+    CapHandlerDecl,
     ConstDecl,
     TestDecl,
     OverlayDecl,
@@ -150,6 +151,8 @@ inline constexpr uint32_t kFlagSlice = 1U << 18U;
 inline constexpr uint32_t kFlagNeg = 1U << 19U;
 inline constexpr uint32_t kFlagTypeArgMut = 1U << 20U;
 inline constexpr uint32_t kFlagRest = 1U << 21U;
+inline constexpr uint32_t kFlagNamedHandler = 1U << 22U;
+inline constexpr uint32_t kFlagHasParens = 1U << 23U;
 
 // Flat Structure-of-Arrays AST pool (NodeId 0 = invalid sentinel).
 struct AstPool

@@ -454,6 +454,9 @@ pub const CV_STRUCT: u8 = sema_model.CV_STRUCT
 pub const CV_ENUM: u8 = sema_model.CV_ENUM
 pub const CV_ZEROED: u8 = sema_model.CV_ZEROED
 pub const CV_EMBED: u8 = sema_model.CV_EMBED
+pub const CV_CAP_HANDLER: u8 = sema_model.CV_CAP_HANDLER
+pub const CV_FN_REF: u8 = sema_model.CV_FN_REF
+pub const CV_LAMBDA_REF: u8 = sema_model.CV_LAMBDA_REF
 pub const OMAP_PASS_VAL: u8 = sema_model.OMAP_PASS_VAL
 pub const OMAP_PASS_ADDR_IN: u8 = sema_model.OMAP_PASS_ADDR_IN
 pub const OMAP_PASS_ADDR_INOUT: u8 = sema_model.OMAP_PASS_ADDR_INOUT
@@ -483,6 +486,7 @@ pub fn local_at(in sr: SemaResult, idx: usize) -> LocalInfo {
 }
 pub type CapMethodInfo = sema_model.CapMethodInfo
 pub type CapInfo = sema_model.CapInfo
+pub type CapHandlerDeclInfo = sema_model.CapHandlerDeclInfo
 pub type CapsetInfo = sema_model.CapsetInfo
 pub type TraitMethodParamSig = sema_model.TraitMethodParamSig
 pub type TraitMethodInfo = sema_model.TraitMethodInfo
@@ -967,6 +971,27 @@ fn check_stmt(
                 let msg = String.fmt("cannot break with heap-allocated value of type '{}' out of a 'with Alloc' block", String.as_str(ts))
                 diag.error(inout diags, "E_SEMA_ALLOC_ESCAPE", ast.span_of(pool, bval), String.as_str(msg))
             }
+            if (bt != types.TY_ERROR) and (bt != types.TY_NEVER) {
+                let target_depth = ck.loops[target_idx].scope_depth
+                let bidx = usize.from(bval)
+                if types.is_view_cached(inout ck.out[0usize].types, bt) {
+                    if (bidx < Vec.len(ck.node_origin_is_temp)) and (ck.node_origin_is_temp[bidx] != 0u8) {
+                        diag.error(inout diags, "E_SEMA_VIEW_ESCAPE", ast.span_of(pool, bval), "cannot break with temporary view out of loop")
+                    } else {
+                        let borig = expr_origin_root_of(ck, pool, bval)
+                        if (borig > 0u32) and sema_ownership.has_local_scope_depth(ck, borig) and (!sema_ownership.is_origin_from_param(ck, borig)) {
+                            if sema_ownership.local_scope_depth_of(ck, borig) > target_depth {
+                                diag.error(inout diags, "E_SEMA_VIEW_ESCAPE", ast.span_of(pool, bval), "cannot break with view borrowing shorter-lived local out of loop")
+                            }
+                        }
+                    }
+                }
+                let bsreg = expr_scratch_region_of(ck, pool, bval)
+                if (bsreg != 0u32) and (usize.from(bsreg) < Vec.len(ck.scratch_region_depth)) and
+                    (target_depth < ck.scratch_region_depth[usize.from(bsreg)]) {
+                    diag.error(inout diags, "E_SEMA_VIEW_ESCAPE", ast.span_of(pool, bval), "cannot break with scratch arena value outside its 'with Scratch' block")
+                }
+            }
             if !ck.loops[target_idx].has_break_val {
                 ck.loops[target_idx].break_ty = bt
                 ck.loops[target_idx].has_break_val = true
@@ -1070,17 +1095,269 @@ fn check_stmt(
         let bs = pool.a[usize.from(stmt)]
         let bc = pool.b[usize.from(stmt)]
         let body = pool.c[usize.from(stmt)]
+        var has_named_bind = false
+        for i in 0u32..bc {
+            let bind = sema_model.list_item(pool, bs, i)
+            if (bind != ast.INVALID_NODE) and (pool.kinds[usize.from(bind)] == ast.NODE_CAP_BIND) and
+                ((pool.flags[usize.from(bind)] & ast.FLAG_NAMED_HANDLER) != 0u32) {
+                has_named_bind = true
+                break
+            }
+        }
+        if has_named_bind {
+            sema_ownership.push_scope(inout ck)
+        }
+        var named_pre_locals = Vec.[u32].new()
         let saved_caps = sema_model.copy_vec_u32(ck.active_caps)
         let saved_cap_depths = sema_model.copy_vec_u32(ck.cap_scope_depth)
+        let saved_cap_origin_len = Vec.len(ck.active_cap_origin_cids)
         let saved_scratch = ck.active_scratch_region
         let with_depth = sema_ownership.current_scope_depth(ck) + 1u32
         var new_scratch = saved_scratch
         var has_alloc_bind = false
+        var with_diverged = false
         var pushed_pins: usize = 0usize
 
         for i in 0u32..bc {
             let bind = sema_model.list_item(pool, bs, i)
             if bind == ast.INVALID_NODE { continue }
+            if (pool.flags[usize.from(bind)] & ast.FLAG_NAMED_HANDLER) != 0u32 {
+                let bind_sp = ast.span_of(pool, bind)
+                let full_path = String.from_str(intern.get(strings, pool.names[usize.from(bind)]))
+                let hid = lookup_named_cap_handler(ck, prog, String.as_str(full_path), bind_sp, true, inout strings, inout diags)
+                let arg_start = pool.b[usize.from(bind)]
+                let arg_count = pool.c[usize.from(bind)]
+                if hid == sema_model.INVALID_INDEX {
+                    for ai in 0u32..arg_count {
+                        let an = sema_model.list_item(pool, arg_start, ai)
+                        if an != ast.INVALID_NODE {
+                            let _ = check_expr(inout ck, pool, prog, pool.a[usize.from(an)], types.TY_ERROR, inout strings, inout diags)
+                        }
+                    }
+                    continue
+                }
+                let hi_u = usize.from(hid)
+                let cid = ck.out[0usize].cap_handler_decls[hi_u].cap_id
+                let ci_u = usize.from(cid)
+                let cap_name_owned = String.from_str(String.as_str(ck.out[0usize].caps[ci_u].name_str))
+                let hname_owned = String.from_str(String.as_str(ck.out[0usize].cap_handler_decls[hi_u].name_str))
+                let hlabel_owned = String.fmt("{}.{}", String.as_str(cap_name_owned), String.as_str(hname_owned))
+                let hty = ck.out[0usize].caps[ci_u].handler_type
+                let is_par_cap = ck.out[0usize].caps[ci_u].is_par
+
+                let nn = Vec.len(ck.out[0usize].cap_handler_decls[hi_u].needs_caps)
+                for ni in 0usize..nn {
+                    let ncid = ck.out[0usize].cap_handler_decls[hi_u].needs_caps[ni]
+                    let rctx = String.fmt("capability handler '{}'", String.as_str(hlabel_owned))
+                    sema_model.require_cap(inout ck, ncid, bind_sp, String.as_str(rctx), inout diags)
+                    if is_par_cap and (ncid == sema_model.CAP_ALLOC) and (Vec.len(ck.alloc_scope_depths) > 0usize) {
+                        let amsg = String.fmt("'par cap' handler '{}' requiring 'Alloc' is forbidden inside a 'with Alloc' block", String.as_str(hlabel_owned))
+                        diag.error(inout diags, "E_SEMA_ALLOC_CONCURRENT", bind_sp, String.as_str(amsg))
+                    }
+                }
+
+                let pn = Vec.len(ck.out[0usize].cap_handler_decls[hi_u].params)
+                let pre_block = pool.extra[usize.from(bind)]
+                var pre_cursor: u32 = 0u32
+                var bind_pin_lids = Vec.[u32].new()
+                var bind_pin_muts = Vec.[u8].new()
+                var bind_pre_lids = Vec.[u32].new()
+                var seen_bind_mut = Vec.[u32].new()
+                var seen_bind_read = Vec.[u32].new()
+                var args_ok = true
+                if usize.from(arg_count) != pn {
+                    let cmsg = String.fmt("capability handler '{}' expects {} argument(s), got {}", String.as_str(hlabel_owned), pn, arg_count)
+                    diag.error(inout diags, "E_SEMA_CALL_ARITY", bind_sp, String.as_str(cmsg))
+                    args_ok = false
+                    for ai in 0u32..arg_count {
+                        let an = sema_model.list_item(pool, arg_start, ai)
+                        if an != ast.INVALID_NODE {
+                            let _ = check_expr(inout ck, pool, prog, pool.a[usize.from(an)], types.TY_ERROR, inout strings, inout diags)
+                        }
+                    }
+                } else {
+                    for pi in 0usize..pn {
+                        let arg_node = sema_model.list_item(pool, arg_start, u32.trunc(pi))
+                        let af = pool.flags[usize.from(arg_node)]
+                        let arg_expr = pool.a[usize.from(arg_node)]
+                        let arg_sp = ast.span_of(pool, arg_node)
+                        let hp = ck.out[0usize].cap_handler_decls[hi_u].params[pi]
+                        if hp.mode == types.PARAM_INOUT {
+                            if (af & ast.FLAG_INOUT) == 0u32 {
+                                let imsg = String.fmt("parameter {} of '{}' requires `inout`", pi + 1usize, String.as_str(hlabel_owned))
+                                diag.error(inout diags, "E_SEMA_INOUT_REQUIRED", arg_sp, String.as_str(imsg))
+                            }
+                            let prev_fw = ck.for_place_write_ident
+                            ck.for_place_write_ident = true
+                            let aty = check_expr(inout ck, pool, prog, arg_expr, hp.ty, inout strings, inout diags)
+                            ck.for_place_write_ident = prev_fw
+                            if aty == types.TY_NEVER {
+                                with_diverged = true
+                            }
+                            sema_model.check_assignable(ck, hp.ty, aty, arg_sp, "capability handler argument", strings, inout diags)
+                            let root_lid = sema_ownership.check_mutable_place(ck, pool, arg_expr, strings, inout diags)
+                            if root_lid != 0u32 {
+                                if sema_model.vec_contains_u32(seen_bind_mut, root_lid) or sema_model.vec_contains_u32(seen_bind_read, root_lid) {
+                                    let amsg = String.fmt("cannot pass overlapping 'inout' argument to 'with {}'", String.as_str(hlabel_owned))
+                                    diag.error(inout diags, "E_SEMA_ALIAS_CONFLICT", arg_sp, String.as_str(amsg))
+                                } else {
+                                    Vec.push(inout seen_bind_mut, root_lid)
+                                }
+                                sema_ownership.check_active_pin_conflict(ck, root_lid, true, arg_sp, strings, inout diags)
+                                sema_ownership.invalidate_borrows_of(inout ck, root_lid, true)
+                                Vec.push(inout bind_pin_lids, root_lid)
+                                Vec.push(inout bind_pin_muts, 1u8)
+                            }
+                        } else if (hp.mode == types.PARAM_IN_BORROW) or
+                            ((hp.mode == types.PARAM_IN) and (hp.ty != types.TY_ERROR) and
+                                types.needs_drop_cached(inout ck.out[0usize].types, hp.ty)) {
+                            if (af & ast.FLAG_INOUT) != 0u32 {
+                                let mmsg = String.fmt("parameter {} of '{}' expects `in`, not `inout`", pi + 1usize, String.as_str(hlabel_owned))
+                                diag.error(inout diags, "E_SEMA_ARG_MODE", arg_sp, String.as_str(mmsg))
+                            }
+                            let is_pure = is_pure_place_ast(pool, arg_expr)
+                            let aty = check_expr(inout ck, pool, prog, arg_expr, hp.ty, inout strings, inout diags)
+                            if aty == types.TY_NEVER {
+                                with_diverged = true
+                            }
+                            sema_model.check_assignable(ck, hp.ty, aty, arg_sp, "capability handler argument", strings, inout diags)
+                            if is_pure {
+                                let pm_info = sema_ownership.inspect_place(ck, pool, arg_expr)
+                                if pm_info.root_local != 0u32 {
+                                    if sema_model.vec_contains_u32(seen_bind_mut, pm_info.root_local) {
+                                        let amsg = String.fmt("cannot pass overlapping 'in' and 'inout' arguments to 'with {}'", String.as_str(hlabel_owned))
+                                        diag.error(inout diags, "E_SEMA_ALIAS_CONFLICT", arg_sp, String.as_str(amsg))
+                                    } else if !sema_model.vec_contains_u32(seen_bind_read, pm_info.root_local) {
+                                        Vec.push(inout seen_bind_read, pm_info.root_local)
+                                    }
+                                    sema_ownership.check_active_pin_conflict(ck, pm_info.root_local, false, arg_sp, strings, inout diags)
+                                    Vec.push(inout bind_pin_lids, pm_info.root_local)
+                                    Vec.push(inout bind_pin_muts, 0u8)
+                                }
+                            } else if (pre_block != ast.INVALID_NODE) and (pre_cursor < pool.b[usize.from(pre_block)]) {
+                                sema_ownership.consume_value_if_affine(inout ck, pool, arg_expr, strings, inout diags)
+                                let let_node = sema_model.list_item(pool, pool.a[usize.from(pre_block)], pre_cursor)
+                                pre_cursor = pre_cursor + 1u32
+                                let pat_node = pool.a[usize.from(let_node)]
+                                let tmp_sym = pool.names[usize.from(pat_node)]
+                                let tmp_lid = sema_ownership.add_local(inout ck, tmp_sym, hp.ty, arg_sp, false, false, false, false)
+                                sema_model.set_node(inout ck, pat_node, hp.ty, sema_model.TGT_LOCAL, tmp_lid)
+                                sema_model.set_node_ty(inout ck, let_node, if aty == types.TY_NEVER { types.TY_NEVER } else { types.TY_UNIT })
+                                if (arg_expr != ast.INVALID_NODE) and (usize.from(arg_expr) < Vec.len(ck.node_origin_root)) {
+                                    let oroot = ck.node_origin_root[usize.from(arg_expr)]
+                                    if oroot != 0u32 {
+                                        sema_ownership.set_local_origin_root(inout ck, tmp_lid, oroot)
+                                    }
+                                }
+                                Vec.push(inout named_pre_locals, tmp_lid)
+                                Vec.push(inout bind_pre_lids, tmp_lid)
+                            }
+                        } else {
+                            if (af & ast.FLAG_INOUT) != 0u32 {
+                                let mmsg = String.fmt("parameter {} of '{}' does not accept `inout`", pi + 1usize, String.as_str(hlabel_owned))
+                                diag.error(inout diags, "E_SEMA_ARG_MODE", arg_sp, String.as_str(mmsg))
+                            }
+                            if (hp.mode == types.PARAM_MOVE) and ((af & ast.FLAG_IN) != 0u32) {
+                                let mmsg = String.fmt("parameter {} of '{}' expects `move`, not `in`", pi + 1usize, String.as_str(hlabel_owned))
+                                diag.error(inout diags, "E_SEMA_ARG_MODE", arg_sp, String.as_str(mmsg))
+                            }
+                            if (hp.mode == types.PARAM_MOVE) and (hp.ty != types.TY_ERROR) and
+                                types.needs_drop_cached(inout ck.out[0usize].types, hp.ty) and
+                                (arg_expr != ast.INVALID_NODE) and (pool.kinds[usize.from(arg_expr)] == ast.NODE_IDENT_EXPR) and
+                                (sema_ownership.lookup_local(ck, pool.names[usize.from(arg_expr)]) != 0u32) {
+                                diag.error(inout diags, "E_SEMA_MOVE_REQUIRED", arg_sp, "passing non-Copy local to 'move' handler parameter requires `move`")
+                            }
+                            let aty = check_expr(inout ck, pool, prog, arg_expr, hp.ty, inout strings, inout diags)
+                            if aty == types.TY_NEVER {
+                                with_diverged = true
+                            }
+                            sema_model.check_assignable(ck, hp.ty, aty, arg_sp, "capability handler argument", strings, inout diags)
+                            if (pre_block != ast.INVALID_NODE) and (pre_cursor < pool.b[usize.from(pre_block)]) {
+                                sema_ownership.consume_value_if_affine(inout ck, pool, arg_expr, strings, inout diags)
+                                let let_node = sema_model.list_item(pool, pool.a[usize.from(pre_block)], pre_cursor)
+                                pre_cursor = pre_cursor + 1u32
+                                let pat_node = pool.a[usize.from(let_node)]
+                                let tmp_sym = pool.names[usize.from(pat_node)]
+                                let tmp_lid = sema_ownership.add_local(inout ck, tmp_sym, hp.ty, arg_sp, false, false, false, false)
+                                sema_model.set_node(inout ck, pat_node, hp.ty, sema_model.TGT_LOCAL, tmp_lid)
+                                sema_model.set_node_ty(inout ck, let_node, if aty == types.TY_NEVER { types.TY_NEVER } else { types.TY_UNIT })
+                                if (arg_expr != ast.INVALID_NODE) and (usize.from(arg_expr) < Vec.len(ck.node_origin_root)) {
+                                    let oroot = ck.node_origin_root[usize.from(arg_expr)]
+                                    if oroot != 0u32 {
+                                        sema_ownership.set_local_origin_root(inout ck, tmp_lid, oroot)
+                                    }
+                                }
+                                Vec.push(inout named_pre_locals, tmp_lid)
+                                Vec.push(inout bind_pre_lids, tmp_lid)
+                            }
+                        }
+                    }
+                }
+                if pre_block != ast.INVALID_NODE {
+                    sema_model.set_node_ty(inout ck, pre_block, types.TY_UNIT)
+                }
+                let handler_lit = pool.a[usize.from(bind)]
+                if args_ok and (handler_lit != ast.INVALID_NODE) {
+                    let prev_synth = ck.in_synthetic_cap_handler_lit
+                    ck.in_synthetic_cap_handler_lit = true
+                    let _ = check_cap_handler_lit_node(inout ck, pool, prog, handler_lit, cid, bind_sp, inout strings, inout diags)
+                    ck.in_synthetic_cap_handler_lit = prev_synth
+                    let co_n = Vec.len(ck.cap_origin_nodes)
+                    for oi in 0usize..co_n {
+                        if ck.cap_origin_nodes[oi] == handler_lit {
+                            let olid = ck.cap_origin_lids[oi]
+                            let omut = ck.cap_origin_muts[oi]
+                            if olid != 0u32 {
+                                var found_p = false
+                                for pj in 0usize..Vec.len(bind_pin_lids) {
+                                    if bind_pin_lids[pj] == olid {
+                                        if omut != 0u8 {
+                                            bind_pin_muts[pj] = 1u8
+                                        }
+                                        found_p = true
+                                        break
+                                    }
+                                }
+                                if !found_p {
+                                    sema_ownership.check_active_pin_conflict(ck, olid, omut != 0u8, bind_sp, strings, inout diags)
+                                    if omut != 0u8 {
+                                        sema_ownership.invalidate_borrows_of(inout ck, olid, true)
+                                    }
+                                    Vec.push(inout bind_pin_lids, olid)
+                                    Vec.push(inout bind_pin_muts, omut)
+                                }
+                            }
+                        }
+                    }
+                }
+                var best_orig_lid: u32 = 0u32
+                var best_orig_depth: u32 = 0u32
+                if Vec.len(bind_pre_lids) > 0usize {
+                    best_orig_lid = bind_pre_lids[0usize]
+                } else {
+                    for pj in 0usize..Vec.len(bind_pin_lids) {
+                        let plid = bind_pin_lids[pj]
+                        if (plid != 0u32) and sema_ownership.has_local_scope_depth(ck, plid) {
+                            let pdepth = sema_ownership.local_scope_depth_of(ck, plid)
+                            if (best_orig_lid == 0u32) or (pdepth > best_orig_depth) {
+                                best_orig_lid = plid
+                                best_orig_depth = pdepth
+                            }
+                        }
+                    }
+                }
+                for pj in 0usize..Vec.len(bind_pin_lids) {
+                    Vec.push(inout ck.active_pins, bind_pin_lids[pj])
+                    Vec.push(inout ck.active_pin_is_mut, bind_pin_muts[pj])
+                    pushed_pins = pushed_pins + 1usize
+                }
+                Vec.push(inout ck.active_cap_origin_cids, cid)
+                Vec.push(inout ck.active_cap_origin_lids, best_orig_lid)
+                sema_model.add_active_cap(inout ck, cid)
+                sema_model.set_cap_scope_depth(inout ck, cid, with_depth)
+                sema_model.set_node(inout ck, bind, hty, sema_model.TGT_CAP_HANDLER_LIT, cid)
+                continue
+            }
             var resolved_caps = Vec.[u32].new()
             let _ = sema_decls.resolve_cap_by_path(ck, prog, pool.names[usize.from(bind)], ast.span_of(pool, bind), inout strings, inout diags, inout resolved_caps)
             let val_expr = pool.a[usize.from(bind)]
@@ -1178,6 +1455,8 @@ fn check_stmt(
                             Vec.push(inout pin_muts, 0u8)
                         }
                     }
+                    var best_inline_orig: u32 = 0u32
+                    var best_inline_depth: u32 = 0u32
                     for pj in 0usize..Vec.len(pin_lids) {
                         let olid = pin_lids[pj]
                         let omut = pin_muts[pj]
@@ -1185,10 +1464,19 @@ fn check_stmt(
                         if omut != 0u8 {
                             sema_ownership.invalidate_borrows_of(inout ck, olid, true)
                         }
+                        if (olid != 0u32) and sema_ownership.has_local_scope_depth(ck, olid) {
+                            let odepth = sema_ownership.local_scope_depth_of(ck, olid)
+                            if (best_inline_orig == 0u32) or (odepth > best_inline_depth) {
+                                best_inline_orig = olid
+                                best_inline_depth = odepth
+                            }
+                        }
                         Vec.push(inout ck.active_pins, olid)
                         Vec.push(inout ck.active_pin_is_mut, omut)
                         pushed_pins = pushed_pins + 1usize
                     }
+                    Vec.push(inout ck.active_cap_origin_cids, cid)
+                    Vec.push(inout ck.active_cap_origin_lids, best_inline_orig)
                     sema_model.add_active_cap(inout ck, cid)
                     sema_model.set_cap_scope_depth(inout ck, cid, with_depth)
                     sema_model.set_node(inout ck, bind, types.TY_UNIT, sema_model.TGT_NONE, cid)
@@ -1225,11 +1513,29 @@ fn check_stmt(
         ck.active_scratch_region = saved_scratch
         ck.active_caps = move saved_caps
         ck.cap_scope_depth = move saved_cap_depths
-        let res_ty = if bty == types.TY_NEVER { types.TY_NEVER } else if is_tail { bty } else { types.TY_UNIT }
+        loop {
+            if Vec.len(ck.active_cap_origin_cids) <= saved_cap_origin_len { break }
+            let _ = Vec.pop(inout ck.active_cap_origin_cids)
+            let _ = Vec.pop(inout ck.active_cap_origin_lids)
+        }
+        if has_named_bind {
+            if is_tail and (bty != types.TY_NEVER) and (bty != types.TY_ERROR) and
+                (Vec.len(named_pre_locals) > 0usize) and (usize.from(body) < Vec.len(ck.node_origin_root)) {
+                let broot = ck.node_origin_root[usize.from(body)]
+                if (broot != 0u32) and sema_model.vec_contains_u32(named_pre_locals, broot) {
+                    diag.error(inout diags, "E_SEMA_VIEW_ESCAPE", ast.span_of(pool, body), "view value borrowing from a 'with' capability handler argument cannot escape the 'with' block")
+                }
+            }
+            sema_ownership.pop_scope(inout ck, (!with_diverged) and (bty != types.TY_NEVER), strings, inout diags)
+        }
+        let res_ty = if with_diverged or (bty == types.TY_NEVER) { types.TY_NEVER } else if is_tail { bty } else { types.TY_UNIT }
         sema_model.set_node_ty(inout ck, stmt, res_ty)
         if is_tail and (usize.from(body) < Vec.len(ck.node_closure_depth)) {
             sema_model.ensure_node_slots(inout ck, stmt)
             ck.node_closure_depth[usize.from(stmt)] = ck.node_closure_depth[usize.from(body)]
+            if usize.from(body) < Vec.len(ck.node_origin_root) {
+                ck.node_origin_root[usize.from(stmt)] = ck.node_origin_root[usize.from(body)]
+            }
         }
         return res_ty
     }
@@ -1591,6 +1897,15 @@ fn check_ident_expr(
             let ty = ck.out[0usize].consts[usize.from(cid)].ty
             sema_model.set_node(inout ck, expr, ty, sema_model.TGT_CONST, cid)
             return ty
+        }
+        .None => {}
+    }
+
+    match sema_model.find_synthetic_cap_handler_fn(ck, sym) {
+        .Some(fidx) => {
+            let fty = make_fn_type_from_fn_info(inout ck, fidx)
+            sema_model.set_node(inout ck, expr, fty, sema_model.TGT_FN_VALUE, fidx)
+            return fty
         }
         .None => {}
     }
@@ -2734,178 +3049,7 @@ fn check_expr_inner(
         if sk == types.TK_CAP_HANDLER {
             let cp = usize.from(types.payload_of(ck.out[0usize].types, sty))
             let cid = ck.out[0usize].types.cap_handlers[cp].cap_id
-            let ci_u = usize.from(cid)
-            let cap_name = String.from_str(String.as_str(ck.out[0usize].caps[ci_u].name_str))
-            let is_par_cap = ck.out[0usize].caps[ci_u].is_par
-            if is_zeroed {
-                let zmsg = String.fmt("capability handler '{}' cannot use '..zeroed'", String.as_str(cap_name))
-                diag.error(inout diags, "E_SEMA_CAP_HANDLER", sp, String.as_str(zmsg))
-            }
-            let mn = Vec.len(ck.out[0usize].caps[ci_u].methods)
-            var seen = Vec.[u8].new()
-            Vec.resize(inout seen, mn, 0u8)
-            for i in 0u32..ic {
-                let fi = sema_model.list_item(pool, is_, i)
-                if fi == ast.INVALID_NODE { continue }
-                let fname_sym = pool.names[usize.from(fi)]
-                let fname_owned = String.from_str(intern.get(strings, fname_sym))
-                let fname = String.as_str(fname_owned)
-                var found_mi = mn
-                for mi in 0usize..mn {
-                    if ck.out[0usize].caps[ci_u].methods[mi].name == fname_sym {
-                        found_mi = mi
-                        break
-                    }
-                }
-                if found_mi == mn {
-                    let umsg = String.fmt("capability '{}' has no method '{}'", String.as_str(cap_name), fname)
-                    diag.error(inout diags, "E_SEMA_UNKNOWN_FIELD", ast.span_of(pool, fi), String.as_str(umsg))
-                    continue
-                }
-                if seen[found_mi] != 0u8 {
-                    let dmsg = String.fmt("duplicate method handler '{}' in capability '{}'", fname, String.as_str(cap_name))
-                    diag.error(inout diags, "E_SEMA_DUPLICATE_FIELD_INIT", ast.span_of(pool, fi), String.as_str(dmsg))
-                    continue
-                }
-                seen[found_mi] = 1u8
-                let is_mut_m = ck.out[0usize].caps[ci_u].methods[found_mi].is_mut
-                let ckind = if is_par_cap {
-                    types.CLOSURE_PAR_FN
-                } else if is_mut_m {
-                    types.CLOSURE_FN_MUT
-                } else {
-                    types.CLOSURE_FN
-                }
-                let pn = Vec.len(ck.out[0usize].caps[ci_u].methods[found_mi].params)
-                var ptys = Vec.[u32].with_capacity(pn)
-                var pmodes = Vec.[u8].with_capacity(pn)
-                for pi in 0usize..pn {
-                    Vec.push(inout ptys, ck.out[0usize].caps[ci_u].methods[found_mi].params[pi].ty)
-                    Vec.push(inout pmodes, ck.out[0usize].caps[ci_u].methods[found_mi].params[pi].mode)
-                }
-                let rty_m = ck.out[0usize].caps[ci_u].methods[found_mi].return_type
-                let ety_m = ck.out[0usize].caps[ci_u].methods[found_mi].error_type
-                let fhint = types.intern_fn_type(
-                    inout ck.out[0usize].types,
-                    types.FnTypeInfo.{
-                        kind: ckind,
-                        param_types: move ptys,
-                        param_modes: move pmodes,
-                        ret_type: rty_m,
-                        needs_caps: Vec.[u32].new(),
-                        error_type: ety_m,
-                    },
-                )
-                let val_node = pool.a[usize.from(fi)]
-                let val_sp = ast.span_of(pool, val_node)
-                let is_lam = (val_node != ast.INVALID_NODE) and (pool.kinds[usize.from(val_node)] == ast.NODE_LAMBDA_EXPR)
-                if is_par_cap and is_lam and ((pool.flags[usize.from(val_node)] & ast.FLAG_PAR) == 0u32) {
-                    let pmsg = String.fmt("handler for 'par cap' method '{}.{}' must be a 'par' closure", String.as_str(cap_name), fname)
-                    diag.error_with_hint(inout diags, "E_SEMA_CAP_HANDLER_SIG", val_sp, String.as_str(pmsg), "prefix the closure with `par`")
-                }
-                let vty = check_expr(inout ck, pool, prog, val_node, fhint, inout strings, inout diags)
-                let is_fn_val = (val_node != ast.INVALID_NODE) and
-                    (usize.from(val_node) < Vec.len(ck.out[0usize].node_target_kinds)) and
-                    (ck.out[0usize].node_target_kinds[usize.from(val_node)] == sema_model.TGT_FN_VALUE)
-                if is_fn_val {
-                    let fidx = usize.from(ck.out[0usize].node_targets[usize.from(val_node)])
-                    if !ck.out[0usize].fns[fidx].has_body {
-                        let fn_name = intern.get(strings, ck.out[0usize].fns[fidx].name)
-                        let emsg = String.fmt("capability handler function '{}' has no body", fn_name)
-                        diag.error(inout diags, "E_SEMA_EXTERN_FN_UNSUPPORTED", val_sp, String.as_str(emsg))
-                    }
-                }
-                if (vty != types.TY_ERROR) and (vty != types.TY_NEVER) {
-                    if types.kind_of(ck.out[0usize].types, vty) != types.TK_FN_TYPE {
-                        let hmsg = String.fmt("handler for '{}.{}' must be a concrete function name or closure", String.as_str(cap_name), fname)
-                        diag.error(inout diags, "E_SEMA_CAP_HANDLER", val_sp, String.as_str(hmsg))
-                    } else {
-                        let fti_p = usize.from(types.payload_of(ck.out[0usize].types, vty))
-                        let fkind = ck.out[0usize].types.fn_types[fti_p].kind
-                        if !is_fn_val {
-                            if is_par_cap {
-                                if fkind != types.CLOSURE_PAR_FN {
-                                    let kmsg = String.fmt("handler for 'par cap' method '{}.{}' must be a 'par fn' closure", String.as_str(cap_name), fname)
-                                    diag.error(inout diags, "E_SEMA_CAP_HANDLER_SIG", val_sp, String.as_str(kmsg))
-                                }
-                            } else if is_mut_m {
-                                if (fkind == types.CLOSURE_PAR_FN_ONCE) or (fkind == types.CLOSURE_OWN_FN_ONCE) {
-                                    let kmsg = String.fmt("single-shot closure cannot implement capability method '{}.{}'", String.as_str(cap_name), fname)
-                                    diag.error(inout diags, "E_SEMA_CAP_HANDLER_SIG", val_sp, String.as_str(kmsg))
-                                }
-                            } else {
-                                if (fkind != types.CLOSURE_FN) and (fkind != types.CLOSURE_PAR_FN) and (fkind != types.CLOSURE_OWN_FN) {
-                                    let kmsg = String.fmt("immutable capability method '{}.{}' cannot use a mutable or single-shot closure", String.as_str(cap_name), fname)
-                                    diag.error(inout diags, "E_SEMA_CAP_HANDLER_SIG", val_sp, String.as_str(kmsg))
-                                }
-                            }
-                        }
-                        if Vec.len(ck.out[0usize].types.fn_types[fti_p].needs_caps) > 0usize {
-                            let nmsg = String.fmt("capability handler for '{}.{}' cannot declare additional 'needs' capabilities", String.as_str(cap_name), fname)
-                            diag.error(inout diags, "E_SEMA_CAP_HANDLER_NEEDS", val_sp, String.as_str(nmsg))
-                        }
-                        let fpn = Vec.len(ck.out[0usize].types.fn_types[fti_p].param_types)
-                        if fpn != pn {
-                            let cmsg = String.fmt("handler expects {} parameters, but '{}.{}' requires {}", fpn, String.as_str(cap_name), fname, pn)
-                            diag.error(inout diags, "E_SEMA_CAP_HANDLER_SIG", val_sp, String.as_str(cmsg))
-                        } else {
-                            for pi in 0usize..pn {
-                                let mpty = ck.out[0usize].caps[ci_u].methods[found_mi].params[pi].ty
-                                let mpm = ck.out[0usize].caps[ci_u].methods[found_mi].params[pi].mode
-                                let fpty = ck.out[0usize].types.fn_types[fti_p].param_types[pi]
-                                let fpm = if pi < Vec.len(ck.out[0usize].types.fn_types[fti_p].param_modes) {
-                                    ck.out[0usize].types.fn_types[fti_p].param_modes[pi]
-                                } else {
-                                    types.PARAM_IN
-                                }
-                                if (!sema_model.param_modes_abi_compat(ck.out[0usize].types, mpty, fpm, mpm)) or
-                                    (!sema_model.types_compatible(ck.out[0usize].types, mpty, fpty)) {
-                                    let pmsg = String.fmt("parameter {} of handler does not match '{}.{}'", pi + 1usize, String.as_str(cap_name), fname)
-                                    diag.error(inout diags, "E_SEMA_CAP_HANDLER_SIG", val_sp, String.as_str(pmsg))
-                                }
-                            }
-                        }
-                        if !sema_model.types_compatible(ck.out[0usize].types, rty_m, ck.out[0usize].types.fn_types[fti_p].ret_type) {
-                            let rmsg = String.fmt("return type of handler does not match '{}.{}'", String.as_str(cap_name), fname)
-                            diag.error(inout diags, "E_SEMA_CAP_HANDLER_SIG", val_sp, String.as_str(rmsg))
-                        }
-                        let fety = ck.out[0usize].types.fn_types[fti_p].error_type
-                        let err_match = ((ety_m == types.TY_ERROR) and (fety == types.TY_ERROR)) or
-                            ((ety_m != types.TY_ERROR) and (fety != types.TY_ERROR) and
-                                sema_model.types_compatible(ck.out[0usize].types, ety_m, fety))
-                        if !err_match {
-                            let emsg = String.fmt("'fails' clause of handler does not match '{}.{}'", String.as_str(cap_name), fname)
-                            diag.error(inout diags, "E_SEMA_CAP_HANDLER_SIG", val_sp, String.as_str(emsg))
-                        }
-                    }
-                }
-                sema_ownership.merge_node_origin(inout ck, expr, val_node)
-                let cur_co_n = Vec.len(ck.cap_origin_nodes)
-                for oi in 0usize..cur_co_n {
-                    if ck.cap_origin_nodes[oi] == val_node {
-                        let olid = ck.cap_origin_lids[oi]
-                        let omut = ck.cap_origin_muts[oi]
-                        Vec.push(inout ck.cap_origin_nodes, expr)
-                        Vec.push(inout ck.cap_origin_lids, olid)
-                        Vec.push(inout ck.cap_origin_muts, omut)
-                    }
-                }
-                if is_fn_val {
-                    let vfidx = ck.out[0usize].node_targets[usize.from(val_node)]
-                    sema_model.set_node(inout ck, fi, vty, sema_model.TGT_FN_VALUE, vfidx)
-                } else {
-                    sema_model.set_node(inout ck, fi, vty, sema_model.TGT_NONE, 0u32)
-                }
-            }
-            for mi in 0usize..mn {
-                if seen[mi] == 0u8 {
-                    let mname = intern.get(strings, ck.out[0usize].caps[ci_u].methods[mi].name)
-                    let mmsg = String.fmt("missing handler for method '{}' in capability '{}'", mname, String.as_str(cap_name))
-                    diag.error(inout diags, "E_SEMA_MISSING_FIELD", sp, String.as_str(mmsg))
-                }
-            }
-            sema_model.set_node(inout ck, expr, sty, sema_model.TGT_CAP_HANDLER_LIT, cid)
-            return sty
+            return check_cap_handler_lit_node(inout ck, pool, prog, expr, cid, sp, inout strings, inout diags)
         }
 
         if sk == types.TK_TABLE {
@@ -3645,7 +3789,7 @@ fn check_lambda_expr(
     if ((lf & ast.FLAG_OWN) != 0u32) and (!allow_own_here) {
         diag.error(inout diags, "E_SEMA_UNSUPPORTED", ast.span_of(pool, expr), "'own' closures are only supported directly inside 'Thread.spawn'")
     }
-    if ((lf & ast.FLAG_PAR) != 0u32) and (Vec.len(ck.alloc_scope_depths) > 0usize) {
+    if ((lf & ast.FLAG_PAR) != 0u32) and (Vec.len(ck.alloc_scope_depths) > 0usize) and (!ck.in_synthetic_cap_handler_lit) {
         diag.error(inout diags, "E_SEMA_ALLOC_CONCURRENT", ast.span_of(pool, expr), "'par' closures are forbidden inside a 'with Alloc' block")
     }
     let ls = pool.a[usize.from(expr)]
@@ -5434,6 +5578,14 @@ fn check_call_expr(
             return check_closure_call(inout ck, pool, prog, expr, callee, fty, arg_start, arg_count, sp, inout strings, inout diags)
         }
 
+        // Synthetic capability handler method call.
+        match sema_model.find_synthetic_cap_handler_fn(ck, sym) {
+            .Some(fidx) => {
+                return check_call_fn_args(inout ck, pool, prog, expr, fidx, arg_start, arg_count, sp, inout strings, inout diags)
+            }
+            .None => {}
+        }
+
         // Non-generic function in current module.
         match sema_model.find_fn_in_env(ck.envs[usize.from(ck.cur_mod)], sym) {
             .Some(fidx) => {
@@ -6497,6 +6649,20 @@ fn check_cap_method_call(
             sema_model.set_node(inout ck, expr, rty, sema_model.TGT_CAP_CALL, cc_idx)
             sema_model.ensure_node_slots(inout ck, expr)
             ck.node_fallible_err[usize.from(expr)] = ck.out[0usize].caps[ci].methods[mi].error_type
+            if (rty != types.TY_ERROR) and (rty != types.TY_NEVER) and types.is_view_cached(inout ck.out[0usize].types, rty) {
+                var ci_o = Vec.len(ck.active_cap_origin_cids)
+                loop {
+                    if ci_o == 0usize { break }
+                    ci_o = ci_o - 1usize
+                    if ck.active_cap_origin_cids[ci_o] == cid {
+                        let orig_l = ck.active_cap_origin_lids[ci_o]
+                        if orig_l != 0u32 {
+                            ck.node_origin_root[usize.from(expr)] = orig_l
+                        }
+                        break
+                    }
+                }
+            }
             return rty
         }
     }
@@ -8943,6 +9109,9 @@ fn validate_own_lambda_captures_rec(
         for i in 0u32..c {
             let bind = sema_model.list_item(pool, s, i)
             if bind != ast.INVALID_NODE {
+                if pool.extra[usize.from(bind)] != ast.INVALID_NODE {
+                    validate_own_lambda_captures_rec(inout ck, pool, pool.extra[usize.from(bind)], lam_local_base, inout checked_lids, strings, inout diags)
+                }
                 validate_own_lambda_captures_rec(inout ck, pool, pool.a[usize.from(bind)], lam_local_base, inout checked_lids, strings, inout diags)
             }
         }
@@ -15201,10 +15370,20 @@ fn prune_target_branches(
         (k == ast.NODE_TRY_EXPR) or (k == ast.NODE_DEFER_STMT) or (k == ast.NODE_ERRDEFER_STMT) or
         (k == ast.NODE_RETURN_STMT) or (k == ast.NODE_BREAK_STMT) or (k == ast.NODE_EXPR_STMT) or
         (k == ast.NODE_LOOP_EXPR) or (k == ast.NODE_TRUST_EXPR) or (k == ast.NODE_CALL_ARG) or
-        (k == ast.NODE_FIELD_EXPR) or (k == ast.NODE_TUPLE_INDEX_EXPR) or (k == ast.NODE_FIELD_INIT) or
-        (k == ast.NODE_CAP_BIND) {
+        (k == ast.NODE_FIELD_EXPR) or (k == ast.NODE_TUPLE_INDEX_EXPR) or (k == ast.NODE_FIELD_INIT) {
         let child_node = pool.a[idx]
         prune_target_branches(inout pool, ck, prog, const_tevals, child_node, mod_id, inout shadowed, strings, inout diags)
+        return
+    }
+    if k == ast.NODE_CAP_BIND {
+        let child_node = pool.a[idx]
+        prune_target_branches(inout pool, ck, prog, const_tevals, child_node, mod_id, inout shadowed, strings, inout diags)
+        let as_ = pool.b[idx]
+        let ac = pool.c[idx]
+        for ai in 0u32..ac {
+            let arg_n = sema_model.list_item(pool, as_, ai)
+            prune_target_branches(inout pool, ck, prog, const_tevals, arg_n, mod_id, inout shadowed, strings, inout diags)
+        }
     }
 }
 
@@ -15913,11 +16092,11 @@ fn validate_and_collect_custom_attrs(
                     }
                 }
             } else if (dk == ast.NODE_TYPE_DECL) or (dk == ast.NODE_CAP_DECL) or (dk == ast.NODE_CAPSET_DECL) or
-                (dk == ast.NODE_TRAIT_DECL) {
+                (dk == ast.NODE_TRAIT_DECL) or (dk == ast.NODE_CAP_HANDLER_DECL) {
                 let ls = pool.a[usize.from(decl)]
                 let lc = pool.b[usize.from(decl)]
                 reject_attr_on_decl_list(pool, ls, lc, strings, inout diags)
-                if (dk == ast.NODE_CAP_DECL) or (dk == ast.NODE_TRAIT_DECL) {
+                if (dk == ast.NODE_CAP_DECL) or (dk == ast.NODE_TRAIT_DECL) or (dk == ast.NODE_CAP_HANDLER_DECL) {
                     for j in 0u32..lc {
                         let item = sema_model.list_item(pool, ls, j)
                         if (item != ast.INVALID_NODE) and (pool.kinds[usize.from(item)] == ast.NODE_FN_DECL) {
@@ -17095,6 +17274,941 @@ fn resolve_shader_spirv_attrs(
     }
 }
 
+fn is_pure_place_ast(in pool: ast.AstPool, node: u32) -> bool {
+    var cur = node
+    var depth: u32 = 0u32
+    loop {
+        if (cur == ast.INVALID_NODE) or (depth >= 32u32) { return false }
+        let k = pool.kinds[usize.from(cur)]
+        if k == ast.NODE_IDENT_EXPR { return true }
+        if (k == ast.NODE_FIELD_EXPR) or (k == ast.NODE_TUPLE_INDEX_EXPR) {
+            cur = pool.a[usize.from(cur)]
+            depth = depth + 1u32
+            continue
+        }
+        return false
+    }
+}
+
+fn check_cap_handler_lit_node(
+    inout ck: sema_model.Checker,
+    in pool: ast.AstPool,
+    in prog: modules.Program,
+    expr: u32,
+    cid: u32,
+    sp: source.Span,
+    inout strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) -> u32 needs Alloc {
+    let ci_u = usize.from(cid)
+    let sty = ck.out[0usize].caps[ci_u].handler_type
+    let is_zeroed = (pool.flags[usize.from(expr)] & ast.FLAG_ZEROED) != 0u32
+    let is_ = pool.a[usize.from(expr)]
+    let ic = pool.b[usize.from(expr)]
+    let cap_name = String.from_str(String.as_str(ck.out[0usize].caps[ci_u].name_str))
+    let is_par_cap = ck.out[0usize].caps[ci_u].is_par
+    if is_zeroed {
+        let zmsg = String.fmt("capability handler '{}' cannot use '..zeroed'", String.as_str(cap_name))
+        diag.error(inout diags, "E_SEMA_CAP_HANDLER", sp, String.as_str(zmsg))
+    }
+    let mn = Vec.len(ck.out[0usize].caps[ci_u].methods)
+    var seen = Vec.[u8].new()
+    Vec.resize(inout seen, mn, 0u8)
+    for i in 0u32..ic {
+        let fi = sema_model.list_item(pool, is_, i)
+        if fi == ast.INVALID_NODE { continue }
+        let fname_sym = pool.names[usize.from(fi)]
+        let fname_owned = String.from_str(intern.get(strings, fname_sym))
+        let fname = String.as_str(fname_owned)
+        var found_mi = mn
+        for mi in 0usize..mn {
+            if ck.out[0usize].caps[ci_u].methods[mi].name == fname_sym {
+                found_mi = mi
+                break
+            }
+        }
+        if found_mi == mn {
+            let umsg = String.fmt("capability '{}' has no method '{}'", String.as_str(cap_name), fname)
+            diag.error(inout diags, "E_SEMA_UNKNOWN_FIELD", ast.span_of(pool, fi), String.as_str(umsg))
+            continue
+        }
+        if seen[found_mi] != 0u8 {
+            let dmsg = String.fmt("duplicate method handler '{}' in capability '{}'", fname, String.as_str(cap_name))
+            diag.error(inout diags, "E_SEMA_DUPLICATE_FIELD_INIT", ast.span_of(pool, fi), String.as_str(dmsg))
+            continue
+        }
+        seen[found_mi] = 1u8
+        let is_mut_m = ck.out[0usize].caps[ci_u].methods[found_mi].is_mut
+        let ckind = if is_par_cap {
+            types.CLOSURE_PAR_FN
+        } else if is_mut_m {
+            types.CLOSURE_FN_MUT
+        } else {
+            types.CLOSURE_FN
+        }
+        let pn = Vec.len(ck.out[0usize].caps[ci_u].methods[found_mi].params)
+        var ptys = Vec.[u32].with_capacity(pn)
+        var pmodes = Vec.[u8].with_capacity(pn)
+        for pi in 0usize..pn {
+            Vec.push(inout ptys, ck.out[0usize].caps[ci_u].methods[found_mi].params[pi].ty)
+            Vec.push(inout pmodes, ck.out[0usize].caps[ci_u].methods[found_mi].params[pi].mode)
+        }
+        let rty_m = ck.out[0usize].caps[ci_u].methods[found_mi].return_type
+        let ety_m = ck.out[0usize].caps[ci_u].methods[found_mi].error_type
+        let fhint = types.intern_fn_type(
+            inout ck.out[0usize].types,
+            types.FnTypeInfo.{
+                kind: ckind,
+                param_types: move ptys,
+                param_modes: move pmodes,
+                ret_type: rty_m,
+                needs_caps: Vec.[u32].new(),
+                error_type: ety_m,
+            },
+        )
+        let val_node = pool.a[usize.from(fi)]
+        let val_sp = ast.span_of(pool, val_node)
+        let is_lam = (val_node != ast.INVALID_NODE) and (pool.kinds[usize.from(val_node)] == ast.NODE_LAMBDA_EXPR)
+        if is_par_cap and is_lam and ((pool.flags[usize.from(val_node)] & ast.FLAG_PAR) == 0u32) {
+            let pmsg = String.fmt("handler for 'par cap' method '{}.{}' must be a 'par' closure", String.as_str(cap_name), fname)
+            diag.error_with_hint(inout diags, "E_SEMA_CAP_HANDLER_SIG", val_sp, String.as_str(pmsg), "prefix the closure with `par`")
+        }
+        let vty = check_expr(inout ck, pool, prog, val_node, fhint, inout strings, inout diags)
+        let is_fn_val = (val_node != ast.INVALID_NODE) and
+            (usize.from(val_node) < Vec.len(ck.out[0usize].node_target_kinds)) and
+            (ck.out[0usize].node_target_kinds[usize.from(val_node)] == sema_model.TGT_FN_VALUE)
+        if is_fn_val {
+            let fidx = usize.from(ck.out[0usize].node_targets[usize.from(val_node)])
+            if !ck.out[0usize].fns[fidx].has_body {
+                let fn_name = intern.get(strings, ck.out[0usize].fns[fidx].name)
+                let emsg = String.fmt("capability handler function '{}' has no body", fn_name)
+                diag.error(inout diags, "E_SEMA_EXTERN_FN_UNSUPPORTED", val_sp, String.as_str(emsg))
+            }
+        }
+        if (vty != types.TY_ERROR) and (vty != types.TY_NEVER) {
+            if types.kind_of(ck.out[0usize].types, vty) != types.TK_FN_TYPE {
+                let hmsg = String.fmt("handler for '{}.{}' must be a concrete function name or closure", String.as_str(cap_name), fname)
+                diag.error(inout diags, "E_SEMA_CAP_HANDLER", val_sp, String.as_str(hmsg))
+            } else {
+                let fti_p = usize.from(types.payload_of(ck.out[0usize].types, vty))
+                let fkind = ck.out[0usize].types.fn_types[fti_p].kind
+                if !is_fn_val {
+                    if is_par_cap {
+                        if fkind != types.CLOSURE_PAR_FN {
+                            let kmsg = String.fmt("handler for 'par cap' method '{}.{}' must be a 'par fn' closure", String.as_str(cap_name), fname)
+                            diag.error(inout diags, "E_SEMA_CAP_HANDLER_SIG", val_sp, String.as_str(kmsg))
+                        }
+                    } else if is_mut_m {
+                        if (fkind == types.CLOSURE_PAR_FN_ONCE) or (fkind == types.CLOSURE_OWN_FN_ONCE) {
+                            let kmsg = String.fmt("single-shot closure cannot implement capability method '{}.{}'", String.as_str(cap_name), fname)
+                            diag.error(inout diags, "E_SEMA_CAP_HANDLER_SIG", val_sp, String.as_str(kmsg))
+                        }
+                    } else {
+                        if (fkind != types.CLOSURE_FN) and (fkind != types.CLOSURE_PAR_FN) and (fkind != types.CLOSURE_OWN_FN) {
+                            let kmsg = String.fmt("immutable capability method '{}.{}' cannot use a mutable or single-shot closure", String.as_str(cap_name), fname)
+                            diag.error(inout diags, "E_SEMA_CAP_HANDLER_SIG", val_sp, String.as_str(kmsg))
+                        }
+                    }
+                }
+                if Vec.len(ck.out[0usize].types.fn_types[fti_p].needs_caps) > 0usize {
+                    let nmsg = String.fmt("capability handler for '{}.{}' cannot declare additional 'needs' capabilities", String.as_str(cap_name), fname)
+                    diag.error(inout diags, "E_SEMA_CAP_HANDLER_NEEDS", val_sp, String.as_str(nmsg))
+                }
+                let fpn = Vec.len(ck.out[0usize].types.fn_types[fti_p].param_types)
+                if fpn != pn {
+                    let cmsg = String.fmt("handler expects {} parameters, but '{}.{}' requires {}", fpn, String.as_str(cap_name), fname, pn)
+                    diag.error(inout diags, "E_SEMA_CAP_HANDLER_SIG", val_sp, String.as_str(cmsg))
+                } else {
+                    for pi in 0usize..pn {
+                        let mpty = ck.out[0usize].caps[ci_u].methods[found_mi].params[pi].ty
+                        let mpm = ck.out[0usize].caps[ci_u].methods[found_mi].params[pi].mode
+                        let fpty = ck.out[0usize].types.fn_types[fti_p].param_types[pi]
+                        let fpm = if pi < Vec.len(ck.out[0usize].types.fn_types[fti_p].param_modes) {
+                            ck.out[0usize].types.fn_types[fti_p].param_modes[pi]
+                        } else {
+                            types.PARAM_IN
+                        }
+                        if (!sema_model.param_modes_abi_compat(ck.out[0usize].types, mpty, fpm, mpm)) or
+                            (!sema_model.types_compatible(ck.out[0usize].types, mpty, fpty)) {
+                            let pmsg = String.fmt("parameter {} of handler does not match '{}.{}'", pi + 1usize, String.as_str(cap_name), fname)
+                            diag.error(inout diags, "E_SEMA_CAP_HANDLER_SIG", val_sp, String.as_str(pmsg))
+                        }
+                    }
+                }
+                if !sema_model.types_compatible(ck.out[0usize].types, rty_m, ck.out[0usize].types.fn_types[fti_p].ret_type) {
+                    let rmsg = String.fmt("return type of handler does not match '{}.{}'", String.as_str(cap_name), fname)
+                    diag.error(inout diags, "E_SEMA_CAP_HANDLER_SIG", val_sp, String.as_str(rmsg))
+                }
+                let fety = ck.out[0usize].types.fn_types[fti_p].error_type
+                let err_match = ((ety_m == types.TY_ERROR) and (fety == types.TY_ERROR)) or
+                    ((ety_m != types.TY_ERROR) and (fety != types.TY_ERROR) and
+                        sema_model.types_compatible(ck.out[0usize].types, ety_m, fety))
+                if !err_match {
+                    let emsg = String.fmt("'fails' clause of handler does not match '{}.{}'", String.as_str(cap_name), fname)
+                    diag.error(inout diags, "E_SEMA_CAP_HANDLER_SIG", val_sp, String.as_str(emsg))
+                }
+            }
+        }
+        sema_ownership.merge_node_origin(inout ck, expr, val_node)
+        let cur_co_n = Vec.len(ck.cap_origin_nodes)
+        for oi in 0usize..cur_co_n {
+            if ck.cap_origin_nodes[oi] == val_node {
+                let olid = ck.cap_origin_lids[oi]
+                let omut = ck.cap_origin_muts[oi]
+                Vec.push(inout ck.cap_origin_nodes, expr)
+                Vec.push(inout ck.cap_origin_lids, olid)
+                Vec.push(inout ck.cap_origin_muts, omut)
+            }
+        }
+        if is_fn_val {
+            let vfidx = ck.out[0usize].node_targets[usize.from(val_node)]
+            sema_model.set_node(inout ck, fi, vty, sema_model.TGT_FN_VALUE, vfidx)
+        } else {
+            sema_model.set_node(inout ck, fi, vty, sema_model.TGT_NONE, 0u32)
+        }
+    }
+    for mi in 0usize..mn {
+        if seen[mi] == 0u8 {
+            let mname = intern.get(strings, ck.out[0usize].caps[ci_u].methods[mi].name)
+            let mmsg = String.fmt("missing handler for method '{}' in capability '{}'", mname, String.as_str(cap_name))
+            diag.error(inout diags, "E_SEMA_MISSING_FIELD", sp, String.as_str(mmsg))
+        }
+    }
+    sema_model.set_node(inout ck, expr, sty, sema_model.TGT_CAP_HANDLER_LIT, cid)
+    sty
+}
+
+fn process_cap_handler_decls(
+    inout ck: sema_model.Checker,
+    inout pool: ast.AstPool,
+    in prog: modules.Program,
+    inout strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) needs Alloc {
+    let mod_count = Vec.len(prog.modules)
+    for mi in 0usize..mod_count {
+        let mod_id = u32.trunc(mi)
+        ck.cur_mod = mod_id
+        let file_root = prog.modules[mi].file_root
+        if file_root == ast.INVALID_NODE { continue }
+        let ds = pool.a[usize.from(file_root)]
+        let dc = pool.b[usize.from(file_root)]
+        for di in 0u32..dc {
+            let decl = sema_model.list_item(pool, ds, di)
+            if (decl == ast.INVALID_NODE) or (pool.kinds[usize.from(decl)] != ast.NODE_CAP_HANDLER_DECL) {
+                continue
+            }
+            if !target_info.eval_decl_target_attrs(pool, strings, decl, prog.target, false, inout diags) {
+                continue
+            }
+            let hname_sym = pool.names[usize.from(decl)]
+            let hname_owned = String.from_str(intern.get(strings, hname_sym))
+            let hname_s = String.as_str(hname_owned)
+            let is_pub = (pool.flags[usize.from(decl)] & ast.FLAG_PUB) != 0u32
+            let cap_ty_node = pool.c[usize.from(decl)]
+            let cap_ty = sema_decls.resolve_type(inout ck, pool, prog, cap_ty_node, inout strings, inout diags)
+            if cap_ty == types.TY_ERROR { continue }
+            if types.kind_of(ck.out[0usize].types, cap_ty) != types.TK_CAP_HANDLER {
+                let ts = types.format_type(ck.out[0usize].types, cap_ty, strings)
+                let msg = String.fmt("named handler target '{}' is not a capability", String.as_str(ts))
+                diag.error(inout diags, "E_SEMA_CAP_HANDLER", ast.span_of(pool, cap_ty_node), String.as_str(msg))
+                continue
+            }
+            let cp = usize.from(types.payload_of(ck.out[0usize].types, cap_ty))
+            let cid = ck.out[0usize].types.cap_handlers[cp].cap_id
+            let ci_u = usize.from(cid)
+            let cap_name_owned = String.from_str(String.as_str(ck.out[0usize].caps[ci_u].name_str))
+            let cap_name_s = String.as_str(cap_name_owned)
+            let is_par_cap = ck.out[0usize].caps[ci_u].is_par
+            if ck.out[0usize].caps[ci_u].is_builtin and (Vec.len(ck.out[0usize].caps[ci_u].methods) == 0usize) {
+                let msg = String.fmt("built-in capability '{}' does not support named handlers", cap_name_s)
+                diag.error(inout diags, "E_SEMA_CAP_HANDLER", ast.span_of(pool, cap_ty_node), String.as_str(msg))
+                continue
+            }
+
+            var dup_h = false
+            for ei in 0usize..Vec.len(ck.envs[mi].cap_handler_ids) {
+                let eh = usize.from(ck.envs[mi].cap_handler_ids[ei])
+                if (ck.out[0usize].cap_handler_decls[eh].cap_id == cid) and
+                    (ck.out[0usize].cap_handler_decls[eh].name == hname_sym) {
+                    let msg = String.fmt("duplicate capability handler '{}.{}'", cap_name_s, hname_s)
+                    diag.error(inout diags, "E_SEMA_DUPLICATE_DECL", ast.span_of(pool, decl), String.as_str(msg))
+                    dup_h = true
+                    break
+                }
+            }
+            if dup_h { continue }
+
+            let hid = u32.trunc(Vec.len(ck.out[0usize].cap_handler_decls))
+            var hparams = Vec.[sema_model.FnParamInfo].new()
+            var hparam_nodes = Vec.[u32].new()
+            var seen_hp = Vec.[u32].new()
+            var hneeds = Vec.[u32].new()
+            var method_nodes = Vec.[u32].new()
+
+            let ls = pool.a[usize.from(decl)]
+            let lc = pool.b[usize.from(decl)]
+            for li in 0u32..lc {
+                let item = sema_model.list_item(pool, ls, li)
+                if item == ast.INVALID_NODE { continue }
+                let ik = pool.kinds[usize.from(item)]
+                if ik == ast.NODE_PARAM {
+                    let pname = pool.names[usize.from(item)]
+                    if sema_model.vec_contains_u32(seen_hp, pname) {
+                        let dmsg = String.fmt("duplicate handler parameter '{}'", intern.get(strings, pname))
+                        diag.error(inout diags, "E_SEMA_DUPLICATE_PARAM", ast.span_of(pool, item), String.as_str(dmsg))
+                        continue
+                    }
+                    Vec.push(inout seen_hp, pname)
+                    let pty = sema_decls.resolve_type(inout ck, pool, prog, pool.a[usize.from(item)], inout strings, inout diags)
+                    let pf = pool.flags[usize.from(item)]
+                    var pm = types.PARAM_IN
+                    if (pf & ast.FLAG_INOUT) != 0u32 { pm = types.PARAM_INOUT }
+                    else if (pf & ast.FLAG_MOVE) != 0u32 { pm = types.PARAM_MOVE }
+                    else if (pf & ast.FLAG_IN) != 0u32 { pm = types.PARAM_IN_BORROW }
+                    if (pty != types.TY_ERROR) and types.is_linear(ck.out[0usize].types, pty) {
+                        let lmsg = String.fmt("capability handler parameter '{}' cannot have linear type", intern.get(strings, pname))
+                        diag.error(inout diags, "E_SEMA_CAP_HANDLER_SIG", ast.span_of(pool, item), String.as_str(lmsg))
+                    }
+                    if is_par_cap {
+                        if pm == types.PARAM_INOUT {
+                            let imsg = String.fmt("handler for 'par cap' '{}' cannot take 'inout' parameter '{}'", cap_name_s, intern.get(strings, pname))
+                            diag.error(inout diags, "E_SEMA_CAP_HANDLER_SIG", ast.span_of(pool, item), String.as_str(imsg))
+                        } else if (pty != types.TY_ERROR) and
+                            (types.is_view(ck.out[0usize].types, pty) or (!types.is_send(ck.out[0usize].types, pty)) or (!types.is_share(ck.out[0usize].types, pty))) {
+                            let smsg = String.fmt("parameter '{}' of 'par cap' handler must satisfy Send + Share", intern.get(strings, pname))
+                            diag.error(inout diags, "E_SEMA_NOT_SEND", ast.span_of(pool, item), String.as_str(smsg))
+                        }
+                    }
+                    sema_model.set_node_ty(inout ck, item, pty)
+                    Vec.push(inout hparams, sema_model.make_param(pname, pty, pm, 0u32))
+                    Vec.push(inout hparam_nodes, item)
+                } else if ik == ast.NODE_NEEDS_ITEM {
+                    if (pool.flags[usize.from(item)] & ast.FLAG_REST) != 0u32 {
+                        diag.error(inout diags, "E_SEMA_CAP_HANDLER_NEEDS", ast.span_of(pool, item), "named capability handlers do not support polymorphic '..' needs")
+                        continue
+                    }
+                    let _ = sema_decls.resolve_cap_by_path(ck, prog, pool.names[usize.from(item)], ast.span_of(pool, item), inout strings, inout diags, inout hneeds)
+                } else if ik == ast.NODE_FN_DECL {
+                    if target_info.eval_decl_target_attrs(pool, strings, item, prog.target, false, inout diags) {
+                        Vec.push(inout method_nodes, item)
+                    }
+                }
+            }
+            // Deduplicate hneeds in deterministic order.
+            var dedup_needs = Vec.[u32].new()
+            for ni in 0usize..Vec.len(hneeds) {
+                if !sema_model.vec_contains_u32(dedup_needs, hneeds[ni]) {
+                    Vec.push(inout dedup_needs, hneeds[ni])
+                }
+            }
+            if is_par_cap {
+                for ni in 0usize..Vec.len(dedup_needs) {
+                    let ncid = dedup_needs[ni]
+                    if (ncid == sema_model.CAP_SCRATCH) or (ncid == sema_model.CAP_RNG) or
+                        ((ncid >= sema_model.FIRST_USER_CAP) and (!ck.out[0usize].caps[usize.from(ncid)].is_par)) {
+                        let pmsg = String.fmt("'par cap' handler '{}.{}' cannot require non-parallel capability '{}'", cap_name_s, hname_s, String.as_str(ck.out[0usize].caps[usize.from(ncid)].name_str))
+                        diag.error(inout diags, "E_SEMA_PAR_CAP_VIOLATION", ast.span_of(pool, decl), String.as_str(pmsg))
+                    }
+                }
+            }
+
+            let mn = Vec.len(ck.out[0usize].caps[ci_u].methods)
+            var method_fn_ids = Vec.[u32].with_capacity(mn)
+            var method_decl_nodes = Vec.[u32].with_capacity(mn)
+            var seen_m = Vec.[u8].with_capacity(mn)
+            for _ in 0usize..mn {
+                Vec.push(inout method_fn_ids, sema_model.INVALID_INDEX)
+                Vec.push(inout method_decl_nodes, ast.INVALID_NODE)
+                Vec.push(inout seen_m, 0u8)
+            }
+
+            for mni in 0usize..Vec.len(method_nodes) {
+                let mnode = method_nodes[mni]
+                let mname_sym = pool.names[usize.from(mnode)]
+                let mname_owned = String.from_str(intern.get(strings, mname_sym))
+                let mname_s = String.as_str(mname_owned)
+                if sema_model.has_gen_params(pool, mnode) {
+                    let gmsg = String.fmt("capability handler method '{}.{}' cannot declare generic parameters", cap_name_s, mname_s)
+                    diag.error(inout diags, "E_SEMA_CAP_HANDLER_SIG", ast.span_of(pool, mnode), String.as_str(gmsg))
+                    continue
+                }
+                var match_idx = mn
+                for k in 0usize..mn {
+                    if ck.out[0usize].caps[ci_u].methods[k].name == mname_sym {
+                        match_idx = k
+                        break
+                    }
+                }
+                if match_idx == mn {
+                    let umsg = String.fmt("capability '{}' has no method '{}'", cap_name_s, mname_s)
+                    diag.error(inout diags, "E_SEMA_UNKNOWN_FIELD", ast.span_of(pool, mnode), String.as_str(umsg))
+                    continue
+                }
+                if seen_m[match_idx] != 0u8 {
+                    let dmsg = String.fmt("duplicate method '{}' in capability handler '{}.{}'", mname_s, cap_name_s, hname_s)
+                    diag.error(inout diags, "E_SEMA_DUPLICATE_FIELD_INIT", ast.span_of(pool, mnode), String.as_str(dmsg))
+                    continue
+                }
+                seen_m[match_idx] = 1u8
+                method_decl_nodes[match_idx] = mnode
+
+                let cm_is_mut = ck.out[0usize].caps[ci_u].methods[match_idx].is_mut
+                let cm_ret = ck.out[0usize].caps[ci_u].methods[match_idx].return_type
+                let cm_err = ck.out[0usize].caps[ci_u].methods[match_idx].error_type
+                let cm_pn = Vec.len(ck.out[0usize].caps[ci_u].methods[match_idx].params)
+                let mf = pool.flags[usize.from(mnode)]
+                let m_is_mut = (mf & ast.FLAG_MUT) != 0u32
+                let m_is_par = (mf & ast.FLAG_PAR) != 0u32
+                if is_par_cap and m_is_mut {
+                    let msg = String.fmt("handler method for 'par cap' '{}.{}' cannot be declared 'mut fn'", cap_name_s, mname_s)
+                    diag.error(inout diags, "E_SEMA_CAP_HANDLER_SIG", ast.span_of(pool, mnode), String.as_str(msg))
+                } else if (!cm_is_mut) and m_is_mut {
+                    let msg = String.fmt("immutable capability method '{}.{}' cannot be implemented as 'mut fn'", cap_name_s, mname_s)
+                    diag.error(inout diags, "E_SEMA_CAP_HANDLER_SIG", ast.span_of(pool, mnode), String.as_str(msg))
+                } else if cm_is_mut and (!m_is_mut) {
+                    let msg = String.fmt("mutable capability method '{}.{}' must be declared 'mut fn'", cap_name_s, mname_s)
+                    diag.error(inout diags, "E_SEMA_CAP_HANDLER_SIG", ast.span_of(pool, mnode), String.as_str(msg))
+                }
+                if is_par_cap and (!m_is_par) {
+                    let msg = String.fmt("handler method for 'par cap' '{}.{}' must be declared 'par fn'", cap_name_s, mname_s)
+                    diag.error(inout diags, "E_SEMA_CAP_HANDLER_SIG", ast.span_of(pool, mnode), String.as_str(msg))
+                }
+                if (!is_par_cap) and m_is_par {
+                    let msg = String.fmt("non-parallel capability method '{}.{}' cannot be declared 'par fn'", cap_name_s, mname_s)
+                    diag.error(inout diags, "E_SEMA_CAP_HANDLER_SIG", ast.span_of(pool, mnode), String.as_str(msg))
+                }
+
+                var mparams = Vec.[sema_model.FnParamInfo].new()
+                var mparam_nodes = Vec.[u32].new()
+                let ms = pool.a[usize.from(mnode)]
+                let mc = pool.b[usize.from(mnode)]
+                for j in 0u32..mc {
+                    let pitem = sema_model.list_item(pool, ms, j)
+                    if (pitem == ast.INVALID_NODE) or (pool.kinds[usize.from(pitem)] != ast.NODE_PARAM) { continue }
+                    let mpname = pool.names[usize.from(pitem)]
+                    if sema_model.vec_contains_u32(seen_hp, mpname) {
+                        let dmsg = String.fmt("method parameter '{}' shadows capability handler parameter", intern.get(strings, mpname))
+                        diag.error(inout diags, "E_SEMA_DUPLICATE_PARAM", ast.span_of(pool, pitem), String.as_str(dmsg))
+                    }
+                    let mpty = sema_decls.resolve_type(inout ck, pool, prog, pool.a[usize.from(pitem)], inout strings, inout diags)
+                    let mpf = pool.flags[usize.from(pitem)]
+                    var mpm = types.PARAM_IN
+                    if (mpf & ast.FLAG_INOUT) != 0u32 { mpm = types.PARAM_INOUT }
+                    else if (mpf & ast.FLAG_MOVE) != 0u32 { mpm = types.PARAM_MOVE }
+                    else if (mpf & ast.FLAG_IN) != 0u32 { mpm = types.PARAM_IN_BORROW }
+                    sema_model.set_node_ty(inout ck, pitem, mpty)
+                    Vec.push(inout mparams, sema_model.make_param(mpname, mpty, mpm, 0u32))
+                    Vec.push(inout mparam_nodes, pitem)
+                }
+                let mret = if pool.c[usize.from(mnode)] != ast.INVALID_NODE {
+                    sema_decls.resolve_type(inout ck, pool, prog, pool.c[usize.from(mnode)], inout strings, inout diags)
+                } else {
+                    types.TY_UNIT
+                }
+                var m_needs = Vec.[u32].new()
+                var m_fails = Vec.[u32].new()
+                let merr = sema_decls.resolve_fn_effects(inout ck, pool, prog, mnode, inout m_needs, inout m_fails, inout strings, inout diags)
+                if Vec.len(m_needs) > 0usize {
+                    let nmsg = String.fmt("capability handler method '{}.{}' cannot declare 'needs' capabilities", cap_name_s, mname_s)
+                    diag.error(inout diags, "E_SEMA_CAP_HANDLER_NEEDS", ast.span_of(pool, mnode), String.as_str(nmsg))
+                }
+                if Vec.len(mparams) != cm_pn {
+                    let cmsg = String.fmt("handler method '{}' expects {} parameters, but '{}.{}' requires {}", mname_s, Vec.len(mparams), cap_name_s, mname_s, cm_pn)
+                    diag.error(inout diags, "E_SEMA_CAP_HANDLER_SIG", ast.span_of(pool, mnode), String.as_str(cmsg))
+                } else {
+                    for pi in 0usize..cm_pn {
+                        let cpty = ck.out[0usize].caps[ci_u].methods[match_idx].params[pi].ty
+                        let cpm = ck.out[0usize].caps[ci_u].methods[match_idx].params[pi].mode
+                        if (!sema_model.param_modes_abi_compat(ck.out[0usize].types, cpty, mparams[pi].mode, cpm)) or
+                            (!sema_model.types_compatible(ck.out[0usize].types, cpty, mparams[pi].ty)) {
+                            let pmsg = String.fmt("parameter {} of handler method '{}' does not match '{}.{}'", pi + 1usize, mname_s, cap_name_s, mname_s)
+                            diag.error(inout diags, "E_SEMA_CAP_HANDLER_SIG", ast.span_of(pool, mnode), String.as_str(pmsg))
+                        }
+                    }
+                }
+                if !sema_model.types_compatible(ck.out[0usize].types, cm_ret, mret) {
+                    let rmsg = String.fmt("return type of handler method '{}' does not match '{}.{}'", mname_s, cap_name_s, mname_s)
+                    diag.error(inout diags, "E_SEMA_CAP_HANDLER_SIG", ast.span_of(pool, mnode), String.as_str(rmsg))
+                }
+                let err_ok = ((cm_err == types.TY_ERROR) and (merr == types.TY_ERROR)) or
+                    ((cm_err != types.TY_ERROR) and (merr != types.TY_ERROR) and sema_model.types_compatible(ck.out[0usize].types, cm_err, merr))
+                if !err_ok {
+                    let emsg = String.fmt("'fails' clause of handler method '{}' does not match '{}.{}'", mname_s, cap_name_s, mname_s)
+                    diag.error(inout diags, "E_SEMA_CAP_HANDLER_SIG", ast.span_of(pool, mnode), String.as_str(emsg))
+                }
+
+                // Synthesize a top-level FnDecl and FnInfo with [handler_params..., method_params...].
+                let synth_name = String.fmt("__stria_caph_{}_{}", hid, mname_s)
+                let synth_sym = intern.intern(inout strings, String.as_str(synth_name))
+                var synth_items = Vec.[u32].with_capacity(Vec.len(hparams) + Vec.len(mparam_nodes))
+                var synth_params = Vec.[sema_model.FnParamInfo].with_capacity(Vec.len(hparams) + Vec.len(mparams))
+                for hi in 0usize..Vec.len(hparams) {
+                    var hp = hparams[hi]
+                    if hp.mode == types.PARAM_INOUT {
+                        hp.mode = if cm_is_mut { types.PARAM_INOUT } else { types.PARAM_IN_BORROW }
+                    } else if (hp.mode == types.PARAM_MOVE) or
+                        ((hp.mode == types.PARAM_IN) and types.needs_drop_cached(inout ck.out[0usize].types, hp.ty)) {
+                        hp.mode = types.PARAM_IN_BORROW
+                    }
+                    var spf: u32 = 0u32
+                    if hp.mode == types.PARAM_INOUT { spf = ast.FLAG_INOUT }
+                    else if hp.mode == types.PARAM_IN_BORROW { spf = ast.FLAG_IN }
+                    let hp_sp = ast.span_of(pool, hparam_nodes[hi])
+                    let sp_node = ast.add(inout pool, ast.NODE_PARAM, hp_sp, hp.name, spf, ast.INVALID_NODE, 0u32, 0u32, 0u32)
+                    Vec.push(inout synth_items, sp_node)
+                    Vec.push(inout synth_params, hp)
+                }
+                for pi in 0usize..Vec.len(mparams) {
+                    Vec.push(inout synth_items, mparam_nodes[pi])
+                    Vec.push(inout synth_params, mparams[pi])
+                }
+                let synth_list = ast.add_list(inout pool, Vec.as_slice(synth_items))
+                let mn_sp = ast.span_of(pool, mnode)
+                let mn_c = pool.c[usize.from(mnode)]
+                let mn_extra = pool.extra[usize.from(mnode)]
+                let synth_decl = ast.add(
+                    inout pool,
+                    ast.NODE_FN_DECL,
+                    mn_sp,
+                    synth_sym,
+                    0u32,
+                    synth_list.start,
+                    synth_list.count,
+                    mn_c,
+                    mn_extra,
+                )
+                sema_model.ensure_node_slots(inout ck, synth_decl)
+                let fn_idx = u32.trunc(Vec.len(ck.out[0usize].fns))
+                var fn_needs_copy = sema_model.copy_vec_u32(dedup_needs)
+                Vec.push(
+                    inout ck.out[0usize].fns,
+                    sema_model.FnInfo.{
+                        name: synth_sym,
+                        decl_node: synth_decl,
+                        module_id: mod_id,
+                        params: move synth_params,
+                        return_type: mret,
+                        needs_caps: move fn_needs_copy,
+                        fail_types: move m_fails,
+                        error_type: merr,
+                        is_pub: is_pub,
+                        has_body: pool.extra[usize.from(mnode)] != ast.INVALID_NODE,
+                        is_generic_inst: false,
+                        is_impl_method: false,
+                        is_synthetic_cap_handler_method: true,
+                        impl_owner_type: types.TY_ERROR,
+                        is_extern_c: false,
+                        is_from_header: false,
+                        is_overlay_wrapper: false,
+                        overlay_wrapper_idx: sema_model.INVALID_INDEX,
+                        is_kernel: false,
+                        kernel_idx: sema_model.INVALID_INDEX,
+                        is_tailcall: false,
+                        has_shader_handle_param: false,
+                        uses_fragment_only_ops: false,
+                        requires_exprs: Vec.[u32].new(),
+                        ensures_exprs: Vec.[u32].new(),
+                        ensures_result_local_id: 0u32,
+                        extern_symbol: String.new(),
+                        extern_link_lib: String.new(),
+                        extern_variadic_after: 0u32,
+                    },
+                )
+                sema_model.set_node(inout ck, synth_decl, mret, sema_model.TGT_FN, fn_idx)
+                sema_model.set_node(inout ck, mnode, mret, sema_model.TGT_FN, fn_idx)
+                Vec.push(inout ck.synthetic_cap_handler_fn_syms, synth_sym)
+                Vec.push(inout ck.synthetic_cap_handler_fn_ids, fn_idx)
+                method_fn_ids[match_idx] = fn_idx
+            }
+
+            for k in 0usize..mn {
+                if seen_m[k] == 0u8 {
+                    let mname = intern.get(strings, ck.out[0usize].caps[ci_u].methods[k].name)
+                    let mmsg = String.fmt("missing handler for method '{}' in capability '{}'", mname, cap_name_s)
+                    diag.error(inout diags, "E_SEMA_MISSING_FIELD", ast.span_of(pool, decl), String.as_str(mmsg))
+                }
+            }
+
+            Vec.push(
+                inout ck.out[0usize].cap_handler_decls,
+                sema_model.CapHandlerDeclInfo.{
+                    id: hid,
+                    name: hname_sym,
+                    name_str: String.from_str(hname_s),
+                    decl_node: decl,
+                    module_id: mod_id,
+                    is_pub: is_pub,
+                    cap_id: cid,
+                    params: move hparams,
+                    needs_caps: move dedup_needs,
+                    method_fn_ids: move method_fn_ids,
+                    method_decl_nodes: move method_decl_nodes,
+                },
+            )
+            Vec.push(inout ck.envs[mi].cap_handler_ids, hid)
+            sema_model.set_node(inout ck, decl, cap_ty, sema_model.TGT_CAP_HANDLER_LIT, cid)
+        }
+    }
+}
+
+fn lookup_named_cap_handler(
+    in ck: sema_model.Checker,
+    in prog: modules.Program,
+    full_path: Str,
+    sp: source.Span,
+    report_err: bool,
+    inout strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) -> u32 needs Alloc {
+    let n = Slice.len(full_path)
+    var last_dot = n
+    for i in 0usize..n {
+        if full_path[i] == '.' {
+            last_dot = i
+        }
+    }
+    if last_dot == n {
+        if report_err {
+            let msg = String.fmt("expected 'Cap.Handler' in 'with' binding, got '{}'", full_path)
+            diag.error(inout diags, "E_SEMA_UNKNOWN_CAP_HANDLER", sp, String.as_str(msg))
+        }
+        return sema_model.INVALID_INDEX
+    }
+    let prefix = Slice.sub(full_path, 0usize, last_dot)
+    let hname = Slice.sub(full_path, last_dot + 1usize, n)
+    var first_dot = Slice.len(prefix)
+    for i in 0usize..Slice.len(prefix) {
+        if prefix[i] == '.' {
+            first_dot = i
+            break
+        }
+    }
+    if first_dot < Slice.len(prefix) {
+        let mod_alias = Slice.sub(prefix, 0usize, first_dot)
+        let cap_name = Slice.sub(prefix, first_dot + 1usize, Slice.len(prefix))
+        let alias_sym = intern.intern(inout strings, mod_alias)
+        match sema_model.find_import_target_in(ck, prog, ck.cur_mod, alias_sym) {
+            .Some(tmod) => {
+                let tu = usize.from(tmod)
+                for hi in 0usize..Vec.len(ck.envs[tu].cap_handler_ids) {
+                    let hid = ck.envs[tu].cap_handler_ids[hi]
+                    let hiu = usize.from(hid)
+                    let cid_u = usize.from(ck.out[0usize].cap_handler_decls[hiu].cap_id)
+                    if (String.as_str(ck.out[0usize].cap_handler_decls[hiu].name_str) == hname) and
+                        (cid_u < Vec.len(ck.out[0usize].caps)) and
+                        (String.as_str(ck.out[0usize].caps[cid_u].name_str) == cap_name) {
+                        if report_err {
+                            if (tmod != ck.cur_mod) and (!ck.out[0usize].cap_handler_decls[hiu].is_pub) {
+                                let pmsg = String.fmt("capability handler '{}.{}' in module '{}' is private", cap_name, hname, String.as_str(prog.modules[tu].path_str))
+                                diag.error_with_hint(inout diags, "E_SEMA_PRIVATE_ITEM", sp, String.as_str(pmsg), "mark the declaration `pub` to export it")
+                            }
+                            if (!ck.out[0usize].caps[cid_u].is_builtin) and (ck.out[0usize].caps[cid_u].module_id != ck.cur_mod) and (!ck.out[0usize].caps[cid_u].is_pub) {
+                                let cmsg = String.fmt("capability '{}' is private", cap_name)
+                                diag.error_with_hint(inout diags, "E_SEMA_PRIVATE_ITEM", sp, String.as_str(cmsg), "mark the declaration `pub` to export it")
+                            }
+                        }
+                        return hid
+                    }
+                }
+                // Also support handlers declared in current module for an imported capability.
+                var tmp_diags = diag.new()
+                var tmp_caps = Vec.[u32].new()
+                let pref_sym = intern.intern(inout strings, prefix)
+                let _ = sema_decls.resolve_cap_by_path(ck, prog, pref_sym, sp, inout strings, inout tmp_diags, inout tmp_caps)
+                if Vec.len(tmp_caps) == 1usize {
+                    let cid = tmp_caps[0usize]
+                    let cm = usize.from(ck.cur_mod)
+                    for hi in 0usize..Vec.len(ck.envs[cm].cap_handler_ids) {
+                        let hid = ck.envs[cm].cap_handler_ids[hi]
+                        let hiu = usize.from(hid)
+                        if (ck.out[0usize].cap_handler_decls[hiu].cap_id == cid) and
+                            (String.as_str(ck.out[0usize].cap_handler_decls[hiu].name_str) == hname) {
+                            return hid
+                        }
+                    }
+                }
+                if report_err {
+                    let msg = String.fmt("module '{}' has no capability handler '{}.{}'", String.as_str(prog.modules[tu].path_str), cap_name, hname)
+                    diag.error(inout diags, "E_SEMA_UNKNOWN_CAP_HANDLER", sp, String.as_str(msg))
+                }
+                return sema_model.INVALID_INDEX
+            }
+            .None => {
+                if report_err {
+                    let msg = String.fmt("unknown capability handler '{}'", full_path)
+                    diag.error(inout diags, "E_SEMA_UNKNOWN_CAP_HANDLER", sp, String.as_str(msg))
+                }
+                return sema_model.INVALID_INDEX
+            }
+        }
+    }
+
+    var caps = Vec.[u32].new()
+    let pref_sym = intern.intern(inout strings, prefix)
+    if report_err {
+        let _ = sema_decls.resolve_cap_by_path(ck, prog, pref_sym, sp, inout strings, inout diags, inout caps)
+    } else {
+        var tmp_diags = diag.new()
+        let _ = sema_decls.resolve_cap_by_path(ck, prog, pref_sym, sp, inout strings, inout tmp_diags, inout caps)
+    }
+    if Vec.len(caps) != 1usize {
+        return sema_model.INVALID_INDEX
+    }
+    let cid = caps[0usize]
+    let cm = usize.from(ck.cur_mod)
+    for hi in 0usize..Vec.len(ck.envs[cm].cap_handler_ids) {
+        let hid = ck.envs[cm].cap_handler_ids[hi]
+        let hiu = usize.from(hid)
+        if (ck.out[0usize].cap_handler_decls[hiu].cap_id == cid) and
+            (String.as_str(ck.out[0usize].cap_handler_decls[hiu].name_str) == hname) {
+            return hid
+        }
+    }
+    if report_err {
+        let msg = String.fmt("capability '{}' has no handler '{}'", String.as_str(ck.out[0usize].caps[usize.from(cid)].name_str), hname)
+        diag.error(inout diags, "E_SEMA_UNKNOWN_CAP_HANDLER", sp, String.as_str(msg))
+    }
+    sema_model.INVALID_INDEX
+}
+
+fn lower_named_cap_bind_single(
+    inout ck: sema_model.Checker,
+    inout pool: ast.AstPool,
+    in prog: modules.Program,
+    bind: u32,
+    inout strings: intern.StringInterner,
+) needs Alloc {
+    let bi = usize.from(bind)
+    if (bind == ast.INVALID_NODE) or (pool.kinds[bi] != ast.NODE_CAP_BIND) or
+        ((pool.flags[bi] & ast.FLAG_NAMED_HANDLER) == 0u32) or (pool.a[bi] != ast.INVALID_NODE) {
+        return
+    }
+    let sp = ast.span_of(pool, bind)
+    let full_path = String.from_str(intern.get(strings, pool.names[bi]))
+    var tmp_diags = diag.new()
+    let hid = lookup_named_cap_handler(ck, prog, String.as_str(full_path), sp, false, inout strings, inout tmp_diags)
+    if hid == sema_model.INVALID_INDEX {
+        return
+    }
+    let hi_u = usize.from(hid)
+    let cid = ck.out[0usize].cap_handler_decls[hi_u].cap_id
+    let ci_u = usize.from(cid)
+    let pn = Vec.len(ck.out[0usize].cap_handler_decls[hi_u].params)
+    let arg_start = pool.b[bi]
+    let arg_count = pool.c[bi]
+    if usize.from(arg_count) != pn {
+        return
+    }
+    let mn = Vec.len(ck.out[0usize].caps[ci_u].methods)
+    for mi in 0usize..mn {
+        if (mi >= Vec.len(ck.out[0usize].cap_handler_decls[hi_u].method_fn_ids)) or
+            (ck.out[0usize].cap_handler_decls[hi_u].method_fn_ids[mi] == sema_model.INVALID_INDEX) {
+            return
+        }
+    }
+
+    var ab_kinds = Vec.[u8].with_capacity(pn)
+    var ab_places = Vec.[u32].with_capacity(pn)
+    var ab_syms = Vec.[u32].with_capacity(pn)
+    var pre_stmts = Vec.[u32].new()
+
+    for pi in 0usize..pn {
+        let arg_node = sema_model.list_item(pool, arg_start, u32.trunc(pi))
+        let arg_expr = pool.a[usize.from(arg_node)]
+        let arg_sp = ast.span_of(pool, arg_node)
+        let hp_mode = ck.out[0usize].cap_handler_decls[hi_u].params[pi].mode
+        let hp_ty = ck.out[0usize].cap_handler_decls[hi_u].params[pi].ty
+        let borrow_mode = (hp_mode == types.PARAM_IN_BORROW) or
+            ((hp_mode == types.PARAM_IN) and (hp_ty != types.TY_ERROR) and
+                types.needs_drop_cached(inout ck.out[0usize].types, hp_ty))
+        if hp_mode == types.PARAM_INOUT {
+            Vec.push(inout ab_kinds, 1u8)
+            Vec.push(inout ab_places, arg_expr)
+            Vec.push(inout ab_syms, intern.INVALID_SYM)
+        } else if borrow_mode and is_pure_place_ast(pool, arg_expr) {
+            Vec.push(inout ab_kinds, 2u8)
+            Vec.push(inout ab_places, arg_expr)
+            Vec.push(inout ab_syms, intern.INVALID_SYM)
+        } else {
+            let tmp_name = String.fmt("__cap_arg_{}", ck.cap_bind_tmp_counter)
+            ck.cap_bind_tmp_counter = ck.cap_bind_tmp_counter + 1u32
+            let tmp_sym = intern.intern(inout strings, String.as_str(tmp_name))
+            let pat_node = ast.add(inout pool, ast.NODE_PATTERN_PATH, arg_sp, tmp_sym, 0u32, 0u32, 0u32, ast.INVALID_NODE, 0u32)
+            let let_node = ast.add(inout pool, ast.NODE_LET_STMT, arg_sp, intern.INVALID_SYM, 0u32, pat_node, ast.INVALID_NODE, arg_expr, 0u32)
+            Vec.push(inout pre_stmts, let_node)
+            Vec.push(inout ab_kinds, 0u8)
+            Vec.push(inout ab_places, ast.INVALID_NODE)
+            Vec.push(inout ab_syms, tmp_sym)
+        }
+    }
+
+    var pre_block = ast.INVALID_NODE
+    if Vec.len(pre_stmts) > 0usize {
+        let pre_list = ast.add_list(inout pool, Vec.as_slice(pre_stmts))
+        pre_block = ast.add(inout pool, ast.NODE_BLOCK, sp, intern.INVALID_SYM, 0u32, pre_list.start, pre_list.count, 0u32, 0u32)
+    }
+
+    let direct_stateless = (pn == 0usize) and (Vec.len(ck.out[0usize].cap_handler_decls[hi_u].needs_caps) == 0usize)
+    let is_par_cap = ck.out[0usize].caps[ci_u].is_par
+    var field_inits = Vec.[u32].with_capacity(mn)
+    for mi in 0usize..mn {
+        let fn_idx = ck.out[0usize].cap_handler_decls[hi_u].method_fn_ids[mi]
+        let fn_sym = ck.out[0usize].fns[usize.from(fn_idx)].name
+        let m_name_sym = ck.out[0usize].caps[ci_u].methods[mi].name
+        let m_err_ty = ck.out[0usize].caps[ci_u].methods[mi].error_type
+        var val_expr = ast.INVALID_NODE
+        if direct_stateless {
+            val_expr = ast.add(inout pool, ast.NODE_IDENT_EXPR, sp, fn_sym, 0u32, 0u32, 0u32, 0u32, 0u32)
+        } else {
+            var lam_items = Vec.[u32].new()
+            var call_args = Vec.[u32].new()
+            for hi in 0usize..pn {
+                let fn_pm = ck.out[0usize].fns[usize.from(fn_idx)].params[hi].mode
+                var caf: u32 = 0u32
+                var cav = ast.INVALID_NODE
+                if ab_kinds[hi] == 1u8 {
+                    caf = if fn_pm == types.PARAM_INOUT { ast.FLAG_INOUT } else { ast.FLAG_IN }
+                    cav = ast.clone_subtree(inout pool, ab_places[hi])
+                } else if ab_kinds[hi] == 2u8 {
+                    caf = ast.FLAG_IN
+                    cav = ast.clone_subtree(inout pool, ab_places[hi])
+                } else {
+                    caf = if fn_pm == types.PARAM_IN_BORROW { ast.FLAG_IN } else { 0u32 }
+                    cav = ast.add(inout pool, ast.NODE_IDENT_EXPR, sp, ab_syms[hi], 0u32, 0u32, 0u32, 0u32, 0u32)
+                }
+                Vec.push(inout call_args, ast.add(inout pool, ast.NODE_CALL_ARG, sp, intern.INVALID_SYM, caf, cav, 0u32, 0u32, 0u32))
+            }
+            let mpn = Vec.len(ck.out[0usize].caps[ci_u].methods[mi].params)
+            for mpi in 0usize..mpn {
+                let mp_name = String.fmt("__cap_m{}", mpi)
+                let mp_sym = intern.intern(inout strings, String.as_str(mp_name))
+                let mpm = ck.out[0usize].caps[ci_u].methods[mi].params[mpi].mode
+                var pf: u32 = 0u32
+                var caf: u32 = 0u32
+                if mpm == types.PARAM_INOUT {
+                    pf = ast.FLAG_INOUT
+                    caf = ast.FLAG_INOUT
+                } else if mpm == types.PARAM_MOVE {
+                    pf = ast.FLAG_MOVE
+                } else if mpm == types.PARAM_IN_BORROW {
+                    pf = ast.FLAG_IN
+                    caf = ast.FLAG_IN
+                }
+                Vec.push(inout lam_items, ast.add(inout pool, ast.NODE_PARAM, sp, mp_sym, pf, ast.INVALID_NODE, 0u32, 0u32, 0u32))
+                var arg_ref = ast.add(inout pool, ast.NODE_IDENT_EXPR, sp, mp_sym, 0u32, 0u32, 0u32, 0u32, 0u32)
+                if mpm == types.PARAM_MOVE {
+                    arg_ref = ast.add(inout pool, ast.NODE_MOVE_EXPR, sp, intern.INVALID_SYM, 0u32, arg_ref, 0u32, 0u32, 0u32)
+                }
+                Vec.push(inout call_args, ast.add(inout pool, ast.NODE_CALL_ARG, sp, intern.INVALID_SYM, caf, arg_ref, 0u32, 0u32, 0u32))
+            }
+            let callee_id = ast.add(inout pool, ast.NODE_IDENT_EXPR, sp, fn_sym, 0u32, 0u32, 0u32, 0u32, 0u32)
+            let call_list = ast.add_list(inout pool, Vec.as_slice(call_args))
+            var call_node = ast.add(inout pool, ast.NODE_CALL_EXPR, sp, intern.INVALID_SYM, 0u32, call_list.start, call_list.count, callee_id, 0u32)
+            if m_err_ty != types.TY_ERROR {
+                call_node = ast.add(inout pool, ast.NODE_TRY_EXPR, sp, intern.INVALID_SYM, 0u32, call_node, 0u32, 0u32, 0u32)
+            }
+            let lam_list = ast.add_list(inout pool, Vec.as_slice(lam_items))
+            let lam_flags = if is_par_cap { ast.FLAG_PAR } else { 0u32 }
+            val_expr = ast.add(inout pool, ast.NODE_LAMBDA_EXPR, sp, intern.INVALID_SYM, lam_flags, lam_list.start, lam_list.count, ast.INVALID_NODE, call_node)
+        }
+        Vec.push(inout field_inits, ast.add(inout pool, ast.NODE_FIELD_INIT, sp, m_name_sym, 0u32, val_expr, 0u32, 0u32, 0u32))
+    }
+    let fi_list = ast.add_list(inout pool, Vec.as_slice(field_inits))
+    let handler_lit = ast.add(inout pool, ast.NODE_STRUCT_LIT_EXPR, sp, intern.INVALID_SYM, 0u32, fi_list.start, fi_list.count, ast.INVALID_NODE, 0u32)
+    pool.a[bi] = handler_lit
+    pool.extra[bi] = pre_block
+    if Vec.len(pool.kinds) > 0usize {
+        sema_model.ensure_node_slots(inout ck, u32.trunc(Vec.len(pool.kinds) - 1usize))
+    }
+}
+
+fn lower_named_cap_binds_in_node(
+    inout ck: sema_model.Checker,
+    inout pool: ast.AstPool,
+    in prog: modules.Program,
+    mod_id: u32,
+    root: u32,
+    inout strings: intern.StringInterner,
+) needs Alloc {
+    if (root == ast.INVALID_NODE) or (Vec.len(ck.out[0usize].cap_handler_decls) == 0usize) {
+        return
+    }
+    let prev_mod = ck.cur_mod
+    ck.cur_mod = mod_id
+    var stack = Vec.[u32].with_capacity(32usize)
+    Vec.push(inout stack, root)
+    loop {
+        if Vec.len(stack) == 0usize { break }
+        let node = match Vec.pop(inout stack) {
+            .Some(v) => v,
+            .None => { break },
+        }
+        let idx = usize.from(node)
+        if (node == ast.INVALID_NODE) or (idx >= Vec.len(pool.kinds)) { continue }
+        let k = pool.kinds[idx]
+        if k == ast.NODE_WITH_STMT {
+            let bs = pool.a[idx]
+            let bc = pool.b[idx]
+            let body = pool.c[idx]
+            Vec.push(inout stack, body)
+            for bi in 0u32..bc {
+                let bind = sema_model.list_item(pool, bs, bi)
+                if bind != ast.INVALID_NODE {
+                    let arg_s = pool.b[usize.from(bind)]
+                    let arg_c = pool.c[usize.from(bind)]
+                    for ai in 0u32..arg_c {
+                        let an = sema_model.list_item(pool, arg_s, ai)
+                        if an != ast.INVALID_NODE {
+                            Vec.push(inout stack, pool.a[usize.from(an)])
+                        }
+                    }
+                    if (pool.flags[usize.from(bind)] & ast.FLAG_NAMED_HANDLER) != 0u32 {
+                        lower_named_cap_bind_single(inout ck, inout pool, prog, bind, inout strings)
+                    } else {
+                        Vec.push(inout stack, pool.a[usize.from(bind)])
+                    }
+                }
+            }
+        } else if (k == ast.NODE_BLOCK) or (k == ast.NODE_TUPLE_EXPR) or (k == ast.NODE_ARRAY_EXPR) or (k == ast.NODE_RACE_EXPR) {
+            let s = pool.a[idx]
+            let c = pool.b[idx]
+            for i in 0u32..c {
+                Vec.push(inout stack, sema_model.list_item(pool, s, i))
+            }
+        } else if (k == ast.NODE_CALL_EXPR) or (k == ast.NODE_STRUCT_LIT_EXPR) or (k == ast.NODE_GENERIC_APPLY_EXPR) or (k == ast.NODE_MATCH_EXPR) {
+            Vec.push(inout stack, pool.c[idx])
+            let s = pool.a[idx]
+            let c = pool.b[idx]
+            for i in 0u32..c {
+                Vec.push(inout stack, sema_model.list_item(pool, s, i))
+            }
+        } else if (k == ast.NODE_MATCH_ARM) or (k == ast.NODE_IF_EXPR) or (k == ast.NODE_FOR_STMT) or (k == ast.NODE_WEAK_STMT) {
+            Vec.push(inout stack, pool.a[idx])
+            Vec.push(inout stack, pool.b[idx])
+            Vec.push(inout stack, pool.c[idx])
+        } else if k == ast.NODE_LET_STMT {
+            Vec.push(inout stack, pool.c[idx])
+        } else if k == ast.NODE_VAR_STMT {
+            Vec.push(inout stack, pool.b[idx])
+        } else if k == ast.NODE_LAMBDA_EXPR {
+            Vec.push(inout stack, pool.extra[idx])
+        } else if (k == ast.NODE_BINARY_EXPR) or (k == ast.NODE_RANGE_EXPR) or (k == ast.NODE_ASSIGN_STMT) or
+            (k == ast.NODE_COALESCE_EXPR) or (k == ast.NODE_INDEX_EXPR) or (k == ast.NODE_CATCH_EXPR) {
+            Vec.push(inout stack, pool.a[idx])
+            Vec.push(inout stack, pool.b[idx])
+        } else if (k == ast.NODE_UNARY_EXPR) or (k == ast.NODE_MOVE_EXPR) or (k == ast.NODE_FAIL_EXPR) or
+            (k == ast.NODE_TRY_EXPR) or (k == ast.NODE_DEFER_STMT) or (k == ast.NODE_ERRDEFER_STMT) or
+            (k == ast.NODE_RETURN_STMT) or (k == ast.NODE_BREAK_STMT) or (k == ast.NODE_EXPR_STMT) or
+            (k == ast.NODE_LOOP_EXPR) or (k == ast.NODE_TRUST_EXPR) or (k == ast.NODE_SCOPE_STMT) or
+            (k == ast.NODE_CALL_ARG) or (k == ast.NODE_FIELD_EXPR) or (k == ast.NODE_TUPLE_INDEX_EXPR) or
+            (k == ast.NODE_FIELD_INIT) {
+            Vec.push(inout stack, pool.a[idx])
+        }
+    }
+    ck.cur_mod = prev_mod
+}
+
 pub fn check_program(
     inout pool: ast.AstPool,
     in prog: modules.Program,
@@ -17127,6 +18241,7 @@ pub fn check_program(
         }
     }
     sema_traits.process_all_impls(inout ck, pool, prog, inout strings, inout diags)
+    process_cap_handler_decls(inout ck, inout pool, prog, inout strings, inout diags)
 
     // Definition-time bound method checking across all generic functions and generic impl methods.
     for mi in 0usize..mod_count {
@@ -17218,6 +18333,8 @@ pub fn check_program(
     }
 
     // Evaluate all constants and top-level static_assert declarations.
+    var cap_const_had_err = Vec.[u8].with_capacity(const_count)
+    Vec.resize(inout cap_const_had_err, const_count, 0u8)
     for ci in 0usize..const_count {
         if !ck.out[0usize].consts[ci].is_synthetic {
             let cdecl = ck.out[0usize].consts[ci].decl_node
@@ -17229,6 +18346,26 @@ pub fn check_program(
                 var sh = Vec.[u32].new()
                 prune_target_branches(inout pool, ck, prog, const_tevals, cinit, cmod, inout sh, strings, inout diags)
             }
+            let cty = ck.out[0usize].consts[ci].ty
+            if types.kind_of(ck.out[0usize].types, cty) == types.TK_CAP_HANDLER {
+                let prev_mod = ck.cur_mod
+                ck.cur_mod = cmod
+                sema_ownership.reset_fn_local_state(inout ck)
+                let cinit = pool.b[usize.from(cdecl)]
+                lower_named_cap_binds_in_node(inout ck, inout pool, prog, cmod, cinit, inout strings)
+                let errs_before = Vec.len(diags.items)
+                let got = check_expr(inout ck, pool, prog, cinit, cty, inout strings, inout diags)
+                sema_model.check_assignable(ck, cty, got, ast.span_of(pool, cinit), "constant initializer", strings, inout diags)
+                if Vec.len(diags.items) > errs_before {
+                    cap_const_had_err[ci] = 1u8
+                }
+                ck.cur_mod = prev_mod
+            }
+        }
+    }
+    for ci in 0usize..const_count {
+        if cap_const_had_err[ci] != 0u8 {
+            continue
         }
         sema_ownership.reset_fn_local_state(inout ck)
         let _ = sema_decls.eval_const_decl(inout ck, pool, prog, u32.trunc(ci), inout strings, inout diags)
@@ -17270,6 +18407,11 @@ pub fn check_program(
         let prev_self = ck.self_type
         ck.self_type = lookup_fn_self_type(ck, u32.trunc(fi))
         prune_target_branches_for_fn(inout pool, ck, prog, const_tevals, mod_can_ref_target_const, u32.trunc(fi), strings, inout diags)
+        if ck.out[0usize].fns[fi].has_body and (ck.out[0usize].fns[fi].decl_node != ast.INVALID_NODE) {
+            let fmod = ck.out[0usize].fns[fi].module_id
+            let fbody = pool.extra[usize.from(ck.out[0usize].fns[fi].decl_node)]
+            lower_named_cap_binds_in_node(inout ck, inout pool, prog, fmod, fbody, inout strings)
+        }
         check_fn_body(inout ck, pool, prog, u32.trunc(fi), inout strings, inout diags)
         ck.self_type = prev_self
     }
@@ -17283,6 +18425,8 @@ pub fn check_program(
             var sh = Vec.[u32].new()
             prune_target_branches(inout pool, ck, prog, const_tevals, tbody, tmod, inout sh, strings, inout diags)
         }
+        let tbody_node = pool.a[usize.from(tdecl)]
+        lower_named_cap_binds_in_node(inout ck, inout pool, prog, tmod, tbody_node, inout strings)
         check_test_body(inout ck, pool, prog, ti, inout strings, inout diags)
     }
 
@@ -17320,6 +18464,11 @@ pub fn check_program(
             Vec.push(inout ck.gen_gp_mods, gmod)
         }
         prune_target_branches_for_fn(inout pool, ck, prog, const_tevals, mod_can_ref_target_const, fn_idx, strings, inout diags)
+        if ck.out[0usize].fns[usize.from(fn_idx)].has_body and (cloned_decl != ast.INVALID_NODE) {
+            let gmod_id = ck.out[0usize].fns[usize.from(fn_idx)].module_id
+            let gbody_node = pool.extra[usize.from(cloned_decl)]
+            lower_named_cap_binds_in_node(inout ck, inout pool, prog, gmod_id, gbody_node, inout strings)
+        }
         check_fn_body(inout ck, pool, prog, fn_idx, inout strings, inout diags)
         ck.self_type = prev_self
         ck.inst_depth = prev_depth

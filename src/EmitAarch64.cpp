@@ -1504,7 +1504,10 @@ private:
                 case NodeKind::FieldExpr:
                 case NodeKind::TupleIndexExpr:
                 case NodeKind::FieldInit:
+                    self(self, m_ast.a[nid], outEdges, outLams);
+                    break;
                 case NodeKind::CapBind:
+                    self(self, m_ast.d[nid], outEdges, outLams);
                     self(self, m_ast.a[nid], outEdges, outLams);
                     break;
                 default:
@@ -3586,6 +3589,18 @@ private:
             const NodeId bind = m_ast.listPool[bs + i];
             if (bind == kInvalidNode || m_ast.kinds[bind] != NodeKind::CapBind) {
                 continue;
+            }
+            const NodeId preBlock = m_ast.d[bind];
+            if (preBlock != kInvalidNode && m_ast.kinds[preBlock] == NodeKind::Block) {
+                const uint32_t ps = m_ast.a[preBlock];
+                const uint32_t pc = m_ast.b[preBlock];
+                for (uint32_t pi = 0; pi < pc; ++pi) {
+                    const NodeId pst = m_ast.listPool[ps + pi];
+                    if (pst != kInvalidNode && !emitStmt(pst, false)) {
+                        m_cleanups.resize(floor);
+                        return false;
+                    }
+                }
             }
             const TargetKind btk = m_sema.nodeTargetKinds[bind];
             const NodeId valNode = m_ast.a[bind];
