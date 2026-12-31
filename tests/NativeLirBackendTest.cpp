@@ -1111,6 +1111,598 @@ fn main() -> i32 needs Alloc {
     assertNativeAndCParity(selfHost->native, guard.path(), "lir_regressions", kSrc);
 }
 
+TEST(NativeLirBackendTest, InoutFlatStructSroaAndInlineDisasm)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_lir_struct_sroa");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    constexpr std::string_view kSrc = R"(module lir_struct_sroa
+
+const WEIGHTS: [u8; 8] = [0u8, 9u8, 18u8, 27u8, 37u8, 46u8, 55u8, 64u8]
+
+@flat
+struct BitCursor {
+    lo: u64,
+    hi: u64,
+    pos: u32,
+}
+
+@flat
+struct BigConfig {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+}
+
+fn cursor_from_pair(a: u64, b: u64) -> BitCursor {
+    BitCursor.{ lo: a, hi: b, pos: 0u32 }
+}
+
+fn cursor_read(inout c: BitCursor, bits: u32) -> u32 {
+    let p = c.pos
+    c.pos = p +% bits
+    let mask = (1u64 << u64.from(bits)) -% 1u64
+    let raw = if p < 64u32 {
+        c.lo >> u64.from(p)
+    } else {
+        c.hi >> u64.from(p -% 64u32)
+    }
+    u32.trunc(raw & mask)
+}
+
+fn run_cursor_loop(a: u64, b: u64, rounds: usize) -> u64 {
+    if a == 0x6161_6161u64 {
+        return 0u64
+    }
+    var c = cursor_from_pair(a, b)
+    var acc: u64 = 0u64
+    for i in 0usize..rounds {
+        let v0 = cursor_read(inout c, 5u32)
+        let v1 = cursor_read(inout c, 7u32)
+        let w = u64.from(WEIGHTS[usize.from(v0 & 7u32)])
+        acc = (acc *% 31u64) +% u64.from(v0) +% (u64.from(v1) *% w) +% u64.from(i)
+    }
+    if b == 0x6262_6262u64 {
+        return 1u64
+    }
+    acc +% u64.from(c.pos)
+}
+
+fn sum_big_config(in cfg: BigConfig, inout out: [u32; 4]) -> u64 {
+    out[0usize] = u32.trunc(cfg.a)
+    out[1usize] = u32.trunc(cfg.b)
+    out[2usize] = u32.trunc(cfg.c)
+    out[3usize] = u32.trunc(cfg.d)
+    cfg.a +% cfg.b +% cfg.c +% cfg.d
+}
+
+fn main() -> i32 {
+    io.println(run_cursor_loop(0x1234_5678_9ABC_DEF0u64, 0xFEDC_BA98_7654_3210u64, 8usize))
+    io.println(run_cursor_loop(0xAAAA_5555_FFFF_0001u64, 0x1111_2222_3333_4444u64, 10usize))
+    let cfg = BigConfig.{ a: 101u64, b: 202u64, c: 303u64, d: 404u64 }
+    var arr: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    let total = sum_big_config(in cfg, inout arr)
+    io.println(total)
+    io.println(arr[0usize] +% arr[1usize] +% arr[2usize] +% arr[3usize])
+    0
+}
+)";
+
+    assertNativeAndCParity(selfHost->native, guard.path(), "lir_struct_sroa", kSrc);
+
+    if (StriaTest::hasExecutableInPath("objdump")) {
+        const std::string dis = disassembleNativeBinary(guard.path() / "lir_struct_sroa_native");
+        ASSERT_FALSE(dis.empty());
+        const std::string_view fnWin = extractWindowBetweenSentinels(dis, "0x61616161", "0x62626262");
+        ASSERT_FALSE(fnWin.empty()) << "missing run_cursor_loop window";
+        EXPECT_EQ(fnWin.find("\tcall "), std::string_view::npos)
+            << "expected LIR inlining of cursor_from_pair and cursor_read:\n"
+            << fnWin;
+        EXPECT_EQ(fnWin.find("[rbp-"), std::string_view::npos)
+            << "expected local BitCursor SROA to eliminate all stack accesses in run_cursor_loop:\n"
+            << fnWin;
+    }
+}
+
+TEST(NativeLirBackendTest, InoutVecPushIndexingStringAndSliceSubParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_lir_vec_str");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    constexpr std::string_view kSrc = R"(module lir_vec_str
+
+@flat
+struct Point3 {
+    x: i32,
+    y: i32,
+    z: i32,
+}
+
+fn fill_and_mutate_vec(inout out: Vec[u32], count: usize) -> u64 needs Alloc {
+    if count == 0x6363_6363usize {
+        return 0u64
+    }
+    for i in 0usize..count {
+        Vec.push(inout out, u32.trunc((i *% 7usize) +% 3usize))
+    }
+    let n = Vec.len(out)
+    for i in 0usize..n {
+        out[i] = out[i] +% u32.trunc(i)
+    }
+    let s = Vec.as_slice(out)
+    let sub = Slice.sub(s, 4usize, n - 4usize)
+    var acc: u64 = 0u64
+    for i in 0usize..Slice.len(sub) {
+        acc = (acc *% 17u64) +% u64.from(sub[i])
+    }
+    if count == 0x6464_6464usize {
+        return 1u64
+    }
+    acc +% u64.from(Vec.len(out))
+}
+
+fn hash_string_and_points(in s: String, pts: view [Point3]) -> u64 {
+    let bytes = String.as_str(s)
+    var acc: u64 = u64.from(String.len(s))
+    for i in 0usize..Slice.len(bytes) {
+        acc = (acc *% 33u64) +% u64.from(bytes[i])
+    }
+    for i in 0usize..Slice.len(pts) {
+        let p = pts[i]
+        acc = acc +% u64.trunc(i64.from(p.x) *% 3i64 +% i64.from(p.y) *% 5i64 +% i64.from(p.z))
+    }
+    acc
+}
+
+fn main() -> i32 needs Alloc {
+    var v = Vec.[u32].with_capacity(4usize)
+    io.println(fill_and_mutate_vec(inout v, 40usize))
+    let s = String.from_str("phosphor-lir-string")
+    var pts: [Point3; 3] = [
+        Point3.{ x: 1, y: -2, z: 3 },
+        Point3.{ x: 10, y: 20, z: -30 },
+        Point3.{ x: -7, y: 11, z: 13 },
+    ]
+    io.println(hash_string_and_points(in s, Slice.as_view(pts)))
+    0
+}
+)";
+
+    assertNativeAndCParity(selfHost->native, guard.path(), "lir_vec_str", kSrc);
+
+    if (StriaTest::hasExecutableInPath("objdump")) {
+        const std::string dis = disassembleNativeBinary(guard.path() / "lir_vec_str_native");
+        ASSERT_FALSE(dis.empty());
+        const std::string_view fnWin = extractWindowBetweenSentinels(dis, "0x63636363", "0x64646464");
+        ASSERT_FALSE(fnWin.empty()) << "missing fill_and_mutate_vec window";
+        EXPECT_NE(fnWin.find("DWORD PTR ["), std::string_view::npos) << fnWin;
+    }
+
+    // Verify Vec out-of-bounds read, Vec out-of-bounds write, and Slice.sub out-of-range trap identically to C11.
+    constexpr std::string_view kVecOobReadSrc = R"(module lir_vec_oob_read
+fn bad_vec_idx(inout v: Vec[u32], idx: usize) -> u32 {
+    if idx == 0x7777usize { return bad_vec_idx(inout v, 0usize) }
+    v[idx]
+}
+fn main() -> i32 needs Alloc {
+    var v = Vec.[u32].with_capacity(4usize)
+    Vec.push(inout v, 1u32)
+    Vec.push(inout v, 2u32)
+    let _ = bad_vec_idx(inout v, 5usize)
+    0
+}
+)";
+    constexpr std::string_view kVecOobWriteSrc = R"(module lir_vec_oob_write
+fn bad_vec_write(inout v: Vec[u32], idx: usize, val: u32) -> u32 {
+    if idx == 0x7777usize { return bad_vec_write(inout v, 0usize, val) }
+    v[idx] = val
+    v[0usize]
+}
+fn main() -> i32 needs Alloc {
+    var v = Vec.[u32].with_capacity(4usize)
+    Vec.push(inout v, 1u32)
+    Vec.push(inout v, 2u32)
+    let _ = bad_vec_write(inout v, 5usize, 99u32)
+    0
+}
+)";
+    constexpr std::string_view kSubRangeSrc = R"(module lir_sub_range
+fn bad_sub(s: view [u8], a: usize, b: usize) -> usize {
+    if a == 0x7777usize { return bad_sub(s, 0usize, 0usize) }
+    Slice.len(Slice.sub(s, a, b))
+}
+fn main() -> i32 {
+    var buf: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    let _ = bad_sub(Slice.as_view(buf), 3usize, 1usize)
+    0
+}
+)";
+    struct TrapSpec
+    {
+        const char* name;
+        std::string_view src;
+        const char* errNeedle;
+    };
+    const TrapSpec traps[] = {
+        {"vec_oob_read", kVecOobReadSrc, "bounds"},
+        {"vec_oob_write", kVecOobWriteSrc, "bounds"},
+        {"sub_range", kSubRangeSrc, "range"},
+    };
+    for (const auto& t : traps) {
+        const auto sp = guard.path() / (std::string(t.name) + ".stria");
+        const auto nb = guard.path() / (std::string(t.name) + "_nat");
+        const auto cb = guard.path() / (std::string(t.name) + "_c11");
+        EXPECT_TRUE(StriaTest::writeTextFile(sp, t.src)) << t.name;
+        const ProcResult br =
+            runCommandWithEnv({selfHost->native.string(), "build-native", sp.string(), "-o", nb.string()},
+                              {{"PATH", std::string("")}, {"STRIA_STD_DIR", stdDirString()}});
+        EXPECT_EQ(br.exitCode, 0) << t.name << ": " << br.stderrText;
+        if (br.exitCode != 0) {
+            continue;
+        }
+        const ProcResult cbr = runCommandWithEnv({STRIA_BIN_PATH, "build", sp.string(), "-o", cb.string()},
+                                                 {{"STRIA_STD_DIR", stdDirString()}});
+        EXPECT_EQ(cbr.exitCode, 0) << t.name << ": " << cbr.stderrText;
+        if (cbr.exitCode != 0) {
+            continue;
+        }
+        const ProcResult nr = runCommand({nb.string()});
+        const ProcResult cr = runCommand({cb.string()});
+        EXPECT_NE(nr.exitCode, 0) << t.name;
+        EXPECT_NE(cr.exitCode, 0) << t.name;
+        EXPECT_NE(nr.stderrText.find(t.errNeedle), std::string::npos) << t.name << ": " << nr.stderrText;
+        EXPECT_NE(cr.stderrText.find(t.errNeedle), std::string::npos) << t.name << ": " << cr.stderrText;
+    }
+}
+
+TEST(NativeLirBackendTest, OptionTaggedEnumTryFailAndCrossAbiParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_lir_opt_err");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    constexpr std::string_view kSrc = R"(module lir_opt_err
+
+enum ErrCode {
+    Neg,
+    Zero,
+    TooBig,
+}
+
+enum TokenVal {
+    Empty,
+    Int(i64),
+    Flt(f64),
+    Pair(u32, u32),
+}
+
+@flat
+struct Pair16 {
+    lo: u64,
+    hi: u64,
+}
+
+@flat
+struct Vec2F64 {
+    x: f64,
+    y: f64,
+}
+
+@flat
+struct Triple24 {
+    a: u64,
+    b: u64,
+    c: u64,
+}
+
+// LIR RET_ABI_GP2 callee (dead self-recursion preserves out-of-line call ABI).
+fn lir_make_pair(a: u64, b: u64) -> Pair16 {
+    if a == 0x7777_7777u64 {
+        return lir_make_pair(a -% 1u64, b)
+    }
+    Pair16.{ lo: a +% 3u64, hi: b *% 5u64 }
+}
+
+// LIR RET_ABI_XMM2 callee (dead self-recursion preserves out-of-line call ABI).
+fn lir_make_vec2(x: f64, y: f64) -> Vec2F64 {
+    if x == -9999.0 {
+        return lir_make_vec2(1.0, y)
+    }
+    Vec2F64.{ x: x + 2.5, y: y * 1.5 }
+}
+
+// AST-emitted RET_ABI_GP2 callee (local Vec drop stays on emit_native).
+fn ast_make_pair(a: u64, b: u64) -> Pair16 needs Alloc {
+    var tmp = Vec.[u64].with_capacity(2usize)
+    Vec.push(inout tmp, 11u64)
+    Pair16.{ lo: a +% tmp[0usize], hi: b +% 1u64 }
+}
+
+// AST-emitted RET_ABI_XMM2 callee (local Vec drop stays on emit_native).
+fn ast_make_vec2(x: f64, y: f64) -> Vec2F64 needs Alloc {
+    var tmp = Vec.[u64].with_capacity(2usize)
+    Vec.push(inout tmp, 2u64)
+    Vec2F64.{ x: x + f64.from(tmp[0usize]), y: y - 0.5 }
+}
+
+fn find_first_gt(xs: view [u64], thresh: u64) -> Option[u64] {
+    for i in 0usize..Slice.len(xs) {
+        if xs[i] > thresh {
+            return Option.[u64].Some(xs[i])
+        }
+    }
+    Option.[u64].None
+}
+
+fn eval_token(t: TokenVal) -> i64 {
+    match t {
+        TokenVal.Empty => 1i64,
+        TokenVal.Int(v) => v *% 3i64,
+        TokenVal.Flt(f) => i64.trunc(f * 10.0),
+        TokenVal.Pair(x, y) => i64.from(x) +% (i64.from(y) *% 7i64),
+    }
+}
+
+// LIR fallible RET_ABI_RES_GP callee (dead self-recursion keeps out-of-line ABI active).
+fn lir_checked_u32(x: i64) -> u32 fails ErrCode {
+    if x == 0x7777_7777i64 {
+        return lir_checked_u32(x - 1i64)?
+    }
+    if x < 0i64 { fail ErrCode.Neg }
+    if x > 1000i64 { fail ErrCode.TooBig }
+    u32.trunc(x) *% 2u32
+}
+
+// LIR fallible RET_ABI_RES_XMM callee.
+fn lir_safe_div(a: f64, b: f64) -> f64 fails ErrCode {
+    if b == -9999.0 {
+        return lir_safe_div(a, 1.0)?
+    }
+    if b == 0.0 { fail ErrCode.Zero }
+    a / b
+}
+
+// LIR fallible sret callee (returns 24B struct).
+fn lir_make_triple(x: i64, y: i64) -> Triple24 fails ErrCode {
+    if x == 0x7777_7777i64 {
+        return lir_make_triple(1i64, y)?
+    }
+    let u = lir_checked_u32(x)?
+    let v = lir_checked_u32(y)?
+    Triple24.{ a: u64.from(u), b: u64.from(v), c: u64.from(u +% v) }
+}
+
+// AST-emitted fallible RET_ABI_RES_GP callee (uses local Vec drop to stay on emit_native).
+fn ast_checked_gp(x: i64) -> u64 needs Alloc fails ErrCode {
+    var tmp = Vec.[u64].with_capacity(4usize)
+    Vec.push(inout tmp, 7u64)
+    if x < 0i64 { fail ErrCode.Neg }
+    u64.trunc(x) +% tmp[0usize]
+}
+
+// AST-emitted fallible RET_ABI_RES_XMM callee.
+fn ast_checked_xmm(a: f64, b: f64) -> f64 needs Alloc fails ErrCode {
+    var tmp = Vec.[u64].with_capacity(2usize)
+    Vec.push(inout tmp, 1u64)
+    if b == 0.0 { fail ErrCode.Zero }
+    (a / b) + f64.from(tmp[0usize])
+}
+
+// LIR caller invoking both LIR and AST callees across GP2, XMM2, RES_GP, RES_XMM, and fallible sret ABIs.
+fn lir_try_chain(x: i64, y: i64, d: f64) -> u64 needs Alloc fails ErrCode {
+    if x == 0x6565_6565i64 {
+        return 0u64
+    }
+    let t = lir_make_triple(x, y)?
+    let p1 = lir_make_pair(t.a, t.b)
+    let p2 = ast_make_pair(p1.lo, p1.hi)
+    let v1 = lir_make_vec2(d, f64.from(t.c))
+    let v2 = ast_make_vec2(v1.x, v1.y)
+    let q = lir_safe_div(v2.x + v2.y, d)?
+    let ag = ast_checked_gp(x)?
+    let ax = ast_checked_xmm(q, d)?
+    if x == 0x6666_6666i64 {
+        return 1u64
+    }
+    p2.lo +% p2.hi +% ag +% u64.trunc(ax * 100.0)
+}
+
+fn run_case(x: i64, y: i64, d: f64) -> i64 needs Alloc {
+    let val = lir_try_chain(x, y, d) catch |e| {
+        let code = match e {
+            ErrCode.Neg => -1i64,
+            ErrCode.Zero => -2i64,
+            ErrCode.TooBig => -3i64,
+        }
+        return code
+    }
+    i64.trunc(val)
+}
+
+fn main() -> i32 needs Alloc {
+    var nums: [u64; 4] = [3u64, 12u64, 55u64, 99u64]
+    let o1 = find_first_gt(Slice.as_view(nums), 20u64)
+    let o2 = find_first_gt(Slice.as_view(nums), 200u64)
+    let r1 = match o1 {
+        Option.Some(v) => v,
+        Option.None => 0u64,
+    }
+    let r2 = match o2 {
+        Option.Some(v) => v,
+        Option.None => 999u64,
+    }
+    let ast_p = lir_make_pair(4u64, 9u64)
+    let ast_v = lir_make_vec2(3.0, 4.0)
+    io.println(r1)
+    io.println(r2)
+    io.println(ast_p.lo +% ast_p.hi)
+    io.println(i64.trunc((ast_v.x + ast_v.y) * 10.0))
+    io.println(eval_token(TokenVal.Empty))
+    io.println(eval_token(TokenVal.Int(-14i64)))
+    io.println(eval_token(TokenVal.Flt(3.5)))
+    io.println(eval_token(TokenVal.Pair(9u32, 4u32)))
+    io.println(run_case(10i64, 25i64, 2.0))
+    io.println(run_case(-5i64, 25i64, 2.0))
+    io.println(run_case(10i64, 25i64, 0.0))
+    io.println(run_case(2000i64, 25i64, 2.0))
+    0
+}
+)";
+
+    assertNativeAndCParity(selfHost->native, guard.path(), "lir_opt_err", kSrc);
+
+    if (StriaTest::hasExecutableInPath("objdump")) {
+        const std::string dis = disassembleNativeBinary(guard.path() / "lir_opt_err_native");
+        ASSERT_FALSE(dis.empty());
+        const std::string_view fnWin = extractWindowBetweenSentinels(dis, "0x65656565", "0x66666666");
+        ASSERT_FALSE(fnWin.empty()) << "missing lir_try_chain window";
+        // Keep all 8 cross-ABI callees out of line inside lir_try_chain.
+        EXPECT_GE(countSubstringLines(fnWin, "\tcall "), 8U) << fnWin;
+    }
+}
+
+TEST(NativeLirBackendTest, SroaZeroInitNestedIndexStoreCopyIsolationAndOrPatternParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_lir_r2_soundness");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    constexpr std::string_view kSrc = R"(module lir_r2_soundness
+
+@flat
+struct Pt2 {
+    x: i32,
+    y: i32,
+}
+
+@flat
+struct WrapPt {
+    inner: Pt2,
+}
+
+@flat
+struct InnerArr {
+    vals: [i32; 3],
+}
+
+@flat
+struct OuterBox {
+    inner: InnerArr,
+}
+
+enum Dual {
+    A(i64),
+    B(i64),
+    C,
+}
+
+// Entry-block read of a zero-initialized local struct (tests block-0 SROA zero-init ordering).
+fn sroa_entry_zero_init(k: i32) -> i32 {
+    if k == 0x7777_0001 {
+        return sroa_entry_zero_init(0)
+    }
+    var p = Pt2.{ x: 0, y: 0 }
+    let a = p.x + p.y
+    p.x = k
+    a + p.x + p.y
+}
+
+// Nested fixed-array and struct-nested fixed-array index stores must mutate live storage.
+fn nested_array_and_struct_stores(v0: i32, v1: i32, v2: i32) -> i32 {
+    if v0 == 0x7777_0002 {
+        return nested_array_and_struct_stores(0, 0, 0)
+    }
+    var grid: [[i32; 2]; 2] = [[1, 2], [3, 4]]
+    grid[0usize][1usize] = v0
+    grid[1usize][0usize] = v1
+    var box = OuterBox.{ inner: InnerArr.{ vals: [5, 6, 7] } }
+    box.inner.vals[1usize] = v2
+    let gsum = grid[0usize][0usize] + (grid[0usize][1usize] * 10) + (grid[1usize][0usize] * 100) + grid[1usize][1usize]
+    let bsum = box.inner.vals[0usize] + (box.inner.vals[1usize] * 1000) + box.inner.vals[2usize]
+    gsum + bsum
+}
+
+// Value-copied local structs, enum payloads, and nested index projections must isolate from later writes.
+fn value_copy_isolation(base: i32) -> i32 {
+    if base == 0x7777_0003 {
+        return value_copy_isolation(0)
+    }
+    var a = Pt2.{ x: base, y: base + 5 }
+    let b = a
+    a.x = 99
+    let c1 = (b.x * 100) + a.x
+
+    var o = Option.[Pt2].Some(Pt2.{ x: base + 7, y: base + 19 })
+    let c2 = match o {
+        Option.Some(q) => {
+            o = Option.[Pt2].None
+            (q.x * 100) + q.y
+        }
+        Option.None => -1,
+    }
+
+    var arr: [WrapPt; 2] = [
+        WrapPt.{ inner: Pt2.{ x: base + 21, y: base + 31 } },
+        WrapPt.{ inner: Pt2.{ x: 51, y: 61 } },
+    ]
+    let w = arr[0usize]
+    let inner = w.inner
+    arr[0usize].inner.x = 88
+    let c3 = (inner.x * 100) + arr[0usize].inner.x
+
+    c1 + c2 + c3
+}
+
+// Or-patterns binding Option.Some and payloaded enum variants.
+fn eval_or_patterns(d: Dual, tag: i32, opt: Option[i64]) -> i64 {
+    if tag == 0x7777_0004 {
+        return eval_or_patterns(Dual.C, 0, Option.[i64].None)
+    }
+    let r1 = match d {
+        Dual.A(x) | Dual.B(x) => x *% 3i64,
+        Dual.C => -1i64,
+    }
+    let r2 = match (tag, opt) {
+        (0, Option.Some(v)) | (1, Option.Some(v)) => v +% 10i64,
+        _ => -5i64,
+    }
+    (r1 *% 100i64) +% r2
+}
+
+fn main() -> i32 {
+    io.println(sroa_entry_zero_init(13))
+    io.println(nested_array_and_struct_stores(42, 99, 77))
+    io.println(value_copy_isolation(10))
+    io.println(eval_or_patterns(Dual.A(7i64), 0, Option.[i64].Some(25i64)))
+    io.println(eval_or_patterns(Dual.B(-4i64), 1, Option.[i64].Some(9i64)))
+    io.println(eval_or_patterns(Dual.C, 2, Option.[i64].Some(99i64)))
+    io.println(eval_or_patterns(Dual.A(5i64), 0, Option.[i64].None))
+    0
+}
+)";
+
+    assertNativeAndCParity(selfHost->native, guard.path(), "lir_r2_soundness", kSrc);
+}
+
 #endif // defined(__linux__) && defined(__x86_64__)
 
 } // namespace NativeLirBackendDetail

@@ -373,12 +373,34 @@ const char* rvsdgOpName(RvsdgOp op)
         return "IndexLoad";
     case RvsdgOp::IndexStore:
         return "IndexStore";
+    case RvsdgOp::ConstAddr:
+        return "ConstAddr";
     case RvsdgOp::VecAsSlice:
         return "VecAsSlice";
+    case RvsdgOp::VecAsMutSlice:
+        return "VecAsMutSlice";
     case RvsdgOp::VecLen:
         return "VecLen";
+    case RvsdgOp::VecPush:
+        return "VecPush";
+    case RvsdgOp::StringLen:
+        return "StringLen";
+    case RvsdgOp::StringAsStr:
+        return "StringAsStr";
+    case RvsdgOp::SliceSub:
+        return "SliceSub";
+    case RvsdgOp::EnumConstruct:
+        return "EnumConstruct";
+    case RvsdgOp::EnumTag:
+        return "EnumTag";
+    case RvsdgOp::EnumPayload:
+        return "EnumPayload";
     case RvsdgOp::Call:
         return "Call";
+    case RvsdgOp::Try:
+        return "Try";
+    case RvsdgOp::Fail:
+        return "Fail";
     case RvsdgOp::Return:
         return "Return";
     case RvsdgOp::Break:
@@ -994,8 +1016,22 @@ private:
             return false;
         }
         const NodeKind pk = m_ast.kinds[pat];
-        if (pk == NodeKind::PatternPath) {
-            return m_sema.nodeTargetKinds[pat] == TargetKind::Local;
+        if (pk == NodeKind::PatternPath || pk == NodeKind::PatternDotVariant) {
+            const TargetKind tk = m_sema.nodeTargetKinds[pat];
+            if (pk == NodeKind::PatternPath && tk == TargetKind::Local) {
+                return true;
+            }
+            if ((tk == TargetKind::OptionSome && m_ast.b[pat] == 1U)
+                || (tk == TargetKind::EnumVariant && m_ast.b[pat] > 0U)) {
+                const uint32_t s = m_ast.a[pat];
+                const uint32_t c = m_ast.b[pat];
+                for (uint32_t i = 0; i < c; ++i) {
+                    if (patternHasBinding(listItem(s, i))) {
+                        return true;
+                    }
+                }
+            }
+            return false;
         }
         if (pk == NodeKind::PatternOr || pk == NodeKind::PatternTuple) {
             const uint32_t s = m_ast.a[pat];
@@ -1027,10 +1063,22 @@ private:
             return;
         }
         const NodeKind pk = m_ast.kinds[pat];
-        if (pk == NodeKind::PatternPath && m_sema.nodeTargetKinds[pat] == TargetKind::Local) {
-            const uint32_t lid = m_sema.nodeTargets[pat];
-            if (!std::ranges::contains(outLids, lid)) {
-                outLids.push_back(lid);
+        if (pk == NodeKind::PatternPath || pk == NodeKind::PatternDotVariant) {
+            const TargetKind tk = m_sema.nodeTargetKinds[pat];
+            if (pk == NodeKind::PatternPath && tk == TargetKind::Local) {
+                const uint32_t lid = m_sema.nodeTargets[pat];
+                if (!std::ranges::contains(outLids, lid)) {
+                    outLids.push_back(lid);
+                }
+                return;
+            }
+            if ((tk == TargetKind::OptionSome && m_ast.b[pat] == 1U)
+                || (tk == TargetKind::EnumVariant && m_ast.b[pat] > 0U)) {
+                const uint32_t s = m_ast.a[pat];
+                const uint32_t c = m_ast.b[pat];
+                for (uint32_t i = 0; i < c; ++i) {
+                    collectPatternBoundLocals(listItem(s, i), outLids);
+                }
             }
             return;
         }
@@ -1061,8 +1109,52 @@ private:
             return kInvalidRvsdgNode;
         }
         const NodeKind pk = m_ast.kinds[pat];
-        if (pk == NodeKind::PatternPath && m_sema.nodeTargetKinds[pat] == TargetKind::Local) {
-            return (m_sema.nodeTargets[pat] == targetLid) ? val : kInvalidRvsdgNode;
+        if (pk == NodeKind::PatternPath || pk == NodeKind::PatternDotVariant) {
+            const TargetKind tk = m_sema.nodeTargetKinds[pat];
+            if (pk == NodeKind::PatternPath && tk == TargetKind::Local) {
+                return (m_sema.nodeTargets[pat] == targetLid) ? val : kInvalidRvsdgNode;
+            }
+            if (tk == TargetKind::OptionSome && m_ast.b[pat] == 1U) {
+                TypeId st = m_graph.nodeTypes[val];
+                while (m_sema.types.kindOf(st) == TypeKind::Distinct) {
+                    st = m_sema.types.distinctInfo(st).underlying;
+                }
+                if (m_sema.types.kindOf(st) == TypeKind::Option) {
+                    const TypeId innerTy = m_sema.types.optionInfo(st).inner;
+                    const NodeId subPat = listItem(m_ast.a[pat], 0U);
+                    const RvsdgNodeId pval = m_graph.addNode(region, RvsdgOp::EnumPayload, innerTy, m_ast.spans[subPat],
+                                                             subPat, {val}, 0, 1U, 0U, kRvsdgFlagPure);
+                    return extractPatternLocalVal(region, subPat, pval, targetLid);
+                }
+                return kInvalidRvsdgNode;
+            }
+            if (tk == TargetKind::EnumVariant && m_ast.b[pat] > 0U) {
+                TypeId st = m_graph.nodeTypes[val];
+                while (m_sema.types.kindOf(st) == TypeKind::Distinct) {
+                    st = m_sema.types.distinctInfo(st).underlying;
+                }
+                if (m_sema.types.kindOf(st) == TypeKind::Enum) {
+                    const uint32_t vidx = m_sema.nodeTargets[pat];
+                    const auto& ei = m_sema.types.enumInfo(st);
+                    if (vidx < ei.variants.size()) {
+                        const auto& pays = ei.variants[vidx].payloads;
+                        const uint32_t s = m_ast.a[pat];
+                        const uint32_t c = m_ast.b[pat];
+                        for (uint32_t i = 0; i < c && i < pays.size(); ++i) {
+                            const NodeId subPat = listItem(s, i);
+                            const RvsdgNodeId pval =
+                                m_graph.addNode(region, RvsdgOp::EnumPayload, pays[i], m_ast.spans[subPat], subPat,
+                                                {val}, 0, vidx, i, kRvsdgFlagPure);
+                            const RvsdgNodeId found = extractPatternLocalVal(region, subPat, pval, targetLid);
+                            if (found != kInvalidRvsdgNode) {
+                                return found;
+                            }
+                        }
+                    }
+                }
+                return kInvalidRvsdgNode;
+            }
+            return kInvalidRvsdgNode;
         }
         if (pk == NodeKind::PatternOr && m_ast.b[pat] > 0U) {
             return lowerPatternOrLocalVal(region, pat, 0U, val, targetLid);
@@ -1206,6 +1298,46 @@ private:
                 }
             }
             return;
+        }
+        if (pk == NodeKind::PatternPath || pk == NodeKind::PatternDotVariant) {
+            const TargetKind tk = m_sema.nodeTargetKinds[pat];
+            if (tk == TargetKind::OptionSome && m_ast.b[pat] == 1U) {
+                TypeId st = m_graph.nodeTypes[val];
+                while (m_sema.types.kindOf(st) == TypeKind::Distinct) {
+                    st = m_sema.types.distinctInfo(st).underlying;
+                }
+                if (m_sema.types.kindOf(st) == TypeKind::Option) {
+                    const TypeId innerTy = m_sema.types.optionInfo(st).inner;
+                    const NodeId subPat = listItem(m_ast.a[pat], 0U);
+                    const RvsdgNodeId pval = m_graph.addNode(region, RvsdgOp::EnumPayload, innerTy, m_ast.spans[subPat],
+                                                             subPat, {val}, 0, 1U, 0U, kRvsdgFlagPure);
+                    bindPattern(region, subPat, pval);
+                }
+                return;
+            }
+            if (tk == TargetKind::EnumVariant && m_ast.b[pat] > 0U) {
+                TypeId st = m_graph.nodeTypes[val];
+                while (m_sema.types.kindOf(st) == TypeKind::Distinct) {
+                    st = m_sema.types.distinctInfo(st).underlying;
+                }
+                if (m_sema.types.kindOf(st) == TypeKind::Enum) {
+                    const uint32_t vidx = m_sema.nodeTargets[pat];
+                    const auto& ei = m_sema.types.enumInfo(st);
+                    if (vidx < ei.variants.size()) {
+                        const auto& pays = ei.variants[vidx].payloads;
+                        const uint32_t s = m_ast.a[pat];
+                        const uint32_t c = m_ast.b[pat];
+                        for (uint32_t i = 0; i < c && i < pays.size(); ++i) {
+                            const NodeId subPat = listItem(s, i);
+                            const RvsdgNodeId pval =
+                                m_graph.addNode(region, RvsdgOp::EnumPayload, pays[i], m_ast.spans[subPat], subPat,
+                                                {val}, 0, vidx, i, kRvsdgFlagPure);
+                            bindPattern(region, subPat, pval);
+                        }
+                    }
+                }
+                return;
+            }
         }
         if (pk == NodeKind::PatternStruct) {
             const uint32_t s = m_ast.a[pat];
@@ -1436,13 +1568,6 @@ private:
             }
             return m_graph.addNode(region, RvsdgOp::OpaqueExpr, ty, sp, id, {m_state});
         }
-        case NodeKind::DotVariantExpr: {
-            if (m_sema.nodeTargetKinds[id] == TargetKind::EnumVariant) {
-                return m_graph.addNode(region, RvsdgOp::ConstInt, ty, sp, id, {},
-                                       static_cast<uint64_t>(m_sema.nodeTargets[id]), 0, 0, kRvsdgFlagPure);
-            }
-            return m_graph.addNode(region, RvsdgOp::OpaqueExpr, ty, sp, id, {m_state});
-        }
         case NodeKind::MoveExpr:
             return lowerExpr(region, m_ast.a[id]);
         case NodeKind::UnaryExpr: {
@@ -1635,15 +1760,37 @@ private:
             }
             return m_graph.addNode(region, rop, ty, sp, id, {lv, rv}, 0, 0, 0, fl);
         }
+        case NodeKind::DotVariantExpr: {
+            const TargetKind tk = m_sema.nodeTargetKinds[id];
+            if (tk == TargetKind::OptionNone) {
+                return m_graph.addNode(region, RvsdgOp::EnumConstruct, ty, sp, id, {}, 0, 0U, 0, kRvsdgFlagPure);
+            }
+            if (tk == TargetKind::EnumVariant) {
+                if (isTagOnlyEnum(ty)) {
+                    return m_graph.addNode(region, RvsdgOp::ConstInt, ty, sp, id, {},
+                                           static_cast<uint64_t>(m_sema.nodeTargets[id]), 0, 0, kRvsdgFlagPure);
+                }
+                return m_graph.addNode(region, RvsdgOp::EnumConstruct, ty, sp, id, {}, 0, m_sema.nodeTargets[id], 0,
+                                       kRvsdgFlagPure);
+            }
+            return m_graph.addNode(region, RvsdgOp::OpaqueExpr, ty, sp, id, {m_state});
+        }
         case NodeKind::FieldExpr: {
             const NodeId base = m_ast.a[id];
             const TargetKind tk = m_sema.nodeTargetKinds[id];
             if (tk == TargetKind::Const) {
                 return lowerConstTarget(region, ty, sp, id, m_sema.nodeTargets[id]);
             }
+            if (tk == TargetKind::OptionNone) {
+                return m_graph.addNode(region, RvsdgOp::EnumConstruct, ty, sp, id, {}, 0, 0U, 0, kRvsdgFlagPure);
+            }
             if (tk == TargetKind::EnumVariant) {
-                return m_graph.addNode(region, RvsdgOp::ConstInt, ty, sp, id, {},
-                                       static_cast<uint64_t>(m_sema.nodeTargets[id]), 0, 0, kRvsdgFlagPure);
+                if (isTagOnlyEnum(ty)) {
+                    return m_graph.addNode(region, RvsdgOp::ConstInt, ty, sp, id, {},
+                                           static_cast<uint64_t>(m_sema.nodeTargets[id]), 0, 0, kRvsdgFlagPure);
+                }
+                return m_graph.addNode(region, RvsdgOp::EnumConstruct, ty, sp, id, {}, 0, m_sema.nodeTargets[id], 0,
+                                       kRvsdgFlagPure);
             }
             if (tk == TargetKind::SimdLane) {
                 const RvsdgNodeId bv = lowerExpr(region, base);
@@ -1824,6 +1971,36 @@ private:
             m_state = thetaNode;
             return thetaNode;
         }
+        case NodeKind::FailExpr: {
+            const RvsdgNodeId ev = lowerExpr(region, m_ast.a[id]);
+            if (ev == kInvalidRvsdgNode) {
+                return kInvalidRvsdgNode;
+            }
+            const RvsdgNodeId fnNode = m_graph.addNode(region, RvsdgOp::Fail, ty, sp, id, {m_state, ev}, 0, 0, 0, 0);
+            m_state = fnNode;
+            m_graph.regionTerminates[region] = 1U;
+            return fnNode;
+        }
+        case NodeKind::TryExpr: {
+            const NodeId inner = m_ast.a[id];
+            TypeId errTy = m_sema.nodeTargets[id];
+            if (errTy == kErrorType) {
+                const auto it = m_sema.fallibleErrTypes.find(inner);
+                if (it != m_sema.fallibleErrTypes.end()) {
+                    errTy = it->second;
+                }
+            }
+            const RvsdgNodeId iv = lowerExpr(region, inner);
+            if (iv == kInvalidRvsdgNode) {
+                return kInvalidRvsdgNode;
+            }
+            if (errTy == kErrorType) {
+                return iv;
+            }
+            const RvsdgNodeId tn = m_graph.addNode(region, RvsdgOp::Try, ty, sp, id, {m_state, iv}, 0, errTy, 0, 0);
+            m_state = tn;
+            return tn;
+        }
         case NodeKind::MatchExpr:
             return lowerMatchExpr(region, id);
         case NodeKind::CallExpr:
@@ -1944,6 +2121,9 @@ private:
             return m_graph.addNode(region, RvsdgOp::ConstFloat, ty, sp, id, {},
                                    std::bit_cast<uint64_t>(ci.foldedValue.floatVal), 0, 0, kRvsdgFlagPure);
         }
+        if (ci.foldedValue.kind == ConstValue::Kind::Array || ci.foldedValue.kind == ConstValue::Kind::Struct) {
+            return m_graph.addNode(region, RvsdgOp::ConstAddr, ty, sp, id, {}, 0, cid, 0, kRvsdgFlagPure);
+        }
         return m_graph.addNode(region, RvsdgOp::OpaqueExpr, ty, sp, id, {m_state});
     }
 
@@ -2043,29 +2223,91 @@ private:
         if (pk == NodeKind::PatternWild) {
             return {true, kInvalidRvsdgNode};
         }
-        if (pk == NodeKind::PatternPath) {
+        if (pk == NodeKind::PatternPath || pk == NodeKind::PatternDotVariant) {
             const TargetKind tk = m_sema.nodeTargetKinds[pat];
-            if (tk == TargetKind::Local) {
+            if (pk == NodeKind::PatternPath && tk == TargetKind::Local) {
                 return {true, kInvalidRvsdgNode};
             }
-            if (tk == TargetKind::EnumVariant) {
-                const RvsdgNodeId cNode =
-                    m_graph.addNode(region, RvsdgOp::ConstInt, scrutTy, sp, pat, {},
-                                    static_cast<uint64_t>(m_sema.nodeTargets[pat]), 0, 0, kRvsdgFlagPure);
+            if (tk == TargetKind::OptionNone) {
+                const RvsdgNodeId tag =
+                    m_graph.addNode(region, RvsdgOp::EnumTag, kU32Type, sp, pat, {scrutVal}, 0, 0, 0, kRvsdgFlagPure);
+                const RvsdgNodeId zero =
+                    m_graph.addNode(region, RvsdgOp::ConstInt, kU32Type, sp, pat, {}, 0ULL, 0, 0, kRvsdgFlagPure);
                 return {true,
-                        m_graph.addNode(region, RvsdgOp::Eq, kBoolType, sp, pat, {scrutVal, cNode}, 0, 0, 0,
-                                        kRvsdgFlagPure)};
+                        m_graph.addNode(region, RvsdgOp::Eq, kBoolType, sp, pat, {tag, zero}, 0, 0, 0, kRvsdgFlagPure)};
             }
-            return {false, kInvalidRvsdgNode};
-        }
-        if (pk == NodeKind::PatternDotVariant) {
-            if (m_sema.nodeTargetKinds[pat] == TargetKind::EnumVariant) {
-                const RvsdgNodeId cNode =
-                    m_graph.addNode(region, RvsdgOp::ConstInt, scrutTy, sp, pat, {},
-                                    static_cast<uint64_t>(m_sema.nodeTargets[pat]), 0, 0, kRvsdgFlagPure);
-                return {true,
-                        m_graph.addNode(region, RvsdgOp::Eq, kBoolType, sp, pat, {scrutVal, cNode}, 0, 0, 0,
-                                        kRvsdgFlagPure)};
+            if (tk == TargetKind::OptionSome && m_ast.b[pat] == 1U) {
+                TypeId st = scrutTy;
+                while (m_sema.types.kindOf(st) == TypeKind::Distinct) {
+                    st = m_sema.types.distinctInfo(st).underlying;
+                }
+                if (m_sema.types.kindOf(st) != TypeKind::Option) {
+                    return {false, kInvalidRvsdgNode};
+                }
+                const RvsdgNodeId tag =
+                    m_graph.addNode(region, RvsdgOp::EnumTag, kU32Type, sp, pat, {scrutVal}, 0, 0, 0, kRvsdgFlagPure);
+                const RvsdgNodeId one =
+                    m_graph.addNode(region, RvsdgOp::ConstInt, kU32Type, sp, pat, {}, 1ULL, 0, 0, kRvsdgFlagPure);
+                RvsdgNodeId cond =
+                    m_graph.addNode(region, RvsdgOp::Eq, kBoolType, sp, pat, {tag, one}, 0, 0, 0, kRvsdgFlagPure);
+                const TypeId innerTy = m_sema.types.optionInfo(st).inner;
+                const NodeId subPat = listItem(m_ast.a[pat], 0U);
+                const RvsdgNodeId pval = m_graph.addNode(region, RvsdgOp::EnumPayload, innerTy, sp, subPat, {scrutVal},
+                                                         0, 1U, 0U, kRvsdgFlagPure);
+                const auto [subOk, subCond] = buildPatternCond(region, subPat, pval, innerTy);
+                if (!subOk) {
+                    return {false, kInvalidRvsdgNode};
+                }
+                if (subCond != kInvalidRvsdgNode) {
+                    cond = m_graph.addNode(region, RvsdgOp::LogAnd, kBoolType, sp, pat, {cond, subCond}, 0, 0, 0,
+                                           kRvsdgFlagPure);
+                }
+                return {true, cond};
+            }
+            if (tk == TargetKind::EnumVariant) {
+                if (isTagOnlyEnum(scrutTy)) {
+                    const RvsdgNodeId cNode =
+                        m_graph.addNode(region, RvsdgOp::ConstInt, scrutTy, sp, pat, {},
+                                        static_cast<uint64_t>(m_sema.nodeTargets[pat]), 0, 0, kRvsdgFlagPure);
+                    return {true,
+                            m_graph.addNode(region, RvsdgOp::Eq, kBoolType, sp, pat, {scrutVal, cNode}, 0, 0, 0,
+                                            kRvsdgFlagPure)};
+                }
+                TypeId st = scrutTy;
+                while (m_sema.types.kindOf(st) == TypeKind::Distinct) {
+                    st = m_sema.types.distinctInfo(st).underlying;
+                }
+                if (m_sema.types.kindOf(st) != TypeKind::Enum) {
+                    return {false, kInvalidRvsdgNode};
+                }
+                const uint32_t vidx = m_sema.nodeTargets[pat];
+                const auto& ei = m_sema.types.enumInfo(st);
+                if (vidx >= ei.variants.size()) {
+                    return {false, kInvalidRvsdgNode};
+                }
+                const RvsdgNodeId tag =
+                    m_graph.addNode(region, RvsdgOp::EnumTag, kU32Type, sp, pat, {scrutVal}, 0, 0, 0, kRvsdgFlagPure);
+                const RvsdgNodeId vc = m_graph.addNode(region, RvsdgOp::ConstInt, kU32Type, sp, pat, {},
+                                                       static_cast<uint64_t>(vidx), 0, 0, kRvsdgFlagPure);
+                RvsdgNodeId cond =
+                    m_graph.addNode(region, RvsdgOp::Eq, kBoolType, sp, pat, {tag, vc}, 0, 0, 0, kRvsdgFlagPure);
+                const auto& pays = ei.variants[vidx].payloads;
+                const uint32_t ps = m_ast.a[pat];
+                const uint32_t pc = m_ast.b[pat];
+                for (uint32_t i = 0; i < pc && i < pays.size(); ++i) {
+                    const NodeId subPat = listItem(ps, i);
+                    const RvsdgNodeId pval = m_graph.addNode(region, RvsdgOp::EnumPayload, pays[i], sp, subPat,
+                                                             {scrutVal}, 0, vidx, i, kRvsdgFlagPure);
+                    const auto [subOk, subCond] = buildPatternCond(region, subPat, pval, pays[i]);
+                    if (!subOk) {
+                        return {false, kInvalidRvsdgNode};
+                    }
+                    if (subCond != kInvalidRvsdgNode) {
+                        cond = m_graph.addNode(region, RvsdgOp::LogAnd, kBoolType, sp, pat, {cond, subCond}, 0, 0, 0,
+                                               kRvsdgFlagPure);
+                    }
+                }
+                return {true, cond};
             }
             return {false, kInvalidRvsdgNode};
         }
@@ -2571,6 +2813,85 @@ private:
             return an;
         }
 
+        auto tryLowerPlaceRef = [&](NodeId placeExpr) -> RvsdgNodeId {
+            std::vector<uint32_t> fpRev;
+            NodeId cur = placeExpr;
+            while (cur != kInvalidNode
+                   && (m_ast.kinds[cur] == NodeKind::FieldExpr || m_ast.kinds[cur] == NodeKind::TupleIndexExpr)) {
+                const NodeId base = m_ast.a[cur];
+                TypeId bt = m_sema.nodeTypes[base];
+                while (m_sema.types.kindOf(bt) == TypeKind::Distinct) {
+                    bt = m_sema.types.distinctInfo(bt).underlying;
+                }
+                if (m_ast.kinds[cur] == NodeKind::FieldExpr && m_sema.types.kindOf(bt) == TypeKind::Struct) {
+                    const auto& si = m_sema.types.structInfo(bt);
+                    uint32_t fIdx = std::numeric_limits<uint32_t>::max();
+                    for (uint32_t fi = 0; fi < si.fields.size(); ++fi) {
+                        if (si.fields[fi].name == m_ast.names[cur]) {
+                            fIdx = fi;
+                            break;
+                        }
+                    }
+                    if (fIdx == std::numeric_limits<uint32_t>::max()) {
+                        return kInvalidRvsdgNode;
+                    }
+                    fpRev.push_back(fIdx);
+                } else if (m_ast.kinds[cur] == NodeKind::TupleIndexExpr) {
+                    uint64_t idx = 0;
+                    if (!parseIntLiteralU64(m_strings.view(m_ast.names[cur]), idx)) {
+                        return kInvalidRvsdgNode;
+                    }
+                    fpRev.push_back(static_cast<uint32_t>(idx));
+                } else {
+                    return kInvalidRvsdgNode;
+                }
+                cur = base;
+            }
+            if (cur == kInvalidNode || m_ast.kinds[cur] != NodeKind::IdentExpr
+                || m_sema.nodeTargetKinds[cur] != TargetKind::Local) {
+                return kInvalidRvsdgNode;
+            }
+            const uint32_t lid = m_sema.nodeTargets[cur];
+            if (lid >= m_sema.locals.size() || m_sema.locals[lid].isWorkgroup) {
+                return kInvalidRvsdgNode;
+            }
+            (void)ensureLocalAlloc(lid, m_sema.locals[lid].type, m_ast.spans[cur], cur);
+            std::reverse(fpRev.begin(), fpRev.end());
+            uint32_t fpStart = 0U;
+            const uint32_t fpCount = static_cast<uint32_t>(fpRev.size());
+            if (fpCount > 0U) {
+                fpStart = m_graph.addFieldPath(fpRev);
+            }
+            return m_graph.addNode(region, RvsdgOp::LocalRef, m_sema.nodeTypes[placeExpr], m_ast.spans[placeExpr],
+                                   placeExpr, {}, static_cast<uint64_t>(fpStart), lid, fpCount, kRvsdgFlagPure);
+        };
+
+        if (tk == TargetKind::VecPush && c == 2U) {
+            const NodeId vecExpr = m_ast.a[listItem(s, 0U)];
+            const NodeId valExpr = m_ast.a[listItem(s, 1U)];
+            const RvsdgNodeId vref = tryLowerPlaceRef(vecExpr);
+            const RvsdgNodeId val = lowerExpr(region, valExpr);
+            if (vref != kInvalidRvsdgNode && val != kInvalidRvsdgNode) {
+                const RvsdgNodeId pn =
+                    m_graph.addNode(region, RvsdgOp::VecPush, ty, sp, id, {m_state, vref, val}, 0, 0, 0, 0);
+                m_state = pn;
+                return pn;
+            }
+            const RvsdgNodeId on = m_graph.addNode(region, RvsdgOp::OpaqueExpr, ty, sp, id, {m_state});
+            m_state = on;
+            return on;
+        }
+        if (tk == TargetKind::VecAsMutSlice && c == 1U) {
+            const NodeId vecExpr = m_ast.a[listItem(s, 0U)];
+            const RvsdgNodeId vref = tryLowerPlaceRef(vecExpr);
+            if (vref != kInvalidRvsdgNode) {
+                return m_graph.addNode(region, RvsdgOp::VecAsMutSlice, ty, sp, id, {m_state, vref}, 0, 0, 0, 0);
+            }
+            const RvsdgNodeId on = m_graph.addNode(region, RvsdgOp::OpaqueExpr, ty, sp, id, {m_state});
+            m_state = on;
+            return on;
+        }
+
         if (tk == TargetKind::Fn) {
             const uint32_t calleeFnIdx = m_sema.nodeTargets[id];
             struct CopyBack
@@ -2594,6 +2915,13 @@ private:
                 const bool isInoutParam = (calleeFnIdx < m_sema.fns.size() && i < m_sema.fns[calleeFnIdx].params.size()
                                            && m_sema.fns[calleeFnIdx].params[i].mode == ParamMode::Inout);
                 if (isInoutParam) {
+                    if (!m_isKernel) {
+                        const RvsdgNodeId placeRef = tryLowerPlaceRef(argExpr);
+                        if (placeRef != kInvalidRvsdgNode) {
+                            callInputs.push_back(placeRef);
+                            continue;
+                        }
+                    }
                     if (argExpr != kInvalidNode && m_ast.kinds[argExpr] == NodeKind::IdentExpr
                         && m_sema.nodeTargetKinds[argExpr] == TargetKind::Local) {
                         const uint32_t lid = m_sema.nodeTargets[argExpr];
@@ -2909,6 +3237,31 @@ private:
                 return m_graph.addNode(region, RvsdgOp::VecLen, ty, sp, id, {m_state, argVals[0]}, 0, 0, 0, 0);
             }
             return kInvalidRvsdgNode;
+        case TargetKind::StringLen:
+            if (argVals.size() == 1U) {
+                return m_graph.addNode(region, RvsdgOp::StringLen, ty, sp, id, {m_state, argVals[0]}, 0, 0, 0, 0);
+            }
+            return kInvalidRvsdgNode;
+        case TargetKind::StringAsStr:
+        case TargetKind::StringAsBytes:
+            if (argVals.size() == 1U) {
+                return m_graph.addNode(region, RvsdgOp::StringAsStr, ty, sp, id, {m_state, argVals[0]}, 0, 0, 0, 0);
+            }
+            return kInvalidRvsdgNode;
+        case TargetKind::SliceSub:
+            if (argVals.size() == 3U) {
+                return m_graph.addNode(region, RvsdgOp::SliceSub, ty, sp, id,
+                                       {m_state, argVals[0], argVals[1], argVals[2]}, 0, 0, 0, 0);
+            }
+            return kInvalidRvsdgNode;
+        case TargetKind::OptionSome:
+            if (argVals.size() == 1U) {
+                return m_graph.addNode(region, RvsdgOp::EnumConstruct, ty, sp, id, argVals, 0, 1U, 0, kRvsdgFlagPure);
+            }
+            return kInvalidRvsdgNode;
+        case TargetKind::EnumVariant:
+            return m_graph.addNode(region, RvsdgOp::EnumConstruct, ty, sp, id, argVals, 0, m_sema.nodeTargets[id], 0,
+                                   kRvsdgFlagPure);
         case TargetKind::DistinctNew:
         case TargetKind::DistinctRaw:
             if (argVals.size() == 1U) {

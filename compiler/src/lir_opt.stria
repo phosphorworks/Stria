@@ -302,6 +302,40 @@ fn log2_pow2(v: u64) -> u64 {
 // Constant Folding, Algebraic Simplification, and Compare-Branch Fusion
 // ============================================================================
 
+// Returns true when vreg v is proven to hold an unsigned value in [0, 0xFFFFFFFF].
+fn is_u32_bounded_vreg(in f: lir.LirFunc, v: u32, in is_ci: Vec[u8], in ci_val: Vec[u64]) -> bool {
+    let vi = usize.from(v)
+    if (vi < Vec.len(is_ci)) and (is_ci[vi] != 0u8) {
+        return ci_val[vi] <= 0xFFFFFFFFu64
+    }
+    if (f.vreg_signed[vi] == 0u8) and (f.vreg_width[vi] <= 32u8) {
+        return true
+    }
+    let di = f.vreg_def_inst[vi]
+    if (di == lir.INVALID_INST) or (f.inst_dead[usize.from(di)] != 0u8) {
+        return false
+    }
+    let dii = usize.from(di)
+    let dop = f.inst_op[dii]
+    if dop == lir.LI_EXTEND {
+        let s0 = f.inst_src0[dii]
+        if s0 != lir.INVALID_VREG {
+            let s0i = usize.from(s0)
+            return (f.vreg_signed[s0i] == 0u8) and (f.vreg_width[s0i] <= 32u8)
+        }
+    } else if dop == lir.LI_BIT_AND {
+        let a = f.inst_src0[dii]
+        let b = f.inst_src1[dii]
+        if (a != lir.INVALID_VREG) and (usize.from(a) < Vec.len(is_ci)) and (is_ci[usize.from(a)] != 0u8) and (ci_val[usize.from(a)] <= 0xFFFFFFFFu64) {
+            return true
+        }
+        if (b != lir.INVALID_VREG) and (usize.from(b) < Vec.len(is_ci)) and (is_ci[usize.from(b)] != 0u8) and (ci_val[usize.from(b)] <= 0xFFFFFFFFu64) {
+            return true
+        }
+    }
+    false
+}
+
 fn turn_into_const_i(inout f: lir.LirFunc, ci: usize, val: u64) {
     f.inst_op[ci] = lir.LI_CONST_I
     f.inst_src0[ci] = lir.INVALID_VREG
@@ -322,7 +356,8 @@ fn turn_into_copy(inout f: lir.LirFunc, ci: usize, src: u32) {
     f.inst_flags[ci] = 0u8
 }
 
-pub fn const_fold_and_simplify(inout f: lir.LirFunc) needs Alloc {
+fn const_fold_and_simplify_tracked(inout f: lir.LirFunc) -> bool needs Alloc {
+    var cfg_changed = false
     let nv = lir.vreg_count(f)
     var is_ci = Vec.[u8].with_capacity(nv)
     Vec.resize(inout is_ci, nv, 0u8)
@@ -390,6 +425,47 @@ pub fn const_fold_and_simplify(inout f: lir.LirFunc) needs Alloc {
                     ci_val[usize.from(dst)] = r
                     cur = next
                     continue
+                }
+            }
+
+            // Elide redundant bitmask before LI_TRUNC when the mask preserves all low dst_w bits.
+            if (op == lir.LI_TRUNC) and (dst != lir.INVALID_VREG) and (s0 != lir.INVALID_VREG) {
+                let dw = f.vreg_width[usize.from(dst)]
+                let dm = mask_for_width(dw)
+                let di = f.vreg_def_inst[usize.from(s0)]
+                if (di != lir.INVALID_INST) and (f.inst_dead[usize.from(di)] == 0u8) and
+                    (f.inst_op[usize.from(di)] == lir.LI_BIT_AND) {
+                    let a0 = f.inst_src0[usize.from(di)]
+                    let a1 = f.inst_src1[usize.from(di)]
+                    if (a1 != lir.INVALID_VREG) and (usize.from(a1) < Vec.len(is_ci)) and
+                        (is_ci[usize.from(a1)] != 0u8) and ((ci_val[usize.from(a1)] & dm) == dm) {
+                        f.inst_src0[ci] = a0
+                    } else if (a0 != lir.INVALID_VREG) and (usize.from(a0) < Vec.len(is_ci)) and
+                        (is_ci[usize.from(a0)] != 0u8) and ((ci_val[usize.from(a0)] & dm) == dm) {
+                        f.inst_src0[ci] = a1
+                    }
+                }
+            }
+
+            // Fold LI_LOAD / LI_STORE(LI_WRAP_ADD(base, const_k), disp) -> LI_LOAD / LI_STORE(base, disp + const_k).
+            if ((op == lir.LI_LOAD) or (op == lir.LI_STORE)) and (s0 != lir.INVALID_VREG) {
+                let di = f.vreg_def_inst[usize.from(s0)]
+                if (di != lir.INVALID_INST) and (f.inst_dead[usize.from(di)] == 0u8) and
+                    (f.inst_op[usize.from(di)] == lir.LI_WRAP_ADD) {
+                    let base_v = f.inst_src0[usize.from(di)]
+                    let off_v = f.inst_src1[usize.from(di)]
+                    if (base_v != lir.INVALID_VREG) and (off_v != lir.INVALID_VREG) and
+                        (usize.from(off_v) < Vec.len(is_ci)) and (is_ci[usize.from(off_v)] != 0u8) {
+                        let k = ci_val[usize.from(off_v)]
+                        let cur_d = i64.from(bitcast.[i32](u32.trunc(f.inst_imm[ci])))
+                        if k <= 0x3FFFFFFFu64 {
+                            let nd = cur_d +% bitcast.[i64](k)
+                            if (nd >= -2147483648i64) and (nd <= 2147483647i64) {
+                                f.inst_src0[ci] = base_v
+                                f.inst_imm[ci] = u64.from(bitcast.[u32](i32.trunc(nd)))
+                            }
+                        }
+                    }
                 }
             }
 
@@ -554,10 +630,18 @@ pub fn const_fold_and_simplify(inout f: lir.LirFunc) needs Alloc {
                     }
                     // Unsigned checked x * 2 -> x + x (avoids mul and RAX/RDX clobbers).
                     if (op == lir.LI_MUL) and (!sgn) and ((c1 and (v1 == 2u64)) or (c0 and (v0 == 2u64))) {
-                        let x = if c1 { s0 } else { s1 }
+                        let x = if c1 and (v1 == 2u64) { s0 } else { s1 }
                         f.inst_op[ci] = lir.LI_ADD
                         f.inst_src0[ci] = x
                         f.inst_src1[ci] = x
+                        cur = next
+                        continue
+                    }
+                    // Elide unreachable overflow check on unsigned 64-bit multiply of <= 32-bit inputs.
+                    if (op == lir.LI_MUL) and (!sgn) and (w == 64u8) and
+                        is_u32_bounded_vreg(f, s0, is_ci, ci_val) and
+                        is_u32_bounded_vreg(f, s1, is_ci, ci_val) {
+                        f.inst_op[ci] = lir.LI_WRAP_MUL
                         cur = next
                         continue
                     }
@@ -658,6 +742,7 @@ pub fn const_fold_and_simplify(inout f: lir.LirFunc) needs Alloc {
                     f.inst_aux[ci] = taken_edge
                     f.inst_imm[ci] = 0u64
                     f.inst_flags[ci] = 0u8
+                    cfg_changed = true
                     cur = next
                     continue
                 }
@@ -691,7 +776,14 @@ pub fn const_fold_and_simplify(inout f: lir.LirFunc) needs Alloc {
             cur = next
         }
     }
-    lir.sync_block_succs(inout f)
+    if cfg_changed {
+        lir.sync_block_succs(inout f)
+    }
+    cfg_changed
+}
+
+pub fn const_fold_and_simplify(inout f: lir.LirFunc) needs Alloc {
+    let _ = const_fold_and_simplify_tracked(inout f)
 }
 
 // ============================================================================
@@ -712,6 +804,7 @@ struct GvnKey {
     imm: u64,
     hash: u64,
     dst_vreg: u32,
+    prev_idx: i32,
 }
 
 fn is_gvn_eligible(op: u16, flags: u8) -> bool {
@@ -726,7 +819,8 @@ fn is_gvn_eligible(op: u16, flags: u8) -> bool {
         (op == lir.LI_FDIV) or (op == lir.LI_FNEG) or (op == lir.LI_FABS) or (op == lir.LI_FSQRT) or
         (op == lir.LI_FMIN) or (op == lir.LI_FMAX) or (op == lir.LI_FFMA) or (op == lir.LI_FCMP) or
         (op == lir.LI_INT_TO_FLOAT) or (op == lir.LI_FLOAT_TO_INT) or (op == lir.LI_FLOAT_TO_FLOAT) or
-        (op == lir.LI_BITCAST_GP_TO_XMM) or (op == lir.LI_BITCAST_XMM_TO_GP) or (op == lir.LI_LEA_SIB) {
+        (op == lir.LI_BITCAST_GP_TO_XMM) or (op == lir.LI_BITCAST_XMM_TO_GP) or (op == lir.LI_LEA_SIB) or
+        (op == lir.LI_RODATA_ADDR) {
         return true
     }
     if ((op == lir.LI_LOAD) or (op == lir.LI_LOAD_SIB)) and ((flags & lir.IFLAG_IMMUTABLE) != 0u8) {
@@ -778,6 +872,8 @@ fn gvn_visit_block(
     in cfg: CfgDomInfo,
     blk: u32,
     inout gvn_entries: Vec[GvnKey],
+    inout bucket_heads: Vec[i32],
+    bucket_mask: usize,
     inout repl: Vec[u32],
 ) needs Alloc {
     let saved_len = Vec.len(gvn_entries)
@@ -827,6 +923,7 @@ fn gvn_visit_block(
             let aux = f.inst_aux[ci]
             let imm = f.inst_imm[ci]
             let h = hash_gvn_key(op, vc, w, vs, fl, s0, s1, s2, aux, imm)
+            let bkt = usize.trunc(h) & bucket_mask
             let key = GvnKey.{
                 op: op,
                 vclass: vc,
@@ -840,20 +937,26 @@ fn gvn_visit_block(
                 imm: imm,
                 hash: h,
                 dst_vreg: dst,
+                prev_idx: bucket_heads[bkt],
             }
             var found_v = lir.INVALID_VREG
-            let tn = Vec.len(gvn_entries)
-            for ti in 0usize..tn {
+            var ti_i32 = bucket_heads[bkt]
+            loop {
+                if ti_i32 < 0 { break }
+                let ti = usize.from(ti_i32)
                 if gvn_keys_eq(gvn_entries[ti], key) {
                     found_v = gvn_entries[ti].dst_vreg
                     break
                 }
+                ti_i32 = gvn_entries[ti].prev_idx
             }
             if found_v != lir.INVALID_VREG {
                 repl[di] = found_v
                 turn_into_copy(inout f, ci, found_v)
             } else {
+                let new_idx = i32.trunc(Vec.len(gvn_entries))
                 Vec.push(inout gvn_entries, key)
+                bucket_heads[bkt] = new_idx
             }
         }
 
@@ -876,11 +979,14 @@ fn gvn_visit_block(
     let dcc = usize.from(cfg.dom_child_count[bi])
     for ci in 0usize..dcc {
         let child = cfg.dom_child_pool[dcs + ci]
-        gvn_visit_block(inout f, cfg, child, inout gvn_entries, inout repl)
+        gvn_visit_block(inout f, cfg, child, inout gvn_entries, inout bucket_heads, bucket_mask, inout repl)
     }
 
     loop {
         if Vec.len(gvn_entries) <= saved_len { break }
+        let top_idx = Vec.len(gvn_entries) - 1usize
+        let top_bkt = usize.trunc(gvn_entries[top_idx].hash) & bucket_mask
+        bucket_heads[top_bkt] = gvn_entries[top_idx].prev_idx
         let _ = Vec.pop(inout gvn_entries)
     }
 }
@@ -888,10 +994,17 @@ fn gvn_visit_block(
 pub fn dom_gvn(inout f: lir.LirFunc, in cfg: CfgDomInfo) needs Alloc {
     if Vec.len(f.rpo_order) == 0usize { return }
     let nv = lir.vreg_count(f)
+    var bcap: usize = 64usize
+    loop {
+        if (bcap >= nv) or (bcap >= 4096usize) { break }
+        bcap = bcap << 1usize
+    }
     var gvn_entries = Vec.[GvnKey].with_capacity(64usize)
+    var bucket_heads = Vec.[i32].with_capacity(bcap)
+    Vec.resize(inout bucket_heads, bcap, -1)
     var repl = Vec.[u32].with_capacity(nv)
     Vec.resize(inout repl, nv, lir.INVALID_VREG)
-    gvn_visit_block(inout f, cfg, 0u32, inout gvn_entries, inout repl)
+    gvn_visit_block(inout f, cfg, 0u32, inout gvn_entries, inout bucket_heads, bcap - 1usize, inout repl)
 }
 
 // ============================================================================
@@ -910,7 +1023,7 @@ fn is_licm_safe_op(op: u16, flags: u8) -> bool {
         (op == lir.LI_FSQRT) or (op == lir.LI_FMIN) or (op == lir.LI_FMAX) or (op == lir.LI_FFMA) or
         (op == lir.LI_FCMP) or (op == lir.LI_INT_TO_FLOAT) or (op == lir.LI_FLOAT_TO_INT) or
         (op == lir.LI_FLOAT_TO_FLOAT) or (op == lir.LI_BITCAST_GP_TO_XMM) or
-        (op == lir.LI_BITCAST_XMM_TO_GP) or (op == lir.LI_LEA_SIB) {
+        (op == lir.LI_BITCAST_XMM_TO_GP) or (op == lir.LI_LEA_SIB) or (op == lir.LI_RODATA_ADDR) {
         return true
     }
     if ((op == lir.LI_ADD) or (op == lir.LI_SUB) or (op == lir.LI_MUL) or (op == lir.LI_NEG)) and
@@ -997,11 +1110,13 @@ fn ensure_loop_preheader(
     ph
 }
 
-pub fn hoist_loop_invariants(inout f: lir.LirFunc) needs Alloc {
+fn hoist_loop_invariants_tracked(inout f: lir.LirFunc, has_loops_hint: bool) -> bool needs Alloc {
+    if !has_loops_hint { return false }
     var cfg = compute_cfg_and_doms(inout f)
     let init_be_n = Vec.len(cfg.backedge_hdr)
-    if init_be_n == 0usize { return }
+    if init_be_n == 0usize { return false }
     let init_nb = lir.block_count(f)
+    var cfg_changed = false
 
     // Collect distinct loop headers in deepest-first order so inner loops hoist before outer loops.
     var hdr_seen = Vec.[u8].with_capacity(init_nb)
@@ -1127,9 +1242,15 @@ pub fn hoist_loop_invariants(inout f: lir.LirFunc) needs Alloc {
         }
         // When inner preheader insertion adds a block, refresh CFG and dominators before outer loops.
         if lir.block_count(f) > nb_before {
+            cfg_changed = true
             cfg = compute_cfg_and_doms(inout f)
         }
     }
+    cfg_changed
+}
+
+pub fn hoist_loop_invariants(inout f: lir.LirFunc) needs Alloc {
+    let _ = hoist_loop_invariants_tracked(inout f, true)
 }
 
 // ============================================================================
@@ -1413,15 +1534,224 @@ fn try_fold_wrap_lea(inout f: lir.LirFunc, ci: usize) {
     }
 }
 
+// Records idx < bound and, when bound is an unsigned min(a, b) select, also records idx < a and idx < b.
+fn push_bce_lt_facts(in f: lir.LirFunc, blk: u32, idx: u32, bound: u32, inout facts: Vec[BceFact]) needs Alloc {
+    Vec.push(inout facts, BceFact.{ len_vreg: bound, base_vreg: idx, max_off: 0u64, est_blk: blk, est_inst: lir.INVALID_INST })
+    let bi = f.vreg_def_inst[usize.from(bound)]
+    if (bi == lir.INVALID_INST) or (f.inst_dead[usize.from(bi)] != 0u8) or (f.inst_op[usize.from(bi)] != lir.LI_SELECT) {
+        return
+    }
+    let si = usize.from(bi)
+    let cond_v = f.inst_src0[si]
+    let tval = f.inst_src1[si]
+    let fval = f.inst_src2[si]
+    let ci = f.vreg_def_inst[usize.from(cond_v)]
+    if (ci == lir.INVALID_INST) or (f.inst_dead[usize.from(ci)] != 0u8) or (f.inst_op[usize.from(ci)] != lir.LI_CMP) {
+        return
+    }
+    let cii = usize.from(ci)
+    if (f.inst_flags[cii] & lir.IFLAG_SIGNED) != 0u8 { return }
+    let cc = u8.trunc(f.inst_aux[cii])
+    let x = f.inst_src0[cii]
+    let y = f.inst_src1[cii]
+    let is_min = (((cc == lir.CMP_LE) or (cc == lir.CMP_LT)) and (tval == x) and (fval == y)) or
+        (((cc == lir.CMP_GE) or (cc == lir.CMP_GT)) and (tval == y) and (fval == x))
+    if is_min {
+        Vec.push(inout facts, BceFact.{ len_vreg: x, base_vreg: idx, max_off: 0u64, est_blk: blk, est_inst: lir.INVALID_INST })
+        Vec.push(inout facts, BceFact.{ len_vreg: y, base_vreg: idx, max_off: 0u64, est_blk: blk, est_inst: lir.INVALID_INST })
+    }
+}
+
+@flat
+struct UbFact {
+    vreg: u32,
+    excl_ub: u64,
+}
+
+fn max_u64_for_width(w: u8) -> u64 {
+    if w == 1u8 { return 1u64 }
+    if w == 8u8 { return 0xFFu64 }
+    if w == 16u8 { return 0xFFFFu64 }
+    if w == 32u8 { return 0xFFFF_FFFFu64 }
+    0xFFFF_FFFF_FFFF_FFFFu64
+}
+
+fn match_u64_const_masked(in f: lir.LirFunc, v: u32) -> (bool, u64) {
+    if v == lir.INVALID_VREG { return (false, 0u64) }
+    let vi = usize.from(v)
+    let di = f.vreg_def_inst[vi]
+    if (di == lir.INVALID_INST) or (f.inst_dead[usize.from(di)] != 0u8) { return (false, 0u64) }
+    if f.inst_op[usize.from(di)] != lir.LI_CONST_I { return (false, 0u64) }
+    (true, f.inst_imm[usize.from(di)] & max_u64_for_width(f.vreg_width[vi]))
+}
+
+// Returns (true, excl_ub) proving 0 <= unsigned(v) < excl_ub from dominating guards and defining ops.
+fn vreg_unsigned_excl_ub(in f: lir.LirFunc, in ubfacts: Vec[UbFact], v: u32, depth: u32) -> (bool, u64) {
+    if v == lir.INVALID_VREG { return (false, 0u64) }
+    let vi = usize.from(v)
+    if f.vreg_signed[vi] != 0u8 { return (false, 0u64) }
+    var has_ub = false
+    var best_ub: u64 = 0u64
+    let n = Vec.len(ubfacts)
+    for k in 0usize..n {
+        if (ubfacts[k].vreg == v) and (ubfacts[k].excl_ub > 0u64) {
+            if (!has_ub) or (ubfacts[k].excl_ub < best_ub) {
+                has_ub = true
+                best_ub = ubfacts[k].excl_ub
+            }
+        }
+    }
+    if depth >= 5u32 { return (has_ub, best_ub) }
+    let w = f.vreg_width[vi]
+    let mw = max_u64_for_width(w)
+    let di = f.vreg_def_inst[vi]
+    if (di == lir.INVALID_INST) or (f.inst_dead[usize.from(di)] != 0u8) { return (has_ub, best_ub) }
+    let d = usize.from(di)
+    let op = f.inst_op[d]
+    if op == lir.LI_CONST_I {
+        let val = f.inst_imm[d] & mw
+        if val < 0xFFFF_FFFF_FFFF_FFFFu64 {
+            let ub = val + 1u64
+            if (!has_ub) or (ub < best_ub) {
+                has_ub = true
+                best_ub = ub
+            }
+        }
+    } else if op == lir.LI_COPY {
+        let (ok0, u0) = vreg_unsigned_excl_ub(f, ubfacts, f.inst_src0[d], depth + 1u32)
+        if ok0 and ((!has_ub) or (u0 < best_ub)) {
+            has_ub = true
+            best_ub = u0
+        }
+    } else if op == lir.LI_EXTEND {
+        let s0 = f.inst_src0[d]
+        if (s0 != lir.INVALID_VREG) and (f.vreg_signed[usize.from(s0)] == 0u8) {
+            let sw = f.vreg_width[usize.from(s0)]
+            if sw < 64u8 {
+                let sw_ub = 1u64 << u64.from(sw)
+                if (!has_ub) or (sw_ub < best_ub) {
+                    has_ub = true
+                    best_ub = sw_ub
+                }
+            }
+            let (ok0, u0) = vreg_unsigned_excl_ub(f, ubfacts, s0, depth + 1u32)
+            if ok0 and ((!has_ub) or (u0 < best_ub)) {
+                has_ub = true
+                best_ub = u0
+            }
+        }
+    } else if op == lir.LI_BIT_AND {
+        let (ok0, u0) = vreg_unsigned_excl_ub(f, ubfacts, f.inst_src0[d], depth + 1u32)
+        if ok0 and ((!has_ub) or (u0 < best_ub)) {
+            has_ub = true
+            best_ub = u0
+        }
+        let (ok1, u1) = vreg_unsigned_excl_ub(f, ubfacts, f.inst_src1[d], depth + 1u32)
+        if ok1 and ((!has_ub) or (u1 < best_ub)) {
+            has_ub = true
+            best_ub = u1
+        }
+    } else if op == lir.LI_SHR {
+        let (sc_ok, sh) = match_u64_const_masked(f, f.inst_src1[d])
+        if sc_ok and (sh < u64.from(w)) {
+            let (ok0, u0) = vreg_unsigned_excl_ub(f, ubfacts, f.inst_src0[d], depth + 1u32)
+            if ok0 and (u0 > 0u64) {
+                let ub = ((u0 - 1u64) >> sh) + 1u64
+                if (!has_ub) or (ub < best_ub) {
+                    has_ub = true
+                    best_ub = ub
+                }
+            } else if (sh > 0u64) and ((u64.from(w) - sh) < 64u64) {
+                let ub = 1u64 << (u64.from(w) - sh)
+                if (!has_ub) or (ub < best_ub) {
+                    has_ub = true
+                    best_ub = ub
+                }
+            }
+        }
+    } else if op == lir.LI_SHL {
+        let (sc_ok, sh) = match_u64_const_masked(f, f.inst_src1[d])
+        if sc_ok and (sh < u64.from(w)) {
+            let (ok0, u0) = vreg_unsigned_excl_ub(f, ubfacts, f.inst_src0[d], depth + 1u32)
+            if ok0 and (u0 > 0u64) {
+                let m0 = u0 - 1u64
+                if m0 <= (mw >> sh) {
+                    let res = m0 << sh
+                    if res < 0xFFFF_FFFF_FFFF_FFFFu64 {
+                        let ub = res + 1u64
+                        if (!has_ub) or (ub < best_ub) {
+                            has_ub = true
+                            best_ub = ub
+                        }
+                    }
+                }
+            }
+        }
+    } else if (op == lir.LI_ADD) or (op == lir.LI_WRAP_ADD) {
+        let (ok0, u0) = vreg_unsigned_excl_ub(f, ubfacts, f.inst_src0[d], depth + 1u32)
+        let (ok1, u1) = vreg_unsigned_excl_ub(f, ubfacts, f.inst_src1[d], depth + 1u32)
+        if ok0 and ok1 and (u0 > 0u64) and (u1 > 0u64) {
+            let m0 = u0 - 1u64
+            let m1 = u1 - 1u64
+            if (m1 <= mw) and (m0 <= (mw - m1)) {
+                let sum = m0 + m1
+                if sum < 0xFFFF_FFFF_FFFF_FFFFu64 {
+                    let ub = sum + 1u64
+                    if (!has_ub) or (ub < best_ub) {
+                        has_ub = true
+                        best_ub = ub
+                    }
+                }
+            }
+        }
+    } else if (op == lir.LI_MUL) or (op == lir.LI_WRAP_MUL) {
+        let (ok0, u0) = vreg_unsigned_excl_ub(f, ubfacts, f.inst_src0[d], depth + 1u32)
+        let (ok1, u1) = vreg_unsigned_excl_ub(f, ubfacts, f.inst_src1[d], depth + 1u32)
+        if ok0 and ok1 and (u0 > 0u64) and (u1 > 0u64) {
+            let m0 = u0 - 1u64
+            let m1 = u1 - 1u64
+            if (m0 == 0u64) or (m1 <= (mw / m0)) {
+                let prod = m0 * m1
+                if prod < 0xFFFF_FFFF_FFFF_FFFFu64 {
+                    let ub = prod + 1u64
+                    if (!has_ub) or (ub < best_ub) {
+                        has_ub = true
+                        best_ub = ub
+                    }
+                }
+            }
+        }
+    } else if (op == lir.LI_REM) or (op == lir.LI_REM_OR) {
+        let (dc_ok, dv) = match_u64_const_masked(f, f.inst_src1[d])
+        if dc_ok and (dv > 0u64) and ((!has_ub) or (dv < best_ub)) {
+            has_ub = true
+            best_ub = dv
+        }
+    } else if op == lir.LI_SELECT {
+        let (ok1, u1) = vreg_unsigned_excl_ub(f, ubfacts, f.inst_src1[d], depth + 1u32)
+        let (ok2, u2) = vreg_unsigned_excl_ub(f, ubfacts, f.inst_src2[d], depth + 1u32)
+        if ok1 and ok2 {
+            let ub = if u1 > u2 { u1 } else { u2 }
+            if (!has_ub) or (ub < best_ub) {
+                has_ub = true
+                best_ub = ub
+            }
+        }
+    }
+    (has_ub, best_ub)
+}
+
 fn bce_visit_block(
     inout f: lir.LirFunc,
     in cfg: CfgDomInfo,
     blk: u32,
     inout facts: Vec[BceFact],
     inout rfacts: Vec[RangeFact],
+    inout ubfacts: Vec[UbFact],
 ) needs Alloc {
     let saved = Vec.len(facts)
     let saved_rf = Vec.len(rfacts)
+    let saved_ub = Vec.len(ubfacts)
     let bi = usize.from(blk)
 
     // When blk has only its idom conditional branch as predecessor, extract bounds and range facts.
@@ -1452,9 +1782,27 @@ fn bce_visit_block(
                 }
                 if eff_cc != 0xFFu8 {
                     if (!is_sgn) and (eff_cc == lir.CMP_LT) {
-                        Vec.push(inout facts, BceFact.{ len_vreg: rhs, base_vreg: lhs, max_off: 0u64, est_blk: blk, est_inst: lir.INVALID_INST })
+                        push_bce_lt_facts(f, blk, lhs, rhs, inout facts)
+                        let (rc_u, rv_u) = match_u64_const_masked(f, rhs)
+                        if rc_u and (rv_u > 0u64) {
+                            Vec.push(inout ubfacts, UbFact.{ vreg: lhs, excl_ub: rv_u })
+                        }
+                    } else if (!is_sgn) and (eff_cc == lir.CMP_LE) {
+                        let (rc_u, rv_u) = match_u64_const_masked(f, rhs)
+                        if rc_u and (rv_u < 0xFFFF_FFFF_FFFF_FFFFu64) {
+                            Vec.push(inout ubfacts, UbFact.{ vreg: lhs, excl_ub: rv_u + 1u64 })
+                        }
                     } else if (!is_sgn) and (eff_cc == lir.CMP_GT) {
-                        Vec.push(inout facts, BceFact.{ len_vreg: lhs, base_vreg: rhs, max_off: 0u64, est_blk: blk, est_inst: lir.INVALID_INST })
+                        push_bce_lt_facts(f, blk, rhs, lhs, inout facts)
+                        let (lc_u, lv_u) = match_u64_const_masked(f, lhs)
+                        if lc_u and (lv_u > 0u64) {
+                            Vec.push(inout ubfacts, UbFact.{ vreg: rhs, excl_ub: lv_u })
+                        }
+                    } else if (!is_sgn) and (eff_cc == lir.CMP_GE) {
+                        let (lc_u, lv_u) = match_u64_const_masked(f, lhs)
+                        if lc_u and (lv_u < 0xFFFF_FFFF_FFFF_FFFFu64) {
+                            Vec.push(inout ubfacts, UbFact.{ vreg: rhs, excl_ub: lv_u + 1u64 })
+                        }
                     }
                     let (rhs_c, rhs_v) = match_i64_const(f, rhs)
                     let (lhs_c, lhs_v) = match_i64_const(f, lhs)
@@ -1503,7 +1851,17 @@ fn bce_visit_block(
             let aff = match_checked_add_const(f, idx_v)
             let covered_direct = bce_facts_cover(facts, len_v, idx_v, 0u64)
             let covered_affine = aff.valid and bce_facts_cover(facts, len_v, aff.base_vreg, aff.off_k)
-            if covered_direct or covered_affine {
+            var covered_ub = false
+            if (!covered_direct) and (!covered_affine) {
+                let (lc_ok, lv_u) = match_u64_const_masked(f, len_v)
+                if lc_ok and (lv_u > 0u64) {
+                    let (ub_ok, idx_ub) = vreg_unsigned_excl_ub(f, ubfacts, idx_v, 0u32)
+                    if ub_ok and (idx_ub <= lv_u) {
+                        covered_ub = true
+                    }
+                }
+            }
+            if covered_direct or covered_affine or covered_ub {
                 lir.unlink_inst(inout f, cur)
                 if covered_affine and (aff.add_inst != lir.INVALID_INST) and
                     bce_facts_cover_dominating_inst(f, facts, len_v, aff.base_vreg, aff.off_k, aff.add_inst) {
@@ -1514,6 +1872,10 @@ fn bce_visit_block(
                 Vec.push(inout facts, BceFact.{ len_vreg: len_v, base_vreg: idx_v, max_off: 0u64, est_blk: blk, est_inst: cur })
                 if aff.valid {
                     Vec.push(inout facts, BceFact.{ len_vreg: len_v, base_vreg: aff.base_vreg, max_off: aff.off_k, est_blk: blk, est_inst: cur })
+                }
+                let (lc_ok, lv_u) = match_u64_const_masked(f, len_v)
+                if lc_ok and (lv_u > 0u64) {
+                    Vec.push(inout ubfacts, UbFact.{ vreg: idx_v, excl_ub: lv_u })
                 }
             }
             cur = next
@@ -1529,6 +1891,34 @@ fn bce_visit_block(
             if (c1 and (v1 == 1i64) and range_facts_have(rfacts, s0, RF_LT_MAX)) or
                 (c0 and (v0 == 1i64) and range_facts_have(rfacts, s1, RF_LT_MAX)) {
                 f.inst_flags[ci] = f.inst_flags[ci] | lir.IFLAG_NO_TRAP
+            } else {
+                let dst = f.inst_dst[ci]
+                if (dst != lir.INVALID_VREG) and (f.vreg_signed[usize.from(dst)] == 0u8) {
+                    let mw = max_u64_for_width(f.vreg_width[usize.from(dst)])
+                    let (ok0, u0) = vreg_unsigned_excl_ub(f, ubfacts, s0, 0u32)
+                    let (ok1, u1) = vreg_unsigned_excl_ub(f, ubfacts, s1, 0u32)
+                    if ok0 and ok1 and (u0 > 0u64) and (u1 > 0u64) {
+                        let m0 = u0 - 1u64
+                        let m1 = u1 - 1u64
+                        if (m1 <= mw) and (m0 <= (mw - m1)) {
+                            f.inst_flags[ci] = f.inst_flags[ci] | lir.IFLAG_NO_TRAP
+                        }
+                    }
+                }
+            }
+        } else if (op == lir.LI_MUL) and ((f.inst_flags[ci] & lir.IFLAG_NO_TRAP) == 0u8) {
+            let dst = f.inst_dst[ci]
+            if (dst != lir.INVALID_VREG) and (f.vreg_signed[usize.from(dst)] == 0u8) {
+                let mw = max_u64_for_width(f.vreg_width[usize.from(dst)])
+                let (ok0, u0) = vreg_unsigned_excl_ub(f, ubfacts, f.inst_src0[ci], 0u32)
+                let (ok1, u1) = vreg_unsigned_excl_ub(f, ubfacts, f.inst_src1[ci], 0u32)
+                if ok0 and ok1 and (u0 > 0u64) and (u1 > 0u64) {
+                    let m0 = u0 - 1u64
+                    let m1 = u1 - 1u64
+                    if (m0 == 0u64) or (m1 <= (mw / m0)) {
+                        f.inst_flags[ci] = f.inst_flags[ci] | lir.IFLAG_NO_TRAP
+                    }
+                }
             }
         } else if (op == lir.LI_SUB) and ((f.inst_flags[ci] & lir.IFLAG_NO_TRAP) == 0u8) {
             let s0 = f.inst_src0[ci]
@@ -1552,13 +1942,32 @@ fn bce_visit_block(
             try_fold_wrap_lea(inout f, ci)
         }
 
-        // Fold LI_LOAD_SIB / LI_STORE_SIB(base, orig_idx + K, scale, disp) -> [base + orig_idx*scale + disp + K*scale].
+        // Fold constant-index SIB or LI_LOAD_SIB / LI_STORE_SIB(base, orig_idx + K, scale, disp).
         if (op == lir.LI_LOAD_SIB) or (op == lir.LI_STORE_SIB) {
             let idx_v = f.inst_src1[ci]
+            let scale = u64.from(f.inst_aux[ci] & 0xFFu32)
+            let ew = (f.inst_aux[ci] >> 8u32) & 0xFFu32
+            let cur_disp = i64.from(bitcast.[i32](u32.trunc(f.inst_imm[ci])))
+            let (ic_ok, ik_val) = match_i64_const(f, idx_v)
+            if ic_ok and (ik_val >= 0i64) and (ik_val <= 0x0FFFFFFFi64) {
+                let nd = cur_disp + (ik_val * i64.from(scale))
+                if (nd >= -2147483648i64) and (nd <= 2147483647i64) {
+                    if op == lir.LI_LOAD_SIB {
+                        f.inst_op[ci] = lir.LI_LOAD
+                        f.inst_src1[ci] = lir.INVALID_VREG
+                    } else {
+                        f.inst_op[ci] = lir.LI_STORE
+                        f.inst_src1[ci] = f.inst_src2[ci]
+                        f.inst_src2[ci] = lir.INVALID_VREG
+                    }
+                    f.inst_imm[ci] = u64.from(bitcast.[u32](i32.trunc(nd)))
+                    f.inst_aux[ci] = ew
+                    cur = next
+                    continue
+                }
+            }
             let aff = match_checked_add_const(f, idx_v)
             if aff.valid and (aff.off_k > 0u64) {
-                let scale = u64.from(f.inst_aux[ci] & 0xFFu32)
-                let cur_disp = i64.from(bitcast.[i32](u32.trunc(f.inst_imm[ci])))
                 let delta = i64.from(aff.off_k * scale)
                 let new_disp = cur_disp + delta
                 if (new_disp >= -2147483648i64) and (new_disp <= 2147483647i64) {
@@ -1575,7 +1984,7 @@ fn bce_visit_block(
     let dcc = usize.from(cfg.dom_child_count[bi])
     for ci in 0usize..dcc {
         let child = cfg.dom_child_pool[dcs + ci]
-        bce_visit_block(inout f, cfg, child, inout facts, inout rfacts)
+        bce_visit_block(inout f, cfg, child, inout facts, inout rfacts, inout ubfacts)
     }
 
     loop {
@@ -1586,13 +1995,18 @@ fn bce_visit_block(
         if Vec.len(rfacts) <= saved_rf { break }
         let _ = Vec.pop(inout rfacts)
     }
+    loop {
+        if Vec.len(ubfacts) <= saved_ub { break }
+        let _ = Vec.pop(inout ubfacts)
+    }
 }
 
 pub fn dom_bce_and_sib_fold(inout f: lir.LirFunc, in cfg: CfgDomInfo) needs Alloc {
     if Vec.len(f.rpo_order) == 0usize { return }
     var facts = Vec.[BceFact].with_capacity(32usize)
     var rfacts = Vec.[RangeFact].with_capacity(32usize)
-    bce_visit_block(inout f, cfg, 0u32, inout facts, inout rfacts)
+    var ubfacts = Vec.[UbFact].with_capacity(32usize)
+    bce_visit_block(inout f, cfg, 0u32, inout facts, inout rfacts, inout ubfacts)
 }
 
 fn is_pure_ifconv_inst(op: u16, flags: u8) -> bool {
@@ -1638,9 +2052,10 @@ fn is_pure_ifconv_arm(in f: lir.LirFunc, in cfg: CfgDomInfo, arm: u32, merge: u3
 }
 
 // Converts pure single-value GP if/else diamonds into branchless LI_SELECT (cmovcc).
-pub fn if_convert_pure_diamonds(inout f: lir.LirFunc, in cfg: CfgDomInfo) needs Alloc {
+fn if_convert_pure_diamonds_tracked(inout f: lir.LirFunc, in cfg: CfgDomInfo) -> bool needs Alloc {
     let rpo_len = Vec.len(f.rpo_order)
-    if rpo_len < 4usize { return }
+    if rpo_len < 4usize { return false }
+    var changed = false
     var ri = rpo_len
     loop {
         if ri == 0usize { break }
@@ -1710,7 +2125,13 @@ pub fn if_convert_pure_diamonds(inout f: lir.LirFunc, in cfg: CfgDomInfo) needs 
         f.blk_param_count[usize.from(merge_b)] = 0u32
         let _ = lir.append_inst(inout f, blk, lir.LI_COPY, mp, sel_v, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
         lir.splice_block_into(inout f, merge_b, blk)
+        changed = true
     }
+    changed
+}
+
+pub fn if_convert_pure_diamonds(inout f: lir.LirFunc, in cfg: CfgDomInfo) needs Alloc {
+    let _ = if_convert_pure_diamonds_tracked(inout f, cfg)
 }
 
 // ============================================================================
@@ -1720,11 +2141,13 @@ pub fn if_convert_pure_diamonds(inout f: lir.LirFunc, in cfg: CfgDomInfo) needs 
 fn can_dce_inst(op: u16, flags: u8) -> bool {
     if lir.is_terminator_op(op) or (op == lir.LI_STORE) or (op == lir.LI_STORE_SIB) or
         (op == lir.LI_BOUNDS_CHECK) or (op == lir.LI_CALL_DIRECT) or (op == lir.LI_CALL_RET2) or
-        (op == lir.LI_PARAM_GP) or (op == lir.LI_PARAM_XMM) {
+        (op == lir.LI_CALL_RET3) or (op == lir.LI_MEMCPY) or (op == lir.LI_MEMZERO) or
+        (op == lir.LI_VEC_PUSH) or (op == lir.LI_PARAM_GP) or (op == lir.LI_PARAM_XMM) {
         return false
     }
     if ((op == lir.LI_ADD) or (op == lir.LI_SUB) or (op == lir.LI_MUL) or (op == lir.LI_DIV) or
-        (op == lir.LI_REM) or (op == lir.LI_NEG)) and ((flags & lir.IFLAG_NO_TRAP) == 0u8) {
+        (op == lir.LI_REM) or (op == lir.LI_NEG) or (op == lir.LI_SHL) or (op == lir.LI_SHR)) and
+        ((flags & lir.IFLAG_NO_TRAP) == 0u8) {
         return false
     }
     true
@@ -1897,24 +2320,670 @@ pub fn copy_prop_and_dce(inout f: lir.LirFunc) needs Alloc {
     }
 }
 
-// Runs the complete SSA LIR optimization pipeline and refreshes CFG dominators and loop depths.
+// ============================================================================
+// Block Parameter Pruning and Local Stack-Slot Promotion (SROA)
+// ============================================================================
+
+// Removes unused and trivial block parameters and compacts matching incoming edge arguments.
+pub fn prune_unused_block_params(inout f: lir.LirFunc) needs Alloc {
+    let nb = lir.block_count(f)
+    for _ in 0u32..4u32 {
+        let nv = lir.vreg_count(f)
+        let rpo_len = Vec.len(f.rpo_order)
+        var use_cnt = Vec.[u32].with_capacity(nv)
+        Vec.resize(inout use_cnt, nv, 0u32)
+
+        // Count instruction and edge uses across reachable blocks.
+        for ri in 0usize..rpo_len {
+            let b = f.rpo_order[ri]
+            var cur = f.blk_first_inst[usize.from(b)]
+            loop {
+                if cur == lir.INVALID_INST { break }
+                let ci = usize.from(cur)
+                let op = f.inst_op[ci]
+                let s0 = f.inst_src0[ci]
+                let s1 = f.inst_src1[ci]
+                let s2 = f.inst_src2[ci]
+                if s0 != lir.INVALID_VREG { use_cnt[usize.from(s0)] = use_cnt[usize.from(s0)] + 1u32 }
+                if (op != lir.LI_SWITCH) and (s1 != lir.INVALID_VREG) {
+                    use_cnt[usize.from(s1)] = use_cnt[usize.from(s1)] + 1u32
+                }
+                if s2 != lir.INVALID_VREG { use_cnt[usize.from(s2)] = use_cnt[usize.from(s2)] + 1u32 }
+                if op == lir.LI_CALL_DIRECT {
+                    let cdi = usize.from(f.inst_aux[ci])
+                    let as_ = usize.from(f.call_arg_start[cdi])
+                    let ac = usize.from(f.call_arg_count[cdi])
+                    for ai in 0usize..ac {
+                        let av = f.call_arg_vreg_pool[as_ + ai]
+                        use_cnt[usize.from(av)] = use_cnt[usize.from(av)] + 1u32
+                    }
+                }
+                cur = f.inst_next[ci]
+            }
+            let ec = lir.blk_out_edge_count(f, b)
+            for ei in 0usize..ec {
+                let e = lir.blk_out_edge_at(f, b, ei)
+                let eidx = usize.from(e)
+                let tgt = f.edge_target[eidx]
+                let pstart = usize.from(f.blk_param_start[usize.from(tgt)])
+                let as_ = usize.from(f.edge_arg_start[eidx])
+                let ac = usize.from(f.edge_arg_count[eidx])
+                for ai in 0usize..ac {
+                    let av = f.edge_arg_vregs[as_ + ai]
+                    // Ignore self-looping argument passed back to the same block parameter.
+                    if av != f.blk_param_vregs[pstart + ai] {
+                        use_cnt[usize.from(av)] = use_cnt[usize.from(av)] + 1u32
+                    }
+                }
+            }
+        }
+
+        // Track unique non-self incoming argument per block parameter for trivial-param collapse.
+        var uniq_arg = Vec.[u32].with_capacity(nv)
+        Vec.resize(inout uniq_arg, nv, lir.INVALID_VREG)
+        var uniq_state = Vec.[u8].with_capacity(nv)
+        Vec.resize(inout uniq_state, nv, 0u8)
+        for ri in 0usize..rpo_len {
+            let b = f.rpo_order[ri]
+            let ec = lir.blk_out_edge_count(f, b)
+            for ei in 0usize..ec {
+                let e = lir.blk_out_edge_at(f, b, ei)
+                let eidx = usize.from(e)
+                let tgt = f.edge_target[eidx]
+                let pstart = usize.from(f.blk_param_start[usize.from(tgt)])
+                let as_ = usize.from(f.edge_arg_start[eidx])
+                let ac = usize.from(f.edge_arg_count[eidx])
+                for ai in 0usize..ac {
+                    let pv = f.blk_param_vregs[pstart + ai]
+                    let av = f.edge_arg_vregs[as_ + ai]
+                    if av == pv { continue }
+                    let pvi = usize.from(pv)
+                    if uniq_state[pvi] == 0u8 {
+                        uniq_state[pvi] = 1u8
+                        uniq_arg[pvi] = av
+                    } else if (uniq_state[pvi] == 1u8) and (uniq_arg[pvi] != av) {
+                        uniq_state[pvi] = 2u8
+                    }
+                }
+            }
+        }
+
+        var repl = Vec.[u32].with_capacity(nv)
+        for vi in 0usize..nv { Vec.push(inout repl, u32.trunc(vi)) }
+        var blk_changed = Vec.[u8].with_capacity(nb)
+        Vec.resize(inout blk_changed, nb, 0u8)
+        var param_drop = Vec.[u8].with_capacity(nv)
+        Vec.resize(inout param_drop, nv, 0u8)
+        var any_removed = false
+
+        for ri in 1usize..rpo_len {
+            let b = f.rpo_order[ri]
+            let bi = usize.from(b)
+            let pstart = usize.from(f.blk_param_start[bi])
+            let pcnt = usize.from(f.blk_param_count[bi])
+            for pi in 0usize..pcnt {
+                let pv = f.blk_param_vregs[pstart + pi]
+                let pvi = usize.from(pv)
+                if use_cnt[pvi] == 0u32 {
+                    param_drop[pvi] = 1u8
+                    blk_changed[bi] = 1u8
+                    any_removed = true
+                } else if uniq_state[pvi] == 1u8 {
+                    let uv = uniq_arg[pvi]
+                    let u_blk = f.vreg_def_block[usize.from(uv)]
+                    if (u_blk != b) and lir.dominates(f, u_blk, b) {
+                        repl[pvi] = uv
+                        param_drop[pvi] = 1u8
+                        blk_changed[bi] = 1u8
+                        any_removed = true
+                    }
+                }
+            }
+        }
+
+        if !any_removed { break }
+
+        // Path-compress replacements and substitute uses across reachable blocks.
+        for vi in 1usize..nv {
+            var cur = u32.trunc(vi)
+            for _ in 0u32..32u32 {
+                let nxt = repl[usize.from(cur)]
+                if nxt == cur { break }
+                cur = nxt
+            }
+            repl[vi] = cur
+        }
+        for ri in 0usize..rpo_len {
+            let b = f.rpo_order[ri]
+            var cur = f.blk_first_inst[usize.from(b)]
+            loop {
+                if cur == lir.INVALID_INST { break }
+                let ci = usize.from(cur)
+                let op = f.inst_op[ci]
+                if f.inst_src0[ci] != lir.INVALID_VREG { f.inst_src0[ci] = repl[usize.from(f.inst_src0[ci])] }
+                if (op != lir.LI_SWITCH) and (f.inst_src1[ci] != lir.INVALID_VREG) {
+                    f.inst_src1[ci] = repl[usize.from(f.inst_src1[ci])]
+                }
+                if f.inst_src2[ci] != lir.INVALID_VREG { f.inst_src2[ci] = repl[usize.from(f.inst_src2[ci])] }
+                if op == lir.LI_CALL_DIRECT {
+                    let cdi = usize.from(f.inst_aux[ci])
+                    let as_ = usize.from(f.call_arg_start[cdi])
+                    let ac = usize.from(f.call_arg_count[cdi])
+                    for ai in 0usize..ac {
+                        f.call_arg_vreg_pool[as_ + ai] = repl[usize.from(f.call_arg_vreg_pool[as_ + ai])]
+                    }
+                }
+                cur = f.inst_next[ci]
+            }
+            let ec = lir.blk_out_edge_count(f, b)
+            for ei in 0usize..ec {
+                let e = lir.blk_out_edge_at(f, b, ei)
+                let eidx = usize.from(e)
+                let as_ = usize.from(f.edge_arg_start[eidx])
+                let ac = usize.from(f.edge_arg_count[eidx])
+                for ai in 0usize..ac {
+                    f.edge_arg_vregs[as_ + ai] = repl[usize.from(f.edge_arg_vregs[as_ + ai])]
+                }
+            }
+        }
+
+        // Compact incoming edge arguments before compacting block parameter lists.
+        let ne = Vec.len(f.edge_target)
+        var edge_done = Vec.[u8].with_capacity(ne)
+        Vec.resize(inout edge_done, ne, 0u8)
+        for ri in 0usize..rpo_len {
+            let b = f.rpo_order[ri]
+            let ec = lir.blk_out_edge_count(f, b)
+            for ei in 0usize..ec {
+                let e = lir.blk_out_edge_at(f, b, ei)
+                let eidx = usize.from(e)
+                if edge_done[eidx] != 0u8 { continue }
+                let tgt = f.edge_target[eidx]
+                let ti = usize.from(tgt)
+                if blk_changed[ti] == 0u8 { continue }
+                edge_done[eidx] = 1u8
+                let pstart = usize.from(f.blk_param_start[ti])
+                let pcnt = usize.from(f.blk_param_count[ti])
+                let old_as = usize.from(f.edge_arg_start[eidx])
+                let new_as = u32.trunc(Vec.len(f.edge_arg_vregs))
+                var new_cnt: u32 = 0u32
+                for pi in 0usize..pcnt {
+                    let pv = f.blk_param_vregs[pstart + pi]
+                    if param_drop[usize.from(pv)] == 0u8 {
+                        let av = f.edge_arg_vregs[old_as + pi]
+                        Vec.push(inout f.edge_arg_vregs, av)
+                        new_cnt = new_cnt + 1u32
+                    }
+                }
+                f.edge_arg_start[eidx] = new_as
+                f.edge_arg_count[eidx] = new_cnt
+            }
+        }
+
+        // Compact block parameter slices for blocks that lost parameters.
+        for ri in 1usize..rpo_len {
+            let b = f.rpo_order[ri]
+            let bi = usize.from(b)
+            if blk_changed[bi] == 0u8 { continue }
+            let old_ps = usize.from(f.blk_param_start[bi])
+            let old_pc = usize.from(f.blk_param_count[bi])
+            let new_ps = u32.trunc(Vec.len(f.blk_param_vregs))
+            var new_pc: u32 = 0u32
+            for pi in 0usize..old_pc {
+                let pv = f.blk_param_vregs[old_ps + pi]
+                if param_drop[usize.from(pv)] == 0u8 {
+                    Vec.push(inout f.blk_param_vregs, pv)
+                    new_pc = new_pc + 1u32
+                }
+            }
+            f.blk_param_start[bi] = new_ps
+            f.blk_param_count[bi] = new_pc
+        }
+    }
+}
+
+struct PromotedField {
+    alloc_id: u32,
+    off: u32,
+    byte_w: u8,
+    vclass: u8,
+    bit_w: u8,
+    vsigned: u8,
+}
+
+fn find_or_add_promoted_field(
+    inout fields: Vec[PromotedField],
+    inout alloc_ok: Vec[u8],
+    aid: u32,
+    off: u32,
+    byte_w: u8,
+    vclass: u8,
+    bit_w: u8,
+    vsigned: u8,
+) needs Alloc {
+    let ai = usize.from(aid)
+    if alloc_ok[ai] == 0u8 { return }
+    let end_off = off + u32.from(byte_w)
+    let n = Vec.len(fields)
+    for fi in 0usize..n {
+        if fields[fi].alloc_id != aid { continue }
+        let f_off = fields[fi].off
+        let f_bw = fields[fi].byte_w
+        if f_off == off {
+            if (f_bw != byte_w) or (fields[fi].vclass != vclass) or (fields[fi].bit_w != bit_w) or (fields[fi].vsigned != vsigned) {
+                alloc_ok[ai] = 0u8
+            }
+            return
+        }
+        let fl_end = f_off + u32.from(f_bw)
+        if (off < fl_end) and (f_off < end_off) {
+            alloc_ok[ai] = 0u8
+            return
+        }
+    }
+    Vec.push(
+        inout fields,
+        PromotedField.{
+            alloc_id: aid,
+            off: off,
+            byte_w: byte_w,
+            vclass: vclass,
+            bit_w: bit_w,
+            vsigned: vsigned,
+        },
+    )
+}
+
+// Promotes non-escaping local stack allocations with fixed scalar field accesses into SSA virtual registers.
+pub fn promote_local_stack_slots(inout f: lir.LirFunc, in cfg: CfgDomInfo) needs Alloc {
+    let n_allocs = Vec.len(f.stack_alloc_sizes)
+    if n_allocs == 0usize { return }
+    let nv = lir.vreg_count(f)
+    let nb = lir.block_count(f)
+    let rpo_len = Vec.len(f.rpo_order)
+
+    var alloc_ok = Vec.[u8].with_capacity(n_allocs)
+    for ai in 0usize..n_allocs {
+        let sz = f.stack_alloc_sizes[ai]
+        Vec.push(inout alloc_ok, if (sz > 0u32) and (sz <= 256u32) { 1u8 } else { 0u8 })
+    }
+
+    // Map constant integer vregs and identify vregs holding stack allocation addresses plus constant offsets.
+    var is_ci = Vec.[u8].with_capacity(nv)
+    Vec.resize(inout is_ci, nv, 0u8)
+    var ci_val = Vec.[u64].with_capacity(nv)
+    Vec.resize(inout ci_val, nv, 0u64)
+
+    var vreg_alloc = Vec.[u32].with_capacity(nv)
+    Vec.resize(inout vreg_alloc, nv, lir.INVALID_INST)
+    var vreg_off = Vec.[u32].with_capacity(nv)
+    Vec.resize(inout vreg_off, nv, 0u32)
+
+    for ri in 0usize..rpo_len {
+        let b = f.rpo_order[ri]
+        var cur = f.blk_first_inst[usize.from(b)]
+        loop {
+            if cur == lir.INVALID_INST { break }
+            let ci = usize.from(cur)
+            let op = f.inst_op[ci]
+            let dst = f.inst_dst[ci]
+            if (op == lir.LI_CONST_I) and (dst != lir.INVALID_VREG) {
+                is_ci[usize.from(dst)] = 1u8
+                ci_val[usize.from(dst)] = f.inst_imm[ci]
+            } else if (op == lir.LI_STACK_ADDR) and (dst != lir.INVALID_VREG) {
+                let aid = f.inst_aux[ci]
+                if usize.from(aid) < n_allocs {
+                    vreg_alloc[usize.from(dst)] = aid
+                    vreg_off[usize.from(dst)] = 0u32
+                }
+            } else if (op == lir.LI_COPY) and (dst != lir.INVALID_VREG) and (f.inst_src0[ci] != lir.INVALID_VREG) {
+                let s0i = usize.from(f.inst_src0[ci])
+                if vreg_alloc[s0i] != lir.INVALID_INST {
+                    vreg_alloc[usize.from(dst)] = vreg_alloc[s0i]
+                    vreg_off[usize.from(dst)] = vreg_off[s0i]
+                }
+            } else if ((op == lir.LI_WRAP_ADD) or (op == lir.LI_ADD)) and (dst != lir.INVALID_VREG) and
+                (f.inst_src0[ci] != lir.INVALID_VREG) and (f.inst_src1[ci] != lir.INVALID_VREG) {
+                let s0i = usize.from(f.inst_src0[ci])
+                let s1i = usize.from(f.inst_src1[ci])
+                if (vreg_alloc[s0i] != lir.INVALID_INST) and (is_ci[s1i] != 0u8) {
+                    let aid = vreg_alloc[s0i]
+                    let k = ci_val[s1i]
+                    let base_off = u64.from(vreg_off[s0i])
+                    if (k <= 256u64) and ((base_off + k) <= u64.from(f.stack_alloc_sizes[usize.from(aid)])) {
+                        vreg_alloc[usize.from(dst)] = aid
+                        vreg_off[usize.from(dst)] = u32.trunc(base_off + k)
+                    } else {
+                        alloc_ok[usize.from(aid)] = 0u8
+                    }
+                }
+            }
+            cur = f.inst_next[ci]
+        }
+    }
+
+    // Check every use of every stack-derived vreg and collect fixed scalar field descriptors.
+    var raw_fields = Vec.[PromotedField].new()
+    for ri in 0usize..rpo_len {
+        let b = f.rpo_order[ri]
+        var cur = f.blk_first_inst[usize.from(b)]
+        loop {
+            if cur == lir.INVALID_INST { break }
+            let ci = usize.from(cur)
+            let op = f.inst_op[ci]
+            let dst = f.inst_dst[ci]
+            let s0 = f.inst_src0[ci]
+            let s1 = f.inst_src1[ci]
+            let s2 = f.inst_src2[ci]
+
+            let s0_aid = if s0 != lir.INVALID_VREG { vreg_alloc[usize.from(s0)] } else { lir.INVALID_INST }
+            let s1_aid = if (op != lir.LI_SWITCH) and (s1 != lir.INVALID_VREG) { vreg_alloc[usize.from(s1)] } else { lir.INVALID_INST }
+            let s2_aid = if s2 != lir.INVALID_VREG { vreg_alloc[usize.from(s2)] } else { lir.INVALID_INST }
+
+            if s1_aid != lir.INVALID_INST { alloc_ok[usize.from(s1_aid)] = 0u8 }
+            if s2_aid != lir.INVALID_INST { alloc_ok[usize.from(s2_aid)] = 0u8 }
+
+            if op == lir.LI_CALL_DIRECT {
+                let cdi = usize.from(f.inst_aux[ci])
+                let as_ = usize.from(f.call_arg_start[cdi])
+                let ac = usize.from(f.call_arg_count[cdi])
+                for ai in 0usize..ac {
+                    let av = f.call_arg_vreg_pool[as_ + ai]
+                    let a_aid = vreg_alloc[usize.from(av)]
+                    if a_aid != lir.INVALID_INST { alloc_ok[usize.from(a_aid)] = 0u8 }
+                }
+            }
+
+            if s0_aid != lir.INVALID_INST {
+                let ai = usize.from(s0_aid)
+                let alloc_sz = u64.from(f.stack_alloc_sizes[ai])
+                let base_off = u64.from(vreg_off[usize.from(s0)])
+                if op == lir.LI_COPY {
+                    // Derived address already tracked above.
+                } else if ((op == lir.LI_WRAP_ADD) or (op == lir.LI_ADD)) and (dst != lir.INVALID_VREG) and
+                    (vreg_alloc[usize.from(dst)] == s0_aid) {
+                    // Constant field-offset arithmetic already tracked above.
+                } else if op == lir.LI_LOAD {
+                    let ew = f.inst_aux[ci] & 0xFFu32
+                    let disp = f.inst_imm[ci]
+                    let ew_ok = (ew == 1u32) or (ew == 2u32) or (ew == 4u32) or (ew == 8u32)
+                    if (!ew_ok) or (disp > alloc_sz) or ((base_off + disp + u64.from(ew)) > alloc_sz) {
+                        alloc_ok[ai] = 0u8
+                    } else {
+                        let di = usize.from(dst)
+                        let dw = f.vreg_width[di]
+                        let w_match = (dw == u8.trunc(ew * 8u32)) or ((ew == 1u32) and (dw == 1u8))
+                        let sgn = if (f.inst_flags[ci] & lir.IFLAG_SIGNED) != 0u8 { 1u8 } else { 0u8 }
+                        if (!w_match) or ((f.vreg_class[di] == lir.VCLASS_GP) and (f.vreg_signed[di] != sgn)) {
+                            alloc_ok[ai] = 0u8
+                        } else {
+                            find_or_add_promoted_field(
+                                inout raw_fields,
+                                inout alloc_ok,
+                                s0_aid,
+                                u32.trunc(base_off + disp),
+                                u8.trunc(ew),
+                                f.vreg_class[di],
+                                dw,
+                                f.vreg_signed[di],
+                            )
+                        }
+                    }
+                } else if op == lir.LI_STORE {
+                    let ew = f.inst_aux[ci] & 0xFFu32
+                    let disp = f.inst_imm[ci]
+                    let ew_ok = (ew == 1u32) or (ew == 2u32) or (ew == 4u32) or (ew == 8u32)
+                    if (!ew_ok) or (disp > alloc_sz) or ((base_off + disp + u64.from(ew)) > alloc_sz) or (s1 == lir.INVALID_VREG) {
+                        alloc_ok[ai] = 0u8
+                    } else {
+                        let vi = usize.from(s1)
+                        let vw = f.vreg_width[vi]
+                        let w_match = (vw == u8.trunc(ew * 8u32)) or ((ew == 1u32) and (vw == 1u8))
+                        if !w_match {
+                            alloc_ok[ai] = 0u8
+                        } else {
+                            find_or_add_promoted_field(
+                                inout raw_fields,
+                                inout alloc_ok,
+                                s0_aid,
+                                u32.trunc(base_off + disp),
+                                u8.trunc(ew),
+                                f.vreg_class[vi],
+                                vw,
+                                f.vreg_signed[vi],
+                            )
+                        }
+                    }
+                } else if op == lir.LI_MEMZERO {
+                    if (base_off != 0u64) or (f.inst_imm[ci] != alloc_sz) {
+                        alloc_ok[ai] = 0u8
+                    }
+                } else {
+                    alloc_ok[ai] = 0u8
+                }
+            }
+            cur = f.inst_next[ci]
+        }
+        let ec = lir.blk_out_edge_count(f, b)
+        for ei in 0usize..ec {
+            let e = lir.blk_out_edge_at(f, b, ei)
+            let eidx = usize.from(e)
+            let as_ = usize.from(f.edge_arg_start[eidx])
+            let ac = usize.from(f.edge_arg_count[eidx])
+            for ai in 0usize..ac {
+                let av = f.edge_arg_vregs[as_ + ai]
+                let a_aid = vreg_alloc[usize.from(av)]
+                if a_aid != lir.INVALID_INST { alloc_ok[usize.from(a_aid)] = 0u8 }
+            }
+        }
+    }
+
+    // Filter fields to surviving promotable allocations within the per-function budget.
+    var fields = Vec.[PromotedField].new()
+    var alloc_field_cnt = Vec.[u32].with_capacity(n_allocs)
+    Vec.resize(inout alloc_field_cnt, n_allocs, 0u32)
+    for ri in 0usize..Vec.len(raw_fields) {
+        let ai = usize.from(raw_fields[ri].alloc_id)
+        if alloc_ok[ai] != 0u8 {
+            alloc_field_cnt[ai] = alloc_field_cnt[ai] + 1u32
+        }
+    }
+    for ai in 0usize..n_allocs {
+        if (alloc_field_cnt[ai] == 0u32) or (alloc_field_cnt[ai] > 32u32) {
+            alloc_ok[ai] = 0u8
+        }
+    }
+    for ri in 0usize..Vec.len(raw_fields) {
+        let faid = raw_fields[ri].alloc_id
+        if alloc_ok[usize.from(faid)] != 0u8 {
+            if Vec.len(fields) >= 64usize {
+                alloc_ok[usize.from(faid)] = 0u8
+            } else {
+                Vec.push(
+                    inout fields,
+                    PromotedField.{
+                        alloc_id: faid,
+                        off: raw_fields[ri].off,
+                        byte_w: raw_fields[ri].byte_w,
+                        vclass: raw_fields[ri].vclass,
+                        bit_w: raw_fields[ri].bit_w,
+                        vsigned: raw_fields[ri].vsigned,
+                    },
+                )
+            }
+        }
+    }
+    // Re-filter in case the 64-field cap disabled the last allocation partially.
+    var final_fields = Vec.[PromotedField].new()
+    for fi in 0usize..Vec.len(fields) {
+        let faid = fields[fi].alloc_id
+        if alloc_ok[usize.from(faid)] != 0u8 {
+            Vec.push(
+                inout final_fields,
+                PromotedField.{
+                    alloc_id: faid,
+                    off: fields[fi].off,
+                    byte_w: fields[fi].byte_w,
+                    vclass: fields[fi].vclass,
+                    bit_w: fields[fi].bit_w,
+                    vsigned: fields[fi].vsigned,
+                },
+            )
+        }
+    }
+    let nf = Vec.len(final_fields)
+    if nf == 0usize { return }
+
+    // Create zero-initializer constants in entry block 0 for every promoted field.
+    var zero_vregs = Vec.[u32].with_capacity(nf)
+    for fi in 0usize..nf {
+        let vc = final_fields[fi].vclass
+        let bw = final_fields[fi].bit_w
+        let vs = final_fields[fi].vsigned != 0u8
+        let zv = lir.new_vreg(inout f, vc, bw, vs)
+        let zop = if vc == lir.VCLASS_XMM {
+            if bw == 32u8 { lir.LI_CONST_F32 } else { lir.LI_CONST_F64 }
+        } else {
+            lir.LI_CONST_I
+        }
+        let _ = lir.insert_inst_after_params(
+            inout f, 0u32, zop, zv, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8,
+        )
+        Vec.push(inout zero_vregs, zv)
+    }
+
+    // Allocate block parameters at every multi-predecessor reachable block.
+    var mp_params = Vec.[u32].with_capacity(nb * nf)
+    Vec.resize(inout mp_params, nb * nf, lir.INVALID_VREG)
+    var extra_p = Vec.[u32].with_capacity(nf)
+    for ri in 1usize..rpo_len {
+        let b = f.rpo_order[ri]
+        let bi = usize.from(b)
+        if cfg.pred_count[bi] <= 1u32 { continue }
+        Vec.clear(inout extra_p)
+        for fi in 0usize..nf {
+            let pv = lir.new_vreg(inout f, final_fields[fi].vclass, final_fields[fi].bit_w, final_fields[fi].vsigned != 0u8)
+            mp_params[bi * nf + fi] = pv
+            Vec.push(inout extra_p, pv)
+        }
+        lir.append_block_params(inout f, b, Vec.as_slice(extra_p))
+    }
+
+    // Run one RPO SSA Mem2Reg sweep across all reachable blocks.
+    var blk_out = Vec.[u32].with_capacity(nb * nf)
+    Vec.resize(inout blk_out, nb * nf, lir.INVALID_VREG)
+    var state = Vec.[u32].with_capacity(nf)
+    Vec.resize(inout state, nf, lir.INVALID_VREG)
+
+    for ri in 0usize..rpo_len {
+        let b = f.rpo_order[ri]
+        let bi = usize.from(b)
+        if b == 0u32 {
+            for fi in 0usize..nf { state[fi] = zero_vregs[fi] }
+        } else if cfg.pred_count[bi] == 1u32 {
+            let p = usize.from(cfg.pred_pool[usize.from(cfg.pred_start[bi])])
+            for fi in 0usize..nf { state[fi] = blk_out[p * nf + fi] }
+        } else {
+            for fi in 0usize..nf { state[fi] = mp_params[bi * nf + fi] }
+        }
+
+        var cur = f.blk_first_inst[bi]
+        loop {
+            if cur == lir.INVALID_INST { break }
+            let ci = usize.from(cur)
+            let next = f.inst_next[ci]
+            let op = f.inst_op[ci]
+            let s0 = f.inst_src0[ci]
+            if (s0 != lir.INVALID_VREG) and (usize.from(s0) < nv) {
+                let aid = vreg_alloc[usize.from(s0)]
+                if (aid != lir.INVALID_INST) and (alloc_ok[usize.from(aid)] != 0u8) {
+                    if op == lir.LI_LOAD {
+                        let off = vreg_off[usize.from(s0)] + u32.trunc(f.inst_imm[ci])
+                        for fi in 0usize..nf {
+                            if (final_fields[fi].alloc_id == aid) and (final_fields[fi].off == off) {
+                                f.inst_op[ci] = lir.LI_COPY
+                                f.inst_src0[ci] = state[fi]
+                                f.inst_src1[ci] = lir.INVALID_VREG
+                                f.inst_src2[ci] = lir.INVALID_VREG
+                                f.inst_imm[ci] = 0u64
+                                f.inst_aux[ci] = 0u32
+                                f.inst_flags[ci] = 0u8
+                                break
+                            }
+                        }
+                    } else if op == lir.LI_STORE {
+                        let off = vreg_off[usize.from(s0)] + u32.trunc(f.inst_imm[ci])
+                        let sv = f.inst_src1[ci]
+                        for fi in 0usize..nf {
+                            if (final_fields[fi].alloc_id == aid) and (final_fields[fi].off == off) {
+                                state[fi] = sv
+                                break
+                            }
+                        }
+                        lir.unlink_inst(inout f, cur)
+                    } else if op == lir.LI_MEMZERO {
+                        for fi in 0usize..nf {
+                            if final_fields[fi].alloc_id == aid {
+                                state[fi] = zero_vregs[fi]
+                            }
+                        }
+                        lir.unlink_inst(inout f, cur)
+                    }
+                }
+            }
+            cur = next
+        }
+
+        for fi in 0usize..nf {
+            blk_out[bi * nf + fi] = state[fi]
+        }
+    }
+
+    // Append outgoing promoted field values to every edge targeting a multi-predecessor block.
+    var extra_args = Vec.[u32].with_capacity(nf)
+    for ri in 0usize..rpo_len {
+        let b = f.rpo_order[ri]
+        let bi = usize.from(b)
+        let ec = lir.blk_out_edge_count(f, b)
+        for ei in 0usize..ec {
+            let e = lir.blk_out_edge_at(f, b, ei)
+            let tgt = f.edge_target[usize.from(e)]
+            if (tgt != 0u32) and (cfg.pred_count[usize.from(tgt)] > 1u32) {
+                Vec.clear(inout extra_args)
+                for fi in 0usize..nf {
+                    Vec.push(inout extra_args, blk_out[bi * nf + fi])
+                }
+                lir.append_edge_args(inout f, e, Vec.as_slice(extra_args))
+            }
+        }
+    }
+}
+
+// Runs the complete SSA LIR optimization pipeline and refreshes CFG dominators only when the CFG changes.
 pub fn optimize_func(inout f: lir.LirFunc) needs Alloc {
-    let _ = compute_cfg_and_doms(inout f)
-    const_fold_and_simplify(inout f)
-    let _ = compute_cfg_and_doms(inout f)
+    var cfg = compute_cfg_and_doms(inout f)
+    promote_local_stack_slots(inout f, cfg)
     copy_prop_and_dce(inout f)
-    let cfg1 = compute_cfg_and_doms(inout f)
-    dom_gvn(inout f, cfg1)
+    prune_unused_block_params(inout f)
+    let cf_changed = const_fold_and_simplify_tracked(inout f)
     copy_prop_and_dce(inout f)
-    hoist_loop_invariants(inout f)
-    let cfg3 = compute_cfg_and_doms(inout f)
-    dom_bce_and_sib_fold(inout f, cfg3)
+    if cf_changed {
+        cfg = compute_cfg_and_doms(inout f)
+    }
+    dom_gvn(inout f, cfg)
     copy_prop_and_dce(inout f)
-    let cfg4 = compute_cfg_and_doms(inout f)
-    if_convert_pure_diamonds(inout f, cfg4)
-    let _ = compute_cfg_and_doms(inout f)
+    let licm_changed = hoist_loop_invariants_tracked(inout f, Vec.len(cfg.backedge_hdr) > 0usize)
+    if licm_changed {
+        cfg = compute_cfg_and_doms(inout f)
+    }
+    let ifc_changed = if_convert_pure_diamonds_tracked(inout f, cfg)
     copy_prop_and_dce(inout f)
-    let _ = compute_cfg_and_doms(inout f)
+    if ifc_changed {
+        cfg = compute_cfg_and_doms(inout f)
+    }
+    dom_bce_and_sib_fold(inout f, cfg)
+    copy_prop_and_dce(inout f)
+    prune_unused_block_params(inout f)
 }
 
 // ============================================================================
@@ -2082,4 +3151,89 @@ test "lir_opt nested loop LICM preserves dominance across inserted inner prehead
     let dep_blk = f.inst_blk[usize.from(dep_inst)]
     assert((dep_blk != inner_body) and (dep_blk != entry))
     assert(f.inst_blk[usize.from(all_inv_inst)] == entry)
+}
+
+test "lir_opt promotes non-escaping local struct stack slots across loop into SSA registers" {
+    var f = lir.new_func(0u32, lir.LIR_RET_DEFAULT)
+    let entry = lir.new_block(inout f, 0u32)
+    let hdr = lir.new_block(inout f, 1u32)
+    let body = lir.new_block(inout f, 1u32)
+    let exit_b = lir.new_block(inout f, 0u32)
+
+    let aid = lir.add_stack_alloc(inout f, 16u32, 8u32)
+    let v_n = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let v_zero = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let v_one = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let v_ptr = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let _ = lir.append_inst(inout f, entry, lir.LI_PARAM_GP, v_n, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_CONST_I, v_zero, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_CONST_I, v_one, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 1u64, 0u32, 0u8)
+    let sa_inst = lir.append_inst(inout f, entry, lir.LI_STACK_ADDR, v_ptr, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, aid, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_STORE, lir.INVALID_VREG, v_ptr, v_zero, lir.INVALID_VREG, 0u64, 8u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_STORE, lir.INVALID_VREG, v_ptr, v_zero, lir.INVALID_VREG, 8u64, 8u32, 0u8)
+    let empty = Vec.[u32].new()
+    let e_init = lir.add_edge(inout f, hdr, Vec.as_slice(empty))
+    let _ = lir.append_inst(inout f, entry, lir.LI_JMP, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, e_init, 0u8)
+
+    let v_cur_i = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let _ = lir.append_inst(inout f, hdr, lir.LI_LOAD, v_cur_i, v_ptr, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 8u32, 0u8)
+    let e_body = lir.add_edge(inout f, body, Vec.as_slice(empty))
+    let e_exit = lir.add_edge(inout f, exit_b, Vec.as_slice(empty))
+    let _ = lir.append_inst(inout f, hdr, lir.LI_BR_CMP, lir.INVALID_VREG, v_cur_i, v_n, lir.INVALID_VREG, u64.from(e_exit), e_body, lir.CMP_LT)
+
+    let v_cur_acc = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let _ = lir.append_inst(inout f, body, lir.LI_LOAD, v_cur_acc, v_ptr, lir.INVALID_VREG, lir.INVALID_VREG, 8u64, 8u32, 0u8)
+    let v_acc2 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let _ = lir.append_inst(inout f, body, lir.LI_WRAP_ADD, v_acc2, v_cur_acc, v_cur_i, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let v_i2 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let _ = lir.append_inst(inout f, body, lir.LI_WRAP_ADD, v_i2, v_cur_i, v_one, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, body, lir.LI_STORE, lir.INVALID_VREG, v_ptr, v_i2, lir.INVALID_VREG, 0u64, 8u32, 0u8)
+    let _ = lir.append_inst(inout f, body, lir.LI_STORE, lir.INVALID_VREG, v_ptr, v_acc2, lir.INVALID_VREG, 8u64, 8u32, 0u8)
+    let e_back = lir.add_edge(inout f, hdr, Vec.as_slice(empty))
+    let _ = lir.append_inst(inout f, body, lir.LI_JMP, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, e_back, 0u8)
+
+    let v_ret = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let _ = lir.append_inst(inout f, exit_b, lir.LI_LOAD, v_ret, v_ptr, lir.INVALID_VREG, lir.INVALID_VREG, 8u64, 8u32, 0u8)
+    let _ = lir.append_inst(inout f, exit_b, lir.LI_RET, lir.INVALID_VREG, v_ret, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+
+    assert(lir.verify_lir(f))
+    optimize_func(inout f)
+    assert(lir.verify_lir(f))
+    assert(f.inst_dead[usize.from(sa_inst)] != 0u8)
+    // Verify no live LI_LOAD or LI_STORE remains after stack-slot promotion.
+    for ri in 0usize..Vec.len(f.rpo_order) {
+        let b = f.rpo_order[ri]
+        var cur = f.blk_first_inst[usize.from(b)]
+        loop {
+            if cur == lir.INVALID_INST { break }
+            let op = f.inst_op[usize.from(cur)]
+            assert((op != lir.LI_LOAD) and (op != lir.LI_STORE))
+            cur = f.inst_next[usize.from(cur)]
+        }
+    }
+}
+
+test "lir_opt SROA zero-init dominates entry-block loads after memzero" {
+    var f = lir.new_func(0u32, lir.LIR_RET_DEFAULT)
+    let entry = lir.new_block(inout f, 0u32)
+
+    let aid = lir.add_stack_alloc(inout f, 16u32, 8u32)
+    let v_p0 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let v_ptr = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let v_ld = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let v_sum = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let _ = lir.append_inst(inout f, entry, lir.LI_PARAM_GP, v_p0, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let sa_inst = lir.append_inst(inout f, entry, lir.LI_STACK_ADDR, v_ptr, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, aid, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_MEMZERO, lir.INVALID_VREG, v_ptr, lir.INVALID_VREG, lir.INVALID_VREG, 16u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_LOAD, v_ld, v_ptr, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 8u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_WRAP_ADD, v_sum, v_ld, v_p0, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_RET, lir.INVALID_VREG, v_sum, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+
+    assert(lir.verify_lir(f))
+    let cfg = compute_cfg_and_doms(inout f)
+    promote_local_stack_slots(inout f, cfg)
+    assert(lir.verify_lir(f))
+    optimize_func(inout f)
+    assert(lir.verify_lir(f))
+    assert(f.inst_dead[usize.from(sa_inst)] != 0u8)
 }
