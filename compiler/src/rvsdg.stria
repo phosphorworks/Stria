@@ -25,6 +25,7 @@ pub const REG_LAMBDA: u8 = 1u8
 pub const REG_GAMMA: u8 = 2u8
 pub const REG_THETA: u8 = 3u8
 pub const REG_SWITCH: u8 = 4u8
+pub const REG_CATCH: u8 = 5u8
 
 // RVSDG operation codes.
 pub const OP_INVALID: u16 = 0u16
@@ -144,6 +145,7 @@ pub const OP_TRY: u16 = 113u16
 pub const OP_ENUM_CONSTRUCT: u16 = 114u16
 pub const OP_ENUM_TAG: u16 = 115u16
 pub const OP_ENUM_PAYLOAD: u16 = 116u16
+pub const OP_CATCH: u16 = 117u16
 
 // Node flags.
 pub const FLAG_PURE: u8 = 1u8
@@ -553,6 +555,7 @@ pub fn op_name(op: u16) -> Str {
     if op == OP_ENUM_CONSTRUCT { return "EnumConstruct" }
     if op == OP_ENUM_TAG { return "EnumTag" }
     if op == OP_ENUM_PAYLOAD { return "EnumPayload" }
+    if op == OP_CATCH { return "Catch" }
     "Invalid"
 }
 
@@ -561,6 +564,7 @@ pub fn region_kind_name(kind: u8) -> Str {
     if kind == REG_GAMMA { return "Gamma" }
     if kind == REG_THETA { return "Theta" }
     if kind == REG_SWITCH { return "Switch" }
+    if kind == REG_CATCH { return "Catch" }
     "Invalid"
 }
 
@@ -2314,6 +2318,50 @@ fn lower_expr(
         let tn = add_node_2(inout g, region, OP_TRY, ty, sp, id, b.state, iv, 0u64, err_ty, 0u32, 0u8)
         b.state = tn
         return tn
+    }
+
+    if nk == ast.NODE_CATCH_EXPR {
+        let catch_idx = if ni < Vec.len(sr.node_targets) { usize.from(sr.node_targets[ni]) } else { stable_vec.StableVec.len(sr.catches) }
+        if catch_idx >= stable_vec.StableVec.len(sr.catches) {
+            return add_node_1(inout g, region, OP_OPAQUE_EXPR, ty, sp, id, b.state, 0u64, 0u32, 0u32, 0u8)
+        }
+        let ci = stable_vec.StableVec.elem_slice(sr.catches, catch_idx)[0usize]
+        if ci.trace_local_id != 0u32 {
+            return add_node_1(inout g, region, OP_OPAQUE_EXPR, ty, sp, id, b.state, 0u64, 0u32, 0u32, 0u8)
+        }
+        let lhs_val = lower_expr(inout b, inout g, pool, strings, sr, region, pool.a[ni])
+        if lhs_val == INVALID_NODE { return INVALID_NODE }
+        let saved_state = b.state
+        let catch_reg = add_region(inout g, REG_CATCH, region, INVALID_NODE)
+        let ssa_mark = Vec.len(b.ssa_trail_lid)
+        let cst = add_node_0(inout g, catch_reg, OP_STATE_TOKEN, types.TY_UNIT, sp, id, 0u64, 0u32, 0u32, 0u8)
+        var cargs: [u32; 1] = [cst]
+        set_region_args(inout g, catch_reg, Slice.as_view(cargs))
+        b.state = cst
+        if ci.err_local_id != 0u32 {
+            let _ = ensure_local_alloc(inout b, inout g, ci.err_local_id, ci.err_type, sp, id)
+        }
+        let handler = pool.b[ni]
+        var h_val = INVALID_NODE
+        if handler != ast.INVALID_NODE {
+            if pool.kinds[usize.from(handler)] == ast.NODE_BLOCK {
+                h_val = lower_block(inout b, inout g, pool, strings, sr, catch_reg, handler)
+            } else {
+                h_val = lower_expr(inout b, inout g, pool, strings, sr, catch_reg, handler)
+            }
+        }
+        if (ty != types.TY_UNIT) and (ty != types.TY_NEVER) and (h_val != INVALID_NODE) {
+            var cres2: [u32; 2] = [b.state, h_val]
+            set_region_results(inout g, catch_reg, Slice.as_view(cres2))
+        } else {
+            var cres1: [u32; 1] = [b.state]
+            set_region_results(inout g, catch_reg, Slice.as_view(cres1))
+        }
+        unwind_local_ssa(inout b, ssa_mark)
+        let catch_node = add_node_2(inout g, region, OP_CATCH, ty, sp, id, saved_state, lhs_val, u64.from(ci.err_type), catch_reg, ci.err_local_id, 0u8)
+        g.region_owner_nodes[usize.from(catch_reg)] = catch_node
+        b.state = catch_node
+        return catch_node
     }
 
     if nk == ast.NODE_MATCH_EXPR {
@@ -5099,6 +5147,13 @@ fn gvn_visit_region(inout st: GvnState, inout g: RvsdgGraph, in tp: types.TypePo
             cur = next
             continue
         }
+        if op == OP_CATCH {
+            let catch_reg = g.node_aux[ci]
+            gvn_rewrite_ports(st, inout g, catch_reg)
+            gvn_visit_region(inout st, inout g, tp, catch_reg)
+            cur = next
+            continue
+        }
 
         // 2. Constant fold and apply algebraic rewrites on pure simple nodes.
         let was_const = is_const_op(op)
@@ -5610,6 +5665,16 @@ fn bce_visit_region(
             cur = g.node_next_in_region[ci]
             continue
         }
+        if op == OP_CATCH {
+            let creg = g.node_aux[ci]
+            let fmark = Vec.len(st.facts)
+            let nmark = Vec.len(st.nn_trail_rel)
+            bce_visit_region(inout g, tp, mut_locals, inout proven_ids, creg, inout st, inout bce_eliminated)
+            bce_unwind_facts(inout st, fmark)
+            bce_unwind_non_neg(inout st, nmark)
+            cur = g.node_next_in_region[ci]
+            continue
+        }
 
         cur = g.node_next_in_region[ci]
     }
@@ -5690,7 +5755,7 @@ fn dce_collect_regions(
             for si in 0u32..sc {
                 dce_collect_regions(g, tp, g.subregion_pool[usize.from(ss) + usize.from(si)], inout st)
             }
-        } else if op == OP_THETA {
+        } else if (op == OP_THETA) or (op == OP_CATCH) {
             dce_collect_regions(g, tp, g.node_aux[ci], inout st)
         }
         cur = g.node_next_in_region[ci]
@@ -5947,7 +6012,7 @@ fn merge_rvsdg_chunk(
         var aux = chunk.graph.node_aux[i]
         let aux2 = chunk.graph.node_aux2[i]
 
-        if (op == OP_GAMMA) or (op == OP_THETA) {
+        if (op == OP_GAMMA) or (op == OP_THETA) or (op == OP_CATCH) {
             aux = remap_rv_id(aux, reg_off)
         } else if op == OP_SWITCH {
             aux = remap_rv_id(aux, reg_off)
@@ -6434,7 +6499,7 @@ fn collect_region_order(in g: RvsdgGraph, reg: u32, inout order: Vec[u32]) needs
             for si in 0u32..sc {
                 collect_region_order(g, g.subregion_pool[usize.from(ss) + usize.from(si)], inout order)
             }
-        } else if op == OP_THETA {
+        } else if (op == OP_THETA) or (op == OP_CATCH) {
             collect_region_order(g, g.node_aux[ci], inout order)
         }
         cur = g.node_next_in_region[ci]
@@ -6966,4 +7031,57 @@ test "rvsdg parallel chunk merge remaps OP_LOCAL_REF field paths" {
     }
     assert(b_ref_count == 20u32)
     assert(tail_ref_count == 20u32)
+}
+
+test "rvsdg parallel chunk merge remaps OP_CATCH catch regions" {
+    var src = String.with_capacity(8192usize)
+    String.push_str(inout src, "module rv_par_catch\nenum CErr { Low, High }\nfn may_fail(x: i32) -> i32 fails CErr {\n    if x < 0 { fail CErr.Low }\n    if x > 10 { fail CErr.High }\n    x + 1\n}\n")
+    for i in 0u32..40u32 {
+        let f = String.fmt(
+            "fn catch_fn_{}(x: i32) -> i32 {{\n    let v = may_fail(x) catch |e| {{\n        match e {{\n            CErr.Low => -{}i32,\n            CErr.High => {}i32,\n        }}\n    }}\n    v + {}i32\n}}\n",
+            i,
+            i + 1u32,
+            i + 100u32,
+            i,
+        )
+        String.push_str(inout src, String.as_str(f))
+    }
+    String.push_str(inout src, "fn main() -> i32 { catch_fn_0(5) }\n")
+
+    var sm = source.new()
+    var strings = intern.new()
+    var pool = ast.new()
+    var diags = diag.new()
+    let prog = modules.program_from_single_source("rv_par_catch.stria", String.as_str(src), false, inout sm, inout strings, inout pool, inout diags)
+    let sr = sema.check_program(inout pool, prog, inout strings, inout diags)
+    assert(!diag.has_errors(diags))
+
+    let empty = Vec.[u8].new()
+    let rm_s = build_and_optimize_filtered(pool, strings, sr, Vec.as_slice(empty))
+    let rm_p = build_and_optimize_filtered_parallel(pool, strings, sr, Vec.as_slice(empty))
+
+    assert(Vec.len(rm_p.graph.node_ops) == Vec.len(rm_s.graph.node_ops))
+    assert(Vec.len(rm_p.graph.region_kinds) == Vec.len(rm_s.graph.region_kinds))
+    var catch_count: u32 = 0u32
+    for ni in 1usize..Vec.len(rm_s.graph.node_ops) {
+        assert(rm_p.graph.node_ops[ni] == rm_s.graph.node_ops[ni])
+        if rm_s.graph.node_ops[ni] == OP_CATCH {
+            catch_count = catch_count + 1u32
+            let reg_s = rm_s.graph.node_aux[ni]
+            let reg_p = rm_p.graph.node_aux[ni]
+            assert(reg_p == reg_s)
+            assert(rm_p.graph.region_kinds[usize.from(reg_p)] == REG_CATCH)
+        }
+    }
+    assert(catch_count == 40u32)
+    let j_s = match format_ir_json(rm_s, prog, sr, strings, "") {
+        .Some(v) => move v,
+        .None => String.new(),
+    }
+    let j_p = match format_ir_json(rm_p, prog, sr, strings, "") {
+        .Some(v) => move v,
+        .None => String.new(),
+    }
+    assert(!String.is_empty(j_s))
+    assert(String.as_str(j_s) == String.as_str(j_p))
 }

@@ -666,8 +666,8 @@ fn emit_lir_inst(
         let checked = (op == lir.LI_MUL) and ((flags & lir.IFLAG_NO_TRAP) == 0u8)
         let dr = f.vreg_phys[usize.from(dst)]
 
-        if checked and (!sgn) and (w >= 32u8) {
-            // Unsigned 32/64 checked mul uses RAX * rhs -> RDX:RAX (clobbers RAX, RDX).
+        if checked and (!sgn) and (w == 64u8) {
+            // Unsigned 64-bit checked mul uses RAX * rhs -> RDX:RAX (clobbers RAX, RDX).
             let ar = load_gp_operand(inout em, f, s0, x86_64.R10, saved_bytes)
             var br = load_gp_operand(inout em, f, s1, x86_64.R11, saved_bytes)
             if br == x86_64.RAX {
@@ -677,11 +677,7 @@ fn emit_lir_inst(
             if ar != x86_64.RAX {
                 x86_64.mov_rr64(inout em.cb, x86_64.RAX, ar)
             }
-            if w == 64u8 {
-                x86_64.mul_r64(inout em.cb, br)
-            } else {
-                x86_64.mul_r32(inout em.cb, br)
-            }
+            x86_64.mul_r64(inout em.cb, br)
             emit_native_model.emit_jcc_cold_overflow(inout em, x86_64.CC_O)
             store_gp_dst(inout em, f, dst, x86_64.RAX, saved_bytes)
             return
@@ -707,6 +703,12 @@ fn emit_lir_inst(
         if w == 64u8 {
             x86_64.imul_rr64(inout em.cb, out_r, br)
             if checked { emit_native_model.emit_jcc_cold_overflow(inout em, x86_64.CC_O) }
+        } else if (w == 32u8) and checked and (!sgn) {
+            // Multiply zero-extended u32 operands in 64 bits and trap if upper 32 bits are non-zero.
+            x86_64.imul_rr64(inout em.cb, out_r, br)
+            x86_64.mov_rr64(inout em.cb, x86_64.R11, out_r)
+            x86_64.shr_ri64(inout em.cb, x86_64.R11, 32u8)
+            emit_native_model.emit_jcc_cold_overflow(inout em, x86_64.CC_NE)
         } else if w == 32u8 {
             x86_64.imul_rr32(inout em.cb, out_r, br)
             if checked { emit_native_model.emit_jcc_cold_overflow(inout em, x86_64.CC_O) }
@@ -1703,45 +1705,56 @@ fn emit_lir_inst(
         if nbytes <= 64u64 {
             let dr_p = load_gp_operand(inout em, f, s0, x86_64.R10, saved_bytes)
             let sr_p = load_gp_operand(inout em, f, s1, x86_64.R11, saved_bytes)
-            // Pick a scratch register distinct from both dr_p and sr_p.
-            let both_scratch = (dr_p == x86_64.R10) and (sr_p == x86_64.R11)
-            let tmp_r = if both_scratch {
-                x86_64.RAX
-            } else if (dr_p != x86_64.R10) and (sr_p != x86_64.R10) {
-                x86_64.R10
-            } else {
-                x86_64.R11
-            }
-            if both_scratch {
-                x86_64.push_r(inout em.cb, x86_64.RAX)
-            }
             var off: i32 = 0
             var rem = nbytes
-            loop {
-                if rem < 8u64 { break }
-                x86_64.mov_rm64(inout em.cb, tmp_r, sr_p, off)
-                x86_64.mov_mr64(inout em.cb, dr_p, off, tmp_r)
-                off = off + 8
-                rem = rem - 8u64
+            if (flags & lir.IFLAG_SIMD_COPY) != 0u8 {
+                // Use 16-byte SSE copies only on widened disjoint byte-copy loops to avoid stack STLF stalls.
+                loop {
+                    if rem < 16u64 { break }
+                    x86_64.movdqu_xm(inout em.cb, x86_64.XMM14, sr_p, off)
+                    x86_64.movdqu_mx(inout em.cb, dr_p, off, x86_64.XMM14)
+                    off = off + 16
+                    rem = rem - 16u64
+                }
             }
-            if rem >= 4u64 {
-                x86_64.mov_rm32(inout em.cb, tmp_r, sr_p, off)
-                x86_64.mov_mr32(inout em.cb, dr_p, off, tmp_r)
-                off = off + 4
-                rem = rem - 4u64
-            }
-            if rem >= 2u64 {
-                x86_64.movzx_r64_m16(inout em.cb, tmp_r, sr_p, off)
-                x86_64.mov_mr16(inout em.cb, dr_p, off, tmp_r)
-                off = off + 2
-                rem = rem - 2u64
-            }
-            if rem >= 1u64 {
-                x86_64.movzx_r64_m8(inout em.cb, tmp_r, sr_p, off)
-                x86_64.mov_mr8(inout em.cb, dr_p, off, tmp_r)
-            }
-            if both_scratch {
-                x86_64.pop_r(inout em.cb, x86_64.RAX)
+            if rem > 0u64 {
+                let both_scratch = (dr_p == x86_64.R10) and (sr_p == x86_64.R11)
+                let tmp_r = if both_scratch {
+                    x86_64.RAX
+                } else if (dr_p != x86_64.R10) and (sr_p != x86_64.R10) {
+                    x86_64.R10
+                } else {
+                    x86_64.R11
+                }
+                if both_scratch {
+                    x86_64.push_r(inout em.cb, x86_64.RAX)
+                }
+                loop {
+                    if rem < 8u64 { break }
+                    x86_64.mov_rm64(inout em.cb, tmp_r, sr_p, off)
+                    x86_64.mov_mr64(inout em.cb, dr_p, off, tmp_r)
+                    off = off + 8
+                    rem = rem - 8u64
+                }
+                if rem >= 4u64 {
+                    x86_64.mov_rm32(inout em.cb, tmp_r, sr_p, off)
+                    x86_64.mov_mr32(inout em.cb, dr_p, off, tmp_r)
+                    off = off + 4
+                    rem = rem - 4u64
+                }
+                if rem >= 2u64 {
+                    x86_64.movzx_r64_m16(inout em.cb, tmp_r, sr_p, off)
+                    x86_64.mov_mr16(inout em.cb, dr_p, off, tmp_r)
+                    off = off + 2
+                    rem = rem - 2u64
+                }
+                if rem >= 1u64 {
+                    x86_64.movzx_r64_m8(inout em.cb, tmp_r, sr_p, off)
+                    x86_64.mov_mr8(inout em.cb, dr_p, off, tmp_r)
+                }
+                if both_scratch {
+                    x86_64.pop_r(inout em.cb, x86_64.RAX)
+                }
             }
         } else {
             let dr_p = load_gp_operand(inout em, f, s0, x86_64.R10, saved_bytes)

@@ -28,6 +28,7 @@ enum class RvsdgRegionKind : uint8_t {
     Gamma,
     Theta,
     Switch,
+    Catch,
 };
 
 enum class RvsdgOp : uint16_t {
@@ -151,6 +152,7 @@ enum class RvsdgOp : uint16_t {
     Call,
     Try,
     Fail,
+    Catch,
     Return,
     Break,
     Continue,

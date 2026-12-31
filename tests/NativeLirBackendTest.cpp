@@ -9,6 +9,7 @@
 #include "SelfHostTestHelpers.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <string>
 #include <string_view>
@@ -1701,6 +1702,880 @@ fn main() -> i32 {
 )";
 
     assertNativeAndCParity(selfHost->native, guard.path(), "lir_r2_soundness", kSrc);
+}
+
+TEST(NativeLirBackendTest, LoopRotationJumpThreadingCatchAndNonLirMathCallersParityAndDisasm)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const auto td = StriaTest::makeUniqueTempDir("stria_lir_pr3_rot_catch");
+    ASSERT_FALSE(td.empty());
+    StriaTest::TempDirGuard guard(td);
+
+    constexpr std::string_view kSrc = R"(module lir_rot_catch
+import std/io
+import std/math
+
+enum LowErr {
+    TooSmall,
+    TooLarge,
+}
+
+enum HighErr {
+    BadInput,
+    Overflowed,
+}
+
+fn scan_lines_rotated(src: Str, limit: usize) -> u64 {
+    if limit == 0x61a1_0001usize {
+        return scan_lines_rotated(src, 0usize)
+    }
+    let n = Slice.len(src)
+    let lim = if limit <= n { limit } else { n }
+    var i: usize = 0usize
+    var line: u64 = 1u64
+    var col: u64 = 1u64
+    loop {
+        if i >= lim {
+            break
+        }
+        let b = src[i]
+        if b == 0x0Au8 {
+            line = line +% 1u64
+            col = 1u64
+            i = i + 1usize
+        } else if b == 0x0Du8 {
+            line = line +% 1u64
+            col = 1u64
+            if ((i + 1usize) < lim) and (src[i + 1usize] == 0x0Au8) {
+                i = i + 2usize
+            } else {
+                i = i + 1usize
+            }
+        } else {
+            if (b & 0xC0u8) != 0x80u8 {
+                col = col +% 1u64
+            }
+            i = i + 1usize
+        }
+    }
+    (line *% 10000u64) +% col +% 0x61a1_0002u64
+}
+
+fn sum_rotated_single_latch(src: Str, limit: usize) -> u64 {
+    if limit == 0x61a1_0006usize {
+        return sum_rotated_single_latch(src, 0usize)
+    }
+    let n = Slice.len(src)
+    let lim = if limit <= n { limit } else { n }
+    var acc: u64 = 0u64
+    for i in 0usize..lim {
+        let b = u64.from(src[i])
+        acc = (acc *% 31u64) +% b
+    }
+    acc +% 0x61a1_0007u64
+}
+
+fn low_check(x: i32) -> i32 fails LowErr {
+    if x == 0x61a1_0003 {
+        return low_check(0)?
+    }
+    if x < 0 {
+        fail LowErr.TooSmall
+    }
+    if x > 100 {
+        fail LowErr.TooLarge
+    }
+    x * 3
+}
+
+fn translate_catch(x: i32) -> i32 fails HighErr {
+    if x == 0x61a1_0004 {
+        return translate_catch(0)?
+    }
+    let v = low_check(x) catch |e| {
+        match e {
+            LowErr.TooSmall => fail HighErr.BadInput,
+            LowErr.TooLarge => fail HighErr.Overflowed,
+        }
+    }
+    v + 7
+}
+
+fn infallible_catch_driver(x: i32) -> i32 {
+    if x == 0x61a1_0005 {
+        return infallible_catch_driver(0)
+    }
+    let a = translate_catch(x) catch |he| {
+        match he {
+            HighErr.BadInput => -100,
+            HighErr.Overflowed => -200,
+        }
+    }
+    let b = low_check(x + 50) catch |_| -9
+    a + b
+}
+
+fn catch_default_query(x: i32) -> i32 {
+    low_check(x) catch |e| {
+        match e {
+            LowErr.TooSmall => -1,
+            LowErr.TooLarge => -2,
+        }
+    }
+}
+
+fn trig_math_kernel(x: f64) -> i64 {
+    if x == 123456.75 {
+        return trig_math_kernel(0.5)
+    }
+    let c = math.cos(x)
+    let a = math.acos(c * 0.5)
+    let r = math.cbrt(a + 1.0)
+    i64.trunc(r * 1000000.0)
+}
+
+fn main() -> i32 {
+    let s = "alpha\nbeta\r\ngamma\rdelta"
+    io.println(scan_lines_rotated(s, Slice.len(s)))
+    io.println(scan_lines_rotated(s, 7usize))
+    io.println(sum_rotated_single_latch(s, Slice.len(s)))
+    io.println(sum_rotated_single_latch(s, 0usize))
+    io.println(infallible_catch_driver(10))
+    io.println(infallible_catch_driver(-3))
+    io.println(infallible_catch_driver(60))
+    io.println(infallible_catch_driver(120))
+    io.println(catch_default_query(-2))
+    io.println(trig_math_kernel(0.75))
+    io.println(trig_math_kernel(1.25))
+    0
+}
+)";
+
+    assertNativeAndCParity(selfHost->native, guard.path(), "lir_rot_catch", kSrc);
+
+    // Verify bootstrap and self-hosted query ir --json agree identically on OP_CATCH and REG_CATCH.
+    {
+        const auto srcPath = guard.path() / "lir_rot_catch.stria";
+        const ProcResult qBoot =
+            runCommandWithEnv({STRIA_BIN_PATH, "query", "ir", srcPath.string(), "catch_default_query", "--json"},
+                              {{"STRIA_STD_DIR", stdDirString()}});
+        const ProcResult qSelf = runCommandWithEnv(
+            {selfHost->native.string(), "query", "ir", srcPath.string(), "catch_default_query", "--json"},
+            {{"PATH", std::string("")}, {"STRIA_STD_DIR", stdDirString()}});
+        ASSERT_EQ(qBoot.exitCode, 0) << qBoot.stderrText;
+        ASSERT_EQ(qSelf.exitCode, 0) << qSelf.stderrText;
+        EXPECT_EQ(qSelf.stdoutText, qBoot.stdoutText);
+        EXPECT_NE(qSelf.stdoutText.find("\"op\":\"Catch\""), std::string::npos) << qSelf.stdoutText;
+        EXPECT_NE(qSelf.stdoutText.find("\"kind\":\"Catch\""), std::string::npos) << qSelf.stdoutText;
+    }
+
+    if (StriaTest::hasExecutableInPath("objdump")) {
+        const std::string dis = disassembleNativeBinary(guard.path() / "lir_rot_catch_native");
+        ASSERT_FALSE(dis.empty());
+        const auto pos1 = dis.find("0x61a10006");
+        ASSERT_NE(pos1, std::string::npos);
+        const auto pos2 = dis.find("0x61a10007", pos1);
+        ASSERT_NE(pos2, std::string::npos);
+        const std::string_view fnWin = std::string_view(dis).substr(pos1, pos2 - pos1);
+        // Parse PC and branch target hex addresses to prove a conditional backward back-edge exists.
+        bool hasCondBackward = false;
+        size_t lp = 0U;
+        while (lp < fnWin.size()) {
+            const size_t nl = fnWin.find('\n', lp);
+            const std::string_view line = (nl == std::string_view::npos) ? fnWin.substr(lp) : fnWin.substr(lp, nl - lp);
+            const size_t colon = line.find(':');
+            size_t brPos = line.find("\tjb ");
+            if (brPos == std::string_view::npos) {
+                brPos = line.find("\tjne ");
+            }
+            if ((colon != std::string_view::npos) && (brPos != std::string_view::npos)) {
+                const size_t hx = line.find("0x", brPos);
+                if (hx != std::string_view::npos) {
+                    const uint64_t pc = std::strtoull(std::string(line.substr(0U, colon)).c_str(), nullptr, 16);
+                    const uint64_t tgt = std::strtoull(std::string(line.substr(hx + 2U)).c_str(), nullptr, 16);
+                    if ((pc != 0U) && (tgt != 0U) && (tgt < pc)) {
+                        hasCondBackward = true;
+                        break;
+                    }
+                }
+            }
+            if (nl == std::string_view::npos) {
+                break;
+            }
+            lp = nl + 1U;
+        }
+        EXPECT_TRUE(hasCondBackward) << "expected bottom-tested conditional backward branch:\n" << fnWin;
+    }
+}
+
+TEST(NativeLirBackendTest, CheckedU32ImulConstTableUbDirectInitWidenedCopyAndR15Parity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const auto td = StriaTest::makeUniqueTempDir("stria_lir_pr3_bc7_r15");
+    ASSERT_FALSE(td.empty());
+    StriaTest::TempDirGuard guard(td);
+
+    constexpr std::string_view kSrc = R"(module lir_bc7_r15
+import std/io
+
+const WEIGHTS4: [u32; 4] = [0u32, 21u32, 43u32, 64u32]
+
+@flat
+struct Pair2 {
+    x: i64,
+    y: i64,
+}
+
+fn self_ref_direct_init_swap(a: u32, b: u32) -> i64 {
+    if a == 0x62a2_0008u32 {
+        return self_ref_direct_init_swap(0u32, 0u32)
+    }
+    var arr: [u32; 4] = [a, b, a +% 10u32, b +% 20u32]
+    arr = [arr[1usize], arr[0usize], arr[3usize], arr[2usize]]
+    var pts: [Pair2; 2] = [
+        Pair2.{ x: i64.from(a), y: i64.from(b) },
+        Pair2.{ x: i64.from(b) + 100i64, y: i64.from(a) + 200i64 },
+    ]
+    pts = [pts[1usize], pts[0usize]]
+    i64.from(arr[0usize]) * 1000i64 + i64.from(arr[2usize]) + pts[0usize].x + pts[1usize].y
+}
+
+fn overlap_copy16_local(d_off: usize, s_off: usize) -> u32 {
+    var buf: [u8; 64] = [
+        0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8,
+        8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8,
+        16u8, 17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8,
+        24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8,
+        32u8, 33u8, 34u8, 35u8, 36u8, 37u8, 38u8, 39u8,
+        40u8, 41u8, 42u8, 43u8, 44u8, 45u8, 46u8, 47u8,
+        48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+        56u8, 57u8, 58u8, 59u8, 60u8, 61u8, 62u8, 63u8,
+    ]
+    for k in 0usize..16usize {
+        buf[d_off + k] = buf[s_off + k]
+    }
+    var sum: u32 = 0u32
+    for i in 0usize..32usize {
+        sum = sum +% (u32.from(buf[i]) *% u32.trunc(i + 1usize))
+    }
+    sum
+}
+
+fn overlap_copy16_slice(inout dst: view mut [u8], d_off: usize, s_off: usize) -> u32 {
+    for k in 0usize..16usize {
+        dst[d_off + k] = dst[s_off + k]
+    }
+    var sum: u32 = 0u32
+    for i in 0usize..32usize {
+        sum = sum +% (u32.from(dst[i]) *% u32.trunc(i + 1usize))
+    }
+    sum
+}
+
+fn interp_u32(e0: u32, e1: u32, widx: usize) -> u32 {
+    if e0 == 0x62a2_0001u32 {
+        return interp_u32(0u32, 0u32, 0usize)
+    }
+    let w = WEIGHTS4[widx & 3usize]
+    let c0 = e0 & 0xFFu32
+    let c1 = e1 & 0xFFu32
+    (((64u32 - w) * c0) + (w * c1) + 32u32) >> 6u32
+}
+
+fn checked_u32_mul_kernel(a: u32, b: u32) -> u32 {
+    if a == 0x62a2_0002u32 {
+        return checked_u32_mul_kernel(0u32, 0u32)
+    }
+    a * b
+}
+
+fn direct_init_and_copy16(inout dst: view mut [u8], d_off: usize, seed: u32) -> u32 {
+    if seed == 0x62a2_0003u32 {
+        return u32.trunc(leaf_bump(0u64))
+    }
+    var zeros: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    var ones: [u32; 6] = [255u32, 255u32, 255u32, 255u32, 255u32, 255u32]
+    zeros[1usize] = seed
+    ones[2usize] = seed + 1u32
+
+    var blk: [u8; 64] = [
+        0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8,
+        8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8,
+        16u8, 17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8,
+        24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8,
+        32u8, 33u8, 34u8, 35u8, 36u8, 37u8, 38u8, 39u8,
+        40u8, 41u8, 42u8, 43u8, 44u8, 45u8, 46u8, 47u8,
+        48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+        56u8, 57u8, 58u8, 59u8, 60u8, 61u8, 62u8, 63u8,
+    ]
+    blk[16usize] = u8.trunc(seed & 0xFFu32)
+    let s_off: usize = 16usize
+    var off = d_off
+    for k in 0usize..16usize {
+        dst[off + k] = blk[s_off + k]
+    }
+    zeros[0usize] + zeros[1usize] + ones[0usize] + ones[2usize] + u32.from(dst[off + 15usize]) + 0x62a2_0004u32
+}
+
+fn leaf_bump(v: u64) -> u64 {
+    if v == 0x62a2_0005u64 {
+        return leaf_bump(0u64)
+    }
+    (v *% 17u64) +% 3u64
+}
+
+// High-pressure GP function with calls allocates R15 and must preserve it for Scratch callers.
+fn high_gp_with_calls(a: u64, b: u64, c: u64, d: u64) -> u64 {
+    if a == 0x62a2_0006u64 {
+        return high_gp_with_calls(0u64, 0u64, 0u64, 0u64)
+    }
+    let x0 = a +% 1u64
+    let x1 = b +% 2u64
+    let x2 = c +% 3u64
+    let x3 = d +% 4u64
+    let x4 = x0 ^ x1
+    let x5 = x2 ^ x3
+    let x6 = x4 +% x5
+    let m = leaf_bump(x6)
+    let x7 = x0 +% m
+    let x8 = x1 +% m
+    let x9 = x2 +% m
+    let x10 = x3 +% m
+    let m2 = leaf_bump(x7 ^ x8 ^ x9 ^ x10)
+    x0 +% x1 +% x2 +% x3 +% x4 +% x5 +% x6 +% x7 +% x8 +% x9 +% x10 +% m2
+}
+
+fn scratch_leaf_tempvec(seed: u64) -> u64 needs Scratch {
+    if seed == 0x62a2_0009u64 {
+        return scratch_leaf_tempvec(0u64)
+    }
+    var tv = TempVec.[u64].new()
+    TempVec.push(inout tv, seed)
+    TempVec.push(inout tv, seed +% 5u64)
+    let sl = TempVec.as_slice(tv)
+    sl[0usize] +% sl[1usize]
+}
+
+fn scratch_inline_bridge(v: u64) -> u64 needs Scratch {
+    scratch_leaf_tempvec(v +% 1u64) +% 2u64
+}
+
+// High-GP-pressure LIR function with Scratch must keep R15 untouched across inlined and direct Scratch calls.
+fn high_gp_scratch_caller(a: u64, b: u64, c: u64, d: u64) -> u64 needs Scratch {
+    if a == 0x62a2_000au64 {
+        return high_gp_scratch_caller(0u64, 0u64, 0u64, 0u64)
+    }
+    let g0 = a +% 1u64
+    let g1 = b +% 2u64
+    let g2 = c +% 3u64
+    let g3 = d +% 4u64
+    let g4 = g0 ^ g1
+    let g5 = g2 ^ g3
+    let g6 = g4 +% g5
+    let g7 = g0 +% g6
+    let g8 = g1 +% g6
+    let g9 = g2 +% g6
+    let g10 = g3 +% g6
+    let g11 = g7 ^ g8 ^ g9 ^ g10
+    let s1 = scratch_inline_bridge(g11)
+    let s2 = scratch_leaf_tempvec(s1 ^ g6)
+    g0 +% g1 +% g2 +% g3 +% g4 +% g5 +% g6 +% g7 +% g8 +% g9 +% g10 +% g11 +% s1 +% s2
+}
+
+fn scratch_caller_preserves_r15(seed: u64) -> u64 needs Scratch {
+    var tv = TempVec.[u64].new()
+    TempVec.push(inout tv, seed)
+    TempVec.push(inout tv, seed +% 10u64)
+    let h = high_gp_with_calls(seed, seed +% 1u64, seed +% 2u64, seed +% 3u64)
+    let sh = high_gp_scratch_caller(seed, seed +% 2u64, seed +% 4u64, seed +% 6u64)
+    TempVec.push(inout tv, h +% sh)
+    let sl = TempVec.as_slice(tv)
+    sl[0usize] +% sl[1usize] +% sl[2usize]
+}
+
+fn main() -> i32 needs Alloc {
+    io.println(interp_u32(10u32, 240u32, 0usize))
+    io.println(interp_u32(10u32, 240u32, 1usize))
+    io.println(interp_u32(10u32, 240u32, 2usize))
+    io.println(interp_u32(10u32, 240u32, 3usize))
+    io.println(checked_u32_mul_kernel(65535u32, 65535u32))
+    io.println(checked_u32_mul_kernel(u32.trunc(0xDEAD_BEEF_0000_0007u64), u32.trunc(0xCAFE_BABE_0000_0009u64)))
+    io.println(checked_u32_mul_kernel(0xFFFF_FFFFu32, 1u32))
+    io.println(self_ref_direct_init_swap(13u32, 29u32))
+    io.println(overlap_copy16_local(4usize, 4usize))
+    io.println(overlap_copy16_local(8usize, 4usize))
+    var buf = Vec.[u8].with_capacity(64usize)
+    for i in 0usize..64usize { Vec.push(inout buf, u8.trunc(i)) }
+    var bv = Vec.as_mut_slice(inout buf)
+    io.println(overlap_copy16_slice(inout bv, 4usize, 4usize))
+    io.println(overlap_copy16_slice(inout bv, 8usize, 4usize))
+    io.println(direct_init_and_copy16(inout bv, 4usize, 77u32))
+    io.println(u32.from(bv[4usize]) + u32.from(bv[19usize]))
+    var arena = BumpArena.new(8192usize)
+    var scratch_sum: u64 = 0u64
+    with Scratch = inout arena {
+        scratch_sum = scratch_caller_preserves_r15(42u64)
+    }
+    io.println(scratch_sum)
+    0
+}
+)";
+
+    assertNativeAndCParity(selfHost->native, guard.path(), "lir_bc7_r15", kSrc);
+
+    if (StriaTest::hasExecutableInPath("objdump")) {
+        const std::string dis = disassembleNativeBinary(guard.path() / "lir_bc7_r15_native");
+        ASSERT_FALSE(dis.empty());
+        const auto pos1 = dis.find("0x62a20003");
+        ASSERT_NE(pos1, std::string::npos);
+        const auto pos2 = dis.find("0x62a20004", pos1);
+        ASSERT_NE(pos2, std::string::npos);
+        const std::string_view fnWin = std::string_view(dis).substr(pos1, pos2 - pos1);
+        EXPECT_NE(fnWin.find("movdqu"), std::string_view::npos)
+            << "expected widened 16-byte movdqu copy in direct_init_and_copy16:\n"
+            << fnWin;
+    }
+
+    // Verify checked u32 imul overflow trap and widened copy16 fallback OOB trap match C11.
+    struct TrapCase
+    {
+        const char* name;
+        const char* src;
+        const char* needle;
+    };
+    const TrapCase traps[] = {
+        {
+            "u32_mul_ovf",
+            "module u32_mul_ovf\n"
+            "fn mul_u32(a: u32, b: u32) -> u32 {\n"
+            "    if a == 0x62a2_0010u32 { return mul_u32(0u32, 0u32) }\n"
+            "    a * b\n"
+            "}\n"
+            "fn main() -> i32 {\n"
+            "    let _ = mul_u32(65536u32, 65536u32)\n"
+            "    0\n"
+            "}\n",
+            "overflow",
+        },
+        {
+            "u32_mul_max_ovf",
+            "module u32_mul_max_ovf\n"
+            "fn mul_u32(a: u32, b: u32) -> u32 {\n"
+            "    if a == 0x62a2_0010u32 { return mul_u32(0u32, 0u32) }\n"
+            "    a * b\n"
+            "}\n"
+            "fn main() -> i32 {\n"
+            "    let _ = mul_u32(0xFFFF_FFFFu32, 0xFFFF_FFFFu32)\n"
+            "    0\n"
+            "}\n",
+            "overflow",
+        },
+        {
+            "copy16_oob_dst_short",
+            "module copy16_oob_dst_short\n"
+            "fn do_copy(inout dst: view mut [u8], d_off: usize) -> usize {\n"
+            "    var blk: [u8; 32] = [\n"
+            "        0u8,1u8,2u8,3u8,4u8,5u8,6u8,7u8,8u8,9u8,10u8,11u8,12u8,13u8,14u8,15u8,\n"
+            "        16u8,17u8,18u8,19u8,20u8,21u8,22u8,23u8,24u8,25u8,26u8,27u8,28u8,29u8,30u8,31u8,\n"
+            "    ]\n"
+            "    var off = d_off\n"
+            "    for k in 0usize..16usize {\n"
+            "        dst[off + k] = blk[k]\n"
+            "    }\n"
+            "    off\n"
+            "}\n"
+            "fn main() -> i32 needs Alloc {\n"
+            "    var v = Vec.[u8].with_capacity(12usize)\n"
+            "    for _ in 0usize..12usize { Vec.push(inout v, 0u8) }\n"
+            "    var mv = Vec.as_mut_slice(inout v)\n"
+            "    let _ = do_copy(inout mv, 4usize)\n"
+            "    0\n"
+            "}\n",
+            "bounds",
+        },
+        {
+            "copy16_oob_dst_off",
+            "module copy16_oob_dst_off\n"
+            "fn do_copy(inout dst: view mut [u8], d_off: usize) -> usize {\n"
+            "    var blk: [u8; 32] = [\n"
+            "        0u8,1u8,2u8,3u8,4u8,5u8,6u8,7u8,8u8,9u8,10u8,11u8,12u8,13u8,14u8,15u8,\n"
+            "        16u8,17u8,18u8,19u8,20u8,21u8,22u8,23u8,24u8,25u8,26u8,27u8,28u8,29u8,30u8,31u8,\n"
+            "    ]\n"
+            "    var off = d_off\n"
+            "    for k in 0usize..16usize {\n"
+            "        dst[off + k] = blk[k]\n"
+            "    }\n"
+            "    off\n"
+            "}\n"
+            "fn main() -> i32 needs Alloc {\n"
+            "    var v = Vec.[u8].with_capacity(20usize)\n"
+            "    for _ in 0usize..20usize { Vec.push(inout v, 0u8) }\n"
+            "    var mv = Vec.as_mut_slice(inout v)\n"
+            "    let _ = do_copy(inout mv, 8usize)\n"
+            "    0\n"
+            "}\n",
+            "bounds",
+        },
+        {
+            "copy16_ovf_dst_off",
+            "module copy16_ovf_dst_off\n"
+            "fn do_copy(inout dst: view mut [u8], d_off: usize) -> usize {\n"
+            "    var blk: [u8; 32] = [\n"
+            "        0u8,1u8,2u8,3u8,4u8,5u8,6u8,7u8,8u8,9u8,10u8,11u8,12u8,13u8,14u8,15u8,\n"
+            "        16u8,17u8,18u8,19u8,20u8,21u8,22u8,23u8,24u8,25u8,26u8,27u8,28u8,29u8,30u8,31u8,\n"
+            "    ]\n"
+            "    var off = d_off\n"
+            "    for k in 0usize..16usize {\n"
+            "        dst[off + k] = blk[k]\n"
+            "    }\n"
+            "    off\n"
+            "}\n"
+            "fn main() -> i32 needs Alloc {\n"
+            "    var v = Vec.[u8].with_capacity(32usize)\n"
+            "    for _ in 0usize..32usize { Vec.push(inout v, 0u8) }\n"
+            "    var mv = Vec.as_mut_slice(inout v)\n"
+            "    let _ = do_copy(inout mv, 0xFFFF_FFFF_FFFF_FFF8usize)\n"
+            "    0\n"
+            "}\n",
+            "bounds",
+        },
+        {
+            "copy16_oob_src_off",
+            "module copy16_oob_src_off\n"
+            "fn do_copy(inout dst: view mut [u8], s_off: usize) -> usize {\n"
+            "    var blk: [u8; 32] = [\n"
+            "        0u8,1u8,2u8,3u8,4u8,5u8,6u8,7u8,8u8,9u8,10u8,11u8,12u8,13u8,14u8,15u8,\n"
+            "        16u8,17u8,18u8,19u8,20u8,21u8,22u8,23u8,24u8,25u8,26u8,27u8,28u8,29u8,30u8,31u8,\n"
+            "    ]\n"
+            "    for k in 0usize..16usize {\n"
+            "        dst[k] = blk[s_off + k]\n"
+            "    }\n"
+            "    s_off\n"
+            "}\n"
+            "fn main() -> i32 needs Alloc {\n"
+            "    var v = Vec.[u8].with_capacity(32usize)\n"
+            "    for _ in 0usize..32usize { Vec.push(inout v, 0u8) }\n"
+            "    var mv = Vec.as_mut_slice(inout v)\n"
+            "    let _ = do_copy(inout mv, 20usize)\n"
+            "    0\n"
+            "}\n",
+            "bounds",
+        },
+        {
+            "copy16_ovf_src_off",
+            "module copy16_ovf_src_off\n"
+            "fn do_copy(inout dst: view mut [u8], s_off: usize) -> usize {\n"
+            "    var blk: [u8; 32] = [\n"
+            "        0u8,1u8,2u8,3u8,4u8,5u8,6u8,7u8,8u8,9u8,10u8,11u8,12u8,13u8,14u8,15u8,\n"
+            "        16u8,17u8,18u8,19u8,20u8,21u8,22u8,23u8,24u8,25u8,26u8,27u8,28u8,29u8,30u8,31u8,\n"
+            "    ]\n"
+            "    for k in 0usize..16usize {\n"
+            "        dst[k] = blk[s_off + k]\n"
+            "    }\n"
+            "    s_off\n"
+            "}\n"
+            "fn main() -> i32 needs Alloc {\n"
+            "    var v = Vec.[u8].with_capacity(32usize)\n"
+            "    for _ in 0usize..32usize { Vec.push(inout v, 0u8) }\n"
+            "    var mv = Vec.as_mut_slice(inout v)\n"
+            "    let _ = do_copy(inout mv, 0xFFFF_FFFF_FFFF_FFF8usize)\n"
+            "    0\n"
+            "}\n",
+            "bounds",
+        },
+    };
+    for (const auto& tc : traps) {
+        const auto sp = guard.path() / (std::string(tc.name) + ".stria");
+        const auto nBin = guard.path() / (std::string(tc.name) + "_native");
+        const auto cBin = guard.path() / (std::string(tc.name) + "_c11");
+        if (!StriaTest::writeTextFile(sp, tc.src)) {
+            ADD_FAILURE() << "cannot write " << tc.name;
+            continue;
+        }
+        const ProcResult bn =
+            runCommandWithEnv({selfHost->native.string(), "build-native", sp.string(), "-o", nBin.string()},
+                              {{"PATH", std::string("")}, {"STRIA_STD_DIR", stdDirString()}});
+        EXPECT_EQ(bn.exitCode, 0) << tc.name << " native build failed:\n" << bn.stderrText;
+        if (bn.exitCode != 0) {
+            continue;
+        }
+        const ProcResult bc = runCommandWithEnv({STRIA_BIN_PATH, "build", sp.string(), "-o", cBin.string()},
+                                                {{"STRIA_STD_DIR", stdDirString()}});
+        EXPECT_EQ(bc.exitCode, 0) << tc.name << " C11 build failed:\n" << bc.stderrText;
+        if (bc.exitCode != 0) {
+            continue;
+        }
+        const ProcResult nr = runCommand({nBin.string()});
+        const ProcResult cr = runCommand({cBin.string()});
+        EXPECT_NE(nr.exitCode, 0) << tc.name << " native expected trap";
+        EXPECT_NE(cr.exitCode, 0) << tc.name << " C11 expected trap";
+        EXPECT_NE(nr.stderrText.find(tc.needle), std::string::npos) << tc.name << " native stderr: " << nr.stderrText;
+        EXPECT_NE(cr.stderrText.find(tc.needle), std::string::npos) << tc.name << " C11 stderr: " << cr.stderrText;
+    }
+}
+
+TEST(NativeLirBackendTest, LirSoundnessLicmNarrowBceCatchAndCopyGuardsParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const auto td = StriaTest::makeUniqueTempDir("stria_lir_r2_soundness");
+    ASSERT_FALSE(td.empty());
+    StriaTest::TempDirGuard guard(td);
+
+    constexpr std::string_view kSrc = R"(module lir_r2_soundness
+import std/io
+
+const TBL16: [u64; 16] = [
+    11u64, 22u64, 33u64, 44u64, 55u64, 66u64, 77u64, 88u64,
+    99u64, 110u64, 121u64, 132u64, 143u64, 154u64, 165u64, 176u64,
+]
+
+// Guarded rodata table load inside a loop must never hoist past `if k < 16` or out of a 0-trip loop.
+fn guarded_rodata_loop(n: usize, k: usize) -> u64 {
+    if n == 0x63a3_0001usize {
+        return guarded_rodata_loop(0usize, 0usize)
+    }
+    var acc: u64 = 1u64
+    for i in 0usize..n {
+        if k < 16usize {
+            acc = acc +% TBL16[15usize - k] +% u64.from(i)
+        } else {
+            acc = acc +% u64.from(i) +% 3u64
+        }
+    }
+    acc
+}
+
+fn peek_in_u32(in x: u32) -> u32 {
+    if x == 0x63a3_0002u32 {
+        return peek_in_u32(in x)
+    }
+    x +% 5u32
+}
+
+fn fail_gp(v: i32) -> i32 fails u32 {
+    if v == 0x63a3_0003 {
+        return fail_gp(0)?
+    }
+    if v < 0 {
+        fail 41u32
+    }
+    v + 2
+}
+
+fn fail_f64(v: f64) -> f64 fails u32 {
+    if v == 99999.5 {
+        return fail_f64(0.0)?
+    }
+    if v < 0.0 {
+        fail 52u32
+    }
+    v + 1.5
+}
+
+fn fail_arr16(flag: bool) -> u64 fails [u8; 16] {
+    if flag {
+        fail [
+            10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8,
+            18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8,
+        ]
+    }
+    777u64
+}
+
+fn catch_addr_taken_and_arr(flag: bool) -> i64 {
+    let r1 = fail_gp(-3) catch |e| {
+        i32.trunc(peek_in_u32(in e))
+    }
+    let r2 = fail_f64(-2.0) catch |e| {
+        f64.from(peek_in_u32(in e))
+    }
+    let r3 = fail_arr16(flag) catch |earr| {
+        u64.from(earr[0usize]) +% u64.from(earr[15usize])
+    }
+    i64.from(r1) + i64.trunc(r2 * 10.0) + i64.trunc(r3)
+}
+
+fn bump_usize(inout x: usize) -> usize {
+    if x == 0x63a3_0005usize {
+        return bump_usize(inout x)
+    }
+    x = x + 4usize
+    x
+}
+
+fn copy16_saved_off_and_snap(inout out: view mut [u8]) -> u32 {
+    var src: [u8; 32] = [
+        100u8, 101u8, 102u8, 103u8, 104u8, 105u8, 106u8, 107u8,
+        108u8, 109u8, 110u8, 111u8, 112u8, 113u8, 114u8, 115u8,
+        116u8, 117u8, 118u8, 119u8, 120u8, 121u8, 122u8, 123u8,
+        124u8, 125u8, 126u8, 127u8, 128u8, 129u8, 130u8, 131u8,
+    ]
+    var off: usize = 0usize
+    let saved = off
+    off = 32usize
+    let snap = src
+    src[0usize] = 99u8
+    for k in 0usize..16usize {
+        out[saved + k] = snap[k]
+    }
+    var aoff: usize = 12usize
+    let _ = bump_usize(inout aoff)
+    for k in 0usize..16usize {
+        out[aoff + k] = src[k]
+    }
+    u32.from(out[0usize]) * 1000u32 + u32.from(out[16usize]) + u32.from(off)
+}
+
+fn main() -> i32 needs Alloc {
+    io.println(guarded_rodata_loop(5usize, 100000usize))
+    io.println(guarded_rodata_loop(0usize, 100000usize))
+    io.println(guarded_rodata_loop(4usize, 3usize))
+    io.println(catch_addr_taken_and_arr(true))
+    io.println(catch_addr_taken_and_arr(false))
+    var buf = Vec.[u8].with_capacity(64usize)
+    for _ in 0usize..64usize { Vec.push(inout buf, 0u8) }
+    var mv = Vec.as_mut_slice(inout buf)
+    io.println(copy16_saved_off_and_snap(inout mv))
+    0
+}
+)";
+
+    assertNativeAndCParity(selfHost->native, guard.path(), "lir_r2_soundness", kSrc);
+
+    // Verify native LIR handles Never-returning fallible callees caught into f64, Str, and [i32; 4].
+    {
+        constexpr std::string_view kNeverCatchSrc = R"(module lir_never_catch
+import std/io
+
+fn always_fail(code: u32) -> Never fails u32 {
+    if code == 0x63a3_0004u32 {
+        return always_fail(0u32)?
+    }
+    fail code
+}
+
+fn catch_never_f64(code: u32) -> f64 {
+    always_fail(code) catch |e| {
+        return f64.from(e) + 0.5
+    }
+}
+
+fn catch_never_str(code: u32) -> Str {
+    always_fail(code) catch |_| {
+        return "ok_str"
+    }
+}
+
+fn catch_never_arr4(code: u32) -> [i32; 4] {
+    always_fail(code) catch |e| {
+        return [i32.trunc(e), 2, 3, 4]
+    }
+}
+
+fn main() -> i32 {
+    let fv: f64 = catch_never_f64(19u32)
+    let sv: Str = catch_never_str(19u32)
+    let av: [i32; 4] = catch_never_arr4(19u32)
+    io.println(i64.trunc(fv * 10.0) + i64.trunc(Slice.len(sv)) + i64.from(av[0usize] + av[3usize]))
+    0
+}
+)";
+        const auto sp = guard.path() / "lir_never_catch.stria";
+        const auto nb = guard.path() / "lir_never_catch_native";
+        ASSERT_TRUE(StriaTest::writeTextFile(sp, kNeverCatchSrc));
+        const ProcResult bn =
+            runCommandWithEnv({selfHost->native.string(), "build-native", sp.string(), "-o", nb.string()},
+                              {{"PATH", std::string("")}, {"STRIA_STD_DIR", stdDirString()}});
+        ASSERT_EQ(bn.exitCode, 0) << bn.stderrText;
+        EXPECT_TRUE(bn.stderrText.empty()) << bn.stderrText;
+        const ProcResult nr = runCommand({nb.string()});
+        ASSERT_EQ(nr.exitCode, 0) << nr.stderrText;
+        EXPECT_TRUE(nr.stderrText.empty()) << nr.stderrText;
+        EXPECT_EQ(nr.stdoutText, "224\n");
+    }
+
+    // Verify unrelated trapping OP_ADD inside a 16-byte copy loop and narrow u8 + 1 overflow still trap.
+    struct SoundTrap
+    {
+        const char* name;
+        const char* src;
+        const char* needle;
+    };
+    const SoundTrap traps[] = {
+        {
+            "copy16_extra_add_trap",
+            "module copy16_extra_add_trap\n"
+            "fn copy_with_trap(inout dst: view mut [u8], a: u64, b: u64) -> u64 {\n"
+            "    var blk: [u8; 32] = [\n"
+            "        0u8,1u8,2u8,3u8,4u8,5u8,6u8,7u8,8u8,9u8,10u8,11u8,12u8,13u8,14u8,15u8,\n"
+            "        16u8,17u8,18u8,19u8,20u8,21u8,22u8,23u8,24u8,25u8,26u8,27u8,28u8,29u8,30u8,31u8,\n"
+            "    ]\n"
+            "    for k in 0usize..16usize {\n"
+            "        let _ = a + b\n"
+            "        dst[k] = blk[k]\n"
+            "    }\n"
+            "    0u64\n"
+            "}\n"
+            "fn main() -> i32 needs Alloc {\n"
+            "    var v = Vec.[u8].with_capacity(32usize)\n"
+            "    for _ in 0usize..32usize { Vec.push(inout v, 0u8) }\n"
+            "    var mv = Vec.as_mut_slice(inout v)\n"
+            "    let _ = copy_with_trap(inout mv, 0xFFFF_FFFF_FFFF_FFFFu64, 1u64)\n"
+            "    0\n"
+            "}\n",
+            "overflow",
+        },
+        {
+            "narrow_u8_add_after_index_trap",
+            "module narrow_u8_add_trap\n"
+            "fn index_then_inc(s: view [u8], x: u8) -> u8 {\n"
+            "    if x == 123u8 { return index_then_inc(s, 0u8) }\n"
+            "    let _ = s[usize.from(x)]\n"
+            "    x + 1u8\n"
+            "}\n"
+            "fn main() -> i32 needs Alloc {\n"
+            "    var v = Vec.[u8].with_capacity(300usize)\n"
+            "    for _ in 0usize..300usize { Vec.push(inout v, 7u8) }\n"
+            "    let _ = index_then_inc(Vec.as_slice(v), 255u8)\n"
+            "    0\n"
+            "}\n",
+            "overflow",
+        },
+    };
+    for (const auto& tc : traps) {
+        const auto sp = guard.path() / (std::string(tc.name) + ".stria");
+        const auto nBin = guard.path() / (std::string(tc.name) + "_native");
+        const auto cBin = guard.path() / (std::string(tc.name) + "_c11");
+        if (!StriaTest::writeTextFile(sp, tc.src)) {
+            ADD_FAILURE() << "cannot write " << tc.name;
+            continue;
+        }
+        const ProcResult bn =
+            runCommandWithEnv({selfHost->native.string(), "build-native", sp.string(), "-o", nBin.string()},
+                              {{"PATH", std::string("")}, {"STRIA_STD_DIR", stdDirString()}});
+        EXPECT_EQ(bn.exitCode, 0) << tc.name << " native build failed:\n" << bn.stderrText;
+        if (bn.exitCode != 0) {
+            continue;
+        }
+        const ProcResult bc = runCommandWithEnv({STRIA_BIN_PATH, "build", sp.string(), "-o", cBin.string()},
+                                                {{"STRIA_STD_DIR", stdDirString()}});
+        EXPECT_EQ(bc.exitCode, 0) << tc.name << " C11 build failed:\n" << bc.stderrText;
+        if (bc.exitCode != 0) {
+            continue;
+        }
+        const ProcResult nr = runCommand({nBin.string()});
+        const ProcResult cr = runCommand({cBin.string()});
+        EXPECT_NE(nr.exitCode, 0) << tc.name << " native expected trap";
+        EXPECT_NE(cr.exitCode, 0) << tc.name << " C11 expected trap";
+        EXPECT_NE(nr.stderrText.find(tc.needle), std::string::npos) << tc.name << " native stderr: " << nr.stderrText;
+        EXPECT_NE(cr.stderrText.find(tc.needle), std::string::npos) << tc.name << " C11 stderr: " << cr.stderrText;
+    }
 }
 
 #endif // defined(__linux__) && defined(__x86_64__)
