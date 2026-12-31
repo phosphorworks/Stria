@@ -30,6 +30,7 @@ pub const CMP_GE: u8 = 5u8
 pub const TRAP_OOB: u32 = 0u32
 pub const TRAP_OVF: u32 = 1u32
 pub const TRAP_DIV_ZERO: u32 = 2u32
+pub const TRAP_RANGE: u32 = 3u32
 
 // Bit-manipulation sub-opcodes stored in inst_aux for LI_INT_BITOP.
 pub const BITOP_CLZ: u32 = 0u32
@@ -59,6 +60,8 @@ pub const CARG_SLICE_LEN: u8 = 4u8
 pub const LIR_RET_DEFAULT: u8 = 0u8
 pub const LIR_RET_GP2: u8 = 1u8
 pub const LIR_RET_XMM2: u8 = 2u8
+pub const LIR_RET_RES_GP: u8 = 3u8
+pub const LIR_RET_RES_XMM: u8 = 4u8
 
 // LIR instruction opcodes.
 pub const LI_INVALID: u16 = 0u16
@@ -119,6 +122,10 @@ pub const LI_LOAD_SIB: u16 = 62u16
 pub const LI_STORE_SIB: u16 = 63u16
 pub const LI_LEA_SIB: u16 = 64u16
 pub const LI_BOUNDS_CHECK: u16 = 65u16
+pub const LI_RODATA_ADDR: u16 = 66u16
+pub const LI_MEMCPY: u16 = 67u16
+pub const LI_MEMZERO: u16 = 68u16
+pub const LI_VEC_PUSH: u16 = 69u16
 
 pub const LI_CALL_DIRECT: u16 = 70u16
 pub const LI_CALL_RET2: u16 = 71u16
@@ -128,6 +135,8 @@ pub const LI_BR_CMP: u16 = 74u16
 pub const LI_SWITCH: u16 = 75u16
 pub const LI_RET: u16 = 76u16
 pub const LI_TRAP: u16 = 77u16
+pub const LI_CALL_RET3: u16 = 78u16
+pub const LI_FAIL_RET: u16 = 79u16
 
 // Flat Structure-of-Arrays SSA LIR function representation.
 pub struct LirFunc {
@@ -337,6 +346,27 @@ pub fn set_block_params(inout f: LirFunc, blk: u32, params: view [u32]) needs Al
     f.blk_param_count[bi] = cnt
 }
 
+pub fn append_block_params(inout f: LirFunc, blk: u32, extra: view [u32]) needs Alloc {
+    let ec = Slice.len(extra)
+    if ec == 0usize { return }
+    let bi = usize.from(blk)
+    let old_start = usize.from(f.blk_param_start[bi])
+    let old_cnt = usize.from(f.blk_param_count[bi])
+    let new_start = u32.trunc(Vec.len(f.blk_param_vregs))
+    for i in 0usize..old_cnt {
+        let pv = f.blk_param_vregs[old_start + i]
+        Vec.push(inout f.blk_param_vregs, pv)
+    }
+    for i in 0usize..ec {
+        let pv = extra[i]
+        Vec.push(inout f.blk_param_vregs, pv)
+        f.vreg_def_block[usize.from(pv)] = blk
+        f.vreg_def_inst[usize.from(pv)] = INVALID_INST
+    }
+    f.blk_param_start[bi] = new_start
+    f.blk_param_count[bi] = u32.trunc(old_cnt + ec)
+}
+
 pub fn add_edge(inout f: LirFunc, target: u32, args: view [u32]) -> u32 needs Alloc {
     let id = u32.trunc(Vec.len(f.edge_target))
     let start = u32.trunc(Vec.len(f.edge_arg_vregs))
@@ -346,6 +376,22 @@ pub fn add_edge(inout f: LirFunc, target: u32, args: view [u32]) -> u32 needs Al
     Vec.push(inout f.edge_arg_start, start)
     Vec.push(inout f.edge_arg_count, cnt)
     id
+}
+
+pub fn append_edge_args(inout f: LirFunc, edge: u32, extra: view [u32]) needs Alloc {
+    let ec = Slice.len(extra)
+    if ec == 0usize { return }
+    let ei = usize.from(edge)
+    let old_start = usize.from(f.edge_arg_start[ei])
+    let old_cnt = usize.from(f.edge_arg_count[ei])
+    let new_start = u32.trunc(Vec.len(f.edge_arg_vregs))
+    for i in 0usize..old_cnt {
+        let av = f.edge_arg_vregs[old_start + i]
+        Vec.push(inout f.edge_arg_vregs, av)
+    }
+    Vec.extend_from_slice(inout f.edge_arg_vregs, extra)
+    f.edge_arg_start[ei] = new_start
+    f.edge_arg_count[ei] = u32.trunc(old_cnt + ec)
 }
 
 pub fn add_stack_alloc(inout f: LirFunc, size: u32, align: u32) -> u32 needs Alloc {
@@ -383,7 +429,7 @@ pub fn add_switch_cases(inout f: LirFunc, vals: view [u32], edges: view [u32]) -
 }
 
 pub fn is_terminator_op(op: u16) -> bool {
-    (op == LI_JMP) or (op == LI_BR_COND) or (op == LI_BR_CMP) or (op == LI_SWITCH) or (op == LI_RET) or (op == LI_TRAP)
+    (op == LI_JMP) or (op == LI_BR_COND) or (op == LI_BR_CMP) or (op == LI_SWITCH) or (op == LI_RET) or (op == LI_FAIL_RET) or (op == LI_TRAP)
 }
 
 pub fn append_inst(
@@ -436,7 +482,7 @@ pub fn append_inst(
     } else if (op == LI_BR_COND) or (op == LI_BR_CMP) {
         f.blk_succ0[bi] = f.edge_target[usize.from(aux)]
         f.blk_succ1[bi] = f.edge_target[usize.from(u32.trunc(imm))]
-    } else if (op == LI_RET) or (op == LI_TRAP) {
+    } else if (op == LI_RET) or (op == LI_FAIL_RET) or (op == LI_TRAP) {
         f.blk_succ0[bi] = INVALID_BLK
         f.blk_succ1[bi] = INVALID_BLK
     } else if op == LI_SWITCH {
@@ -471,6 +517,135 @@ pub fn unlink_inst(inout f: LirFunc, inst: u32) {
     if f.blk_inst_count[bi] > 0u32 {
         f.blk_inst_count[bi] = f.blk_inst_count[bi] - 1u32
     }
+}
+
+// Inserts a new non-terminator instruction immediately before the terminator of blk.
+pub fn insert_inst_before_terminator(
+    inout f: LirFunc,
+    blk: u32,
+    op: u16,
+    dst: u32,
+    src0: u32,
+    src1: u32,
+    src2: u32,
+    imm: u64,
+    aux: u32,
+    flags: u8,
+) -> u32 needs Alloc {
+    let id = u32.trunc(Vec.len(f.inst_op))
+    let bi = usize.from(blk)
+    let term = f.blk_last_inst[bi]
+
+    Vec.push(inout f.inst_op, op)
+    Vec.push(inout f.inst_dst, dst)
+    Vec.push(inout f.inst_src0, src0)
+    Vec.push(inout f.inst_src1, src1)
+    Vec.push(inout f.inst_src2, src2)
+    Vec.push(inout f.inst_imm, imm)
+    Vec.push(inout f.inst_aux, aux)
+    Vec.push(inout f.inst_flags, flags)
+    Vec.push(inout f.inst_blk, blk)
+    Vec.push(inout f.inst_prev, INVALID_INST)
+    Vec.push(inout f.inst_next, INVALID_INST)
+    Vec.push(inout f.inst_dead, 0u8)
+
+    if term == INVALID_INST {
+        f.blk_first_inst[bi] = id
+        f.blk_last_inst[bi] = id
+    } else if is_terminator_op(f.inst_op[usize.from(term)]) {
+        let before = f.inst_prev[usize.from(term)]
+        f.inst_prev[usize.from(id)] = before
+        f.inst_next[usize.from(id)] = term
+        f.inst_prev[usize.from(term)] = id
+        if before != INVALID_INST {
+            f.inst_next[usize.from(before)] = id
+        } else {
+            f.blk_first_inst[bi] = id
+        }
+    } else {
+        f.inst_prev[usize.from(id)] = term
+        f.inst_next[usize.from(term)] = id
+        f.blk_last_inst[bi] = id
+    }
+    f.blk_inst_count[bi] = f.blk_inst_count[bi] + 1u32
+    if dst != INVALID_VREG {
+        f.vreg_def_block[usize.from(dst)] = blk
+        f.vreg_def_inst[usize.from(dst)] = id
+    }
+    if op == LI_CALL_DIRECT {
+        f.has_calls = true
+    }
+    id
+}
+
+// Inserts a new non-terminator instruction right after any leading LI_PARAM_GP or LI_PARAM_XMM prefix in blk.
+pub fn insert_inst_after_params(
+    inout f: LirFunc,
+    blk: u32,
+    op: u16,
+    dst: u32,
+    src0: u32,
+    src1: u32,
+    src2: u32,
+    imm: u64,
+    aux: u32,
+    flags: u8,
+) -> u32 needs Alloc {
+    let id = u32.trunc(Vec.len(f.inst_op))
+    let bi = usize.from(blk)
+
+    Vec.push(inout f.inst_op, op)
+    Vec.push(inout f.inst_dst, dst)
+    Vec.push(inout f.inst_src0, src0)
+    Vec.push(inout f.inst_src1, src1)
+    Vec.push(inout f.inst_src2, src2)
+    Vec.push(inout f.inst_imm, imm)
+    Vec.push(inout f.inst_aux, aux)
+    Vec.push(inout f.inst_flags, flags)
+    Vec.push(inout f.inst_blk, blk)
+    Vec.push(inout f.inst_prev, INVALID_INST)
+    Vec.push(inout f.inst_next, INVALID_INST)
+    Vec.push(inout f.inst_dead, 0u8)
+
+    var after = INVALID_INST
+    var cur = f.blk_first_inst[bi]
+    loop {
+        if cur == INVALID_INST { break }
+        let cop = f.inst_op[usize.from(cur)]
+        if (cop != LI_PARAM_GP) and (cop != LI_PARAM_XMM) { break }
+        after = cur
+        cur = f.inst_next[usize.from(cur)]
+    }
+
+    if after == INVALID_INST {
+        let first = f.blk_first_inst[bi]
+        f.inst_next[usize.from(id)] = first
+        if first != INVALID_INST {
+            f.inst_prev[usize.from(first)] = id
+        } else {
+            f.blk_last_inst[bi] = id
+        }
+        f.blk_first_inst[bi] = id
+    } else {
+        let nxt = f.inst_next[usize.from(after)]
+        f.inst_prev[usize.from(id)] = after
+        f.inst_next[usize.from(id)] = nxt
+        f.inst_next[usize.from(after)] = id
+        if nxt != INVALID_INST {
+            f.inst_prev[usize.from(nxt)] = id
+        } else {
+            f.blk_last_inst[bi] = id
+        }
+    }
+    f.blk_inst_count[bi] = f.blk_inst_count[bi] + 1u32
+    if dst != INVALID_VREG {
+        f.vreg_def_block[usize.from(dst)] = blk
+        f.vreg_def_inst[usize.from(dst)] = id
+    }
+    if op == LI_CALL_DIRECT {
+        f.has_calls = true
+    }
+    id
 }
 
 // Moves an existing live non-terminator instruction before the terminator of target_blk.
@@ -548,6 +723,49 @@ pub fn splice_block_into(inout f: LirFunc, src_blk: u32, dst_blk: u32) {
     f.blk_first_inst[sbi] = INVALID_INST
     f.blk_last_inst[sbi] = INVALID_INST
     f.blk_inst_count[sbi] = 0u32
+}
+
+// Splits blk immediately after after_inst and moves trailing instructions into a new continuation block.
+pub fn split_block_after(inout f: LirFunc, blk: u32, after_inst: u32) -> u32 needs Alloc {
+    let bi = usize.from(blk)
+    let depth = f.blk_loop_depth[bi]
+    let cont = new_block(inout f, depth)
+    let cbi = usize.from(cont)
+    let ai = usize.from(after_inst)
+    let first_moved = f.inst_next[ai]
+    if first_moved == INVALID_INST {
+        return cont
+    }
+    let old_last = f.blk_last_inst[bi]
+    f.inst_next[ai] = INVALID_INST
+    f.blk_last_inst[bi] = after_inst
+    f.inst_prev[usize.from(first_moved)] = INVALID_INST
+    f.blk_first_inst[cbi] = first_moved
+    f.blk_last_inst[cbi] = old_last
+    var moved_cnt: u32 = 0u32
+    var cur = first_moved
+    loop {
+        if cur == INVALID_INST { break }
+        let ci = usize.from(cur)
+        f.inst_blk[ci] = cont
+        let dst = f.inst_dst[ci]
+        if dst != INVALID_VREG {
+            f.vreg_def_block[usize.from(dst)] = cont
+        }
+        moved_cnt = moved_cnt + 1u32
+        cur = f.inst_next[ci]
+    }
+    if f.blk_inst_count[bi] >= moved_cnt {
+        f.blk_inst_count[bi] = f.blk_inst_count[bi] - moved_cnt
+    } else {
+        f.blk_inst_count[bi] = 0u32
+    }
+    f.blk_inst_count[cbi] = moved_cnt
+    f.blk_succ0[cbi] = f.blk_succ0[bi]
+    f.blk_succ1[cbi] = f.blk_succ1[bi]
+    f.blk_succ0[bi] = INVALID_BLK
+    f.blk_succ1[bi] = INVALID_BLK
+    cont
 }
 
 // Synchronizes cached blk_succ0 and blk_succ1 fields from each block terminator.
@@ -689,13 +907,19 @@ pub fn op_name(op: u16) -> Str {
     if op == LI_STORE_SIB { return "store_sib" }
     if op == LI_LEA_SIB { return "lea_sib" }
     if op == LI_BOUNDS_CHECK { return "bounds_check" }
+    if op == LI_RODATA_ADDR { return "rodata_addr" }
+    if op == LI_MEMCPY { return "memcpy" }
+    if op == LI_MEMZERO { return "memzero" }
+    if op == LI_VEC_PUSH { return "vec_push" }
     if op == LI_CALL_DIRECT { return "call_direct" }
     if op == LI_CALL_RET2 { return "call_ret2" }
+    if op == LI_CALL_RET3 { return "call_ret3" }
     if op == LI_JMP { return "jmp" }
     if op == LI_BR_COND { return "br_cond" }
     if op == LI_BR_CMP { return "br_cmp" }
     if op == LI_SWITCH { return "switch" }
     if op == LI_RET { return "ret" }
+    if op == LI_FAIL_RET { return "fail_ret" }
     if op == LI_TRAP { return "trap" }
     "invalid"
 }
@@ -768,8 +992,12 @@ fn verify_regclass_inst(in f: LirFunc, ii: usize) -> bool {
     if (op == LI_CONST_F32) or (op == LI_CONST_F64) or (op == LI_PARAM_XMM) {
         return (dst != INVALID_VREG) and (f.vreg_class[usize.from(dst)] == VCLASS_XMM)
     }
-    if (op == LI_CONST_I) or (op == LI_PARAM_GP) or (op == LI_STACK_ADDR) {
+    if (op == LI_CONST_I) or (op == LI_PARAM_GP) or (op == LI_RODATA_ADDR) {
         return (dst != INVALID_VREG) and (f.vreg_class[usize.from(dst)] == VCLASS_GP)
+    }
+    if op == LI_STACK_ADDR {
+        return (dst != INVALID_VREG) and (f.vreg_class[usize.from(dst)] == VCLASS_GP) and
+            (usize.from(f.inst_aux[ii]) < Vec.len(f.stack_alloc_sizes))
     }
     if op == LI_COPY {
         if (dst == INVALID_VREG) or (s0 == INVALID_VREG) { return false }
@@ -856,6 +1084,33 @@ fn verify_regclass_inst(in f: LirFunc, ii: usize) -> bool {
     if op == LI_BOUNDS_CHECK {
         return (dst == INVALID_VREG) and (s0 != INVALID_VREG) and (s1 != INVALID_VREG) and
             (f.vreg_class[usize.from(s0)] == VCLASS_GP) and (f.vreg_class[usize.from(s1)] == VCLASS_GP)
+    }
+    if op == LI_MEMCPY {
+        return (dst == INVALID_VREG) and (s0 != INVALID_VREG) and (s1 != INVALID_VREG) and
+            (f.vreg_class[usize.from(s0)] == VCLASS_GP) and (f.vreg_class[usize.from(s1)] == VCLASS_GP)
+    }
+    if op == LI_MEMZERO {
+        return (dst == INVALID_VREG) and (s0 != INVALID_VREG) and (f.vreg_class[usize.from(s0)] == VCLASS_GP)
+    }
+    if op == LI_VEC_PUSH {
+        if (dst != INVALID_VREG) or (s0 == INVALID_VREG) or (s1 == INVALID_VREG) { return false }
+        if f.vreg_class[usize.from(s0)] != VCLASS_GP { return false }
+        let aux = f.inst_aux[ii]
+        let esz = aux & 0xFFFFu32
+        if (esz != 1u32) and (esz != 2u32) and (esz != 4u32) and (esz != 8u32) { return false }
+        let want_xmm = (aux >> 16u32) != 0u32
+        let want_cls = if want_xmm { VCLASS_XMM } else { VCLASS_GP }
+        return f.vreg_class[usize.from(s1)] == want_cls
+    }
+    if op == LI_CALL_RET3 {
+        let prev = f.inst_prev[ii]
+        if (dst == INVALID_VREG) or (f.vreg_class[usize.from(dst)] != VCLASS_GP) { return false }
+        if (prev == INVALID_INST) or (f.inst_op[usize.from(prev)] != LI_CALL_RET2) { return false }
+        let prev2 = f.inst_prev[usize.from(prev)]
+        return (prev2 != INVALID_INST) and (f.inst_op[usize.from(prev2)] == LI_CALL_DIRECT)
+    }
+    if op == LI_FAIL_RET {
+        return (dst == INVALID_VREG) and (s0 != INVALID_VREG) and (f.vreg_class[usize.from(s0)] == VCLASS_GP)
     }
     if op == LI_BR_COND {
         return (s0 != INVALID_VREG) and (f.vreg_class[usize.from(s0)] == VCLASS_GP)
