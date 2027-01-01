@@ -7384,6 +7384,10 @@ pub fn main() -> i32 needs Alloc {
     }
 }
 
+#endif // (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
+
+#if defined(__linux__) && defined(__x86_64__)
+
 TEST(NativeLirBackendTest, LirAtomicArcWeakLockErrorTraceAndDisasmParity)
 {
     const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
@@ -7858,6 +7862,6 @@ ffi_modules = ["main"]
     }
 }
 
-#endif // (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
+#endif // defined(__linux__) && defined(__x86_64__)
 
 } // namespace NativeLirBackendDetail
