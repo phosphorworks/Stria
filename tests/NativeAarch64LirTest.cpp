@@ -546,6 +546,177 @@ pub fn main() -> i32 {
 }
 )";
 
+constexpr std::string_view kDropVecAllocProgram = R"(module a64_lir_drop_rt
+
+import std/mem as mem
+
+struct Triple {
+    a: u64,
+    b: u64,
+    c: u64,
+}
+
+struct OwnedBox {
+    items: Vec[String],
+    label: String,
+    tag: u64,
+}
+
+enum Payload {
+    Empty,
+    Text(String),
+    List(Vec[u64]),
+}
+
+enum WorkErr {
+    Failed,
+}
+
+@flat
+struct CountingAlloc {
+    buf: [u8; 2048],
+    used: usize,
+    allocs: u64,
+    frees: u64,
+}
+
+impl CountingAlloc {
+    fn new() -> CountingAlloc {
+        CountingAlloc.{ ..zeroed }
+    }
+}
+
+impl mem.Allocator for CountingAlloc {
+    pub fn alloc(inout self: Self, size: usize, align: usize) -> mem.AllocBlock fails mem.AllocError {
+        self.allocs = self.allocs +% 1u64
+        let eff_align = if align < 16usize { 16usize } else { align }
+        let base = usize.trunc(u64.trunc(Sys.slice_ptr(Slice.as_view(self.buf))))
+        let cur = base + self.used
+        let rem = cur % eff_align
+        let pad = if rem == 0usize { 0usize } else { eff_align - rem }
+        let start_off = self.used + pad
+        let eff_sz = if size == 0usize { 16usize } else { size }
+        if (start_off + eff_sz) > 2048usize {
+            fail mem.AllocError.OutOfMemory
+        }
+        self.used = start_off + eff_sz
+        mem.AllocBlock.{ ptr: base + start_off, size: eff_sz, align: eff_align }
+    }
+
+    pub fn realloc(
+        inout self: Self,
+        block: mem.AllocBlock,
+        new_size: usize,
+        new_align: usize,
+    ) -> mem.AllocBlock fails mem.AllocError {
+        let _ = block
+        CountingAlloc.alloc(inout self, new_size, new_align)?
+    }
+
+    pub fn free(inout self: Self, block: mem.AllocBlock) fails mem.AllocError {
+        if block.ptr != 0usize {
+            self.frees = self.frees +% 1u64
+        }
+    }
+
+    pub fn read_bytes(in self: Self, block: mem.AllocBlock, offset: usize, inout dst: view mut [u8]) fails mem.AllocError {
+        let _ = block
+        let _ = offset
+    }
+
+    pub fn write_bytes(inout self: Self, block: mem.AllocBlock, offset: usize, src: view [u8]) fails mem.AllocError {
+        let _ = block
+        let _ = offset
+        let _ = src
+    }
+}
+
+pub fn drop_composites(box_in: OwnedBox, p: Payload, inout opt_v: Option[Vec[u8]]) -> u64 needs Alloc {
+    let arr: [String; 2] = [String.from_str("x"), String.from_str("y")]
+    let tup: (String, Vec[u64]) = (String.from_str("t"), Vec.[u64].with_capacity(2usize))
+    opt_v = .None
+    let p_len: u64 = match p {
+        .Empty => 0u64,
+        .Text(s) => u64.from(String.len(s)),
+        .List(v) => u64.from(Vec.len(v)),
+    }
+    box_in.tag +% p_len +% u64.from(String.len(box_in.label)) +% u64.from(String.len(arr[0usize])) +% u64.from(String.len(tup.0))
+}
+
+pub fn stack_buf_and_rodata_str(n: u64) -> usize needs Alloc {
+    var live_gp: u64 = (n *% 3u64) +% 11u64
+    var live_fp: f64 = f64.from(n) * 0.5f64 + 7.25f64
+    var s = String.from_str("prefix_")
+    for _ in 0u64..32u64 {
+        String.push_str(inout s, "a64_chunk_")
+    }
+    String.push_char(inout s, 0x1F600u32)
+    var v = Vec.[u64].with_capacity(4usize)
+    for i in 0u64..n {
+        Vec.push(inout v, i +% 1u64)
+        live_gp = live_gp +% (i & 3u64)
+    }
+    var fv = Vec.[f64].with_capacity(2usize)
+    for i in 0u64..n {
+        Vec.push(inout fv, f64.from(i) + 1.5f64)
+        live_fp = live_fp + 0.25f64
+    }
+    var pv = Vec.[Triple].new()
+    for i in 0u64..12u64 {
+        Vec.push(inout pv, Triple.{ a: i +% 1u64, b: i +% 2u64, c: i +% 3u64 })
+    }
+    let last_v = v[usize.trunc(n -% 1u64)]
+    let last_fv = u64.trunc(fv[usize.trunc(n -% 1u64)])
+    let last_pv = pv[11usize].c
+    String.len(s) +% Vec.len(v) +% Vec.len(fv) +% Vec.len(pv) +% usize.trunc(live_gp +% u64.trunc(live_fp) +% last_v +% last_fv +% last_pv)
+}
+
+pub fn bulk_fill_and_copy(n: usize) -> usize needs Alloc {
+    var dst = Vec.[u8].with_capacity(n)
+    for _ in 0usize..n {
+        Vec.push(inout dst, 0x5Au8)
+    }
+    var out = Vec.[u8].new()
+    let len = Vec.len(dst)
+    for i in 0usize..len {
+        Vec.push(inout out, dst[i])
+    }
+    Vec.len(out) +% usize.from(out[0usize])
+}
+
+pub fn defer_errdefer_with_alloc(do_fail: bool) -> u64 needs Alloc fails WorkErr {
+    var ca = CountingAlloc.new()
+    var log_acc: u64 = 0u64
+    with Alloc = ca {
+        var v = Vec.[u64].with_capacity(4usize)
+        var s = String.from_str("scoped")
+        defer { log_acc = log_acc +% u64.from(Vec.len(v)) +% 10u64 }
+        errdefer { log_acc = log_acc +% u64.from(String.len(s)) +% 100u64 }
+        Vec.push(inout v, 7u64)
+        Vec.push(inout v, 8u64)
+        Vec.reserve(inout v, 16usize)
+        String.push_str(inout s, "_work")
+        if do_fail {
+            fail WorkErr.Failed
+        }
+    }
+    log_acc +% ca.allocs +% ca.frees
+}
+
+fn main() -> i32 needs Alloc {
+    var items = Vec.[String].new()
+    Vec.push(inout items, String.from_str("one"))
+    let bx = OwnedBox.{ items: move items, label: String.from_str("lbl"), tag: 5u64 }
+    var opt_v: Option[Vec[u8]] = .Some(Vec.[u8].with_capacity(4usize))
+    let a = drop_composites(move bx, Payload.Text(String.from_str("hi")), inout opt_v)
+    let b = stack_buf_and_rodata_str(40u64)
+    let c = bulk_fill_and_copy(24usize)
+    let d = defer_errdefer_with_alloc(false) catch |_| { 1u64 }
+    let e = defer_errdefer_with_alloc(true) catch |_| { 2u64 }
+    i32.trunc((a +% u64.from(b) +% u64.from(c) +% d +% e) & 0x7Fu64)
+}
+)";
+
 #endif // defined(__linux__) && defined(__x86_64__)
 
 } // namespace NativeAarch64LirDetail
@@ -775,6 +946,106 @@ TEST(NativeAarch64LirTest, LargeFramesOverflowArgsSretOptionEnumsAndTryCatch)
     }
     ASSERT_NO_FATAL_FAILURE(
         NativeAarch64LirDetail::verifyGuardedQemuParity(srcPath, linuxBin, guard.path(), "a64_lir_abi_frames"));
+}
+
+TEST(NativeAarch64LirTest, DropVecStringDeferWithAllocStackBufAndBulkOpsAcrossAarch64Targets)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_a64_lir_drop_rt");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto projDir = guard.path() / "proj";
+    std::filesystem::create_directories(projDir / "src");
+    ASSERT_TRUE(StriaTest::writeTextFile(projDir / "stria.toml", R"([package]
+name = "a64_lir_drop_rt"
+version = "0.1.0"
+edition = "2026"
+entry = "src/main.stria"
+ffi_modules = ["a64_lir_drop_rt"]
+)"));
+    const auto srcPath = projDir / "src" / "main.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, NativeAarch64LirDetail::kDropVecAllocProgram));
+
+    // Verify object emission and disassembly across Linux ELF64, FreeBSD ELF64, and Apple Silicon Mach-O64.
+    std::string linuxObjDisasm;
+    for (const std::string_view target : {"aarch64-linux-elf", "aarch64-freebsd-elf", "aarch64-macos-macho"}) {
+        const auto objPath = guard.path() / ("a64_lir_drop_rt_" + std::string(target) + ".o");
+        ASSERT_NO_FATAL_FAILURE(
+            NativeAarch64LirDetail::compileAarch64(selfHost->native, projDir, target, objPath, true));
+        std::string objBytes;
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyAarch64Container(objPath, target, true, objBytes));
+        std::string dis;
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyDisasmClean(objPath, std::string(target) + " obj", dis));
+        if (target == "aarch64-linux-elf") {
+            linuxObjDisasm = dis;
+        }
+    }
+
+    if (!linuxObjDisasm.empty()) {
+        // Prove LIR lowered composite drop glue calls in drop_composites without AST fallback.
+        const std::string_view dropWin =
+            NativeAarch64LirDetail::extractFunctionDisasm(linuxObjDisasm, "drop_composites");
+        ASSERT_FALSE(dropWin.empty()) << linuxObjDisasm;
+        EXPECT_EQ(dropWin.find("sub\tsp, sp, x17"), std::string_view::npos) << dropWin;
+        EXPECT_NE(dropWin.find("bl\t"), std::string_view::npos) << dropWin;
+        EXPECT_NE(dropWin.find("adrp\t"), std::string_view::npos) << dropWin;
+
+        // Prove LIR lowered IFLAG_RODATA_STR (adrp+add), inline Vec.push fast path + caller-save cold grow, and UTF-8
+        // push without AST fallback.
+        const std::string_view strWin =
+            NativeAarch64LirDetail::extractFunctionDisasm(linuxObjDisasm, "stack_buf_and_rodata_str");
+        ASSERT_FALSE(strWin.empty()) << linuxObjDisasm;
+        EXPECT_EQ(strWin.find("sub\tsp, sp, x17"), std::string_view::npos) << strWin;
+        EXPECT_NE(strWin.find("adrp\t"), std::string_view::npos) << strWin;
+        EXPECT_NE(strWin.find("b.hs\t"), std::string_view::npos) << strWin;
+        EXPECT_NE(strWin.find("stp\tx0, x1, [sp, #-0x10]!"), std::string_view::npos) << strWin;
+        EXPECT_NE(strWin.find("bl\t"), std::string_view::npos) << strWin;
+
+        // Prove LIR lowered bulk byte-fill and byte-copy loops via LI_VEC_RESERVE, LI_MEMSET_DYN, and LI_MEMCPY_DYN.
+        const std::string_view bulkWin =
+            NativeAarch64LirDetail::extractFunctionDisasm(linuxObjDisasm, "bulk_fill_and_copy");
+        ASSERT_FALSE(bulkWin.empty()) << linuxObjDisasm;
+        EXPECT_EQ(bulkWin.find("sub\tsp, sp, x17"), std::string_view::npos) << bulkWin;
+        EXPECT_NE(bulkWin.find("adds\tx1, x1, x2"), std::string_view::npos) << bulkWin;
+        EXPECT_NE(bulkWin.find("bl\t"), std::string_view::npos) << bulkWin;
+        EXPECT_NE(linuxObjDisasm.find("#0x101, lsl #16"), std::string_view::npos) << linuxObjDisasm;
+
+        // Prove LIR lowered with Alloc hook save/install/restore (adrp to .bss + adr for trampolines).
+        const std::string_view allocWin =
+            NativeAarch64LirDetail::extractFunctionDisasm(linuxObjDisasm, "defer_errdefer_with_alloc");
+        ASSERT_FALSE(allocWin.empty()) << linuxObjDisasm;
+        EXPECT_EQ(allocWin.find("sub\tsp, sp, x17"), std::string_view::npos) << allocWin;
+        EXPECT_NE(allocWin.find("adrp\tx9"), std::string_view::npos) << allocWin;
+        EXPECT_NE(allocWin.find("adr\tx10"), std::string_view::npos) << allocWin;
+        EXPECT_NE(allocWin.find("bl\t"), std::string_view::npos) << allocWin;
+    }
+
+    // Verify executable emission, clean disassembly, and byte-for-byte determinism across all three AArch64 targets.
+    std::filesystem::path linuxBin;
+    for (const std::string_view target : {"aarch64-linux-elf", "aarch64-freebsd-elf", "aarch64-macos-macho"}) {
+        const auto bin1 = guard.path() / ("a64_lir_drop_rt_" + std::string(target));
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::compileAarch64(selfHost->native, projDir, target, bin1, false));
+        std::string bytes1;
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyAarch64Container(bin1, target, false, bytes1));
+        std::string binDis;
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyDisasmClean(bin1, target, binDis));
+
+        const auto bin2 = guard.path() / ("a64_lir_drop_rt_" + std::string(target) + "_2");
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::compileAarch64(selfHost->native, projDir, target, bin2, false));
+        std::string bytes2;
+        ASSERT_TRUE(NativeAarch64LirDetail::readBinaryFile(bin2, bytes2));
+        EXPECT_EQ(bytes1, bytes2) << target;
+        if (target == "aarch64-linux-elf") {
+            linuxBin = bin1;
+        }
+    }
+
+    ASSERT_NO_FATAL_FAILURE(
+        NativeAarch64LirDetail::verifyGuardedQemuParity(projDir, linuxBin, guard.path(), "a64_lir_drop_rt"));
 }
 
 #endif // defined(__linux__) && defined(__x86_64__)
