@@ -40,27 +40,49 @@ struct Sha256OutBuf {
     bytes: [u8; 32],
 }
 
-fn read_be_u32_arr(block: [u8; 64], off: usize) -> u32 {
-    (u32.from(block[off]) << 24u32) |
-    (u32.from(block[off + 1usize]) << 16u32) |
-    (u32.from(block[off + 2usize]) << 8u32) |
-    u32.from(block[off + 3usize])
-}
-
-fn rotr_u32(x: u32, n: u32) -> u32 {
-    u32.rotr(x, n)
-}
-
-fn sha256_compress(inout h: Sha256, block: [u8; 64]) {
-    var sched = Sha256Schedule.{ ..zeroed }
-    for i in 0usize..16usize {
-        sched.words[i] = read_be_u32_arr(block, i * 4usize)
+fn zeroize_schedule(inout sched: Sha256Schedule) {
+    let zw = Atomic.[u32].new(0u32)
+    let z32 = Atomic.load(zw, .seq_cst)
+    for i in 0usize..64usize {
+        sched.words[i] = z32
     }
+    var acc32: u32 = 0u32
+    for i in 0usize..64usize {
+        acc32 = acc32 | sched.words[i]
+    }
+    Atomic.store(zw, acc32, .seq_cst)
+    let _ = Atomic.load(zw, .seq_cst)
+}
+
+fn sha256_load_block_be(data: view [u8], off: usize, inout sched: Sha256Schedule) {
+    let q0 = bitcast.[[u32; 4]](u8x16.load(data, off))
+    let q1 = bitcast.[[u32; 4]](u8x16.load(data, off + 16usize))
+    let q2 = bitcast.[[u32; 4]](u8x16.load(data, off + 32usize))
+    let q3 = bitcast.[[u32; 4]](u8x16.load(data, off + 48usize))
+    sched.words[0usize] = u32.bswap(q0[0usize])
+    sched.words[1usize] = u32.bswap(q0[1usize])
+    sched.words[2usize] = u32.bswap(q0[2usize])
+    sched.words[3usize] = u32.bswap(q0[3usize])
+    sched.words[4usize] = u32.bswap(q1[0usize])
+    sched.words[5usize] = u32.bswap(q1[1usize])
+    sched.words[6usize] = u32.bswap(q1[2usize])
+    sched.words[7usize] = u32.bswap(q1[3usize])
+    sched.words[8usize] = u32.bswap(q2[0usize])
+    sched.words[9usize] = u32.bswap(q2[1usize])
+    sched.words[10usize] = u32.bswap(q2[2usize])
+    sched.words[11usize] = u32.bswap(q2[3usize])
+    sched.words[12usize] = u32.bswap(q3[0usize])
+    sched.words[13usize] = u32.bswap(q3[1usize])
+    sched.words[14usize] = u32.bswap(q3[2usize])
+    sched.words[15usize] = u32.bswap(q3[3usize])
+}
+
+fn sha256_compress_sched(inout h: Sha256, inout sched: Sha256Schedule) {
     for i in 16usize..64usize {
         let w15 = sched.words[i - 15usize]
         let w2 = sched.words[i - 2usize]
-        let s0 = rotr_u32(w15, 7u32) ^ rotr_u32(w15, 18u32) ^ (w15 >> 3u32)
-        let s1 = rotr_u32(w2, 17u32) ^ rotr_u32(w2, 19u32) ^ (w2 >> 10u32)
+        let s0 = u32.rotr(w15, 7u32) ^ u32.rotr(w15, 18u32) ^ (w15 >> 3u32)
+        let s1 = u32.rotr(w2, 17u32) ^ u32.rotr(w2, 19u32) ^ (w2 >> 10u32)
         sched.words[i] = sched.words[i - 16usize] +% s0 +% sched.words[i - 7usize] +% s1
     }
 
@@ -73,22 +95,52 @@ fn sha256_compress(inout h: Sha256, block: [u8; 64]) {
     var g = h.state[6usize]
     var hv = h.state[7usize]
 
-    for i in 0usize..64usize {
-        let big_s1 = rotr_u32(e, 6u32) ^ rotr_u32(e, 11u32) ^ rotr_u32(e, 25u32)
-        let ch = (e & f) ^ ((~e) & g)
-        let temp1 = hv +% big_s1 +% ch +% SHA256_K[i] +% sched.words[i]
-        let big_s0 = rotr_u32(a, 2u32) ^ rotr_u32(a, 13u32) ^ rotr_u32(a, 22u32)
-        let maj = (a & b) ^ (a & c) ^ (b & c)
-        let temp2 = big_s0 +% maj
+    var i: usize = 0usize
+    loop {
+        if i >= 64usize {
+            break
+        }
+        // Round i + 0
+        let t0 = hv +% (u32.rotr(e, 6u32) ^ u32.rotr(e, 11u32) ^ u32.rotr(e, 25u32)) +% (g ^ (e & (f ^ g))) +% SHA256_K[i] +% sched.words[i]
+        d = d +% t0
+        hv = t0 +% (u32.rotr(a, 2u32) ^ u32.rotr(a, 13u32) ^ u32.rotr(a, 22u32)) +% ((a & b) | (c & (a | b)))
 
-        hv = g
-        g = f
-        f = e
-        e = d +% temp1
-        d = c
-        c = b
-        b = a
-        a = temp1 +% temp2
+        // Round i + 1
+        let t1 = g +% (u32.rotr(d, 6u32) ^ u32.rotr(d, 11u32) ^ u32.rotr(d, 25u32)) +% (f ^ (d & (e ^ f))) +% SHA256_K[i + 1usize] +% sched.words[i + 1usize]
+        c = c +% t1
+        g = t1 +% (u32.rotr(hv, 2u32) ^ u32.rotr(hv, 13u32) ^ u32.rotr(hv, 22u32)) +% ((hv & a) | (b & (hv | a)))
+
+        // Round i + 2
+        let t2 = f +% (u32.rotr(c, 6u32) ^ u32.rotr(c, 11u32) ^ u32.rotr(c, 25u32)) +% (e ^ (c & (d ^ e))) +% SHA256_K[i + 2usize] +% sched.words[i + 2usize]
+        b = b +% t2
+        f = t2 +% (u32.rotr(g, 2u32) ^ u32.rotr(g, 13u32) ^ u32.rotr(g, 22u32)) +% ((g & hv) | (a & (g | hv)))
+
+        // Round i + 3
+        let t3 = e +% (u32.rotr(b, 6u32) ^ u32.rotr(b, 11u32) ^ u32.rotr(b, 25u32)) +% (d ^ (b & (c ^ d))) +% SHA256_K[i + 3usize] +% sched.words[i + 3usize]
+        a = a +% t3
+        e = t3 +% (u32.rotr(f, 2u32) ^ u32.rotr(f, 13u32) ^ u32.rotr(f, 22u32)) +% ((f & g) | (hv & (f | g)))
+
+        // Round i + 4
+        let t4 = d +% (u32.rotr(a, 6u32) ^ u32.rotr(a, 11u32) ^ u32.rotr(a, 25u32)) +% (c ^ (a & (b ^ c))) +% SHA256_K[i + 4usize] +% sched.words[i + 4usize]
+        hv = hv +% t4
+        d = t4 +% (u32.rotr(e, 2u32) ^ u32.rotr(e, 13u32) ^ u32.rotr(e, 22u32)) +% ((e & f) | (g & (e | f)))
+
+        // Round i + 5
+        let t5 = c +% (u32.rotr(hv, 6u32) ^ u32.rotr(hv, 11u32) ^ u32.rotr(hv, 25u32)) +% (b ^ (hv & (a ^ b))) +% SHA256_K[i + 5usize] +% sched.words[i + 5usize]
+        g = g +% t5
+        c = t5 +% (u32.rotr(d, 2u32) ^ u32.rotr(d, 13u32) ^ u32.rotr(d, 22u32)) +% ((d & e) | (f & (d | e)))
+
+        // Round i + 6
+        let t6 = b +% (u32.rotr(g, 6u32) ^ u32.rotr(g, 11u32) ^ u32.rotr(g, 25u32)) +% (a ^ (g & (hv ^ a))) +% SHA256_K[i + 6usize] +% sched.words[i + 6usize]
+        f = f +% t6
+        b = t6 +% (u32.rotr(c, 2u32) ^ u32.rotr(c, 13u32) ^ u32.rotr(c, 22u32)) +% ((c & d) | (e & (c | d)))
+
+        // Round i + 7
+        let t7 = a +% (u32.rotr(f, 6u32) ^ u32.rotr(f, 11u32) ^ u32.rotr(f, 25u32)) +% (hv ^ (f & (g ^ hv))) +% SHA256_K[i + 7usize] +% sched.words[i + 7usize]
+        e = e +% t7
+        a = t7 +% (u32.rotr(b, 2u32) ^ u32.rotr(b, 13u32) ^ u32.rotr(b, 22u32)) +% ((b & c) | (d & (b | c)))
+
+        i = i + 8usize
     }
 
     h.state[0usize] = h.state[0usize] +% a
@@ -119,31 +171,57 @@ impl Sha256 {
     // Feeds bytes into a streaming SHA-256 hasher.
     pub fn update(inout h: Self, data: view [u8]) {
         let n = Slice.len(data)
+        if n == 0usize {
+            return
+        }
         h.total_bytes = h.total_bytes +% u64.from(n)
         var pos: usize = 0usize
-        loop {
-            if pos >= n {
-                break
+        var sched = Sha256Schedule.{ ..zeroed }
+        var used_sched = false
+
+        if h.buf_len > 0usize {
+            let bl = h.buf_len
+            let space = 64usize - bl
+            let take = if n < space { n } else { space }
+            {
+                var bm = Slice.as_mut(inout h.buf)
+                Slice.copy_at(inout bm, bl, data, 0usize, take)
             }
-            let space = 64usize - h.buf_len
-            let rem = n - pos
-            let take = if rem < space { rem } else { space }
-            for i in 0usize..take {
-                h.buf[h.buf_len + i] = data[pos + i]
-            }
-            h.buf_len = h.buf_len + take
-            pos = pos + take
+            h.buf_len = bl + take
+            pos = take
             if h.buf_len == 64usize {
-                let block = h.buf
-                sha256_compress(inout h, block)
+                sha256_load_block_be(Slice.as_view(h.buf), 0usize, inout sched)
+                sha256_compress_sched(inout h, inout sched)
+                used_sched = true
                 h.buf_len = 0usize
             }
+        }
+        loop {
+            if (pos + 64usize) > n {
+                break
+            }
+            sha256_load_block_be(data, pos, inout sched)
+            sha256_compress_sched(inout h, inout sched)
+            used_sched = true
+            pos = pos + 64usize
+        }
+        if pos < n {
+            let rem = n - pos
+            {
+                var bm = Slice.as_mut(inout h.buf)
+                Slice.copy_at(inout bm, 0usize, data, pos, rem)
+            }
+            h.buf_len = rem
+        }
+        if used_sched {
+            zeroize_schedule(inout sched)
         }
     }
 
     // Finalizes a copy of a SHA-256 hasher and returns the 32-byte digest.
     pub fn finish(inout h: Self) -> [u8; 32] {
         var cur = h
+        var sched = Sha256Schedule.{ ..zeroed }
         let bit_len = cur.total_bytes *% 8u64
         cur.buf[cur.buf_len] = 0x80u8
         cur.buf_len = cur.buf_len + 1usize
@@ -152,8 +230,8 @@ impl Sha256 {
             for i in cur.buf_len..64usize {
                 cur.buf[i] = 0u8
             }
-            let block = cur.buf
-            sha256_compress(inout cur, block)
+            sha256_load_block_be(Slice.as_view(cur.buf), 0usize, inout sched)
+            sha256_compress_sched(inout cur, inout sched)
             cur.buf_len = 0usize
         }
 
@@ -164,8 +242,9 @@ impl Sha256 {
             let shift = u64.from((7usize - i) * 8usize)
             cur.buf[56usize + i] = u8.trunc((bit_len >> shift) & 0xFFu64)
         }
-        let final_block = cur.buf
-        sha256_compress(inout cur, final_block)
+        sha256_load_block_be(Slice.as_view(cur.buf), 0usize, inout sched)
+        sha256_compress_sched(inout cur, inout sched)
+        zeroize_schedule(inout sched)
 
         var out = Sha256OutBuf.{ ..zeroed }
         for i in 0usize..8usize {
@@ -264,4 +343,43 @@ test "sha256 matches fips 180-4 vectors and streaming updates" {
     Sha256.update(inout stream, Slice.sub(msg, 65usize, Slice.len(msg)))
     let streamed = Sha256.finish(inout stream)
     assert_digest_hex(streamed, "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1")
+}
+
+@flat
+struct Sha256ParityBuf {
+    bytes: [u8; 4120],
+}
+
+test "sha256 streaming matches one-shot across multi-block lengths and unaligned slices" {
+    var src = Sha256ParityBuf.{ ..zeroed }
+    for i in 0usize..4120usize {
+        src.bytes[i] = u8.trunc(((i * 31usize) + 17usize) & 0xFFusize)
+    }
+    let sv = Slice.as_view(src.bytes)
+    let sizes: [usize; 12] = [0usize, 1usize, 55usize, 56usize, 63usize, 64usize, 65usize, 127usize, 128usize, 129usize, 1024usize, 4097usize]
+    for s_idx in 0usize..12usize {
+        let sz = sizes[s_idx]
+        let off = (s_idx % 7usize) + 1usize
+        let data = Slice.sub(sv, off, off + sz)
+        let one = hash_bytes(data)
+
+        var h = Sha256.new()
+        var pos: usize = 0usize
+        var step: usize = 3usize
+        loop {
+            if pos >= sz {
+                break
+            }
+            let rem = sz - pos
+            let take = if rem < step { rem } else { step }
+            Sha256.update(inout h, Slice.sub(data, pos, pos + take))
+            pos = pos + take
+            step = ((step * 5usize) % 131usize) + 1usize
+        }
+        let st = Sha256.finish(inout h)
+        Sha256.zeroize_state(inout h)
+        for j in 0usize..32usize {
+            assert(one[j] == st[j])
+        }
+    }
 }
