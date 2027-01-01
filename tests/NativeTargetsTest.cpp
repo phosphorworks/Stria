@@ -2932,8 +2932,13 @@ fn main() -> i32 {
         std::string emittedCText;
         ASSERT_TRUE(readBinaryFile(emittedC, emittedCText));
         EXPECT_NE(emittedCText.find("#elif defined(__FreeBSD__)"), std::string::npos);
-        EXPECT_NE(emittedCText.find("#define _ISOC11_SOURCE"), std::string::npos);
-        EXPECT_NE(emittedCText.find("__asm__ __volatile__(\"syscall\\n\\tjnc 1f\\n\\tnegq %0\\n\\t1:\""),
+        EXPECT_NE(emittedCText.find("#define _ISOC11_SOURCE 1"), std::string::npos);
+        EXPECT_NE(emittedCText.find("__asm__ __volatile__(\"syscall\\n\\tjnc 1f\\n\\tnegq %0\\n\\t1:\" : \"+a\"(ret) : "
+                                    ": \"rcx\", \"rdx\", \"rsi\", \"rdi\", \"r8\", \"r9\", \"r10\", \"r11\", \"cc\", "
+                                    "\"memory\");"),
+                  std::string::npos);
+        EXPECT_NE(emittedCText.find("\"+a\"(ret), \"+D\"(a0), \"+S\"(a1), \"+d\"(a2), \"+r\"(r_a3), \"+r\"(r_a4), "
+                                    "\"+r\"(r_a5) : : \"rcx\", \"r11\", \"cc\", \"memory\");"),
                   std::string::npos);
         EXPECT_NE(emittedCText.find("extern off_t __syscall(int64_t number, ...);"), std::string::npos);
 
