@@ -5354,6 +5354,7 @@ fn main() -> i32 needs Alloc { i32.trunc(all_tfs_ops(1)) }
         replaceAll(json, "\"type\":\"Row.Row\"", "\"type\":\"Row\"");
         replaceAll(json, "\"type\":\"Option[Row.Row]\"", "\"type\":\"Option[Row]\"");
         replaceAll(json, "\"type\":\"str\"", "\"type\":\"Str\"");
+        replaceAll(json, "\"type\":\"!\"", "\"type\":\"Never\"");
         return json;
     };
     EXPECT_EQ(normalizeKnownBootTypeSpellings(irBoot.stdoutText), irSelf.stdoutText);
@@ -5362,6 +5363,767 @@ fn main() -> i32 needs Alloc { i32.trunc(all_tfs_ops(1)) }
           "\"VecRemove\"", "\"FmtCall\"", "\"BumpArenaNew\"", "\"BumpArenaReset\"", "\"BumpArenaQuery\"",
           "\"TableNew\"", "\"TableQuery\"", "\"TableClear\"", "\"TableReserve\"", "\"TableInsert\"", "\"TableRemove\"",
           "\"TableGet\"", "\"TableCol\""}) {
+        EXPECT_NE(irBoot.stdoutText.find(opTag), std::string::npos) << "Bootstrap missing RVSDG op " << opTag;
+        EXPECT_NE(irSelf.stdoutText.find(opTag), std::string::npos) << "Self-host missing RVSDG op " << opTag;
+    }
+    EXPECT_EQ(irBoot.stdoutText.find("\"OpaqueExpr\""), std::string::npos) << irBoot.stdoutText;
+    EXPECT_EQ(irBoot.stdoutText.find("\"OpaqueStmt\""), std::string::npos) << irBoot.stdoutText;
+    EXPECT_EQ(irSelf.stdoutText.find("\"OpaqueExpr\""), std::string::npos) << irSelf.stdoutText;
+    EXPECT_EQ(irSelf.stdoutText.find("\"OpaqueStmt\""), std::string::npos) << irSelf.stdoutText;
+}
+
+TEST(NativeLirBackendTest, LirNumericBitFloatEndianCastAndStrMatchParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_lir_num_endian");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    constexpr std::string_view kSrc = R"(module lir_num_endian
+import std/io as io
+
+const TAG_STR: Str = "alpha"
+
+fn exercise_numeric_and_endian(a: u32, b: u32, si: i32, f: f64, f32v: f32) -> u64 {
+    var acc: u64 = u64.from(a) ^ 0x6161_6161u64
+    var lir_probe: u32 = 0x1020_3040u32
+    let lir_folded: u32 = lir_probe ^ 0x0102_0304u32
+    acc = acc +% u64.from(lir_folded)
+
+    // Bit builtins across widths.
+    let il0 = u32.ilog2(a | 1u32)
+    let il1 = u64.ilog2(u64.from(a) | 1u64)
+    let np2 = u32.next_power_of_two(a & 1023u32)
+    let rl = u32.rotl(a, 5u32)
+    let rr = u32.rotr(b, 7u32)
+    let bs16 = u16.bswap(u16.trunc(a))
+    let bs32 = u32.bswap(a)
+    let bs64 = u64.bswap(u64.from(a) | (u64.from(b) << 32u64))
+    let cl0 = u32.clz(a | 1u32)
+    let ct0 = u32.ctz(a | 0xFFu32)
+    let pc0 = u32.popcnt(a ^ b)
+    acc = acc +% u64.from(il0) +% u64.from(il1) +% u64.from(np2) +% u64.from(rl ^ rr ^ bs32) +%
+        u64.from(bs16) +% bs64 +% u64.from(cl0 +% ct0 +% pc0)
+
+    // Checked arithmetic, Euclidean/ceil division, and wide multiply.
+    let ca_ok = u32.checked_add(a, b) ?? 99u32
+    let ca_ov = u32.checked_add(0xFFFF_FFFFu32, 1u32) ?? 77u32
+    let cs_ok = i32.checked_sub(si, 5) ?? -1
+    let cs_ov = i32.checked_sub(i32.MIN, 1) ?? -2
+    let cm_ok = u64.checked_mul(u64.from(a), u64.from(b)) ?? 0u64
+    let cm_ov = u64.checked_mul(u64.MAX, 2u64) ?? 55u64
+    let cd_ok = i32.checked_div(si, 3) ?? 0
+    let cd_z = i32.checked_div(si, 0) ?? 13
+    let cr_ok = u32.checked_rem(a, b | 1u32) ?? 0u32
+    let cr_z = u32.checked_rem(a, 0u32) ?? 19u32
+    let dc = u32.div_ceil(a, b | 1u32)
+    let de = i32.div_euclid(si, 5)
+    let re = i32.rem_euclid(si, 5)
+    let mw_u = u32.mul_wide(a, b)
+    let mw_i = i32.mul_wide(si, -7)
+    acc = acc +% u64.from(ca_ok +% ca_ov +% cr_ok +% cr_z +% dc) +% cm_ok +% cm_ov +%
+        u64.from(u32.trunc(cs_ok +% cs_ov +% cd_ok +% cd_z +% de +% re)) +% mw_u +% bitcast.[u64](mw_i)
+
+    // Float classify and rounding builtins.
+    let nan64 = f64.from_bits(0x7FF8_0000_0000_0001u64)
+    let inf64 = f64.from_bits(0x7FF0_0000_0000_0000u64)
+    assert(f64.is_nan(nan64) and (!f64.is_finite(nan64)) and (!f64.is_infinite(nan64)))
+    assert(f64.is_infinite(inf64) and (!f64.is_finite(inf64)) and (!f64.is_nan(inf64)))
+    assert(f64.is_finite(f) and (!f64.is_nan(f)) and (!f64.is_infinite(f)))
+    let r_sum = f64.trunc(f) + f64.floor(f) + f64.ceil(f) + f64.round(f)
+    let r32_sum = f32.trunc(f32v) + f32.floor(f32v) + f32.ceil(f32v) + f32.round(f32v)
+    acc = acc +% u64.from(u32.trunc(i32.trunc(r_sum))) +% u64.from(u32.trunc(i32.trunc(r32_sum)))
+
+    // Endian conversions, try_from, and saturating float-to-int casts.
+    let u16b = u16_be.to_native(u16_be.from(u16.trunc(a)))
+    let u32b = u32_be.to_native(u32_be.from(a))
+    let u64b = u64_be.to_native(u64_be.from(u64.from(a)))
+    let i32l = i32_le.to_native(i32_le.from(si))
+    let tf_ok = u8.try_from(a & 0x7Fu32) ?? 0u8
+    let tf_no = u8.try_from(300u32) ?? 222u8
+    let tf_neg = u16.try_from(-5i32) ?? 111u16
+    let sat0 = f32.to_i32_sat(1.0e20f32)
+    let sat1 = f32.to_i32_sat(-1.0e20f32)
+    let sat2 = f32.to_i32_sat(f32.from_bits(0x7FC0_0001u32))
+    let sat3 = f64.to_i64_sat(1.0e30)
+    let sat4 = f64.to_i64_sat(-1.0e30)
+    let sat5 = f32.to_i32_sat(f32v * 100.0f32)
+    let sat6 = f64.to_i64_sat(nan64)
+    acc = acc +% u64.from(u16b) +% u64.from(u32b) +% u64b +% u64.from(u32.trunc(i32l)) +%
+        u64.from(tf_ok +% tf_no) +% u64.from(tf_neg) +%
+        u64.from(u32.trunc(sat0 +% sat1 +% sat2 +% sat5)) +% bitcast.[u64](sat3 +% sat4 +% sat6)
+
+    // String equality, match on Str, CV_STR, and signed nonneg optimization soundness.
+    let neg64: i64 = i64.from(si)
+    assert((neg64 >= 0i64) == (si >= 0))
+    let sel_neg_l: i64 = if neg64 < -50i64 { 0i64 } else { neg64 }
+    let sel_neg_r: i64 = if -50i64 < neg64 { neg64 } else { 0i64 }
+    assert((sel_neg_l == neg64) and ((sel_neg_l >= 0i64) == (si >= 0)))
+    assert((sel_neg_r == neg64) and ((sel_neg_r >= 0i64) == (si >= 0)))
+    let s1: Str = TAG_STR
+    let s2: Str = "beta"
+    assert((s1 != s2) and (s1 == "alpha") and (s2 == "beta"))
+    let mv: u64 = match s1 {
+        "beta" => 1u64,
+        "alpha" => 42u64,
+        _ => 0u64,
+    }
+    acc = acc +% mv +% bitcast.[u64](sel_neg_l +% sel_neg_r)
+    acc = acc ^ 0x6262_6262u64
+    acc
+}
+
+fn main() -> i32 {
+    io.println(exercise_numeric_and_endian(12345u32, 67u32, -23, -3.6, 2.5f32))
+    io.println(exercise_numeric_and_endian(0u32, 1u32, 17, 4.4, -1.5f32))
+    0
+}
+)";
+
+    assertNativeAndCParity(selfHost->native, guard.path(), "lir_num_endian", kSrc);
+
+    if (StriaTest::hasExecutableInPath("objdump")) {
+        const std::string dis = disassembleNativeBinary(guard.path() / "lir_num_endian_native");
+        ASSERT_FALSE(dis.empty());
+        const std::string_view fnWin = extractWindowBetweenSentinels(dis, "0x61616161", "0x62626262");
+        ASSERT_FALSE(fnWin.empty()) << "missing exercise_numeric_and_endian sentinel window";
+        expectLirMem2RegConstFold(fnWin, "exercise_numeric_and_endian");
+    }
+}
+
+TEST(NativeLirBackendTest, LirIndexedPlaceRefSliceContExtMemOpsAndControlFlowParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_lir_slice_mem_cf");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    constexpr std::string_view kSrc = R"(module lir_slice_mem_cf
+import std/core as core
+import std/io as io
+import std/mem as mem
+
+struct CountingAlloc {
+    inner: mem.FixedBufferAllocator,
+    alloc_calls: usize,
+    free_calls: usize,
+    cur_live: usize,
+}
+
+impl CountingAlloc {
+    pub fn new(byte_cap: usize) -> CountingAlloc needs Alloc {
+        CountingAlloc.{
+            inner: mem.FixedBufferAllocator.new(byte_cap),
+            alloc_calls: 0usize,
+            free_calls: 0usize,
+            cur_live: 0usize,
+        }
+    }
+}
+
+impl mem.Allocator for CountingAlloc {
+    pub fn alloc(inout self: Self, size: usize, align: usize) -> mem.AllocBlock fails mem.AllocError {
+        let blk = mem.FixedBufferAllocator.alloc(inout self.inner, size, align)?
+        self.alloc_calls = self.alloc_calls + 1usize
+        self.cur_live = self.cur_live + 1usize
+        blk
+    }
+
+    pub fn realloc(
+        inout self: Self,
+        block: mem.AllocBlock,
+        new_size: usize,
+        new_align: usize,
+    ) -> mem.AllocBlock fails mem.AllocError {
+        mem.FixedBufferAllocator.realloc(inout self.inner, block, new_size, new_align)?
+    }
+
+    pub fn free(inout self: Self, block: mem.AllocBlock) fails mem.AllocError {
+        self.free_calls = self.free_calls + 1usize
+        self.cur_live = self.cur_live - 1usize
+        mem.FixedBufferAllocator.free(inout self.inner, block)?
+    }
+
+    pub fn read_bytes(in self: Self, block: mem.AllocBlock, offset: usize, inout dst: view mut [u8]) fails mem.AllocError {
+        mem.FixedBufferAllocator.read_bytes(in self.inner, block, offset, inout dst)?
+    }
+
+    pub fn write_bytes(inout self: Self, block: mem.AllocBlock, offset: usize, src: view [u8]) fails mem.AllocError {
+        mem.FixedBufferAllocator.write_bytes(inout self.inner, block, offset, src)?
+    }
+}
+
+struct Cell {
+    tag: u32,
+    buf: Vec[u8],
+}
+
+struct Grid {
+    cells: Vec[Cell],
+}
+
+fn push_into_cell(inout c: Cell, b: u8) needs Alloc {
+    Vec.push(inout c.buf, b)
+    c.tag = c.tag +% 1u32
+}
+
+enum TaggedOwned {
+    A(String),
+    B(String),
+    Empty,
+}
+
+fn match_drop_guard_and_or(x: TaggedOwned, want_len: usize) -> usize {
+    match x {
+        .A(s) | .B(s) if String.len(s) == want_len => String.len(s) +% 100usize,
+        .A(s) | .B(s) => String.len(s),
+        .Empty => 0usize,
+    }
+}
+
+fn match_drop_guard_wildcard(x: TaggedOwned, cond: bool) -> usize {
+    match x {
+        _ if cond => 77usize,
+        .A(s) => String.len(s) +% 10usize,
+        .B(s) => String.len(s) +% 20usize,
+        .Empty => 0usize,
+    }
+}
+
+fn match_drop_opt_guard(o: Option[String], cond: bool) -> usize {
+    match o {
+        .Some(_) if cond => 55usize,
+        .Some(s) => String.len(s),
+        .None => 0usize,
+    }
+}
+
+fn match_drop_or_lir(x: TaggedOwned) -> usize {
+    match x {
+        .A(s) | .B(s) => String.len(s) +% 200usize,
+        .Empty => 0usize,
+    }
+}
+
+fn exercise_all_ops(seed: u32) -> u64 needs Alloc {
+    var ca = CountingAlloc.new(262144usize)
+    let out: u64 = {
+        with Alloc = ca {
+            var acc: u64 = u64.from(seed) ^ 0x6363_6363u64
+            var lir_probe: u32 = 0x1020_3040u32
+            let lir_folded: u32 = lir_probe ^ 0x0102_0304u32
+            acc = acc +% u64.from(lir_folded)
+
+            // Indexed place-refs through Vec[Cell] and nested field projections.
+            var g = Grid.{ cells: Vec.[Cell].new() }
+            Vec.push(inout g.cells, Cell.{ tag: 10u32, buf: Vec.[u8].new() })
+            Vec.push(inout g.cells, Cell.{ tag: 20u32, buf: Vec.[u8].new() })
+            push_into_cell(inout g.cells[1usize], 7u8)
+            Vec.push(inout g.cells[1usize].buf, 9u8)
+            let prev_tag = mem_replace(inout g.cells[0usize].tag, 42u32)
+            assert((prev_tag == 10u32) and (g.cells[0usize].tag == 42u32) and (Vec.len(g.cells[1usize].buf) == 2usize))
+            acc = acc +% u64.from(g.cells[1usize].tag) +% u64.from(g.cells[1usize].buf[1usize])
+
+            // Slice ops: fill, copy, copy_at, copy_within, first, last, get, split_at, split_at_mut.
+            var dst: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+            let src: [u8; 4] = [10u8, 20u8, 30u8, 40u8]
+            var dst_sl = Slice.as_mut(inout dst)
+            Slice.fill(inout dst_sl, 5u8)
+            let copied = Slice.copy(inout dst_sl, Slice.as_view(src))
+            assert((copied == 4usize) and (dst_sl[0usize] == 10u8) and (dst_sl[4usize] == 5u8))
+            Slice.copy_at(inout dst_sl, 4usize, Slice.as_view(src), 1usize, 3usize)
+            assert((dst_sl[4usize] == 20u8) and (dst_sl[6usize] == 40u8))
+            Slice.copy_within(inout dst_sl, 0usize, 4usize, 2usize)
+            assert((dst_sl[2usize] == 10u8) and (dst_sl[5usize] == 40u8))
+            let (l_mut, r_mut) = Slice.split_at_mut(inout dst_sl, 3usize)
+            l_mut[0usize] = 99u8
+            r_mut[0usize] = 88u8
+            let (lh, rh) = Slice.split_at(Slice.as_view(dst), 3usize)
+            let sf = Slice.first(lh) ?? 0u8
+            let sl = Slice.last(rh) ?? 0u8
+            let sg = Slice.get(rh, 0usize) ?? 0u8
+            let sg_oob = Slice.get(rh, 99usize) ?? 77u8
+            assert((sf == 99u8) and (sg == 88u8) and (sg_oob == 77u8))
+            acc = acc +% u64.from(sf) +% u64.from(sl) +% u64.from(sg)
+
+            // Vec and String extended ops.
+            var vb = Vec.[u8].with_capacity(16usize)
+            assert(Vec.try_push(inout vb, 'h'))
+            assert(Vec.try_push(inout vb, 'i'))
+            assert(Vec.try_push(inout vb, '!'))
+            let vf = Vec.first(vb) ?? 0u8
+            let vl = Vec.last(vb) ?? 0u8
+            let vg = Vec.get(vb, 1usize) ?? 0u8
+            Vec.shrink_to_fit(inout vb)
+            let s_opt = String.from_utf8(move vb)
+            var s_ok = match s_opt {
+                .Some(sv) => sv,
+                .None => String.new(),
+            }
+            assert(String.as_str(s_ok) == "hi!")
+            let popped = String.pop(inout s_ok) ?? 0u32
+            assert(popped == u32.from('!'))
+            String.truncate(inout s_ok, 1usize)
+            String.shrink_to_fit(inout s_ok)
+            let raw_b = String.into_bytes(move s_ok)
+            assert((Vec.len(raw_b) == 1usize) and (raw_b[0usize] == 'h'))
+            var bad_utf8 = Vec.[u8].new()
+            Vec.push(inout bad_utf8, 0xFFu8)
+            let bad_opt = String.from_utf8(move bad_utf8)
+            assert(match bad_opt { .None => true, .Some(_) => false })
+            acc = acc +% u64.from(vf) +% u64.from(vl) +% u64.from(vg) +% u64.from(popped)
+
+            // TempVec and TempStr extended ops inside with Scratch.
+            var arena = BumpArena.new(4096usize)
+            with Scratch = inout arena {
+                var tv = TempVec.[u32].new()
+                TempVec.push(inout tv, 11u32)
+                TempVec.push(inout tv, 22u32)
+                TempVec.push(inout tv, 33u32)
+                let tf = TempVec.first(tv) ?? 0u32
+                let tl = TempVec.last(tv) ?? 0u32
+                let tg = TempVec.get(tv, 1usize) ?? 0u32
+                var ts = TempStr.from_str("abc")
+                let tp = TempStr.pop(inout ts) ?? 0u32
+                TempStr.truncate(inout ts, 1usize)
+                assert((tf == 11u32) and (tl == 33u32) and (tg == 22u32) and (tp == u32.from('c')) and (TempStr.len(ts) == 1usize))
+                acc = acc +% u64.from(tf +% tl +% tg +% tp)
+            }
+
+            // Option.take, Option.replace, core.swap, core.replace on droppable Strings.
+            var opt_s: Option[String] = .Some(String.from_str("owned"))
+            let taken = Option.take(inout opt_s)
+            let prev_none = Option.replace(inout opt_s, String.from_str("fresh"))
+            assert(match prev_none { .None => true, .Some(_) => false })
+            let taken_len = match taken { .Some(v) => String.len(v), .None => 0usize }
+            assert(taken_len == 5usize)
+            let opt_len = match opt_s { .Some(v) => String.len(v), .None => 0usize }
+            assert(opt_len == 5usize)
+            var s_a = String.from_str("swap_a")
+            var s_b = String.from_str("swap_b")
+            core.swap(inout s_a, inout s_b)
+            assert((String.as_str(s_a) == "swap_b") and (String.as_str(s_b) == "swap_a"))
+            let old_a = core.replace(inout s_a, String.from_str("replaced"))
+            assert((String.as_str(old_a) == "swap_b") and (String.as_str(s_a) == "replaced"))
+
+            // Match on droppable scrutinee with guards, wildcards, and or-patterns.
+            let m0 = match_drop_guard_and_or(.A(String.from_str("xyz")), 3usize)
+            let m1 = match_drop_guard_and_or(.B(String.from_str("xy")), 3usize)
+            let m2 = match_drop_guard_wildcard(.A(String.from_str("abcd")), true)
+            let m3 = match_drop_guard_wildcard(.A(String.from_str("abcd")), false)
+            let m4 = match_drop_opt_guard(.Some(String.from_str("hello")), true)
+            let m5 = match_drop_opt_guard(.Some(String.from_str("hello")), false)
+            let m6 = match_drop_or_lir(.B(String.from_str("hello!")))
+            assert((m0 == 103usize) and (m1 == 2usize) and (m2 == 77usize) and (m3 == 14usize))
+            assert((m4 == 55usize) and (m5 == 5usize) and (m6 == 206usize))
+            acc = acc +% u64.from(m0 +% m1 +% m2 +% m3 +% m4 +% m5 +% m6)
+
+            // Non-range for-in over slice and Vec.as_slice.
+            for item in Slice.as_view(dst) {
+                acc = acc +% u64.from(item)
+            }
+            for item in Vec.as_slice(g.cells[1usize].buf) {
+                acc = acc +% u64.from(item)
+            }
+
+            acc = acc ^ 0x6464_6464u64
+            acc
+        }
+    }
+    assert((ca.alloc_calls > 0usize) and (ca.alloc_calls == ca.free_calls) and (ca.cur_live == 0usize))
+    out
+}
+
+fn main() -> i32 needs Alloc {
+    io.println(exercise_all_ops(7u32))
+    0
+}
+)";
+
+    assertNativeAndCParity(selfHost->native, guard.path(), "lir_slice_mem_cf", kSrc);
+
+    if (StriaTest::hasExecutableInPath("objdump")) {
+        const std::string dis = disassembleNativeBinary(guard.path() / "lir_slice_mem_cf_native");
+        ASSERT_FALSE(dis.empty());
+        const std::string_view fnWin = extractWindowBetweenSentinels(dis, "0x63636363", "0x64646464");
+        ASSERT_FALSE(fnWin.empty()) << "missing exercise_all_ops sentinel window";
+        expectLirMem2RegConstFold(fnWin, "exercise_all_ops");
+    }
+
+    // Verify self-hosted LIR break-value loop and direct for-in over Vec[u8].
+    constexpr std::string_view kBreakValSrc = R"(module lir_break_val
+import std/io as io
+
+fn sum_vec_and_break_val(limit: u64) -> u64 needs Alloc {
+    var v = Vec.[u8].new()
+    Vec.push(inout v, 3u8)
+    Vec.push(inout v, 7u8)
+    Vec.push(inout v, 11u8)
+    var acc: u64 = limit ^ 0x6767_6767u64
+    var lir_probe: u32 = 0x1020_3040u32
+    let lir_folded: u32 = lir_probe ^ 0x0102_0304u32
+    acc = acc +% u64.from(lir_folded)
+    var vec_sum: u64 = 0u64
+    for b in v {
+        vec_sum = vec_sum +% u64.from(b)
+        acc = acc +% u64.from(b)
+    }
+    assert(vec_sum == 21u64)
+    var i: u64 = 0u64
+    let found: u64 = loop {
+        i = i +% 1u64
+        if i == limit { break i *% 10u64 }
+    }
+    assert(found == (limit *% 10u64))
+    acc = (acc +% found) ^ 0x6868_6868u64
+    acc
+}
+
+fn main() -> i32 needs Alloc {
+    io.println(sum_vec_and_break_val(5u64))
+    0
+}
+)";
+    const auto bvSrc = guard.path() / "lir_break_val.stria";
+    const auto bvNat = guard.path() / "lir_break_val_nat";
+    ASSERT_TRUE(StriaTest::writeTextFile(bvSrc, kBreakValSrc));
+    const ProcResult bvBuild = runCommandWithEnv(
+        {selfHost->native.string(), "build-native", "--no-cache", bvSrc.string(), "-o", bvNat.string()},
+        {{"PATH", std::string("")}, {"STRIA_STD_DIR", stdDirString()}});
+    ASSERT_EQ(bvBuild.exitCode, 0) << bvBuild.stderrText;
+    const ProcResult bvRun = runCommand({bvNat.string()});
+    ASSERT_EQ(bvRun.exitCode, 0) << bvRun.stderrText;
+    EXPECT_TRUE(bvRun.stderrText.empty()) << bvRun.stderrText;
+    const uint64_t expectedBreakVal = ((((5ULL ^ 0x67676767ULL) + 0x11223344ULL) + 21ULL) + 50ULL) ^ 0x68686868ULL;
+    EXPECT_EQ(bvRun.stdoutText, std::to_string(expectedBreakVal) + "\n");
+    if (StriaTest::hasExecutableInPath("objdump")) {
+        const std::string dis = disassembleNativeBinary(bvNat);
+        ASSERT_FALSE(dis.empty());
+        const std::string_view fnWin = extractWindowBetweenSentinels(dis, "0x67676767", "0x68686868");
+        ASSERT_FALSE(fnWin.empty()) << "missing sum_vec_and_break_val sentinel window";
+        expectLirMem2RegConstFold(fnWin, "sum_vec_and_break_val");
+    }
+}
+
+TEST(NativeLirBackendTest, LirContractsTailcallAndSysSyscallParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_lir_tco_sys");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto projDir = guard.path() / "tco_sys_proj";
+    ASSERT_TRUE(StriaTest::writeTextFile(
+        projDir / "stria.toml", "[package]\nname = \"lir_tco_sys\"\nversion = \"0.1.0\"\nffi_modules = [\"main\"]\n"));
+    ASSERT_TRUE(StriaTest::writeTextFile(projDir / "payload.txt", "EMBED_LIR_42"));
+
+    constexpr std::string_view kSrc = R"(module main
+import std/io as io
+
+@abi_hash
+struct MetaRec {
+    x: u32,
+    y: u64,
+}
+
+const EMBED_B: view [u8] = @embed_bytes("payload.txt")
+const EMBED_S: Str = @embed_str("payload.txt")
+
+fn checked_inc(x: i32) -> i32
+    requires(x >= 0)
+    ensures(result == (x +% 1))
+{
+    x +% 1
+}
+
+@tailcall
+fn tco_self_sum(n: u64, acc: u64) -> u64 {
+    if n == 0u64 { return acc }
+    tco_self_sum(n - 1u64, acc +% n)
+}
+
+fn tco_even(n: u64, tag: u64) -> u64 {
+    if n == 0u64 {
+        var lir_probe: u32 = 0x1020_3040u32
+        let lir_folded: u32 = lir_probe ^ 0x0102_0304u32
+        return ((tag ^ 0x6969_6969u64) +% u64.from(lir_folded)) ^ 0x6A6A_6A6Au64
+    }
+    tco_odd(n - 1u64, tag)
+}
+
+fn tco_odd(n: u64, tag: u64) -> u64 {
+    if n == 0u64 { return 0u64 }
+    tco_even(n - 1u64, tag)
+}
+
+struct AccCfg {
+    step: u64,
+}
+
+struct AccState {
+    total: u64,
+}
+
+fn tco_borrow_accum(in cfg: AccCfg, inout st: AccState, rem: u64) -> u64 {
+    if rem == 0u64 {
+        var lir_probe: u32 = 0x1020_3040u32
+        let lir_folded: u32 = lir_probe ^ 0x0102_0304u32
+        return ((st.total ^ 0x6B6B_6B6Bu64) +% u64.from(lir_folded)) ^ 0x6C6C_6C6Cu64
+    }
+    st.total = st.total +% cfg.step
+    tco_borrow_accum(cfg, inout st, rem - 1u64)
+}
+
+fn exercise_sys_and_tco(seed: u64) -> u64 {
+    var acc: u64 = seed ^ 0x6565_6565u64
+    var lir_probe: u32 = 0x1020_3040u32
+    let lir_folded: u32 = lir_probe ^ 0x0102_0304u32
+    acc = acc +% u64.from(lir_folded)
+
+    // Contracts, deep self TCO, deep mutual TCO, and deep borrowed-pointer TCO.
+    let c0 = checked_inc(41)
+    let s0 = tco_self_sum(250000u64, 0u64)
+    let ev = tco_even(250000u64, seed)
+    let od = tco_odd(250001u64, seed)
+    let expect_ev: u64 = ((seed ^ 0x6969_6969u64) +% u64.from(lir_folded)) ^ 0x6A6A_6A6Au64
+    let cfg = AccCfg.{ step: 3u64 }
+    var st = AccState.{ total: 0u64 }
+    let bt = tco_borrow_accum(cfg, inout st, 250000u64)
+    let expect_bt: u64 = ((750000u64 ^ 0x6B6B_6B6Bu64) +% u64.from(lir_folded)) ^ 0x6C6C_6C6Cu64
+    assert((c0 == 42) and (s0 == 31250125000u64) and (ev == expect_ev) and (od == expect_ev) and (bt == expect_bt))
+
+    // Direct Linux syscall (getpid = 39), slice_ptr, mut_slice_ptr, cstr_ptr, raw_copy, entropy, signal flag.
+    let pid = Sys.syscall0(39i64)
+    assert(pid > 0i64)
+    let cs: CStr = "ok_sys"
+    let cp = Sys.cstr_ptr(cs)
+    assert(cp != 0i64)
+    var src_b: [u8; 8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+    var dst_b: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let sp = u64.trunc(Sys.slice_ptr(Slice.as_view(src_b)))
+    let dp = u64.trunc(Sys.mut_slice_ptr(Slice.as_mut(inout dst_b)))
+    var dst_sl = Slice.as_mut(inout dst_b)
+    let live0: u64 = seed +% 11u64
+    let live1: u64 = seed +% 22u64
+    let live2: u64 = seed +% 33u64
+    let n_from = Sys.raw_copy_from(inout dst_sl, sp, 5usize)
+    src_b[0usize] = 99u8
+    let n_to = Sys.raw_copy_to(dp, Slice.as_view(src_b), 3usize)
+    assert((n_from == 5usize) and (n_to == 3usize) and (dst_b[0usize] == 99u8) and (dst_b[4usize] == 5u8) and (dst_b[5usize] == 0u8))
+    assert((live0 == (seed +% 11u64)) and (live1 == (seed +% 22u64)) and (live2 == (seed +% 33u64)))
+    acc = acc +% u64.from(n_from) +% u64.from(n_to) +% live0 +% live1 +% live2
+    var ent: [u8; 16] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    var ent_sl = Slice.as_mut(inout ent)
+    let got_ent = Sys.os_entropy(inout ent_sl)
+    assert(got_ent == 16i64)
+    let _ = Sys.signal_flag_check(2i32)
+
+    // Embed bytes/str and compile-time reflection + ABI hash.
+    assert((Slice.len(EMBED_B) == 12usize) and (EMBED_S == "EMBED_LIR_42"))
+    let flds = fields_of.[MetaRec]()
+    let h = abi_hash.[MetaRec]()
+    assert((Slice.len(flds) == 2usize) and (h != 0u64))
+
+    acc = acc +% u64.from(u32.trunc(c0)) +% s0 +% ev +% od +% bt +% u64.from(Slice.len(EMBED_B)) +% u64.from(Slice.len(flds)) +% u64.from(dst_b[0usize])
+    acc = acc ^ 0x6666_6666u64
+    acc
+}
+
+fn main() -> i32 {
+    io.print("res=")
+    let seed: u64 = if Sys.syscall0(39i64) > 0i64 { 7u64 } else { 0u64 }
+    io.println(exercise_sys_and_tco(seed))
+    0
+}
+)";
+
+    ASSERT_TRUE(StriaTest::writeTextFile(projDir / "src" / "main.stria", kSrc));
+    const auto natBin = guard.path() / "lir_tco_sys_native";
+    const auto cBin = guard.path() / "lir_tco_sys_c11";
+    const ProcResult nb = runCommandWithEnv(
+        {selfHost->native.string(), "build-native", "--no-cache", projDir.string(), "-o", natBin.string()},
+        {{"PATH", std::string("")}, {"STRIA_STD_DIR", stdDirString()}});
+    ASSERT_EQ(nb.exitCode, 0) << nb.stderrText;
+    const ProcResult cb = runCommandWithEnv({STRIA_BIN_PATH, "build", projDir.string(), "-o", cBin.string()},
+                                            {{"STRIA_STD_DIR", stdDirString()}});
+    ASSERT_EQ(cb.exitCode, 0) << cb.stderrText;
+    const ProcResult nr = runCommand({natBin.string()});
+    const ProcResult cr = runCommand({cBin.string()});
+    ASSERT_EQ(nr.exitCode, 0) << nr.stderrText;
+    ASSERT_EQ(cr.exitCode, 0) << cr.stderrText;
+    EXPECT_TRUE(nr.stderrText.empty()) << nr.stderrText;
+    EXPECT_TRUE(cr.stderrText.empty()) << cr.stderrText;
+    EXPECT_FALSE(cr.stdoutText.empty());
+    EXPECT_EQ(nr.stdoutText, cr.stdoutText);
+
+    if (StriaTest::hasExecutableInPath("objdump")) {
+        const std::string dis = disassembleNativeBinary(natBin);
+        ASSERT_FALSE(dis.empty());
+        const std::string_view fnWin = extractWindowBetweenSentinels(dis, "0x65656565", "0x66666666");
+        ASSERT_FALSE(fnWin.empty()) << "missing exercise_sys_and_tco sentinel window";
+        expectLirMem2RegConstFold(fnWin, "exercise_sys_and_tco");
+        const std::string_view evenWin = extractWindowBetweenSentinels(dis, "0x69696969", "\tret");
+        ASSERT_FALSE(evenWin.empty()) << "missing tco_even sentinel window";
+        expectLirMem2RegConstFold(evenWin, "tco_even");
+        EXPECT_EQ(evenWin.find("\tcall"), std::string_view::npos) << evenWin;
+        EXPECT_NE(evenWin.find("\tjmp"), std::string_view::npos) << evenWin;
+        const std::string_view borrowWin = extractWindowBetweenSentinels(dis, "0x6b6b6b6b", "\tret");
+        ASSERT_FALSE(borrowWin.empty()) << "missing tco_borrow_accum sentinel window";
+        expectLirMem2RegConstFold(borrowWin, "tco_borrow_accum");
+        EXPECT_EQ(borrowWin.find("\tcall"), std::string_view::npos) << borrowWin;
+        EXPECT_NE(borrowWin.find("\tjmp"), std::string_view::npos) << borrowWin;
+    }
+
+    // Verify requires and ensures contract violations trap in both native and C11.
+    constexpr std::string_view kReqTrap = R"(module lir_req_trap
+fn need_pos(x: i32) -> i32
+    requires(x > 0)
+{
+    x
+}
+fn main() -> i32 { need_pos(0) }
+)";
+    constexpr std::string_view kEnsTrap = R"(module lir_ens_trap
+fn bad_post(x: i32) -> i32
+    ensures(result > x)
+{
+    x
+}
+fn main() -> i32 { bad_post(5) }
+)";
+    struct ContractTrapCase
+    {
+        const char* name;
+        std::string_view src;
+        const char* msg;
+    };
+    const std::array<ContractTrapCase, 2> trapCases = {{
+        {"req_trap", kReqTrap, "precondition"},
+        {"ens_trap", kEnsTrap, "postcondition"},
+    }};
+    for (const ContractTrapCase& tc : trapCases) {
+        SCOPED_TRACE(tc.name);
+        const auto sp = guard.path() / (std::string(tc.name) + ".stria");
+        const auto nat = guard.path() / (std::string(tc.name) + "_nat");
+        const auto c11 = guard.path() / (std::string(tc.name) + "_c11");
+        ASSERT_TRUE(StriaTest::writeTextFile(sp, tc.src));
+        const ProcResult bn = runCommandWithEnv(
+            {selfHost->native.string(), "build-native", "--no-cache", sp.string(), "-o", nat.string()},
+            {{"PATH", std::string("")}, {"STRIA_STD_DIR", stdDirString()}});
+        ASSERT_EQ(bn.exitCode, 0) << bn.stderrText;
+        const ProcResult bc = runCommandWithEnv({STRIA_BIN_PATH, "build", sp.string(), "-o", c11.string()},
+                                                {{"STRIA_STD_DIR", stdDirString()}});
+        ASSERT_EQ(bc.exitCode, 0) << bc.stderrText;
+        const ProcResult rn = runCommand({nat.string()});
+        const ProcResult rc = runCommand({c11.string()});
+        EXPECT_NE(rn.exitCode, 0);
+        EXPECT_NE(rc.exitCode, 0);
+        EXPECT_NE(rn.stderrText.find(tc.msg), std::string::npos) << rn.stderrText;
+        EXPECT_NE(rc.stderrText.find(tc.msg), std::string::npos) << rc.stderrText;
+    }
+}
+
+TEST(NativeLirBackendTest, RvsdgSysBuiltinsControlFlowQueryIrJsonParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_lir_sys_ir_parity");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto projDir = guard.path() / "sys_ir_proj";
+    ASSERT_TRUE(StriaTest::writeTextFile(
+        projDir / "stria.toml", "[package]\nname = \"lir_sys_ir\"\nversion = \"0.1.0\"\nffi_modules = [\"main\"]\n"));
+    ASSERT_TRUE(StriaTest::writeTextFile(projDir / "data.bin", "BIN123"));
+
+    constexpr std::string_view kIrSrc = R"(module main
+import std/io as io
+
+struct Elem { v: u32 }
+struct Box { items: Vec[Elem] }
+
+const EB: view [u8] = @embed_bytes("data.bin")
+
+@compute(wg = (1, 1, 1), fp = .exact)
+fn dummy_kern() {}
+
+fn all_sys_builtin_ops(inout bx: Box, x: u32, f: f64) -> u64 needs Alloc
+    requires(x > 0u32)
+    ensures(result > 0u64)
+{
+    let old_v = mem_replace(inout bx.items[0usize].v, x)
+    let b0 = u32.ilog2(x)
+    let ck = u32.checked_add(x, 1u32) ?? 0u32
+    let dc = u32.div_ceil(x, 3u32)
+    let mw = u32.mul_wide(x, 2u32)
+    let fin = f64.is_finite(f)
+    let flr = f64.floor(f)
+    let tf = u16.try_from(x) ?? 0u16
+    let be = u32_be.to_native(u32_be.from(x))
+    io.println(be)
+    var dst: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    var dst_sl = Slice.as_mut(inout dst)
+    Slice.fill(inout dst_sl, 1u8)
+    var vb = Vec.[u8].new()
+    let _ = Vec.try_push(inout vb, 2u8)
+    let pid = Sys.syscall0(39i64)
+    let sp = Sys.slice_ptr(EB)
+    let flds = fields_of.[Elem]()
+    let spv = Shader.spirv(dummy_kern)
+    var acc: u64 = u64.from(old_v +% b0 +% ck +% dc +% u32.from(tf) +% be) +% mw +% u64.trunc(sp) +% u64.from(Slice.len(flds)) +% u64.from(Slice.len(spv)) +% u64.trunc(pid)
+    if fin { acc = acc +% u64.from(u32.trunc(flr)) }
+    for b in Slice.as_view(dst) { acc = acc +% u64.from(b) }
+    loop {
+        if acc > 0u64 { break }
+        acc = 1u64
+    }
+    acc
+}
+
+fn main() -> i32 needs Alloc {
+    var bx = Box.{ items: Vec.[Elem].new() }
+    Vec.push(inout bx.items, Elem.{ v: 1u32 })
+    i32.trunc(all_sys_builtin_ops(inout bx, 7u32, 1.5))
+}
+)";
+
+    ASSERT_TRUE(StriaTest::writeTextFile(projDir / "src" / "main.stria", kIrSrc));
+    const ProcResult irBoot =
+        runCommandWithEnv({STRIA_BIN_PATH, "query", "ir", projDir.string(), "all_sys_builtin_ops", "--json"},
+                          {{"STRIA_STD_DIR", stdDirString()}});
+    const ProcResult irSelf =
+        runCommandWithEnv({selfHost->native.string(), "query", "ir", projDir.string(), "all_sys_builtin_ops", "--json"},
+                          {{"STRIA_STD_DIR", stdDirString()}});
+    ASSERT_EQ(irBoot.exitCode, 0) << irBoot.stderrText;
+    ASSERT_EQ(irSelf.exitCode, 0) << irSelf.stderrText;
+    const auto normalizeKnownBootTypeSpellings = [](std::string json) {
+        const auto replaceAll = [](std::string& text, std::string_view from, std::string_view to) {
+            std::size_t pos = 0;
+            while ((pos = text.find(from, pos)) != std::string::npos) {
+                text.replace(pos, from.size(), to);
+                pos += to.size();
+            }
+        };
+        replaceAll(json, "\"type\":\"str\"", "\"type\":\"Str\"");
+        replaceAll(json, "\"type\":\"!\"", "\"type\":\"Never\"");
+        return json;
+    };
+    EXPECT_EQ(normalizeKnownBootTypeSpellings(irBoot.stdoutText), irSelf.stdoutText);
+    for (const char* opTag : {"\"IndexRef\"", "\"FieldRef\"", "\"ConstEmbed\"", "\"ReflectSlice\"", "\"KernelSpirv\"",
+                              "\"IntBitOp\"", "\"IntCheckedOp\"", "\"IntDivOp\"", "\"IntMulWide\"", "\"FloatClassify\"",
+                              "\"FloatRound\"", "\"CastTryFrom\"", "\"EndianConv\"", "\"IoPrint\"", "\"SliceOp\"",
+                              "\"ContExtOp\"", "\"MemOp\"", "\"SysSyscall\"", "\"SysOp\""}) {
         EXPECT_NE(irBoot.stdoutText.find(opTag), std::string::npos) << "Bootstrap missing RVSDG op " << opTag;
         EXPECT_NE(irSelf.stdoutText.find(opTag), std::string::npos) << "Self-host missing RVSDG op " << opTag;
     }
