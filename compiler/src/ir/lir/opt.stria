@@ -602,6 +602,21 @@ pub fn const_fold_and_simplify_tracked(inout f: lir.LirFunc) -> bool needs Alloc
                 continue
             }
 
+            // Record constant raw-copy lengths on LI_SYS_OP after inlining or constant folding.
+            if (op == lir.LI_SYS_OP) and (f.inst_imm[ci] == 0u64) {
+                let cdi = usize.from(f.inst_aux[ci])
+                let sub = f.call_callee_fi[cdi]
+                if ((sub == lir.SYSOP_RAW_COPY_FROM) or (sub == lir.SYSOP_RAW_COPY_TO)) and (f.call_arg_count[cdi] >= 4u32) {
+                    let len_v = f.call_arg_vreg_pool[usize.from(f.call_arg_start[cdi]) + 2usize]
+                    if (len_v != lir.INVALID_VREG) and (usize.from(len_v) < Vec.len(is_ci)) and (is_ci[usize.from(len_v)] != 0u8) {
+                        let kv = ci_val[usize.from(len_v)]
+                        if (kv == 0u64) or (kv == 1u64) or (kv == 2u64) or (kv == 4u64) or (kv == 8u64) or (kv == 16u64) {
+                            f.inst_imm[ci] = kv + 1u64
+                        }
+                    }
+                }
+            }
+
             // Elide redundant bitmask before LI_TRUNC when the mask preserves all low dst_w bits.
             if (op == lir.LI_TRUNC) and (dst != lir.INVALID_VREG) and (s0 != lir.INVALID_VREG) {
                 let dw = f.vreg_width[usize.from(dst)]
@@ -5954,10 +5969,177 @@ fn devirtualize_known_closure_calls(inout f: lir.LirFunc) needs Alloc {
     }
 }
 
+// Returns the stack allocation ID referenced by IFLAG_STACK_BUF, or 0xFFFF_FFFF when none.
+fn inst_stack_buf_aid(in f: lir.LirFunc, ci: usize) -> u32 {
+    if (f.inst_flags[ci] & lir.IFLAG_STACK_BUF) == 0u8 {
+        return 0xFFFF_FFFFu32
+    }
+    let op = f.inst_op[ci]
+    if op == lir.LI_DROP_SLOT {
+        return u32.trunc(f.inst_imm[ci])
+    }
+    if op == lir.LI_VEC_PUSH {
+        return u32.trunc(f.inst_imm[ci])
+    }
+    if (op == lir.LI_VEC_RESERVE) or (op == lir.LI_STRING_APPEND) or (op == lir.LI_STRING_PUSH_CHAR) or
+        (op == lir.LI_VEC_CONTAINER_OP) {
+        return f.inst_aux[ci]
+    }
+    if op == lir.LI_CONT_EXT_OP {
+        return u32.trunc(f.inst_imm[ci] >> 32u64)
+    }
+    0xFFFF_FFFFu32
+}
+
+// Sinks entry-block LI_MEMZERO instructions for single-address stack slots to the nearest non-loop dominator of all other uses.
+fn sink_entry_stack_memzero(inout f: lir.LirFunc) needs Alloc {
+    let rpo_len = Vec.len(f.rpo_order)
+    if rpo_len <= 1usize { return }
+    let n_allocs = Vec.len(f.stack_alloc_sizes)
+    if n_allocs == 0usize { return }
+
+    // Collect candidate entry-block LI_MEMZERO instructions before mutating block links.
+    var cand_insts = Vec.[u32].new()
+    var cur0 = f.blk_first_inst[0usize]
+    loop {
+        if cur0 == lir.INVALID_INST { break }
+        let ci = usize.from(cur0)
+        if (f.inst_dead[ci] == 0u8) and (f.inst_op[ci] == lir.LI_MEMZERO) {
+            Vec.push(inout cand_insts, cur0)
+        }
+        cur0 = f.inst_next[ci]
+    }
+    if Vec.len(cand_insts) == 0usize { return }
+
+    // Count live LI_STACK_ADDR definitions per allocation slot across reachable blocks.
+    var alloc_addr_cnt = Vec.[u32].with_capacity(n_allocs)
+    Vec.resize(inout alloc_addr_cnt, n_allocs, 0u32)
+    for ri in 0usize..rpo_len {
+        let b = f.rpo_order[ri]
+        var cur = f.blk_first_inst[usize.from(b)]
+        loop {
+            if cur == lir.INVALID_INST { break }
+            let ci = usize.from(cur)
+            if (f.inst_dead[ci] == 0u8) and (f.inst_op[ci] == lir.LI_STACK_ADDR) {
+                let aid = usize.from(f.inst_aux[ci])
+                if aid < n_allocs {
+                    alloc_addr_cnt[aid] = alloc_addr_cnt[aid] + 1u32
+                }
+            }
+            cur = f.inst_next[ci]
+        }
+    }
+
+    var is_dbg_slot = Vec.[u8].with_capacity(n_allocs)
+    Vec.resize(inout is_dbg_slot, n_allocs, 0u8)
+    for di in 0usize..Vec.len(f.dbg_var_slots) {
+        let aid = usize.from(f.dbg_var_slots[di])
+        if aid < n_allocs {
+            is_dbg_slot[aid] = 1u8
+        }
+    }
+
+    let nc = Vec.len(cand_insts)
+    for k in 0usize..nc {
+        let mz = cand_insts[k]
+        let mzi = usize.from(mz)
+        if f.inst_dead[mzi] != 0u8 { continue }
+        let ptr_v = f.inst_src0[mzi]
+        if ptr_v == lir.INVALID_VREG { continue }
+        let def_i = f.vreg_def_inst[usize.from(ptr_v)]
+        if (def_i == lir.INVALID_INST) or (f.inst_dead[usize.from(def_i)] != 0u8) { continue }
+        if (f.inst_op[usize.from(def_i)] != lir.LI_STACK_ADDR) or (f.inst_blk[usize.from(def_i)] != 0u32) { continue }
+        let aid = f.inst_aux[usize.from(def_i)]
+        if (usize.from(aid) >= n_allocs) or (alloc_addr_cnt[usize.from(aid)] != 1u32) { continue }
+
+        // Compute the nearest common dominator of every reachable use of ptr_v or stack buffer aid.
+        var nca = lir.INVALID_BLK
+        for ri in 0usize..rpo_len {
+            let b = f.rpo_order[ri]
+            var used_here = false
+            var cur = f.blk_first_inst[usize.from(b)]
+            loop {
+                if cur == lir.INVALID_INST { break }
+                if cur != mz {
+                    let ci = usize.from(cur)
+                    if f.inst_dead[ci] == 0u8 {
+                        let uop = f.inst_op[ci]
+                        if (f.inst_src0[ci] == ptr_v) or (f.inst_src1[ci] == ptr_v) or (f.inst_src2[ci] == ptr_v) {
+                            used_here = true
+                            break
+                        }
+                        if inst_stack_buf_aid(f, ci) == aid {
+                            used_here = true
+                            break
+                        }
+                        if lir.uses_call_desc(uop) {
+                            let cdi = usize.from(f.inst_aux[ci])
+                            let cas = usize.from(f.call_arg_start[cdi])
+                            let cac = usize.from(f.call_arg_count[cdi])
+                            for ai in 0usize..cac {
+                                if f.call_arg_vreg_pool[cas + ai] == ptr_v {
+                                    used_here = true
+                                    break
+                                }
+                            }
+                            if used_here { break }
+                        }
+                    }
+                }
+                cur = f.inst_next[usize.from(cur)]
+            }
+            if !used_here {
+                let ec = lir.blk_out_edge_count(f, b)
+                for ei in 0usize..ec {
+                    let e = lir.blk_out_edge_at(f, b, ei)
+                    let eas = usize.from(f.edge_arg_start[usize.from(e)])
+                    let eac = usize.from(f.edge_arg_count[usize.from(e)])
+                    for ai in 0usize..eac {
+                        if f.edge_arg_vregs[eas + ai] == ptr_v {
+                            used_here = true
+                            break
+                        }
+                    }
+                    if used_here { break }
+                }
+            }
+            if used_here {
+                if nca == lir.INVALID_BLK {
+                    nca = b
+                } else {
+                    nca = intersect_dom(nca, b, f.blk_rpo_idx, f.blk_idom)
+                }
+                if nca == 0u32 { break }
+            }
+        }
+
+        if nca == lir.INVALID_BLK {
+            if is_dbg_slot[usize.from(aid)] == 0u8 {
+                lir.unlink_inst(inout f, mz)
+            }
+            continue
+        }
+        // Walk up the dominator tree until outside every natural loop so zeroing never repeats per iteration.
+        loop {
+            if (nca == 0u32) or (f.blk_loop_depth[usize.from(nca)] == 0u32) { break }
+            let parent_b = f.blk_idom[usize.from(nca)]
+            if (parent_b == lir.INVALID_BLK) or (parent_b == nca) {
+                nca = 0u32
+                break
+            }
+            nca = parent_b
+        }
+        if nca != 0u32 {
+            lir.move_inst_to_block_start(inout f, mz, nca)
+        }
+    }
+}
+
 pub fn optimize_func(inout f: lir.LirFunc) needs Alloc {
     var cfg = compute_cfg_and_doms(inout f)
     devirtualize_known_closure_calls(inout f)
     promote_local_stack_slots(inout f, cfg)
+    sink_entry_stack_memzero(inout f)
     copy_prop_and_dce(inout f)
     prune_unused_block_params_opt(inout f, true)
     let cf_changed = const_fold_and_simplify_tracked(inout f)
@@ -6995,4 +7177,55 @@ test "lir_opt vreg_is_nonneg handles signed extend, copy, div, and select bounds
     assert(vreg_is_nonneg(f, empty_rf, sel_ok, 0u32))
     assert(!vreg_is_nonneg(f, empty_rf, sel_r_bad, 0u32))
     assert(vreg_is_nonneg(f, empty_rf, sel_r_ok, 0u32))
+}
+
+test "lir_opt sinks entry stack memzero past early-return guard without entering loops" {
+    var f = lir.new_func(0u32, lir.LIR_RET_DEFAULT)
+    let entry = lir.new_block(inout f, 0u32)
+    let early = lir.new_block(inout f, 0u32)
+    let work = lir.new_block(inout f, 0u32)
+    let loop_hdr = lir.new_block(inout f, 1u32)
+    let exit_b = lir.new_block(inout f, 0u32)
+
+    let aid = lir.add_stack_alloc(inout f, 4096u32, 8u32)
+    let v_cond = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let v_zero = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let v_one = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let v_ptr = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let _ = lir.append_inst(inout f, entry, lir.LI_PARAM_GP, v_cond, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_CONST_I, v_zero, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_CONST_I, v_one, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 1u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_STACK_ADDR, v_ptr, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, aid, 0u8)
+    let mz_inst = lir.append_inst(inout f, entry, lir.LI_MEMZERO, lir.INVALID_VREG, v_ptr, lir.INVALID_VREG, lir.INVALID_VREG, 4096u64, 0u32, 0u8)
+    let empty = Vec.[u32].new()
+    let e_early = lir.add_edge(inout f, early, Vec.as_slice(empty))
+    let e_work = lir.add_edge(inout f, work, Vec.as_slice(empty))
+    let _ = lir.append_inst(inout f, entry, lir.LI_BR_CMP, lir.INVALID_VREG, v_cond, v_zero, lir.INVALID_VREG, u64.from(e_work), e_early, lir.CMP_EQ)
+
+    let _ = lir.append_inst(inout f, early, lir.LI_RET, lir.INVALID_VREG, v_zero, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+
+    let p_i = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    var lparams: [u32; 1] = [p_i]
+    lir.set_block_params(inout f, loop_hdr, Slice.as_view(lparams))
+    var e_to_hdr_args: [u32; 1] = [v_zero]
+    let e_to_hdr = lir.add_edge(inout f, loop_hdr, Slice.as_view(e_to_hdr_args))
+    let _ = lir.append_inst(inout f, work, lir.LI_JMP, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, e_to_hdr, 0u8)
+
+    let v_ld = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let _ = lir.append_inst(inout f, loop_hdr, lir.LI_LOAD_SIB, v_ld, v_ptr, p_i, lir.INVALID_VREG, 0u64, 8u32 | (8u32 << 8u32), 0u8)
+    let v_i2 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let _ = lir.append_inst(inout f, loop_hdr, lir.LI_WRAP_ADD, v_i2, p_i, v_one, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    var e_back_args: [u32; 1] = [v_i2]
+    let e_back = lir.add_edge(inout f, loop_hdr, Slice.as_view(e_back_args))
+    let e_exit = lir.add_edge(inout f, exit_b, Vec.as_slice(empty))
+    let _ = lir.append_inst(inout f, loop_hdr, lir.LI_BR_CMP, lir.INVALID_VREG, v_i2, v_cond, lir.INVALID_VREG, u64.from(e_exit), e_back, lir.CMP_LT)
+
+    let _ = lir.append_inst(inout f, exit_b, lir.LI_RET, lir.INVALID_VREG, v_ld, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+
+    assert(lir.verify_lir(f))
+    let _ = compute_cfg_and_doms(inout f)
+    sink_entry_stack_memzero(inout f)
+    assert(lir.verify_lir(f))
+    // Zeroing sinks out of entry into the non-loop preheader block work, never into loop_hdr.
+    assert(f.inst_blk[usize.from(mz_inst)] == work)
 }
