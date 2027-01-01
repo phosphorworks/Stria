@@ -1441,28 +1441,87 @@ pub fn is_f64_finite(val: f64) -> bool {
     (bits & 0x7FF0000000000000u64) != 0x7FF0000000000000u64
 }
 
+pub fn is_float_finite_for_type(val: f64, ty: u32) -> bool {
+    if ty == types.TY_F32 {
+        let bits = bitcast.[u32](f32.trunc(val))
+        return (bits & 0x7F800000u32) != 0x7F800000u32
+    }
+    is_f64_finite(val)
+}
+
+fn append_hex_lower_digits(inout out: String, val: u64, digits: u32) needs Alloc {
+    let hex_chars = "0123456789abcdef"
+    var i = digits
+    loop {
+        if i == 0u32 { break }
+        i = i - 1u32
+        let nib = usize.from((val >> u64.from(i * 4u32)) & 0xFu64)
+        String.push_str(inout out, Slice.sub(hex_chars, nib, nib + 1usize))
+    }
+}
+
+// Formats a folded float constant as an exact IEEE-754 C11 hexadecimal float literal.
 pub fn format_float_const_literal(val: f64, ty: u32) -> String needs Alloc {
-    let bits = bitcast.[u64](val)
-    if (bits & 0x7FF0000000000000u64) == 0x7FF0000000000000u64 {
-        if (bits & 0x000FFFFFFFFFFFFFu64) != 0u64 {
-            if ty == types.TY_F32 { return String.from_str("((float)NAN)") }
-            return String.from_str("((double)NAN)")
-        }
-        let is_neg = (bits & 0x8000000000000000u64) != 0u64
-        if ty == types.TY_F32 {
+    if ty == types.TY_F32 {
+        let bits = bitcast.[u32](f32.trunc(val))
+        let is_neg = (bits & 0x80000000u32) != 0u32
+        let exp = (bits >> 23u32) & 0xFFu32
+        let frac = bits & 0x007FFFFFu32
+        if exp == 0xFFu32 {
+            if frac != 0u32 { return String.from_str("((float)NAN)") }
             return String.from_str(if is_neg { "((float)(-INFINITY))" } else { "((float)INFINITY)" })
         }
+        if (exp == 0u32) and (frac == 0u32) {
+            return String.from_str(if is_neg { "((float)(-0.0f))" } else { "((float)(0.0f))" })
+        }
+        var out = String.with_capacity(32usize)
+        String.push_str(inout out, "((float)(")
+        if is_neg { String.push_str(inout out, "-") }
+        // Shift the 23-bit mantissa left by 1 to form 6 exact hex digits.
+        let mant24 = u64.from(frac) << 1u64
+        if exp == 0u32 {
+            String.push_str(inout out, "0x0.")
+            append_hex_lower_digits(inout out, mant24, 6u32)
+            String.push_str(inout out, "p-126f))")
+        } else {
+            let unbiased = i64.from(exp) - 127i64
+            String.push_str(inout out, "0x1.")
+            append_hex_lower_digits(inout out, mant24, 6u32)
+            String.push_str(inout out, "p")
+            if unbiased >= 0i64 { String.push_str(inout out, "+") }
+            append_i64_dec(inout out, unbiased)
+            String.push_str(inout out, "f))")
+        }
+        return out
+    }
+    let bits = bitcast.[u64](val)
+    let is_neg = (bits & 0x8000000000000000u64) != 0u64
+    let exp = (bits >> 52u64) & 0x7FFu64
+    let frac = bits & 0x000FFFFFFFFFFFFFu64
+    if exp == 0x7FFu64 {
+        if frac != 0u64 { return String.from_str("((double)NAN)") }
         return String.from_str(if is_neg { "((double)(-INFINITY))" } else { "((double)INFINITY)" })
     }
-    var s = String.fmt("{}", val)
-    let sv = String.as_str(s)
-    if (!str_contains_byte(sv, 46u8)) and (!str_contains_byte(sv, 101u8)) and (!str_contains_byte(sv, 69u8)) {
-        String.push_str(inout s, ".0")
+    if (exp == 0u64) and (frac == 0u64) {
+        return String.from_str(if is_neg { "((double)(-0.0))" } else { "((double)(0.0))" })
     }
-    if ty == types.TY_F32 {
-        return String.fmt("((float)({}))", String.as_str(s))
+    var out = String.with_capacity(40usize)
+    String.push_str(inout out, "((double)(")
+    if is_neg { String.push_str(inout out, "-") }
+    if exp == 0u64 {
+        String.push_str(inout out, "0x0.")
+        append_hex_lower_digits(inout out, frac, 13u32)
+        String.push_str(inout out, "p-1022))")
+    } else {
+        let unbiased = i64.trunc(exp) - 1023i64
+        String.push_str(inout out, "0x1.")
+        append_hex_lower_digits(inout out, frac, 13u32)
+        String.push_str(inout out, "p")
+        if unbiased >= 0i64 { String.push_str(inout out, "+") }
+        append_i64_dec(inout out, unbiased)
+        String.push_str(inout out, "))")
     }
-    String.fmt("((double)({}))", String.as_str(s))
+    out
 }
 
 fn format_folded_const(in sr: sema.SemaResult, in strings: intern.StringInterner, val_idx: u32, ty: u32) -> String needs Alloc {
@@ -2565,4 +2624,56 @@ test "append_u64_dec and append_i64_dec format boundary integers accurately" {
     String.clear(inout s)
     append_i64_dec(inout s, 9223372036854775807i64)
     assert(String.as_str(s) == "9223372036854775807")
+}
+
+fn assert_float_const_lit(val: f64, ty: u32, expected: Str) needs Alloc {
+    let got = format_float_const_literal(val, ty)
+    assert(String.as_str(got) == expected)
+}
+
+test "format_float_const_literal emits exact IEEE-754 C11 hex floats" {
+    let pi64 = bitcast.[f64](0x400921FB54442D18u64)
+    let tau64 = bitcast.[f64](0x401921FB54442D18u64)
+    assert_float_const_lit(pi64, types.TY_F64, "((double)(0x1.921fb54442d18p+1))")
+    assert_float_const_lit(tau64, types.TY_F64, "((double)(0x1.921fb54442d18p+2))")
+    assert_float_const_lit(pi64, types.TY_F32, "((float)(0x1.921fb6p+1f))")
+    assert_float_const_lit(tau64, types.TY_F32, "((float)(0x1.921fb6p+2f))")
+
+    // Exact inverse powers of two used by audio and DSP codecs.
+    assert_float_const_lit(1.0 / 32768.0, types.TY_F32, "((float)(0x1.000000p-15f))")
+    assert_float_const_lit(1.0 / 8388608.0, types.TY_F32, "((float)(0x1.000000p-23f))")
+    assert_float_const_lit(1.0 / 2147483648.0, types.TY_F32, "((float)(0x1.000000p-31f))")
+    assert_float_const_lit(1.0 / 32768.0, types.TY_F64, "((double)(0x1.0000000000000p-15))")
+
+    // Subnormals and max finite values.
+    let sub32 = f64.from(bitcast.[f32](1u32))
+    let sub64 = bitcast.[f64](1u64)
+    let max32 = f64.from(bitcast.[f32](0x7F7FFFFFu32))
+    let max64 = bitcast.[f64](0x7FEFFFFFFFFFFFFFu64)
+    assert_float_const_lit(sub32, types.TY_F32, "((float)(0x0.000002p-126f))")
+    assert_float_const_lit(-sub32, types.TY_F32, "((float)(-0x0.000002p-126f))")
+    assert_float_const_lit(sub64, types.TY_F64, "((double)(0x0.0000000000001p-1022))")
+    assert_float_const_lit(-sub64, types.TY_F64, "((double)(-0x0.0000000000001p-1022))")
+    assert_float_const_lit(max32, types.TY_F32, "((float)(0x1.fffffep+127f))")
+    assert_float_const_lit(max64, types.TY_F64, "((double)(0x1.fffffffffffffp+1023))")
+
+    // Signed zeros, NaN, infinities, and f64-to-f32 overflow.
+    let pzero = bitcast.[f64](0u64)
+    let nzero = bitcast.[f64](0x8000000000000000u64)
+    let qnan = bitcast.[f64](0x7FF8000000000000u64)
+    let pinf = bitcast.[f64](0x7FF0000000000000u64)
+    let ninf = bitcast.[f64](0xFFF0000000000000u64)
+    assert_float_const_lit(pzero, types.TY_F32, "((float)(0.0f))")
+    assert_float_const_lit(nzero, types.TY_F32, "((float)(-0.0f))")
+    assert_float_const_lit(pzero, types.TY_F64, "((double)(0.0))")
+    assert_float_const_lit(nzero, types.TY_F64, "((double)(-0.0))")
+    assert_float_const_lit(qnan, types.TY_F32, "((float)NAN)")
+    assert_float_const_lit(qnan, types.TY_F64, "((double)NAN)")
+    assert_float_const_lit(pinf, types.TY_F32, "((float)INFINITY)")
+    assert_float_const_lit(ninf, types.TY_F32, "((float)(-INFINITY))")
+    assert_float_const_lit(pinf, types.TY_F64, "((double)INFINITY)")
+    assert_float_const_lit(ninf, types.TY_F64, "((double)(-INFINITY))")
+    assert_float_const_lit(max64, types.TY_F32, "((float)INFINITY)")
+    assert(!is_float_finite_for_type(max64, types.TY_F32))
+    assert(is_float_finite_for_type(max64, types.TY_F64))
 }
