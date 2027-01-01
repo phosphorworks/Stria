@@ -527,8 +527,10 @@ fn decode_frame_impl(
 
     var payload = Vec.[u8].with_capacity(plen)
     if masked {
-        for i in 0usize..plen {
-            Vec.push(inout payload, data[pos + i] ^ mask_key[i & 3usize])
+        if plen > 0usize {
+            Vec.resize(inout payload, plen, 0u8)
+            var pm = Vec.as_mut_slice(inout payload)
+            xor_mask_copy(data, pos, inout pm, 0usize, plen, mask_key)
         }
     } else if plen > 0usize {
         Vec.extend_from_slice(inout payload, Slice.sub(data, pos, pos + plen))
@@ -559,6 +561,42 @@ fn decode_frame_impl(
             payload: move payload,
         },
         consumed: pos + plen,
+    }
+}
+
+// Copies len bytes from src[src_off..] into dst[dst_off..] XORed with the repeating 4-byte mask key.
+fn xor_mask_copy(
+    src: view [u8],
+    src_off: usize,
+    inout dst: view mut [u8],
+    dst_off: usize,
+    len: usize,
+    mask_key: [u8; 4],
+) {
+    let m0 = mask_key[0usize]
+    let m1 = mask_key[1usize]
+    let m2 = mask_key[2usize]
+    let m3 = mask_key[3usize]
+    let mask_arr: [u8; 16] = [
+        m0, m1, m2, m3, m0, m1, m2, m3,
+        m0, m1, m2, m3, m0, m1, m2, m3,
+    ]
+    let mk16 = u8x16.load(Slice.as_view(mask_arr), 0usize)
+    var i: usize = 0usize
+    loop {
+        if (i + 16usize) > len {
+            break
+        }
+        let v = u8x16.load(src, src_off + i) ^ mk16
+        u8x16.store(inout dst, dst_off + i, v)
+        i = i + 16usize
+    }
+    loop {
+        if i >= len {
+            break
+        }
+        dst[dst_off + i] = src[src_off + i] ^ mask_key[i & 3usize]
+        i = i + 1usize
     }
 }
 
@@ -603,11 +641,12 @@ impl Frame {
         }
 
         if f.masked {
-            for i in 0usize..4usize {
-                Vec.push(inout out, f.mask_key[i])
-            }
-            for i in 0usize..plen {
-                Vec.push(inout out, f.payload[i] ^ f.mask_key[i & 3usize])
+            Vec.extend_from_slice(inout out, Slice.as_view(f.mask_key))
+            if plen > 0usize {
+                let hdr_len = Vec.len(out)
+                Vec.resize(inout out, hdr_len + plen, 0u8)
+                var om = Vec.as_mut_slice(inout out)
+                xor_mask_copy(Vec.as_slice(f.payload), 0usize, inout om, hdr_len, plen, f.mask_key)
             }
         } else if plen > 0usize {
             Vec.extend_from_slice(inout out, Vec.as_slice(f.payload))
@@ -2534,6 +2573,42 @@ test "ws conn handshake subprotocol fragmentation ping pong close and errors wit
     assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
     assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
     assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
+}
+
+test "ws simd xor masking round-trips lengths 0..67 and matches scalar mask at every byte" {
+    var ta = mem.TestingAllocator.with_capacity(262144usize, 4096usize)
+    with Alloc = ta {
+        let mask_key: [u8; 4] = [0x37u8, 0xFAu8, 0x21u8, 0x3Du8]
+        for len in 0usize..68usize {
+            var payload = Vec.[u8].with_capacity(len)
+            for i in 0usize..len {
+                Vec.push(inout payload, u8.trunc(((i * 41usize) + len) & 0xFFusize))
+            }
+            let f = Frame.binary(Vec.as_slice(payload), true, mask_key)
+            let wire = Frame.encode(in f) catch |_| {
+                assert(false)
+                Vec.[u8].new()
+            }
+            // Verify wire payload bytes match exact RFC 6455 XOR mask byte by byte.
+            let hdr_len = Vec.len(wire) - len
+            for i in 0usize..len {
+                assert(wire[hdr_len + i] == (payload[i] ^ mask_key[i & 3usize]))
+            }
+            let dec = Frame.decode(Vec.as_slice(wire), 4096usize) catch |_| {
+                assert(false)
+                DecodedFrame.{ frame: Frame.binary("", false, mask_key), consumed: 0usize }
+            }
+            assert(dec.consumed == Vec.len(wire))
+            assert(dec.frame.masked)
+            assert(Vec.as_slice(dec.frame.payload) == Vec.as_slice(payload))
+        }
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
     let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
         assert(false)
     })

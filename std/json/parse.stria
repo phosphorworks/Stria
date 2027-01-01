@@ -230,13 +230,48 @@ fn parse_hex4(input: Str, pos: usize) -> u32 fails JsonError {
     acc
 }
 
-fn parse_string_raw(input: Str, inout pos: usize) -> Vec[u8] needs Alloc fails JsonError {
-    let n = Slice.len(input)
-    if (pos >= n) or (input[pos] != '"') {
-        fail JsonError.InvalidString
+// Scans forward from start until '"', '\\', control (< 0x20), or non-ASCII (>= 0x80).
+fn scan_json_unescaped_ascii(input: Str, start: usize, n: usize) -> usize {
+    var p = start
+    let q_v = u8x16.splat('"')
+    let bs_v = u8x16.splat('\\')
+    let lo_v = u8x16.splat(0x1Fu8)
+    let bias = u8x16.splat(0x7Fu8)
+    loop {
+        if (p + 16usize) > n {
+            break
+        }
+        let v = u8x16.load(input, p)
+        let not_q = (v ^ q_v) +| bias
+        let not_bs = (v ^ bs_v) +| bias
+        let not_lt = (v -| lo_v) +| bias
+        let clean = not_q & not_bs & not_lt & (~v)
+        let stop_mask = (~vec.bitmask(clean)) & 0xFFFFu32
+        if stop_mask != 0u32 {
+            return p + usize.from(u32.ctz(stop_mask))
+        }
+        p = p + 16usize
     }
-    pos = pos + 1usize
-    var out = Vec.[u8].new()
+    loop {
+        if p >= n {
+            break
+        }
+        let ch = input[p]
+        if (ch == '"') or (ch == '\\') or (ch < 0x20u8) or (ch >= 0x80u8) {
+            break
+        }
+        p = p + 1usize
+    }
+    p
+}
+
+fn parse_string_slow(input: Str, start: usize, first_stop: usize, inout pos: usize) -> Vec[u8] needs Alloc fails JsonError {
+    let n = Slice.len(input)
+    var out = Vec.[u8].with_capacity((first_stop - start) + 16usize)
+    if first_stop > start {
+        Vec.extend_from_slice(inout out, Slice.sub(input, start, first_stop))
+    }
+    pos = first_stop
     loop {
         if pos >= n {
             fail JsonError.UnexpectedEof
@@ -301,8 +336,9 @@ fn parse_string_raw(input: Str, inout pos: usize) -> Vec[u8] needs Alloc fails J
                 fail JsonError.InvalidEscape
             }
         } else if ch <= 0x7Fu8 {
-            Vec.push(inout out, ch)
-            pos = pos + 1usize
+            let run_end = scan_json_unescaped_ascii(input, pos, n)
+            Vec.extend_from_slice(inout out, Slice.sub(input, pos, run_end))
+            pos = run_end
         } else {
             let dec = utf8.decode_next(input, pos)
             if !dec.ok {
@@ -564,7 +600,13 @@ fn parse_value(
         fail JsonError.UnexpectedToken
     }
     if ch == '"' {
-        let bytes = parse_string_raw(input, inout pos)?
+        let fast_start = pos + 1usize
+        let stop = scan_json_unescaped_ascii(input, fast_start, n)
+        if (stop < n) and (input[stop] == '"') {
+            pos = stop + 1usize
+            return jdoc.JsonDoc.add_string(inout doc, Slice.sub(input, fast_start, stop))
+        }
+        let bytes = parse_string_slow(input, fast_start, stop, inout pos)?
         return jdoc.JsonDoc.add_string(inout doc, Vec.as_slice(bytes))
     }
     if (ch == '-') or ((ch >= '0') and (ch <= '9')) {
@@ -626,7 +668,16 @@ fn parse_value(
             if input[pos] != '"' {
                 fail JsonError.UnexpectedToken
             }
-            let key_bytes = parse_string_raw(input, inout pos)?
+            let key_fast_start = pos + 1usize
+            let key_stop = scan_json_unescaped_ascii(input, key_fast_start, n)
+            var key_owned = Vec.[u8].new()
+            var key_is_fast = false
+            if (key_stop < n) and (input[key_stop] == '"') {
+                pos = key_stop + 1usize
+                key_is_fast = true
+            } else {
+                key_owned = parse_string_slow(input, key_fast_start, key_stop, inout pos)?
+            }
             skip_ws(input, inout pos)
             if pos >= n {
                 fail JsonError.UnexpectedEof
@@ -636,7 +687,11 @@ fn parse_value(
             }
             pos = pos + 1usize
             let val_id = parse_value(inout doc, input, inout pos, depth + 1usize, max_depth, dup_policy)?
-            let key_slice = Vec.as_slice(key_bytes)
+            let key_slice = if key_is_fast {
+                Slice.sub(input, key_fast_start, key_stop)
+            } else {
+                Vec.as_slice(key_owned)
+            }
             if (!obj_hashed) and (jdoc.JsonDoc.object_len(doc, obj_id) >= OBJECT_HASH_THRESHOLD) {
                 obj_slots_init_from_node(doc, obj_id, inout obj_slots)
                 obj_used = jdoc.JsonDoc.object_len(doc, obj_id)
@@ -1287,6 +1342,92 @@ test "json parse_with_options enforces DupKeyPolicy and JsonError traits" {
         let dbg = traits.to_debug_string(in JsonError.DuplicateKey)
         assert(String.as_str(disp) == "duplicate key in JSON object")
         assert(String.as_str(dbg) == "JsonError.DuplicateKey")
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+}
+
+test "json string scanner handles lengths 0..67 escapes control chars and utf8 across 16-byte boundaries" {
+    var ta = mem.TestingAllocator.with_capacity(524288usize, 8192usize)
+    with Alloc = ta {
+        // Unescaped ASCII keys and values across lengths 0..67.
+        for len in 0usize..68usize {
+            var raw = Vec.[u8].with_capacity(len)
+            for i in 0usize..len {
+                Vec.push(inout raw, 'a' + u8.trunc(i % 26usize))
+            }
+            var json = String.with_capacity((len * 2usize) + 8usize)
+            String.push_str(inout json, "{\"")
+            String.push_str(inout json, Vec.as_slice(raw))
+            String.push_str(inout json, "\":\"")
+            String.push_str(inout json, Vec.as_slice(raw))
+            String.push_str(inout json, "\"}")
+            let d = parse(String.as_str(json)) catch |_| {
+                assert(false)
+                jdoc.JsonDoc.new()
+            }
+            let r = jdoc.JsonDoc.root(in d)
+            let got = jdoc.JsonDoc.get_str(in d, r, Vec.as_slice(raw))
+            assert(match got { .Some(s) => s == Vec.as_slice(raw), .None => false })
+        }
+
+        // Escapes, non-ASCII UTF-8, and invalid control bytes at every offset 0..33.
+        for off in 0usize..34usize {
+            var prefix = Vec.[u8].with_capacity(off)
+            for _ in 0usize..off {
+                Vec.push(inout prefix, 'x')
+            }
+
+            // Valid escape \n and surrogate pair at offset off.
+            var esc_in = String.with_capacity(off + 32usize)
+            String.push_str(inout esc_in, "\"")
+            String.push_str(inout esc_in, Vec.as_slice(prefix))
+            String.push_str(inout esc_in, "\\n\\uD83D\\uDE80tail\"")
+            let d_esc = parse(String.as_str(esc_in)) catch |_| {
+                assert(false)
+                jdoc.JsonDoc.new()
+            }
+            let sv_esc = jdoc.JsonDoc.as_str(in d_esc, jdoc.JsonDoc.root(in d_esc))
+            assert(match sv_esc { .Some(s) => Slice.len(s) == (off + 9usize), .None => false })
+
+            // Valid UTF-8 multibyte character at offset off.
+            var utf8_in = String.with_capacity(off + 16usize)
+            String.push_str(inout utf8_in, "\"")
+            String.push_str(inout utf8_in, Vec.as_slice(prefix))
+            String.push_str(inout utf8_in, "\xC3\xA9z\"")
+            let d_u8 = parse(String.as_str(utf8_in)) catch |_| {
+                assert(false)
+                jdoc.JsonDoc.new()
+            }
+            let sv_u8 = jdoc.JsonDoc.as_str(in d_u8, jdoc.JsonDoc.root(in d_u8))
+            assert(match sv_u8 { .Some(s) => Slice.len(s) == (off + 3usize), .None => false })
+
+            // Raw control byte 0x1F at offset off must fail with InvalidString.
+            var ctrl_in = Vec.[u8].with_capacity(off + 4usize)
+            Vec.push(inout ctrl_in, '"')
+            Vec.extend_from_slice(inout ctrl_in, Vec.as_slice(prefix))
+            Vec.push(inout ctrl_in, 0x1Fu8)
+            Vec.push(inout ctrl_in, '"')
+            var saw_ctrl = false
+            let _ = parse(Vec.as_slice(ctrl_in)) catch |e| {
+                saw_ctrl = JsonError.eq(in e, in JsonError.InvalidString)
+                jdoc.JsonDoc.new()
+            }
+            assert(saw_ctrl)
+
+            // Unpaired high surrogate at offset off must fail with InvalidEscape.
+            var surr_in = String.with_capacity(off + 16usize)
+            String.push_str(inout surr_in, "\"")
+            String.push_str(inout surr_in, Vec.as_slice(prefix))
+            String.push_str(inout surr_in, "\\uD800\"")
+            var saw_surr = false
+            let _ = parse(String.as_str(surr_in)) catch |e| {
+                saw_surr = JsonError.eq(in e, in JsonError.InvalidEscape)
+                jdoc.JsonDoc.new()
+            }
+            assert(saw_surr)
+        }
     }
     let st = mem.TestingAllocator.stats(in ta)
     assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))

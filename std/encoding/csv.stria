@@ -409,6 +409,43 @@ fn is_comment_byte(b: u8, opts: CsvOptions) -> bool {
     }
 }
 
+// Scans forward from start until delimiter, quote, LF, or CR.
+fn scan_csv_unquoted(input: Str, start: usize, n: usize, delim: u8, quote: u8) -> usize {
+    var p = start
+    let d_v = u8x16.splat(delim)
+    let q_v = u8x16.splat(quote)
+    let lf_v = u8x16.splat('\n')
+    let cr_v = u8x16.splat('\r')
+    let bias = u8x16.splat(0x7Fu8)
+    loop {
+        if (p + 16usize) > n {
+            break
+        }
+        let v = u8x16.load(input, p)
+        let not_d = (v ^ d_v) +| bias
+        let not_q = (v ^ q_v) +| bias
+        let not_lf = (v ^ lf_v) +| bias
+        let not_cr = (v ^ cr_v) +| bias
+        let clean = not_d & not_q & not_lf & not_cr
+        let stop_mask = (~vec.bitmask(clean)) & 0xFFFFu32
+        if stop_mask != 0u32 {
+            return p + usize.from(u32.ctz(stop_mask))
+        }
+        p = p + 16usize
+    }
+    loop {
+        if p >= n {
+            break
+        }
+        let ch = input[p]
+        if (ch == delim) or (ch == quote) or (ch == '\n') or (ch == '\r') {
+            break
+        }
+        p = p + 1usize
+    }
+    p
+}
+
 // Parses input as RFC 4180 CSV with default options.
 pub fn parse(input: Str) -> Vec[Vec[String]] needs Alloc fails CsvError {
     parse_with(input, CsvOptions.default())?
@@ -433,18 +470,12 @@ pub fn parse_with(input: Str, opts: CsvOptions) -> Vec[Vec[String]] needs Alloc 
         }
         // Skip comment lines before starting a record.
         if is_comment_byte(input[pos], opts) {
-            loop {
-                if pos >= n {
-                    break
+            match mem.find_byte(Slice.sub(input, pos, n), '\n') {
+                .Some(rel) => {
+                    pos = pos + rel + 1usize
                 }
-                let ch = input[pos]
-                pos = pos + 1usize
-                if ch == '\n' {
-                    break
-                }
-                if (ch == '\r') and (pos < n) and (input[pos] == '\n') {
-                    pos = pos + 1usize
-                    break
+                .None => {
+                    pos = n
                 }
             }
             continue
@@ -463,30 +494,49 @@ pub fn parse_with(input: Str, opts: CsvOptions) -> Vec[Vec[String]] needs Alloc 
             }
 
             if (pos < n) and (input[pos] == opts.quote) {
-                var field_bytes = Vec.[u8].new()
-                pos = pos + 1usize
-                var closed = false
-                loop {
-                    if pos >= n {
-                        break
-                    }
-                    let ch = input[pos]
-                    if ch == opts.quote {
-                        if ((pos + 1usize) < n) and (input[pos + 1usize] == opts.quote) {
-                            Vec.push(inout field_bytes, opts.quote)
-                            pos = pos + 2usize
-                        } else {
-                            pos = pos + 1usize
-                            closed = true
+                let content_start = pos + 1usize
+                let first_rel = match mem.find_byte(Slice.sub(input, content_start, n), opts.quote) {
+                    .Some(r) => r,
+                    .None => fail CsvError.UnclosedQuote,
+                }
+                let first_q = content_start + first_rel
+                if ((first_q + 1usize) >= n) or (input[first_q + 1usize] != opts.quote) {
+                    // Copy the quoted slice directly when the field contains no doubled quotes.
+                    pos = first_q + 1usize
+                    Vec.push(inout row, String.from_str(Slice.sub(input, content_start, first_q)))
+                } else {
+                    var field_s = String.with_capacity((first_q - content_start) + 16usize)
+                    String.push_str(inout field_s, Slice.sub(input, content_start, first_q + 1usize))
+                    pos = first_q + 2usize
+                    var closed = false
+                    loop {
+                        if pos >= n {
                             break
                         }
-                    } else {
-                        Vec.push(inout field_bytes, ch)
-                        pos = pos + 1usize
+                        match mem.find_byte(Slice.sub(input, pos, n), opts.quote) {
+                            .Some(rel) => {
+                                let qp = pos + rel
+                                if ((qp + 1usize) < n) and (input[qp + 1usize] == opts.quote) {
+                                    String.push_str(inout field_s, Slice.sub(input, pos, qp + 1usize))
+                                    pos = qp + 2usize
+                                } else {
+                                    if qp > pos {
+                                        String.push_str(inout field_s, Slice.sub(input, pos, qp))
+                                    }
+                                    pos = qp + 1usize
+                                    closed = true
+                                    break
+                                }
+                            }
+                            .None => {
+                                break
+                            }
+                        }
                     }
-                }
-                if !closed {
-                    fail CsvError.UnclosedQuote
+                    if !closed {
+                        fail CsvError.UnclosedQuote
+                    }
+                    Vec.push(inout row, move field_s)
                 }
                 if opts.trim_whitespace {
                     loop {
@@ -496,7 +546,6 @@ pub fn parse_with(input: Str, opts: CsvOptions) -> Vec[Vec[String]] needs Alloc 
                         pos = pos + 1usize
                     }
                 }
-                Vec.push(inout row, String.from_str(Vec.as_slice(field_bytes)))
                 if pos >= n {
                     break
                 }
@@ -517,6 +566,7 @@ pub fn parse_with(input: Str, opts: CsvOptions) -> Vec[Vec[String]] needs Alloc 
             } else {
                 let start = if opts.trim_whitespace { pos } else { field_start }
                 loop {
+                    pos = scan_csv_unquoted(input, pos, n, opts.delimiter, opts.quote)
                     if pos >= n {
                         break
                     }
@@ -1403,6 +1453,49 @@ test "csv rfc4180 dialects table and streaming with zero leaks" {
     assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
     assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
     assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
+}
+
+test "csv scanner handles lengths 0..67 doubled quotes across 16-byte boundaries and crlf with zero leaks" {
+    var ta = mem.TestingAllocator.with_capacity(524288usize, 8192usize)
+    with Alloc = ta {
+        for len in 0usize..68usize {
+            var raw = Vec.[u8].with_capacity(len)
+            for i in 0usize..len {
+                Vec.push(inout raw, 'a' + u8.trunc(i % 26usize))
+            }
+            var line = String.with_capacity((len * 3usize) + 24usize)
+            String.push_str(inout line, Vec.as_slice(raw))
+            String.push_str(inout line, ",\"")
+            String.push_str(inout line, Vec.as_slice(raw))
+            String.push_str(inout line, "\",\"")
+            String.push_str(inout line, Vec.as_slice(raw))
+            String.push_str(inout line, "\"\"tail\"\r\n")
+            let rows = parse(String.as_str(line)) catch |_| {
+                assert(false)
+                Vec.[Vec[String]].new()
+            }
+            assert((Vec.len(rows) == 1usize) and (Vec.len(rows[0usize]) == 3usize))
+            assert(String.as_str(rows[0usize][0usize]) == Vec.as_slice(raw))
+            assert(String.as_str(rows[0usize][1usize]) == Vec.as_slice(raw))
+            let col2 = String.as_str(rows[0usize][2usize])
+            assert(Slice.len(col2) == (len + 5usize))
+            assert(Slice.sub(col2, 0usize, len) == Vec.as_slice(raw))
+            assert(Slice.sub(col2, len, len + 5usize) == "\"tail")
+        }
+
+        // Verify the parser preserves a bare CR inside an unquoted field without a following LF.
+        let cr_rows = parse("ab\rcd,ef\r\n") catch |_| {
+            assert(false)
+            Vec.[Vec[String]].new()
+        }
+        assert((Vec.len(cr_rows) == 1usize) and (String.as_str(cr_rows[0usize][0usize]) == "ab\rcd") and (String.as_str(cr_rows[0usize][1usize]) == "ef"))
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
     let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
         assert(false)
     })

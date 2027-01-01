@@ -78,16 +78,33 @@ impl traits.Debug for ByteOrder {
 }
 
 @flat
-struct Utf8Scratch4 {
-    bytes: [u8; 4],
+struct Utf8Buf256 {
+    bytes: [u8; 256],
 }
 
-fn push_utf8_cp(inout out: Vec[u8], cp: u32) needs Alloc {
-    var scratch = Utf8Scratch4.{ ..zeroed }
-    var mut_s = Slice.as_mut(inout scratch.bytes)
-    let written = utf8.encode_char(cp, inout mut_s)
-    if written > 0usize {
-        Vec.extend_from_slice(inout out, Slice.sub(Slice.as_view(scratch.bytes), 0usize, written))
+fn push_utf8_cp_buf(inout out: String, inout buf: Utf8Buf256, inout bo: usize, cp: u32) needs Alloc {
+    if bo > 250usize {
+        String.push_str(inout out, Slice.sub(Slice.as_view(buf.bytes), 0usize, bo))
+        bo = 0usize
+    }
+    if cp < 0x80u32 {
+        buf.bytes[bo] = u8.trunc(cp)
+        bo = bo + 1usize
+    } else if cp < 0x800u32 {
+        buf.bytes[bo] = u8.trunc(0xC0u32 | (cp >> 6u32))
+        buf.bytes[bo + 1usize] = u8.trunc(0x80u32 | (cp & 0x3Fu32))
+        bo = bo + 2usize
+    } else if cp < 0x10000u32 {
+        buf.bytes[bo] = u8.trunc(0xE0u32 | (cp >> 12u32))
+        buf.bytes[bo + 1usize] = u8.trunc(0x80u32 | ((cp >> 6u32) & 0x3Fu32))
+        buf.bytes[bo + 2usize] = u8.trunc(0x80u32 | (cp & 0x3Fu32))
+        bo = bo + 3usize
+    } else {
+        buf.bytes[bo] = u8.trunc(0xF0u32 | (cp >> 18u32))
+        buf.bytes[bo + 1usize] = u8.trunc(0x80u32 | ((cp >> 12u32) & 0x3Fu32))
+        buf.bytes[bo + 2usize] = u8.trunc(0x80u32 | ((cp >> 6u32) & 0x3Fu32))
+        buf.bytes[bo + 3usize] = u8.trunc(0x80u32 | (cp & 0x3Fu32))
+        bo = bo + 4usize
     }
 }
 
@@ -99,6 +116,20 @@ pub fn encoded_len(s: Str) -> usize {
     loop {
         if pos >= n {
             break
+        }
+        if (pos + 16usize) <= n {
+            let v = u8x16.load(s, pos)
+            if vec.bitmask(v) == 0u32 {
+                total = total + 16usize
+                pos = pos + 16usize
+                continue
+            }
+        }
+        let b = s[pos]
+        if b < 0x80u8 {
+            total = total + 1usize
+            pos = pos + 1usize
+            continue
         }
         let dec = utf8.decode_next(s, pos)
         if dec.ok {
@@ -119,43 +150,130 @@ pub fn encoded_len(s: Str) -> usize {
 // Encodes a UTF-8 string into UTF-16 code units using surrogate pairs for supplementary scalar values.
 pub fn encode(s: Str) -> Vec[u16] needs Alloc {
     let n = Slice.len(s)
-    var out = Vec.[u16].with_capacity(encoded_len(s))
-    var pos: usize = 0usize
-    loop {
-        if pos >= n {
-            break
-        }
-        let dec = utf8.decode_next(s, pos)
-        if dec.ok {
-            let cp = dec.codepoint
-            if cp < 0x10000u32 {
-                Vec.push(inout out, u16.trunc(cp))
-            } else {
-                let adj = cp - 0x10000u32
-                let hi = u16.trunc(0xD800u32 + (adj >> 10u32))
-                let lo = u16.trunc(0xDC00u32 + (adj & 0x3FFu32))
-                Vec.push(inout out, hi)
-                Vec.push(inout out, lo)
+    if n == 0usize {
+        return Vec.[u16].new()
+    }
+    // Every UTF-8 byte sequence produces at most n UTF-16 code units.
+    var out = Vec.[u16].with_capacity(n)
+    Vec.resize(inout out, n, 0u16)
+    var o: usize = 0usize
+    {
+        var dst = Vec.as_mut_slice(inout out)
+        var pos: usize = 0usize
+        loop {
+            if pos >= n {
+                break
             }
-            pos = pos + dec.len
-        } else {
-            Vec.push(inout out, 0xFFFDu16)
-            pos = pos + 1usize
+            if (pos + 16usize) <= n {
+                let v = u8x16.load(s, pos)
+                if vec.bitmask(v) == 0u32 {
+                    let q = bitcast.[[u64; 2]](v)
+                    let q0 = q[0usize]
+                    let q1 = q[1usize]
+                    dst[o] = u16.trunc(q0 & 0xFFu64)
+                    dst[o + 1usize] = u16.trunc((q0 >> 8u64) & 0xFFu64)
+                    dst[o + 2usize] = u16.trunc((q0 >> 16u64) & 0xFFu64)
+                    dst[o + 3usize] = u16.trunc((q0 >> 24u64) & 0xFFu64)
+                    dst[o + 4usize] = u16.trunc((q0 >> 32u64) & 0xFFu64)
+                    dst[o + 5usize] = u16.trunc((q0 >> 40u64) & 0xFFu64)
+                    dst[o + 6usize] = u16.trunc((q0 >> 48u64) & 0xFFu64)
+                    dst[o + 7usize] = u16.trunc((q0 >> 56u64) & 0xFFu64)
+                    dst[o + 8usize] = u16.trunc(q1 & 0xFFu64)
+                    dst[o + 9usize] = u16.trunc((q1 >> 8u64) & 0xFFu64)
+                    dst[o + 10usize] = u16.trunc((q1 >> 16u64) & 0xFFu64)
+                    dst[o + 11usize] = u16.trunc((q1 >> 24u64) & 0xFFu64)
+                    dst[o + 12usize] = u16.trunc((q1 >> 32u64) & 0xFFu64)
+                    dst[o + 13usize] = u16.trunc((q1 >> 40u64) & 0xFFu64)
+                    dst[o + 14usize] = u16.trunc((q1 >> 48u64) & 0xFFu64)
+                    dst[o + 15usize] = u16.trunc((q1 >> 56u64) & 0xFFu64)
+                    o = o + 16usize
+                    pos = pos + 16usize
+                    continue
+                }
+            }
+            let b = s[pos]
+            if b < 0x80u8 {
+                dst[o] = u16.from(b)
+                o = o + 1usize
+                pos = pos + 1usize
+                continue
+            }
+            let dec = utf8.decode_next(s, pos)
+            if dec.ok {
+                let cp = dec.codepoint
+                if cp < 0x10000u32 {
+                    dst[o] = u16.trunc(cp)
+                    o = o + 1usize
+                } else {
+                    let adj = cp - 0x10000u32
+                    dst[o] = u16.trunc(0xD800u32 + (adj >> 10u32))
+                    dst[o + 1usize] = u16.trunc(0xDC00u32 + (adj & 0x3FFu32))
+                    o = o + 2usize
+                }
+                pos = pos + dec.len
+            } else {
+                dst[o] = 0xFFFDu16
+                o = o + 1usize
+                pos = pos + 1usize
+            }
         }
     }
+    Vec.truncate(inout out, o)
     move out
 }
 
 // Strictly decodes UTF-16 code units to UTF-8, failing on unpaired high or low surrogates.
 pub fn decode(units: view [u16]) -> String needs Alloc fails Utf16Error {
     let n = Slice.len(units)
-    var out = Vec.[u8].with_capacity(n)
+    if n == 0usize {
+        return String.new()
+    }
+    var out = String.with_capacity(n)
+    var buf = Utf8Buf256.{ ..zeroed }
+    var bo: usize = 0usize
     var i: usize = 0usize
     loop {
         if i >= n {
             break
         }
+        if (i + 8usize) <= n {
+            let u0 = units[i]
+            let u1 = units[i + 1usize]
+            let u2 = units[i + 2usize]
+            let u3 = units[i + 3usize]
+            let u4 = units[i + 4usize]
+            let u5 = units[i + 5usize]
+            let u6 = units[i + 6usize]
+            let u7 = units[i + 7usize]
+            if ((u0 | u1 | u2 | u3 | u4 | u5 | u6 | u7) & 0xFF80u16) == 0u16 {
+                if bo > 248usize {
+                    String.push_str(inout out, Slice.sub(Slice.as_view(buf.bytes), 0usize, bo))
+                    bo = 0usize
+                }
+                buf.bytes[bo] = u8.trunc(u0)
+                buf.bytes[bo + 1usize] = u8.trunc(u1)
+                buf.bytes[bo + 2usize] = u8.trunc(u2)
+                buf.bytes[bo + 3usize] = u8.trunc(u3)
+                buf.bytes[bo + 4usize] = u8.trunc(u4)
+                buf.bytes[bo + 5usize] = u8.trunc(u5)
+                buf.bytes[bo + 6usize] = u8.trunc(u6)
+                buf.bytes[bo + 7usize] = u8.trunc(u7)
+                bo = bo + 8usize
+                i = i + 8usize
+                continue
+            }
+        }
         let u = units[i]
+        if u < 0x80u16 {
+            if bo >= 256usize {
+                String.push_str(inout out, Slice.sub(Slice.as_view(buf.bytes), 0usize, bo))
+                bo = 0usize
+            }
+            buf.bytes[bo] = u8.trunc(u)
+            bo = bo + 1usize
+            i = i + 1usize
+            continue
+        }
         if (u >= 0xDC00u16) and (u <= 0xDFFFu16) {
             fail Utf16Error.UnpairedLowSurrogate
         }
@@ -168,56 +286,111 @@ pub fn decode(units: view [u16]) -> String needs Alloc fails Utf16Error {
                 fail Utf16Error.UnpairedHighSurrogate
             }
             let cp = 0x10000u32 + ((u32.from(u) - 0xD800u32) << 10u32) + (u32.from(lo) - 0xDC00u32)
-            push_utf8_cp(inout out, cp)
+            push_utf8_cp_buf(inout out, inout buf, inout bo, cp)
             i = i + 2usize
         } else {
-            push_utf8_cp(inout out, u32.from(u))
+            push_utf8_cp_buf(inout out, inout buf, inout bo, u32.from(u))
             i = i + 1usize
         }
     }
-    String.from_str(Vec.as_slice(out))
+    if bo > 0usize {
+        String.push_str(inout out, Slice.sub(Slice.as_view(buf.bytes), 0usize, bo))
+    }
+    move out
 }
 
 // Decodes UTF-16 code units to UTF-8, replacing unpaired surrogates with U+FFFD.
 pub fn decode_lossy(units: view [u16]) -> String needs Alloc {
     let n = Slice.len(units)
-    var out = Vec.[u8].with_capacity(n)
+    if n == 0usize {
+        return String.new()
+    }
+    var out = String.with_capacity(n)
+    var buf = Utf8Buf256.{ ..zeroed }
+    var bo: usize = 0usize
     var i: usize = 0usize
     loop {
         if i >= n {
             break
         }
+        if (i + 8usize) <= n {
+            let u0 = units[i]
+            let u1 = units[i + 1usize]
+            let u2 = units[i + 2usize]
+            let u3 = units[i + 3usize]
+            let u4 = units[i + 4usize]
+            let u5 = units[i + 5usize]
+            let u6 = units[i + 6usize]
+            let u7 = units[i + 7usize]
+            if ((u0 | u1 | u2 | u3 | u4 | u5 | u6 | u7) & 0xFF80u16) == 0u16 {
+                if bo > 248usize {
+                    String.push_str(inout out, Slice.sub(Slice.as_view(buf.bytes), 0usize, bo))
+                    bo = 0usize
+                }
+                buf.bytes[bo] = u8.trunc(u0)
+                buf.bytes[bo + 1usize] = u8.trunc(u1)
+                buf.bytes[bo + 2usize] = u8.trunc(u2)
+                buf.bytes[bo + 3usize] = u8.trunc(u3)
+                buf.bytes[bo + 4usize] = u8.trunc(u4)
+                buf.bytes[bo + 5usize] = u8.trunc(u5)
+                buf.bytes[bo + 6usize] = u8.trunc(u6)
+                buf.bytes[bo + 7usize] = u8.trunc(u7)
+                bo = bo + 8usize
+                i = i + 8usize
+                continue
+            }
+        }
         let u = units[i]
+        if u < 0x80u16 {
+            if bo >= 256usize {
+                String.push_str(inout out, Slice.sub(Slice.as_view(buf.bytes), 0usize, bo))
+                bo = 0usize
+            }
+            buf.bytes[bo] = u8.trunc(u)
+            bo = bo + 1usize
+            i = i + 1usize
+            continue
+        }
         if (u >= 0xDC00u16) and (u <= 0xDFFFu16) {
-            push_utf8_cp(inout out, 0xFFFDu32)
+            push_utf8_cp_buf(inout out, inout buf, inout bo, 0xFFFDu32)
             i = i + 1usize
         } else if (u >= 0xD800u16) and (u <= 0xDBFFu16) {
             if ((i + 1usize) < n) and (units[i + 1usize] >= 0xDC00u16) and (units[i + 1usize] <= 0xDFFFu16) {
                 let lo = units[i + 1usize]
                 let cp = 0x10000u32 + ((u32.from(u) - 0xD800u32) << 10u32) + (u32.from(lo) - 0xDC00u32)
-                push_utf8_cp(inout out, cp)
+                push_utf8_cp_buf(inout out, inout buf, inout bo, cp)
                 i = i + 2usize
             } else {
-                push_utf8_cp(inout out, 0xFFFDu32)
+                push_utf8_cp_buf(inout out, inout buf, inout bo, 0xFFFDu32)
                 i = i + 1usize
             }
         } else {
-            push_utf8_cp(inout out, u32.from(u))
+            push_utf8_cp_buf(inout out, inout buf, inout bo, u32.from(u))
             i = i + 1usize
         }
     }
-    String.from_str(Vec.as_slice(out))
+    if bo > 0usize {
+        String.push_str(inout out, Slice.sub(Slice.as_view(buf.bytes), 0usize, bo))
+    }
+    move out
 }
 
 // Encodes a UTF-8 string into little-endian UTF-16 bytes.
 pub fn encode_le_bytes(s: Str) -> Vec[u8] needs Alloc {
     let units = encode(s)
     let n = Vec.len(units)
+    if n == 0usize {
+        return Vec.[u8].new()
+    }
     var out = Vec.[u8].with_capacity(n * 2usize)
-    for i in 0usize..n {
-        let u = units[i]
-        Vec.push(inout out, u8.trunc(u & 0xFFu16))
-        Vec.push(inout out, u8.trunc(u >> 8u16))
+    Vec.resize(inout out, n * 2usize, 0u8)
+    {
+        var dst = Vec.as_mut_slice(inout out)
+        for i in 0usize..n {
+            let u = units[i]
+            dst[i * 2usize] = u8.trunc(u & 0xFFu16)
+            dst[(i * 2usize) + 1usize] = u8.trunc(u >> 8u16)
+        }
     }
     move out
 }
@@ -229,11 +402,18 @@ pub fn decode_le_bytes(bytes: view [u8]) -> String needs Alloc fails Utf16Error 
         fail Utf16Error.OddByteLength
     }
     let unit_count = n / 2usize
+    if unit_count == 0usize {
+        return String.new()
+    }
     var units = Vec.[u16].with_capacity(unit_count)
-    for i in 0usize..unit_count {
-        let lo = u16.from(bytes[i * 2usize])
-        let hi = u16.from(bytes[(i * 2usize) + 1usize])
-        Vec.push(inout units, lo | (hi << 8u16))
+    Vec.resize(inout units, unit_count, 0u16)
+    {
+        var udst = Vec.as_mut_slice(inout units)
+        for i in 0usize..unit_count {
+            let lo = u16.from(bytes[i * 2usize])
+            let hi = u16.from(bytes[(i * 2usize) + 1usize])
+            udst[i] = lo | (hi << 8u16)
+        }
     }
     decode(Vec.as_slice(units))?
 }
@@ -242,11 +422,18 @@ pub fn decode_le_bytes(bytes: view [u8]) -> String needs Alloc fails Utf16Error 
 pub fn encode_be_bytes(s: Str) -> Vec[u8] needs Alloc {
     let units = encode(s)
     let n = Vec.len(units)
+    if n == 0usize {
+        return Vec.[u8].new()
+    }
     var out = Vec.[u8].with_capacity(n * 2usize)
-    for i in 0usize..n {
-        let u = units[i]
-        Vec.push(inout out, u8.trunc(u >> 8u16))
-        Vec.push(inout out, u8.trunc(u & 0xFFu16))
+    Vec.resize(inout out, n * 2usize, 0u8)
+    {
+        var dst = Vec.as_mut_slice(inout out)
+        for i in 0usize..n {
+            let u = units[i]
+            dst[i * 2usize] = u8.trunc(u >> 8u16)
+            dst[(i * 2usize) + 1usize] = u8.trunc(u & 0xFFu16)
+        }
     }
     move out
 }
@@ -259,38 +446,56 @@ fn read_u16_order(bytes: view [u8], pos: usize, big_endian: bool) -> u16 {
 
 fn decode_bytes_lossy(bytes: view [u8], big_endian: bool) -> String needs Alloc {
     let n = Slice.len(bytes)
+    if n == 0usize {
+        return String.new()
+    }
     let pair_bytes = n - (n % 2usize)
-    var out = Vec.[u8].with_capacity(n / 2usize)
+    var out = String.with_capacity(n / 2usize)
+    var buf = Utf8Buf256.{ ..zeroed }
+    var bo: usize = 0usize
     var pos: usize = 0usize
     loop {
         if pos >= pair_bytes {
             break
         }
         let u = read_u16_order(bytes, pos, big_endian)
+        if u < 0x80u16 {
+            if bo >= 256usize {
+                String.push_str(inout out, Slice.sub(Slice.as_view(buf.bytes), 0usize, bo))
+                bo = 0usize
+            }
+            buf.bytes[bo] = u8.trunc(u)
+            bo = bo + 1usize
+            pos = pos + 2usize
+            continue
+        }
         if (u >= 0xDC00u16) and (u <= 0xDFFFu16) {
-            push_utf8_cp(inout out, 0xFFFDu32)
+            push_utf8_cp_buf(inout out, inout buf, inout bo, 0xFFFDu32)
             pos = pos + 2usize
         } else if (u >= 0xD800u16) and (u <= 0xDBFFu16) {
             if (pair_bytes - pos) >= 4usize {
                 let lo = read_u16_order(bytes, pos + 2usize, big_endian)
                 if (lo >= 0xDC00u16) and (lo <= 0xDFFFu16) {
                     let cp = 0x10000u32 + ((u32.from(u) - 0xD800u32) << 10u32) + (u32.from(lo) - 0xDC00u32)
-                    push_utf8_cp(inout out, cp)
+                    push_utf8_cp_buf(inout out, inout buf, inout bo, cp)
                     pos = pos + 4usize
                     continue
                 }
             }
-            push_utf8_cp(inout out, 0xFFFDu32)
+            push_utf8_cp_buf(inout out, inout buf, inout bo, 0xFFFDu32)
             pos = pos + 2usize
         } else {
-            push_utf8_cp(inout out, u32.from(u))
+            push_utf8_cp_buf(inout out, inout buf, inout bo, u32.from(u))
             pos = pos + 2usize
         }
     }
     if (n % 2usize) != 0usize {
-        push_utf8_cp(inout out, 0xFFFDu32)
+        push_utf8_cp_buf(inout out, inout buf, inout bo, 0xFFFDu32)
     }
-    String.from_str(Vec.as_slice(out))
+    if bo > 0usize {
+        String.push_str(inout out, Slice.sub(Slice.as_view(buf.bytes), 0usize, bo))
+    }
+    move out
 }
 
 // Decodes little-endian UTF-16 bytes to UTF-8, replacing unpaired surrogates and a trailing odd byte with U+FFFD.
@@ -305,11 +510,18 @@ pub fn decode_be_bytes(bytes: view [u8]) -> String needs Alloc fails Utf16Error 
         fail Utf16Error.OddByteLength
     }
     let unit_count = n / 2usize
+    if unit_count == 0usize {
+        return String.new()
+    }
     var units = Vec.[u16].with_capacity(unit_count)
-    for i in 0usize..unit_count {
-        let hi = u16.from(bytes[i * 2usize])
-        let lo = u16.from(bytes[(i * 2usize) + 1usize])
-        Vec.push(inout units, (hi << 8u16) | lo)
+    Vec.resize(inout units, unit_count, 0u16)
+    {
+        var udst = Vec.as_mut_slice(inout units)
+        for i in 0usize..unit_count {
+            let hi = u16.from(bytes[i * 2usize])
+            let lo = u16.from(bytes[(i * 2usize) + 1usize])
+            udst[i] = (hi << 8u16) | lo
+        }
     }
     decode(Vec.as_slice(units))?
 }
@@ -563,4 +775,85 @@ test "utf16 encode decode surrogate pairs lossy fallback and byte errors" {
     assert(String.as_str(ue_dbg) == "Utf16Error.OddByteLength")
     assert(String.as_str(bo_disp) == "UTF-16BE")
     assert(String.as_str(bo_dbg) == "ByteOrder.LittleEndian")
+}
+
+test "utf16 simd ascii and mixed bmp surrogate paths handle lengths 0..67 and offsets 0..33" {
+    // Pure ASCII lengths 0..67 plus 300 (crosses 256-byte decode stack buffer).
+    for len in 0usize..68usize {
+        var s = String.with_capacity(len)
+        for i in 0usize..len {
+            let b = u8.trunc(32usize + (i % 95usize))
+            let arr: [u8; 1] = [b]
+            String.push_str(inout s, Slice.as_view(arr))
+        }
+        let sv = String.as_str(s)
+        assert(encoded_len(sv) == len)
+        let units = encode(sv)
+        assert(Vec.len(units) == len)
+        let back = decode(Vec.as_slice(units)) catch |_| {
+            assert(false)
+            String.new()
+        }
+        assert(String.as_str(back) == sv)
+        let lossy = decode_lossy(Vec.as_slice(units))
+        assert(String.as_str(lossy) == sv)
+    }
+
+    // 300-byte ASCII + non-ASCII + emoji exercises buffer flushes > 256 bytes.
+    var long_s = String.with_capacity(320usize)
+    for i in 0usize..300usize {
+        let arr: [u8; 1] = ['a' + u8.trunc(i % 26usize)]
+        String.push_str(inout long_s, Slice.as_view(arr))
+    }
+    String.push_str(inout long_s, "caf\xC3\xA9\xE2\x9C\xA8\xF0\x9F\x9A\x80")
+    let long_u = encode(String.as_str(long_s))
+    assert(Vec.len(long_u) == encoded_len(String.as_str(long_s)))
+    let long_back = decode(Vec.as_slice(long_u)) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(long_back) == String.as_str(long_s))
+
+    // Non-ASCII (2-byte, 3-byte, 4-byte surrogate pair) and unpaired surrogates at every offset 0..33.
+    for off in 0usize..34usize {
+        var mixed = String.with_capacity(off + 16usize)
+        for _ in 0usize..off {
+            String.push_str(inout mixed, "x")
+        }
+        String.push_str(inout mixed, "\xC3\xA9\xE2\x82\xAC\xF0\x9F\x9A\x80z")
+        let mu = encode(String.as_str(mixed))
+        assert(Vec.len(mu) == encoded_len(String.as_str(mixed)))
+        let mb = decode(Vec.as_slice(mu)) catch |_| {
+            assert(false)
+            String.new()
+        }
+        assert(String.as_str(mb) == String.as_str(mixed))
+
+        // Unpaired high surrogate at offset off must fail strict decode.
+        var bad_hi = Vec.[u16].with_capacity(off + 2usize)
+        for _ in 0usize..off {
+            Vec.push(inout bad_hi, 0x0041u16)
+        }
+        Vec.push(inout bad_hi, 0xD800u16)
+        Vec.push(inout bad_hi, 0x0042u16)
+        var saw_hi = false
+        let _ = decode(Vec.as_slice(bad_hi)) catch |e| {
+            saw_hi = Utf16Error.eq(in e, in Utf16Error.UnpairedHighSurrogate)
+            String.new()
+        }
+        assert(saw_hi)
+
+        // Unpaired low surrogate at offset off must fail strict decode.
+        var bad_lo = Vec.[u16].with_capacity(off + 1usize)
+        for _ in 0usize..off {
+            Vec.push(inout bad_lo, 0x0041u16)
+        }
+        Vec.push(inout bad_lo, 0xDC00u16)
+        var saw_lo = false
+        let _ = decode(Vec.as_slice(bad_lo)) catch |e| {
+            saw_lo = Utf16Error.eq(in e, in Utf16Error.UnpairedLowSurrogate)
+            String.new()
+        }
+        assert(saw_lo)
+    }
 }
