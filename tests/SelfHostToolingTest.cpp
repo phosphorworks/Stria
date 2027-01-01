@@ -8,7 +8,7 @@
 
 #include <gtest/gtest.h>
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
@@ -31,7 +31,7 @@
 
 namespace SelfHostToolingTestDetail {
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 
 using Stria::JsonValue;
 using Stria::parseJson;

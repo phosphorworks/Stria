@@ -60,7 +60,7 @@ size_t countSubstrings(std::string_view haystack, std::string_view needle)
     return count;
 }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 std::string initBareUmbrellaRepo(const std::filesystem::path& workDir, const std::filesystem::path& bareDir)
 {
     if (runCommand({"git", "init", "--bare", bareDir.string()}).exitCode != 0) {
@@ -422,7 +422,7 @@ TEST(GitDepSubdirTest, LockfileRoundtripCacheReuseIntraWorkspaceAndSecurityBoots
     }
 }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 
 TEST(GitDepSubdirTest, MultiSubdirUmbrellaBareGitRepoCacheReuseIntraWorkspaceVendorOverrideTree)
 {

@@ -483,7 +483,35 @@ inline std::vector<std::string> detectCCompilers()
     return compilers;
 }
 
-#if defined(__linux__) && defined(__x86_64__)
+inline std::string findGnuObjdump()
+{
+    static const std::string kGnuObjdump = []() -> std::string {
+        std::vector<std::string> candidates;
+#if defined(__FreeBSD__)
+        candidates.emplace_back("/usr/local/bin/objdump");
+#endif
+        candidates.emplace_back("objdump");
+        candidates.emplace_back("/usr/bin/objdump");
+        for (const std::string& cand : candidates) {
+            if (!hasExecutableInPath(cand)) {
+                continue;
+            }
+            const ProcResult ver = runCommand({cand, "--version"});
+            if (ver.exitCode == 0 && ver.stdoutText.find("GNU objdump") != std::string::npos) {
+                return cand;
+            }
+        }
+        return {};
+    }();
+    return kGnuObjdump;
+}
+
+inline bool hasGnuObjdump()
+{
+    return !findGnuObjdump().empty();
+}
+
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 std::expected<SelfHostBinaries, std::string> ensureSelfHostGen2(const std::string& cc = {});
 std::expected<SelfHostBinaries, std::string> ensureSelfHostNative(const std::string& cc = {});
 #endif

@@ -21,7 +21,7 @@
 #include <string_view>
 #include <vector>
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 #include "SelfHostTestHelpers.h"
 #endif
 
@@ -195,7 +195,7 @@ fn main() -> i32 {
 }
 )";
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 
 class ScopedEnvValue
 {
@@ -511,7 +511,7 @@ TEST(NativeTortureTest, SpirvCseDceValid)
     ASSERT_NO_FATAL_FAILURE(validateSpirvWithVulkan12(spv.words, "cpp_cse_dce_kernel"));
 }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 
 TEST(NativeTortureTest, NativeVsC11TortureSelfHostFixedPointAndEmitCParity)
 {

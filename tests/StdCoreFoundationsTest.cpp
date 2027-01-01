@@ -53,7 +53,7 @@ void compileAndRunStrictC11(const std::filesystem::path& cPath, const std::files
 
 TEST(StdCoreFoundationsTest, NewStdModulesPassStriaTest)
 {
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
     const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
     const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
@@ -104,7 +104,7 @@ TEST(StdCoreFoundationsTest, NewStdModulesPassStriaTest)
             stem.resize(stem.size() - 6);
         }
         const std::string modFilter = "std/" + stem + "::";
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
         const ProcResult res = StriaSelfHost::runStdModuleInlineTests(selfHost->native, stdDir / mod, modFilter);
 #else
         const ProcResult res =
@@ -117,14 +117,18 @@ TEST(StdCoreFoundationsTest, NewStdModulesPassStriaTest)
         EXPECT_NE(res.stdoutText.find("0 failed"), std::string::npos) << res.stdoutText;
     }
 
-#if defined(__linux__) && defined(__x86_64__)
-    const char* linuxModules[] = {
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
+    const char* osIoModules[] = {
+#if defined(__linux__)
         "os/linux.stria",
+#elif defined(__FreeBSD__)
+        "os/freebsd.stria",
+#endif
         "io/fd.stria",
         "io/buf_reader.stria",
         "io/buf_writer.stria",
     };
-    for (const char* mod : linuxModules) {
+    for (const char* mod : osIoModules) {
         SCOPED_TRACE(mod);
         std::string stem(mod);
         if (stem.size() > 6 && stem.compare(stem.size() - 6, 6, ".stria") == 0) {
@@ -399,7 +403,7 @@ TEST(StdCoreFoundationsTest, ViewStructInoutAndGenericLambdaSemaRegressions)
     EXPECT_TRUE(runPos.stderrText.empty()) << runPos.stderrText;
 }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 TEST(StdCoreFoundationsTest, SelfHostNativeTypechecksAllNewStdModules)
 {
     const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
@@ -859,7 +863,7 @@ fn main() -> i32 needs Alloc {
     ASSERT_EQ(bootEmit.exitCode, 0) << "stdout:\n" << bootEmit.stdoutText << "\nstderr:\n" << bootEmit.stderrText;
     compileAndRunStrictC11(bootCPath, guard.path(), "io-traits-fmt-ok\n", "iotraitsfmt_boot");
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
     // 2. Self-hosted C11 backend under strict -Wall -Wextra -Wpedantic -Werror.
     const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
@@ -892,7 +896,7 @@ fn main() -> i32 needs Alloc {
 #endif
 }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 TEST(StdCoreFoundationsTest, LogAndFdDefaultNativeBuildNeedsNoFfiUnderEmptyPath)
 {
     const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");

@@ -5,10 +5,12 @@
 
 #include <gtest/gtest.h>
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 #include "SelfHostTestHelpers.h"
 
+#if defined(__linux__)
 #include <sched.h>
+#endif
 #include <sys/stat.h>
 
 #include <algorithm>
@@ -24,7 +26,7 @@
 
 namespace NativePerfParityDetail {
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 
 using StriaSelfHost::readFileBytes;
 using StriaTest::ProcResult;
@@ -37,6 +39,7 @@ bool writeFileBytes(const std::filesystem::path& path, std::string_view data)
     return out.good();
 }
 
+#if defined(__linux__)
 int findFirstAllowedCpu()
 {
     cpu_set_t set;
@@ -51,6 +54,7 @@ int findFirstAllowedCpu()
     }
     return -1;
 }
+#endif
 
 uint32_t countRbpMemoryAccesses(std::string_view disasm)
 {
@@ -636,6 +640,7 @@ fn main() -> i32 needs Alloc {
     EXPECT_EQ(natRun.stdoutText, cRun.stdoutText);
 }
 
+#if defined(__linux__)
 TEST(NativePerfParityTest, DeadFunctionStrippingShrinksBinaryAndOmitsUnreachableCode)
 {
     const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
@@ -812,9 +817,9 @@ fn main() -> i32 {
     ASSERT_EQ(buildRes.exitCode, 0) << buildRes.stderrText;
 
     // Verify indirect vDSO call dispatch (call r11) is emitted in the native binary.
-    if (StriaTest::hasExecutableInPath("objdump")) {
-        const ProcResult disRes = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
-                                              "--adjust-vma=0x400000", binPath.string()});
+    if (StriaTest::hasGnuObjdump()) {
+        const ProcResult disRes = runCommand({StriaTest::findGnuObjdump(), "-D", "-b", "binary", "-m", "i386:x86-64",
+                                              "-M", "intel", "--adjust-vma=0x400000", binPath.string()});
         ASSERT_EQ(disRes.exitCode, 0) << disRes.stderrText;
         const bool hasCallR11 = (disRes.stdoutText.find("call   r11") != std::string::npos)
             || (disRes.stdoutText.find("call\tr11") != std::string::npos);
@@ -882,12 +887,14 @@ fn main() -> i32 {
     }
 }
 
+#endif // defined(__linux__)
+
 TEST(NativePerfParityTest, HotKernelDisassemblyHasNoStackTempSpillStorm)
 {
     const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
     const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
-    if (!StriaTest::hasExecutableInPath("objdump")) {
+    if (!StriaTest::hasGnuObjdump()) {
         GTEST_SKIP() << "objdump not available in PATH";
     }
 
@@ -940,8 +947,8 @@ fn main() -> i32 needs Alloc {
     const ProcResult runRes = runCommand({binPath.string()});
     ASSERT_EQ(runRes.exitCode, 0) << runRes.stderrText;
 
-    const ProcResult disRes = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
-                                          "--adjust-vma=0x400000", binPath.string()});
+    const ProcResult disRes = runCommand({StriaTest::findGnuObjdump(), "-D", "-b", "binary", "-m", "i386:x86-64", "-M",
+                                          "intel", "--adjust-vma=0x400000", binPath.string()});
     ASSERT_EQ(disRes.exitCode, 0) << disRes.stderrText;
 
     // Verify hot pixel loop keeps slice pointers, length, index, and pos in GP registers without a stack-temp spill
@@ -1223,9 +1230,9 @@ fn main() -> i32 {
     ASSERT_EQ(cRun.exitCode, 0) << cRun.stderrText;
     EXPECT_EQ(natRun.stdoutText, cRun.stdoutText);
 
-    if (StriaTest::hasExecutableInPath("objdump")) {
-        const ProcResult disRes = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
-                                              "--adjust-vma=0x400000", natBin.string()});
+    if (StriaTest::hasGnuObjdump()) {
+        const ProcResult disRes = runCommand({StriaTest::findGnuObjdump(), "-D", "-b", "binary", "-m", "i386:x86-64",
+                                              "-M", "intel", "--adjust-vma=0x400000", natBin.string()});
         ASSERT_EQ(disRes.exitCode, 0) << disRes.stderrText;
         // Locate the hot_inline_loop body between the first and second 0x51a7c3 sentinel immediates.
         const size_t firstMark = disRes.stdoutText.find("0x51a7c3");
@@ -1310,9 +1317,9 @@ fn main() -> i32 {
     ASSERT_EQ(cRun.exitCode, 0) << cRun.stderrText;
     EXPECT_EQ(natRun.stdoutText, cRun.stdoutText);
 
-    if (StriaTest::hasExecutableInPath("objdump")) {
-        const ProcResult disRes = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
-                                              "--adjust-vma=0x400000", natBin.string()});
+    if (StriaTest::hasGnuObjdump()) {
+        const ProcResult disRes = runCommand({StriaTest::findGnuObjdump(), "-D", "-b", "binary", "-m", "i386:x86-64",
+                                              "-M", "intel", "--adjust-vma=0x400000", natBin.string()});
         ASSERT_EQ(disRes.exitCode, 0) << disRes.stderrText;
         const size_t markPos = disRes.stdoutText.find("0x3377a5");
         ASSERT_NE(markPos, std::string::npos) << "expected rematerialized constant 0x3377a5 in inner loop";
@@ -1374,9 +1381,9 @@ fn main() -> i32 {
     ASSERT_EQ(cRun.exitCode, 0) << cRun.stderrText;
     EXPECT_EQ(natRun.stdoutText, cRun.stdoutText);
 
-    if (StriaTest::hasExecutableInPath("objdump")) {
-        const ProcResult disRes = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
-                                              "--adjust-vma=0x400000", fastNat.string()});
+    if (StriaTest::hasGnuObjdump()) {
+        const ProcResult disRes = runCommand({StriaTest::findGnuObjdump(), "-D", "-b", "binary", "-m", "i386:x86-64",
+                                              "-M", "intel", "--adjust-vma=0x400000", fastNat.string()});
         ASSERT_EQ(disRes.exitCode, 0) << disRes.stderrText;
         const size_t markPos = disRes.stdoutText.find("0x29b1d");
         ASSERT_NE(markPos, std::string::npos) << "expected sentinel 0x29b1d in checked_sum loop";
@@ -1558,9 +1565,9 @@ fn main() -> i32 {
     // Expect 0x55aa7711 (1437234961) for even checks and 600006 for cycle_a(300000, 1, 2, 3).
     EXPECT_EQ(deepRun.stdoutText, "1437234961\n0\n0\n1437234961\n600006\n");
 
-    if (StriaTest::hasExecutableInPath("objdump")) {
-        const ProcResult disRes = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
-                                              "--adjust-vma=0x400000", deepBin.string()});
+    if (StriaTest::hasGnuObjdump()) {
+        const ProcResult disRes = runCommand({StriaTest::findGnuObjdump(), "-D", "-b", "binary", "-m", "i386:x86-64",
+                                              "-M", "intel", "--adjust-vma=0x400000", deepBin.string()});
         ASSERT_EQ(disRes.exitCode, 0) << disRes.stderrText;
         const size_t markPos = disRes.stdoutText.find("0x55aa7711");
         ASSERT_NE(markPos, std::string::npos) << "expected sentinel 0x55aa7711 in is_even_tail";
@@ -2054,9 +2061,9 @@ fn main() -> i32 needs Alloc {
     ASSERT_EQ(cRun.exitCode, 0) << cRun.stderrText;
     EXPECT_EQ(natRun.stdoutText, cRun.stdoutText);
 
-    if (StriaTest::hasExecutableInPath("objdump")) {
-        const ProcResult disRes = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
-                                              "--adjust-vma=0x400000", natBin.string()});
+    if (StriaTest::hasGnuObjdump()) {
+        const ProcResult disRes = runCommand({StriaTest::findGnuObjdump(), "-D", "-b", "binary", "-m", "i386:x86-64",
+                                              "-M", "intel", "--adjust-vma=0x400000", natBin.string()});
         ASSERT_EQ(disRes.exitCode, 0) << disRes.stderrText;
         // Locate sum_vec3_stride24 from its entry 0x41b7c9 sentinel through its epilogue ret.
         const size_t firstMark = disRes.stdoutText.find("0x41b7c9");
@@ -2391,9 +2398,9 @@ fn main() -> i32 needs Alloc {
     ASSERT_EQ(cRun.exitCode, 0) << cRun.stderrText;
     EXPECT_EQ(natRun.stdoutText, cRun.stdoutText);
 
-    if (StriaTest::hasExecutableInPath("objdump")) {
-        const ProcResult disRes = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
-                                              "--adjust-vma=0x400000", natBin.string()});
+    if (StriaTest::hasGnuObjdump()) {
+        const ProcResult disRes = runCommand({StriaTest::findGnuObjdump(), "-D", "-b", "binary", "-m", "i386:x86-64",
+                                              "-M", "intel", "--adjust-vma=0x400000", natBin.string()});
         ASSERT_EQ(disRes.exitCode, 0) << disRes.stderrText;
         EXPECT_NE(disRes.stdoutText.find("cpuid"), std::string::npos) << "expected cpuid probe in _start";
         EXPECT_NE(disRes.stdoutText.find("xgetbv"), std::string::npos) << "expected xgetbv probe in _start";
@@ -2666,9 +2673,9 @@ fn main() -> i32 {
     ASSERT_EQ(cRun.exitCode, 0) << cRun.stderrText;
     EXPECT_EQ(natRun.stdoutText, cRun.stdoutText);
 
-    if (StriaTest::hasExecutableInPath("objdump")) {
-        const ProcResult disRes = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
-                                              "--adjust-vma=0x400000", natBin.string()});
+    if (StriaTest::hasGnuObjdump()) {
+        const ProcResult disRes = runCommand({StriaTest::findGnuObjdump(), "-D", "-b", "binary", "-m", "i386:x86-64",
+                                              "-M", "intel", "--adjust-vma=0x400000", natBin.string()});
         ASSERT_EQ(disRes.exitCode, 0) << disRes.stderrText;
         // Verify GVN eliminated redundant `b *% a` multiplication inside `gvn_loop_preheader`.
         const size_t gvnMark1 = disRes.stdoutText.find("0x53c9e7");
@@ -2881,9 +2888,9 @@ fn main() -> i32 {
     ASSERT_EQ(cRun.exitCode, 0) << cRun.stderrText;
     EXPECT_EQ(natRun.stdoutText, cRun.stdoutText);
 
-    if (StriaTest::hasExecutableInPath("objdump")) {
-        const ProcResult disRes = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
-                                              "--adjust-vma=0x400000", natBin.string()});
+    if (StriaTest::hasGnuObjdump()) {
+        const ProcResult disRes = runCommand({StriaTest::findGnuObjdump(), "-D", "-b", "binary", "-m", "i386:x86-64",
+                                              "-M", "intel", "--adjust-vma=0x400000", natBin.string()});
         ASSERT_EQ(disRes.exitCode, 0) << disRes.stderrText;
         const size_t m1 = disRes.stdoutText.find("0x51a7c3");
         ASSERT_NE(m1, std::string::npos) << "expected entry sentinel 0x51a7c3 in clamp_i64_marked";
@@ -3081,9 +3088,9 @@ fn main() -> i32 {
     ASSERT_EQ(cRun.exitCode, 0) << cRun.stderrText;
     EXPECT_EQ(natRun.stdoutText, cRun.stdoutText);
 
-    if (StriaTest::hasExecutableInPath("objdump")) {
-        const ProcResult disRes = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
-                                              "--adjust-vma=0x400000", natBin.string()});
+    if (StriaTest::hasGnuObjdump()) {
+        const ProcResult disRes = runCommand({StriaTest::findGnuObjdump(), "-D", "-b", "binary", "-m", "i386:x86-64",
+                                              "-M", "intel", "--adjust-vma=0x400000", natBin.string()});
         ASSERT_EQ(disRes.exitCode, 0) << disRes.stderrText;
 
         // 1. Verify LEA folding and absence of 10-byte movabs for small constants in lea_affine_marked.
@@ -3347,9 +3354,9 @@ fn main() -> i32 {
     ASSERT_EQ(cRun.exitCode, 0) << cRun.stderrText;
     EXPECT_EQ(natRun.stdoutText, cRun.stdoutText);
 
-    if (StriaTest::hasExecutableInPath("objdump")) {
-        const ProcResult disRes = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
-                                              "--adjust-vma=0x400000", natBin.string()});
+    if (StriaTest::hasGnuObjdump()) {
+        const ProcResult disRes = runCommand({StriaTest::findGnuObjdump(), "-D", "-b", "binary", "-m", "i386:x86-64",
+                                              "-M", "intel", "--adjust-vma=0x400000", natBin.string()});
         ASSERT_EQ(disRes.exitCode, 0) << disRes.stderrText;
         const size_t c1 = disRes.stdoutText.find("0x49e2b5");
         ASSERT_NE(c1, std::string::npos) << "expected entry sentinel 0x49e2b5 in direct_closures_marked";
@@ -3877,9 +3884,9 @@ __attribute__((destructor)) static void check_zero_allocs(void) {
 
     const ProcResult zhNatRun = runCommand({zhNatBin.string()});
     ASSERT_EQ(zhNatRun.exitCode, 0) << zhNatRun.stderrText;
-    if (StriaTest::hasExecutableInPath("objdump")) {
-        const ProcResult disRes = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
-                                              "--adjust-vma=0x400000", zhNatBin.string()});
+    if (StriaTest::hasGnuObjdump()) {
+        const ProcResult disRes = runCommand({StriaTest::findGnuObjdump(), "-D", "-b", "binary", "-m", "i386:x86-64",
+                                              "-M", "intel", "--adjust-vma=0x400000", zhNatBin.string()});
         ASSERT_EQ(disRes.exitCode, 0) << disRes.stderrText;
         auto hasAdjacentStackDrop = [](std::string_view win) -> bool {
             std::vector<std::string_view> lines;
@@ -3936,6 +3943,7 @@ __attribute__((destructor)) static void check_zero_allocs(void) {
     }
 }
 
+#if defined(__linux__)
 TEST(NativePerfParityTest, IndependentForAndTableParEachWorkstealingParity)
 {
     const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
@@ -4256,17 +4264,17 @@ fn main() -> i32 {
         EXPECT_TRUE(plainBuild.stderrText.empty()) << plainBuild.stderrText;
     }
 
-    if (StriaTest::hasExecutableInPath("objdump")) {
-        const ProcResult parDis = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
-                                              "--adjust-vma=0x400000", natBin.string()});
+    if (StriaTest::hasGnuObjdump()) {
+        const ProcResult parDis = runCommand({StriaTest::findGnuObjdump(), "-D", "-b", "binary", "-m", "i386:x86-64",
+                                              "-M", "intel", "--adjust-vma=0x400000", natBin.string()});
         ASSERT_EQ(parDis.exitCode, 0) << parDis.stderrText;
         EXPECT_NE(parDis.stdoutText.find("lock xadd QWORD PTR"), std::string::npos)
             << "expected 64-bit lock xadd work-stealing in parallel native binary";
         EXPECT_NE(parDis.stdoutText.find("0xd0f00"), std::string::npos)
             << "expected Linux clone thread flags with CLONE_SETTLS in parallel native binary";
 
-        const ProcResult plainDis = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
-                                                "--adjust-vma=0x400000", plainBin.string()});
+        const ProcResult plainDis = runCommand({StriaTest::findGnuObjdump(), "-D", "-b", "binary", "-m", "i386:x86-64",
+                                                "-M", "intel", "--adjust-vma=0x400000", plainBin.string()});
         ASSERT_EQ(plainDis.exitCode, 0) << plainDis.stderrText;
         EXPECT_EQ(plainDis.stdoutText.find("0x50f00"), std::string::npos)
             << "non-parallel binary must not emit Linux worker pool runtime";
@@ -4276,6 +4284,8 @@ fn main() -> i32 {
             << "non-parallel binary must not emit work-stealing lock xadd";
     }
 }
+
+#endif // defined(__linux__)
 
 TEST(NativePerfParityTest, FreeBsdParallelLoopsFallbackSeriallyWithoutLinuxClone)
 {
@@ -4339,9 +4349,9 @@ fn main() -> i32 needs Alloc, Tasks {
     EXPECT_EQ(elfBytes[3], 'F');
     EXPECT_EQ(static_cast<unsigned char>(elfBytes[7]), 9U) << "expected ELFOSABI_FREEBSD (9)";
 
-    if (StriaTest::hasExecutableInPath("objdump")) {
-        const ProcResult disRes = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
-                                              "--adjust-vma=0x400000", outPath.string()});
+    if (StriaTest::hasGnuObjdump()) {
+        const ProcResult disRes = runCommand({StriaTest::findGnuObjdump(), "-D", "-b", "binary", "-m", "i386:x86-64",
+                                              "-M", "intel", "--adjust-vma=0x400000", outPath.string()});
         ASSERT_EQ(disRes.exitCode, 0) << disRes.stderrText;
         EXPECT_EQ(disRes.stdoutText.find("0x50f00"), std::string::npos)
             << "FreeBSD ELF must never emit Linux CLONE_THREAD flags";
@@ -4352,6 +4362,7 @@ fn main() -> i32 needs Alloc, Tasks {
     }
 }
 
+#if defined(__linux__)
 TEST(NativePerfParityTest, ParallelLoopRejectsUnsafeDropAndWithAllocCallees)
 {
     const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
@@ -4455,9 +4466,9 @@ fn main() -> i32 needs Alloc {
     EXPECT_TRUE(cRun.stderrText.empty()) << cRun.stderrText;
     EXPECT_EQ(natRun.stdoutText, cRun.stdoutText);
 
-    if (StriaTest::hasExecutableInPath("objdump")) {
-        const ProcResult disRes = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
-                                              "--adjust-vma=0x400000", natBin.string()});
+    if (StriaTest::hasGnuObjdump()) {
+        const ProcResult disRes = runCommand({StriaTest::findGnuObjdump(), "-D", "-b", "binary", "-m", "i386:x86-64",
+                                              "-M", "intel", "--adjust-vma=0x400000", natBin.string()});
         ASSERT_EQ(disRes.exitCode, 0) << disRes.stderrText;
         EXPECT_EQ(disRes.stdoutText.find("0x50f00"), std::string::npos)
             << "unsafe callees must fall back serially and omit the worker pool";
@@ -4467,6 +4478,8 @@ fn main() -> i32 needs Alloc {
             << "unsafe callees must fall back serially and omit work-stealing";
     }
 }
+
+#endif // defined(__linux__)
 
 TEST(NativePerfParityTest, DeadFunctionStrippingPreservesAllLiveRootsAndObjectExports)
 {
@@ -4617,13 +4630,13 @@ pub fn api_mul(a: i32, b: i32) -> i32 {
         ASSERT_EQ(tinyBuild.exitCode, 0) << tinyBuild.stderrText;
         EXPECT_TRUE(tinyBuild.stderrText.empty()) << tinyBuild.stderrText;
 
-        const ProcResult objBuild = runCommand({selfHost->native.string(), "build-native", libSrc.string(), "--target",
-                                                "x86_64-linux-elf", "--emit-obj", "-o", libObj.string()});
+        const ProcResult objBuild = runCommand(
+            {selfHost->native.string(), "build-native", libSrc.string(), "--emit-obj", "-o", libObj.string()});
         ASSERT_EQ(objBuild.exitCode, 0) << objBuild.stderrText;
         EXPECT_TRUE(objBuild.stderrText.empty()) << objBuild.stderrText;
 
-        const ProcResult arBuild = runCommand({selfHost->native.string(), "build-native", libSrc.string(), "--target",
-                                               "x86_64-linux-elf", "--emit-staticlib", "-o", libAr.string()});
+        const ProcResult arBuild = runCommand(
+            {selfHost->native.string(), "build-native", libSrc.string(), "--emit-staticlib", "-o", libAr.string()});
         ASSERT_EQ(arBuild.exitCode, 0) << arBuild.stderrText;
         EXPECT_TRUE(arBuild.stderrText.empty()) << arBuild.stderrText;
     }
@@ -4931,9 +4944,9 @@ fn main() -> i32 needs Alloc {
     EXPECT_EQ(natRun.exitCode, cRun.exitCode);
     EXPECT_EQ(natRun.stdoutText, cRun.stdoutText);
 
-    if (StriaTest::hasExecutableInPath("objdump")) {
-        const ProcResult disRes = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
-                                              "--adjust-vma=0x400000", natBin.string()});
+    if (StriaTest::hasGnuObjdump()) {
+        const ProcResult disRes = runCommand({StriaTest::findGnuObjdump(), "-D", "-b", "binary", "-m", "i386:x86-64",
+                                              "-M", "intel", "--adjust-vma=0x400000", natBin.string()});
         ASSERT_EQ(disRes.exitCode, 0) << disRes.stderrText;
         const size_t p1 = disRes.stdoutText.find("0x51a9d1");
         ASSERT_NE(p1, std::string::npos) << "expected entry sentinel 0x51a9d1 in hot_bag_scan";
@@ -5436,9 +5449,9 @@ fn main() -> i32 needs Alloc {
     ASSERT_EQ(cRun.exitCode, 0) << cRun.stderrText;
     EXPECT_EQ(natRun.stdoutText, cRun.stdoutText);
 
-    if (StriaTest::hasExecutableInPath("objdump")) {
-        const ProcResult disRes = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
-                                              "--adjust-vma=0x400000", okNat.string()});
+    if (StriaTest::hasGnuObjdump()) {
+        const ProcResult disRes = runCommand({StriaTest::findGnuObjdump(), "-D", "-b", "binary", "-m", "i386:x86-64",
+                                              "-M", "intel", "--adjust-vma=0x400000", okNat.string()});
         ASSERT_EQ(disRes.exitCode, 0) << disRes.stderrText;
         // Verify versioned counted `for` struct-Vec loop emits direct SIB stores, zero bounds traps, and a 2-byte jne.
         const size_t markPos = disRes.stdoutText.find("0x13579bdf");
@@ -8100,9 +8113,9 @@ fn main() -> i32 needs Alloc {
     EXPECT_EQ(natRun.stdoutText, cRun.stdoutText);
     EXPECT_EQ(dbgRun.stdoutText, cRun.stdoutText);
 
-    if (StriaTest::hasExecutableInPath("objdump")) {
-        const ProcResult disRes = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
-                                              "--adjust-vma=0x400000", natBin.string()});
+    if (StriaTest::hasGnuObjdump()) {
+        const ProcResult disRes = runCommand({StriaTest::findGnuObjdump(), "-D", "-b", "binary", "-m", "i386:x86-64",
+                                              "-M", "intel", "--adjust-vma=0x400000", natBin.string()});
         ASSERT_EQ(disRes.exitCode, 0) << disRes.stderrText;
 
         // Verify ret_xmm2_probe returns in xmm0 and xmm1 without a hidden sret store through rdi.
@@ -8500,9 +8513,9 @@ fn main() -> i32 needs Alloc {
     EXPECT_EQ(natRun.stdoutText, cRun.stdoutText);
     EXPECT_EQ(dbgRun.stdoutText, cRun.stdoutText);
 
-    if (StriaTest::hasExecutableInPath("objdump")) {
-        const ProcResult disRes = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
-                                              "--adjust-vma=0x400000", natBin.string()});
+    if (StriaTest::hasGnuObjdump()) {
+        const ProcResult disRes = runCommand({StriaTest::findGnuObjdump(), "-D", "-b", "binary", "-m", "i386:x86-64",
+                                              "-M", "intel", "--adjust-vma=0x400000", natBin.string()});
         ASSERT_EQ(disRes.exitCode, 0) << disRes.stderrText;
 
         const std::pair<const char*, const char*> loopSentinels[] = {
@@ -8962,9 +8975,9 @@ fn main() -> i32 {
     EXPECT_NE(ovfCRun.exitCode, 0);
     EXPECT_NE(ovfCRun.stderrText.find("overflow"), std::string::npos) << ovfCRun.stderrText;
 
-    if (StriaTest::hasExecutableInPath("objdump")) {
-        const ProcResult disRes = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
-                                              "--adjust-vma=0x400000", natBin.string()});
+    if (StriaTest::hasGnuObjdump()) {
+        const ProcResult disRes = runCommand({StriaTest::findGnuObjdump(), "-D", "-b", "binary", "-m", "i386:x86-64",
+                                              "-M", "intel", "--adjust-vma=0x400000", natBin.string()});
         ASSERT_EQ(disRes.exitCode, 0) << disRes.stderrText;
 
         // Verify nested float inline loop emits zero calls and zero float spills or reloads to [rbp-...].
@@ -9221,9 +9234,9 @@ fn main() -> i32 {
     EXPECT_EQ(dbgRun.stdoutText, cRun.stdoutText);
     EXPECT_EQ(natRun.stdoutText.rfind("0\n", 0U), 0U) << natRun.stdoutText;
 
-    if (StriaTest::hasExecutableInPath("objdump")) {
-        const ProcResult disRes = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
-                                              "--adjust-vma=0x400000", natBin.string()});
+    if (StriaTest::hasGnuObjdump()) {
+        const ProcResult disRes = runCommand({StriaTest::findGnuObjdump(), "-D", "-b", "binary", "-m", "i386:x86-64",
+                                              "-M", "intel", "--adjust-vma=0x400000", natBin.string()});
         ASSERT_EQ(disRes.exitCode, 0) << disRes.stderrText;
 
         // Constant unsigned 32-bit div/rem must emit zero div instructions.

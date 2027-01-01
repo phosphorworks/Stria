@@ -34,7 +34,7 @@ void collectCompilerBinaries(std::vector<std::string>& outBins)
 {
     outBins.clear();
     outBins.emplace_back(STRIA_BOOTSTRAP_BIN_PATH);
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
     const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
     outBins.push_back(selfHost->native.string());
@@ -480,7 +480,7 @@ TEST(ComptimeReflectionTest, FieldsVariantsAttrsAndGenericDescribeParity)
     EXPECT_NE(expectedStdout.find("extra=col_hp:inner_val:var_quit:choice_empty:2:1:ok"), std::string::npos)
         << expectedStdout;
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
     {
         const auto selfHost = StriaTest::ensureSelfHostNative();
         ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
@@ -716,7 +716,7 @@ TEST(ComptimeReflectionTest, SevenTargetCheckParity)
     }
 }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 TEST(ComptimeReflectionTest, ParallelNativeEmissionDeterminism)
 {
     const ScopedSetEnv pinStd("STRIA_STD_DIR", (std::filesystem::path(STRIA_SOURCE_DIR) / "std").string());
@@ -894,7 +894,7 @@ TEST(ComptimeReflectionTest, ModuleCacheAndBuildCacheInvalidation)
             {bin, "check", "--incremental", "--cache-dir", cacheDir.string(), mainPath.string()}, cacheEnv);
         ASSERT_EQ(c2.exitCode, 0) << c2.stderrText << c2.stdoutText;
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
         if (bi > 0U) {
             const auto outBin = tmp.path() / ("cache_native_" + std::to_string(bi));
             const ProcResult b1 = runCommandWithEnv(

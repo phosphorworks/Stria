@@ -26,7 +26,7 @@ using StriaSelfHost::addActiveSanitizerFlags;
 using StriaTest::ProcResult;
 using StriaTest::runCommand;
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 
 using StriaSelfHost::extractJsonUint;
 

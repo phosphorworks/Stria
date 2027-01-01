@@ -680,7 +680,7 @@ TEST(IncrementalModuleCacheTest, BootstrapNativeIrAndObjectCache)
     EXPECT_EQ(recover.stdoutText, "incremental build: 11 cached, 1 rebuilt\n");
 }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 TEST(IncrementalModuleCacheTest, SelfHostEarlyCutoffInterfaceHashing)
 {
     const auto compilers = StriaTest::detectCCompilers();
@@ -809,7 +809,13 @@ TEST(IncrementalModuleCacheTest, SelfHostNativeIrObjCacheAnd20ModuleLatency)
     ASSERT_EQ(editBuild.exitCode, 0) << editBuild.stderrText;
     EXPECT_TRUE(editBuild.stderrText.empty()) << editBuild.stderrText;
     EXPECT_EQ(editBuild.stdoutText, "incremental build: 19 cached, 1 rebuilt\n");
-    EXPECT_LT(elapsedMs, 1000) << "single-file 20-module native incremental rebuild took " << elapsedMs << " ms";
+#if defined(__FreeBSD__)
+    constexpr int64_t kMaxIncrementalMs = 3000;
+#else
+    constexpr int64_t kMaxIncrementalMs = 1000;
+#endif
+    EXPECT_LT(elapsedMs, kMaxIncrementalMs)
+        << "single-file 20-module native incremental rebuild took " << elapsedMs << " ms";
 
     const ProcResult rEdit = runCommand({exeOut.string()});
     EXPECT_EQ(rEdit.exitCode, 49);

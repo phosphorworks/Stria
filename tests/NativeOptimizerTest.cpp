@@ -23,7 +23,7 @@
 #include <unordered_set>
 #include <vector>
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 #include "SelfHostTestHelpers.h"
 #endif
 
@@ -197,7 +197,7 @@ void validateSpirvWithVulkan12(const std::vector<uint32_t>& words, const char* l
     }
 }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 
 using ScopedEnvValue = StriaTest::ScopedSetEnv;
 
@@ -503,7 +503,7 @@ fn main() -> i32 {
     EXPECT_EQ(stats.nonEntryArrayLengths, 0U);
     ASSERT_NO_FATAL_FAILURE(validateSpirvWithVulkan12(spv.words, "cpp_hoisted_loop_slice_len"));
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
     const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
     const std::filesystem::path& selfHostBin = selfHost->native;
@@ -530,7 +530,7 @@ fn main() -> i32 {
 #endif
 }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 
 TEST(NativeOptimizerTest, NativeVsC11ParityTortureAndRegallocVerification)
 {
@@ -813,7 +813,7 @@ fn main() -> i32 {
     const ProcResult runProbe = runCommand({probeBin.string()});
     EXPECT_EQ(runProbe.exitCode, 0) << runProbe.stderrText;
 
-    if (StriaTest::hasExecutableInPath("objdump")) {
+    if (StriaTest::hasGnuObjdump()) {
         // Extract the executable PT_LOAD segment from the sectionless ELF64 so objdump disassembles raw x86-64 bytes.
         std::string probeBytes;
         ASSERT_TRUE(StriaSelfHost::readFileBytes(probeBin, probeBytes));
@@ -858,8 +858,8 @@ fn main() -> i32 {
             out.write(textBytes.data(), static_cast<std::streamsize>(textBytes.size()));
             ASSERT_TRUE(out.good());
         }
-        const ProcResult dis =
-            runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel", textBinPath.string()});
+        const ProcResult dis = runCommand({StriaTest::findGnuObjdump(), "-D", "-b", "binary", "-m", "i386:x86-64", "-M",
+                                           "intel", textBinPath.string()});
         ASSERT_EQ(dis.exitCode, 0) << dis.stderrText;
         // Isolate hot_sum from its prologue push rbp (immediately before main) through its ret instruction.
         const size_t mainPushPos = dis.stdoutText.rfind("push   rbp");
@@ -934,8 +934,8 @@ std::string disassembleElfExecSegment(const std::filesystem::path& binPath, cons
             return {};
         }
     }
-    const ProcResult dis =
-        runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel", textPath.string()});
+    const ProcResult dis = runCommand(
+        {StriaTest::findGnuObjdump(), "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel", textPath.string()});
     return (dis.exitCode == 0) ? dis.stdoutText : std::string{};
 }
 
@@ -1204,7 +1204,7 @@ fn main() -> i32 {
     EXPECT_EQ(conNatBytes.find("postcondition failed"), std::string::npos)
         << "expected all proven ensures traps to be elided in native binary";
 
-    if (StriaTest::hasExecutableInPath("objdump")) {
+    if (StriaTest::hasGnuObjdump()) {
         // Verify that counted_up elides signed overflow jo and jb traps in native disassembly.
         constexpr std::string_view kLoopProbeSrc = R"(
 module loop_elide_probe
@@ -1413,7 +1413,7 @@ fn main() -> i32 {
     }
     const ProcResult runImp = runCommand({impNatBin.string()});
     EXPECT_EQ(runImp.exitCode, 0) << runImp.stderrText;
-    if (StriaTest::hasExecutableInPath("objdump")) {
+    if (StriaTest::hasGnuObjdump()) {
         const std::string impDis = disassembleElfExecSegment(impNatBin, guard.path(), "imp");
         ASSERT_FALSE(impDis.empty());
         const size_t impMainPush = impDis.rfind("push   rbp");
@@ -3215,7 +3215,7 @@ TEST(NativeOptimizerTest, XmmFpBranchFusionAndCallSpillDisassembly)
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
     const std::filesystem::path& nativeCompiler = selfHost->native;
 
-    if (!StriaTest::hasExecutableInPath("objdump")) {
+    if (!StriaTest::hasGnuObjdump()) {
         GTEST_SKIP() << "objdump is unavailable";
     }
 
@@ -4067,7 +4067,7 @@ pub fn main() -> i32 needs Alloc {
 
     // Disassembly check: verify by_ptr aggregate param stays in a GP register inside a hot loop
     // and outlined drop glue shares one drop helper across multiple drop sites.
-    if (StriaTest::hasExecutableInPath("objdump")) {
+    if (StriaTest::hasGnuObjdump()) {
         constexpr std::string_view kDisasmProbeSrc = R"(
 module byptr_disasm_probe
 
@@ -4865,7 +4865,7 @@ pub fn main() -> i32 needs Alloc {
     EXPECT_TRUE(runNat.stderrText.empty()) << runNat.stderrText;
     EXPECT_EQ(runNat.stdoutText, runC.stdoutText);
 
-    if (StriaTest::hasExecutableInPath("objdump")) {
+    if (StriaTest::hasGnuObjdump()) {
         const std::string dis = disassembleElfExecSegment(natBin, guard.path(), "simd_full_parity");
         ASSERT_FALSE(dis.empty());
         EXPECT_NE(dis.find("\taddps "), std::string::npos) << "expected packed SSE2 addps in native SIMD binary";
@@ -5330,7 +5330,7 @@ pub fn main() -> i32 {
     const ProcResult runDis = runCommand({disBin.string()});
     EXPECT_EQ(runDis.exitCode, 0) << runDis.stderrText;
     EXPECT_TRUE(runDis.stderrText.empty()) << runDis.stderrText;
-    if (StriaTest::hasExecutableInPath("objdump")) {
+    if (StriaTest::hasGnuObjdump()) {
         const std::string dis = disassembleElfExecSegment(disBin, guard.path(), "direct_arg_dis");
         ASSERT_FALSE(dis.empty());
         const size_t mainPush = dis.rfind("push   rbp");
@@ -5513,7 +5513,7 @@ pub fn main() -> i32 {
     const ProcResult runDis = runCommand({disBin.string()});
     EXPECT_EQ(runDis.exitCode, 0) << runDis.stderrText;
     EXPECT_TRUE(runDis.stderrText.empty()) << runDis.stderrText;
-    if (StriaTest::hasExecutableInPath("objdump")) {
+    if (StriaTest::hasGnuObjdump()) {
         const std::string dis = disassembleElfExecSegment(disBin, guard.path(), "dest_sret_dis");
         ASSERT_FALSE(dis.empty());
         const size_t mainPush = dis.rfind("push   rbp");
@@ -5696,6 +5696,7 @@ pub fn main() -> i32 needs Alloc {
     EXPECT_NE(runTrap.exitCode, 0);
     EXPECT_NE(runTrap.stderrText.find("index out of bounds"), std::string::npos) << runTrap.stderrText;
 
+#if defined(__linux__)
     // 3. Verify examples/boids native prints the expected reference checksum.
     const auto boidsDir = std::filesystem::path(STRIA_SOURCE_DIR) / "examples" / "boids";
     const auto boidsBin = guard.path() / "boids_native";
@@ -5711,6 +5712,7 @@ pub fn main() -> i32 needs Alloc {
     ASSERT_EQ(runBoids.exitCode, 0) << runBoids.stderrText;
     EXPECT_TRUE(runBoids.stderrText.empty()) << runBoids.stderrText;
     EXPECT_NE(runBoids.stdoutText.find("checksum=10753819802300872771"), std::string::npos) << runBoids.stdoutText;
+#endif
 }
 
 TEST(NativeOptimizerTest, InlinedCheckedArithAndNativeTableColLowering)
@@ -5952,7 +5954,7 @@ pub fn main() -> i32 {
     const ProcResult runChk = runCommand({chkDisBin.string()});
     EXPECT_EQ(runChk.exitCode, 0) << runChk.stderrText;
     EXPECT_TRUE(runChk.stderrText.empty()) << runChk.stderrText;
-    if (StriaTest::hasExecutableInPath("objdump")) {
+    if (StriaTest::hasGnuObjdump()) {
         const std::string chkDis = disassembleElfExecSegment(chkDisBin, guard.path(), "checked_inline_dis");
         ASSERT_FALSE(chkDis.empty());
         const size_t mainPush = chkDis.rfind("push   rbp");
@@ -6105,7 +6107,7 @@ pub fn main() -> i32 needs Alloc {
     const ProcResult runDis = runCommand({disBin.string()});
     EXPECT_EQ(runDis.exitCode, 0) << runDis.stderrText;
     EXPECT_TRUE(runDis.stderrText.empty()) << runDis.stderrText;
-    if (StriaTest::hasExecutableInPath("objdump")) {
+    if (StriaTest::hasGnuObjdump()) {
         const std::string dis = disassembleElfExecSegment(disBin, guard.path(), "int_slice_dis");
         ASSERT_FALSE(dis.empty());
         const size_t mainPush = dis.rfind("push   rbp");

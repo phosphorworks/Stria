@@ -218,6 +218,16 @@ fn program_uses_c_only_caps(in sr: sema.SemaResult) -> bool {
     false
 }
 
+fn program_uses_host_c_only_features(in sr: sema.SemaResult) -> bool {
+    if target.os == .FreeBSD {
+        if (Vec.len(sr.thread_spawns) > 0usize) or (Vec.len(sr.types.join_handle_types) > 0usize) or
+            (Vec.len(sr.types.weak_lock_types) > 0usize) {
+            return true
+        }
+    }
+    false
+}
+
 pub fn collect_manifest_native_link_libs(in prog: modules.Program, inout dst: Vec[String]) needs Alloc {
     if !prog.has_manifest {
         return
@@ -1103,8 +1113,10 @@ pub fn store_dirty_native_module_caches(
     in mod_ir_hit: Vec[u8],
     cache_dir: Str,
     emit_mod_elf_objs: bool,
+    is_freebsd: bool,
 ) needs Alloc {
     let rm = rvsdg.build_and_optimize(pool, strings, sr)
+    let osabi = if is_freebsd { obj_formats.ELF_OSABI_FREEBSD } else { obj_formats.ELF_OSABI_SYSV }
     for mi in 0usize..Vec.len(fps) {
         if (mi < Vec.len(mod_ir_hit)) and (mod_ir_hit[mi] != 0u8) {
             continue
@@ -1117,7 +1129,7 @@ pub fn store_dirty_native_module_caches(
             var scratch_diags = diag.new()
             match emit_native_cx.emit_module_x86_64_object_payload(prog, pool, strings, sr, fps[mi].module_id, inout scratch_diags) {
                 .Some(payload) => {
-                    match obj_formats.build_elf64_object(payload, obj_formats.ELF_EM_X86_64, obj_formats.ELF_OSABI_SYSV) {
+                    match obj_formats.build_elf64_object(payload, obj_formats.ELF_EM_X86_64, osabi) {
                         .Some(obj_bytes) => {
                             let mk = String.as_str(fps[mi].module_cache_key)
                             let op = module_cache.native_object_cache_path(cache_dir, mk)
@@ -1507,7 +1519,7 @@ fn build_single_artifact(
     }
 
     let uses_ffi = program_uses_ffi(prog, pool, strings, sr)
-    let needs_c = has_c_only_flags or uses_ffi
+    let needs_c = has_c_only_flags or uses_ffi or program_uses_host_c_only_features(sr)
     let use_c = if backend_mode == cli_test.BACKEND_C {
         true
     } else if backend_mode == cli_test.BACKEND_NATIVE {
@@ -1701,8 +1713,9 @@ fn build_single_artifact(
         }
     }
     if (Vec.len(diags.items) == 0usize) and want_inc and has_cache_dir and has_mod_fps and (!uses_ffi) {
-        let emit_mod_objs = (target_triple == "x86_64-linux-elf") and (!emit_staticlib) and (!emit_sharedlib)
-        store_dirty_native_module_caches(prog, pool, strings, sr, mod_fps, mod_hit, String.as_str(cache_dir), emit_mod_objs)
+        let is_freebsd = target_triple == "x86_64-freebsd-elf"
+        let emit_mod_objs = ((target_triple == "x86_64-linux-elf") or is_freebsd) and (!emit_staticlib) and (!emit_sharedlib)
+        store_dirty_native_module_caches(prog, pool, strings, sr, mod_fps, mod_hit, String.as_str(cache_dir), emit_mod_objs, is_freebsd)
     }
     if want_inc {
         let total_mods = Vec.len(prog.modules)
@@ -1861,7 +1874,7 @@ pub fn run_build(args: view [Str]) -> i32 needs Alloc, Tasks {
     var out_path = ""
     var has_out = false
     var backend_mode: u8 = cli_test.BACKEND_AUTO
-    var target_triple = "x86_64-linux-elf"
+    var target_triple = target_info.host_native_target_triple()
     var has_target = false
     var emit_kind: u8 = EMIT_EXE
     var emit_obj = false
@@ -2364,7 +2377,7 @@ pub fn run_run(args: view [Str]) -> i32 needs Alloc, Tasks {
         let cache_req = build_cache.BuildCacheRequest.{
             command: String.from_str("run"),
             backend: String.from_str(if pre_use_c { "c" } else { "native" }),
-            target_triple: String.from_str(if pre_use_c { "" } else { "x86_64-linux-elf" }),
+            target_triple: String.from_str(if pre_use_c { "" } else { target_info.host_native_target_triple() }),
             emit_kind: String.from_str("exe"),
             emit_obj: false,
             release_mode: release_mode,
@@ -2421,7 +2434,7 @@ pub fn run_run(args: view [Str]) -> i32 needs Alloc, Tasks {
     } else if backend_mode == cli_test.BACKEND_NATIVE {
         false
     } else {
-        has_c_only_flags or uses_ffi
+        has_c_only_flags or uses_ffi or program_uses_host_c_only_features(sr)
     }
 
     let tmp_dir = match os.make_temp_dir("stria_run") {
@@ -2473,7 +2486,7 @@ pub fn run_run(args: view [Str]) -> i32 needs Alloc, Tasks {
     } else {
         var link_opts = emit_native.default_native_link_options()
         link_opts.emit_debug_info = debug_info
-        let out_bytes = emit_native_bytes_with_options_sm_parallel_with_jobs(pool, strings, sr, sm, "x86_64-linux-elf", false, link_opts, eff_jobs, inout diags)
+        let out_bytes = emit_native_bytes_with_options_sm_parallel_with_jobs(pool, strings, sr, sm, target_info.host_native_target_triple(), false, link_opts, eff_jobs, inout diags)
         if diag.has_errors(diags) {
             let _ = os.remove_dir_all(tmp_s)
             let report = diag.render_human(diags, sm)
@@ -2529,7 +2542,7 @@ fn run_single_test_target(in opts: cli_test.TestCliOptions) -> i32 needs Alloc, 
     } else {
         opts.has_cc or ast_ffi
     }
-    let final_use_c = use_c or ((opts.backend_mode == cli_test.BACKEND_AUTO) and (program_uses_ffi(prep.prog, pool, strings, prep.sr) or program_uses_c_only_caps(prep.sr)))
+    let final_use_c = use_c or ((opts.backend_mode == cli_test.BACKEND_AUTO) and (program_uses_ffi(prep.prog, pool, strings, prep.sr) or program_uses_c_only_caps(prep.sr) or program_uses_host_c_only_features(prep.sr)))
 
     let tmp_dir = match os.make_temp_dir("stria_test") {
         .Some(d) => move d,
@@ -2577,7 +2590,7 @@ fn run_single_test_target(in opts: cli_test.TestCliOptions) -> i32 needs Alloc, 
         }
     } else {
         let test_link_opts = emit_native.default_native_link_options()
-        let out_bytes = emit_native_bytes_with_options_sm_parallel_with_jobs(pool, strings, prep.sr, sm, "x86_64-linux-elf", false, test_link_opts, opts.jobs, inout diags)
+        let out_bytes = emit_native_bytes_with_options_sm_parallel_with_jobs(pool, strings, prep.sr, sm, target_info.host_native_target_triple(), false, test_link_opts, opts.jobs, inout diags)
         if diag.has_errors(diags) or (Vec.len(out_bytes) == 0usize) {
             let _ = os.remove_dir_all(tmp_s)
             if diag.has_errors(diags) {

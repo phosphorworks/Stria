@@ -1025,7 +1025,7 @@ TEST(BuiltinsNumericParityTest, BootstrapCompilerParity)
     runNegativeSuite(STRIA_BOOTSTRAP_BIN_PATH, guard.path() / "neg_boot");
 }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 
 TEST(BuiltinsNumericParityTest, SelfHostC11Parity)
 {
@@ -1097,6 +1097,6 @@ TEST(BuiltinsNumericParityTest, SelfHostNativeBackendParity)
     }
 }
 
-#endif // defined(__linux__) && defined(__x86_64__)
+#endif // (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 
 } // namespace BuiltinsNumericParityDetail

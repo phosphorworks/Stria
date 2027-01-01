@@ -2638,7 +2638,7 @@ int main(int argc, char** argv)
     if (cmd == "build-native") {
         std::string inputPath;
         std::string outputPath;
-        std::string targetArg = "x86_64-linux-elf";
+        std::string targetArg(Stria::hostNativeTargetTriple());
         std::string cacheDirArg;
         std::string depfilePath;
         bool depfileFlag = false;
@@ -3085,7 +3085,7 @@ int main(int argc, char** argv)
                              "--emit-sharedlib, or --backend=native\n";
                 return 1;
             }
-            const std::string useTarget = hasTargetFlag ? targetArg : std::string("x86_64-linux-elf");
+            const std::string useTarget = hasTargetFlag ? targetArg : std::string(Stria::hostNativeTargetTriple());
             auto parsedTarget = Stria::parseNativeTarget(useTarget);
             if (!parsedTarget) {
                 std::cerr << "stria " << cmd << ": " << parsedTarget.error() << '\n';

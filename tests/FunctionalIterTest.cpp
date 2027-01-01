@@ -1179,7 +1179,7 @@ TEST(FunctionalIterTest, CppCompilerNegativeDiagnostics)
     runNegativeSuite(STRIA_BIN_PATH, guard.path());
 }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 
 TEST(FunctionalIterTest, SelfHostC11PositiveAndNegativeParity)
 {
@@ -1269,6 +1269,6 @@ TEST(FunctionalIterTest, SelfHostNativeBackendParity)
     EXPECT_NE(cIterRes.stdoutText.find("0 failed"), std::string::npos) << cIterRes.stdoutText;
 }
 
-#endif // defined(__linux__) && defined(__x86_64__)
+#endif // (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 
 } // namespace FunctionalIterDetail

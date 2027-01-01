@@ -5,7 +5,7 @@
 
 #include <gtest/gtest.h>
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 #include "SelfHostTestHelpers.h"
 
 #include <algorithm>
@@ -23,7 +23,7 @@
 
 namespace NativeLirBackendDetail {
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 
 using StriaTest::ProcResult;
 using StriaTest::runCommand;
@@ -63,7 +63,11 @@ void assertNativeAndCParity(const std::filesystem::path& nativeCompiler, const s
 
 std::string disassembleNativeBinary(const std::filesystem::path& binPath)
 {
-    const ProcResult disRes = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
+    const std::string objdumpBin = StriaTest::findGnuObjdump();
+    if (objdumpBin.empty()) {
+        return {};
+    }
+    const ProcResult disRes = runCommand({objdumpBin, "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
                                           "--adjust-vma=0x400000", binPath.string()});
     if (disRes.exitCode != 0) {
         return {};
@@ -87,7 +91,7 @@ void assertNativeTrap(const std::filesystem::path& nativeCompiler, const std::fi
                           {{"PATH", std::string("")}, {"STRIA_STD_DIR", stdDirString()}});
     ASSERT_EQ(nativeBuild.exitCode, 0) << "native build stderr:\n" << nativeBuild.stderrText;
 
-    if (requireCallInMainWindow && StriaTest::hasExecutableInPath("objdump")) {
+    if (requireCallInMainWindow && StriaTest::hasGnuObjdump()) {
         const std::string dis = disassembleNativeBinary(nativeBin);
         ASSERT_FALSE(dis.empty());
         const std::string_view mainWin = extractWindowBetweenSentinels(dis, "0x61616161", "0x62626262");
@@ -255,7 +259,7 @@ fn main() -> i32 {
 
     assertNativeAndCParity(selfHost->native, guard.path(), "lir_int", kSrc);
 
-    if (StriaTest::hasExecutableInPath("objdump")) {
+    if (StriaTest::hasGnuObjdump()) {
         const std::string dis = disassembleNativeBinary(guard.path() / "lir_int_native");
         ASSERT_FALSE(dis.empty());
         const std::string_view narrowWin = extractWindowBetweenSentinels(dis, "0x5151", "0x5252");
@@ -329,7 +333,7 @@ fn main() -> i32 {
 
     assertNativeAndCParity(selfHost->native, guard.path(), "lir_flt", kSrc);
 
-    if (StriaTest::hasExecutableInPath("objdump")) {
+    if (StriaTest::hasGnuObjdump()) {
         const std::string dis = disassembleNativeBinary(guard.path() / "lir_flt_native");
         ASSERT_FALSE(dis.empty());
         const std::string_view fnWin = extractWindowBetweenSentinels(dis, "0x55555555", "0x56565656");
@@ -416,7 +420,7 @@ fn main() -> i32 {
 
     assertNativeAndCParity(selfHost->native, guard.path(), "lir_cf", kSrc);
 
-    if (StriaTest::hasExecutableInPath("objdump")) {
+    if (StriaTest::hasGnuObjdump()) {
         const std::string dis = disassembleNativeBinary(guard.path() / "lir_cf_native");
         ASSERT_FALSE(dis.empty());
         const std::string_view fnWin = extractWindowBetweenSentinels(dis, "0x57575757", "0x58585858");
@@ -506,10 +510,10 @@ fn main() -> i32 needs Alloc {
 
     assertNativeAndCParity(selfHost->native, guard.path(), "lir_bfly", kSrc);
 
-    if (StriaTest::hasExecutableInPath("objdump")) {
+    if (StriaTest::hasGnuObjdump()) {
         const auto binPath = guard.path() / "lir_bfly_native";
-        const ProcResult disRes = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
-                                              "--adjust-vma=0x400000", binPath.string()});
+        const ProcResult disRes = runCommand({StriaTest::findGnuObjdump(), "-D", "-b", "binary", "-m", "i386:x86-64",
+                                              "-M", "intel", "--adjust-vma=0x400000", binPath.string()});
         ASSERT_EQ(disRes.exitCode, 0) << disRes.stderrText;
 
         const std::string_view fnDis = extractWindowBetweenSentinels(disRes.stdoutText, "0x51515151", "0x52525252");
@@ -661,7 +665,7 @@ fn main() -> i32 {
 
     assertNativeAndCParity(selfHost->native, guard.path(), "lir_pressure", kSrc);
 
-    if (StriaTest::hasExecutableInPath("objdump")) {
+    if (StriaTest::hasGnuObjdump()) {
         const std::string dis = disassembleNativeBinary(guard.path() / "lir_pressure_native");
         ASSERT_FALSE(dis.empty());
         const std::string_view fnWin = extractWindowBetweenSentinels(dis, "0x59595959", "0x5a5a5a5a");
@@ -780,7 +784,7 @@ fn main() -> i32 needs Alloc {
 
     assertNativeAndCParity(selfHost->native, guard.path(), "lir_interop", kSrc);
 
-    if (StriaTest::hasExecutableInPath("objdump")) {
+    if (StriaTest::hasGnuObjdump()) {
         const std::string dis = disassembleNativeBinary(guard.path() / "lir_interop_native");
         ASSERT_FALSE(dis.empty());
         const std::string_view fnWin = extractWindowBetweenSentinels(dis, "0x5b5b5b5b", "0x5c5c5c5c");
@@ -1195,7 +1199,7 @@ fn main() -> i32 {
 
     assertNativeAndCParity(selfHost->native, guard.path(), "lir_struct_sroa", kSrc);
 
-    if (StriaTest::hasExecutableInPath("objdump")) {
+    if (StriaTest::hasGnuObjdump()) {
         const std::string dis = disassembleNativeBinary(guard.path() / "lir_struct_sroa_native");
         ASSERT_FALSE(dis.empty());
         const std::string_view fnWin = extractWindowBetweenSentinels(dis, "0x61616161", "0x62626262");
@@ -1280,7 +1284,7 @@ fn main() -> i32 needs Alloc {
 
     assertNativeAndCParity(selfHost->native, guard.path(), "lir_vec_str", kSrc);
 
-    if (StriaTest::hasExecutableInPath("objdump")) {
+    if (StriaTest::hasGnuObjdump()) {
         const std::string dis = disassembleNativeBinary(guard.path() / "lir_vec_str_native");
         ASSERT_FALSE(dis.empty());
         const std::string_view fnWin = extractWindowBetweenSentinels(dis, "0x63636363", "0x64646464");
@@ -1565,7 +1569,7 @@ fn main() -> i32 needs Alloc {
 
     assertNativeAndCParity(selfHost->native, guard.path(), "lir_opt_err", kSrc);
 
-    if (StriaTest::hasExecutableInPath("objdump")) {
+    if (StriaTest::hasGnuObjdump()) {
         const std::string dis = disassembleNativeBinary(guard.path() / "lir_opt_err_native");
         ASSERT_FALSE(dis.empty());
         const std::string_view fnWin = extractWindowBetweenSentinels(dis, "0x65656565", "0x66666666");
@@ -1869,7 +1873,7 @@ fn main() -> i32 {
         EXPECT_NE(qSelf.stdoutText.find("\"kind\":\"Catch\""), std::string::npos) << qSelf.stdoutText;
     }
 
-    if (StriaTest::hasExecutableInPath("objdump")) {
+    if (StriaTest::hasGnuObjdump()) {
         const std::string dis = disassembleNativeBinary(guard.path() / "lir_rot_catch_native");
         ASSERT_FALSE(dis.empty());
         const auto pos1 = dis.find("0x61a10006");
@@ -2125,7 +2129,7 @@ fn main() -> i32 needs Alloc {
 
     assertNativeAndCParity(selfHost->native, guard.path(), "lir_bc7_r15", kSrc);
 
-    if (StriaTest::hasExecutableInPath("objdump")) {
+    if (StriaTest::hasGnuObjdump()) {
         const std::string dis = disassembleNativeBinary(guard.path() / "lir_bc7_r15_native");
         ASSERT_FALSE(dis.empty());
         const auto pos1 = dis.find("0x62a20003");
@@ -2676,7 +2680,7 @@ fn main() -> i32 {
 
     assertNativeAndCParity(selfHost->native, guard.path(), "lir_fabs_tail", kSrc);
 
-    if (StriaTest::hasExecutableInPath("objdump")) {
+    if (StriaTest::hasGnuObjdump()) {
         const std::string dis = disassembleNativeBinary(guard.path() / "lir_fabs_tail_native");
         ASSERT_FALSE(dis.empty());
         const std::string_view fnWin = extractWindowBetweenSentinels(dis, "0x63636363", "0x64646464");
@@ -2775,7 +2779,7 @@ fn main() -> i32 {
 
     assertNativeAndCParity(selfHost->native, guard.path(), "lir_slice_const_in", kSrc);
 
-    if (StriaTest::hasExecutableInPath("objdump")) {
+    if (StriaTest::hasGnuObjdump()) {
         const std::string dis = disassembleNativeBinary(guard.path() / "lir_slice_const_in_native");
         ASSERT_FALSE(dis.empty());
         const std::string_view fnWin = extractWindowBetweenSentinels(dis, "0x65656565", "0x66666666");
@@ -3192,7 +3196,7 @@ fn main() -> i32 needs Alloc {
 
     assertNativeAndCParity(selfHost->native, guard.path(), "lir_bulk_unswitch", kSrc);
 
-    if (StriaTest::hasExecutableInPath("objdump")) {
+    if (StriaTest::hasGnuObjdump()) {
         const std::string dis = disassembleNativeBinary(guard.path() / "lir_bulk_unswitch_native");
         ASSERT_FALSE(dis.empty());
         const std::string_view fnWin = extractWindowBetweenSentinels(dis, "0x69696969", "0x6a6a6a6a");
@@ -4368,7 +4372,7 @@ fn main() -> i32 {
     const auto cBin = guard.path() / "lir_fma_frame_c11";
     const auto softBin = guard.path() / "lir_fma_frame_soft";
 
-    if (StriaTest::hasExecutableInPath("objdump")) {
+    if (StriaTest::hasGnuObjdump()) {
         const std::string dis = disassembleNativeBinary(natBin);
         ASSERT_FALSE(dis.empty());
         const size_t startPos = dis.find("0x67676767");
@@ -4686,7 +4690,7 @@ fn main() -> i32 needs Alloc {
 
     assertNativeAndCParity(selfHost->native, guard.path(), "lir_table_test", kSrc);
 
-    if (StriaTest::hasExecutableInPath("objdump")) {
+    if (StriaTest::hasGnuObjdump()) {
         const std::string dis = disassembleNativeBinary(guard.path() / "lir_table_test_native");
         ASSERT_FALSE(dis.empty());
         const std::string_view fnWin = extractWindowBetweenSentinels(dis, "0x72727272", "0x73737373");
@@ -4910,7 +4914,7 @@ fn main() -> i32 needs Alloc {
 
     assertNativeAndCParity(selfHost->native, guard.path(), "lir_fmt_test", kSrc);
 
-    if (StriaTest::hasExecutableInPath("objdump")) {
+    if (StriaTest::hasGnuObjdump()) {
         const std::string dis = disassembleNativeBinary(guard.path() / "lir_fmt_test_native");
         ASSERT_FALSE(dis.empty());
         const std::string_view fnWin = extractWindowBetweenSentinels(dis, "0x74747474", "0x75757575");
@@ -5097,7 +5101,7 @@ fn main() -> i32 needs Alloc {
 
     assertNativeAndCParity(selfHost->native, guard.path(), "lir_scratch_test", kSrc);
 
-    if (StriaTest::hasExecutableInPath("objdump")) {
+    if (StriaTest::hasGnuObjdump()) {
         const std::string dis = disassembleNativeBinary(guard.path() / "lir_scratch_test_native");
         ASSERT_FALSE(dis.empty());
         const std::string_view fnWin = extractWindowBetweenSentinels(dis, "0x76767676", "0x77777777");
@@ -5262,7 +5266,7 @@ fn main() -> i32 needs Alloc {
 
     assertNativeAndCParity(selfHost->native, guard.path(), "lir_vec_cont_test", kSrc);
 
-    if (StriaTest::hasExecutableInPath("objdump")) {
+    if (StriaTest::hasGnuObjdump()) {
         const std::string dis = disassembleNativeBinary(guard.path() / "lir_vec_cont_test_native");
         ASSERT_FALSE(dis.empty());
         const std::string_view fnWin = extractWindowBetweenSentinels(dis, "0x78787878", "0x79797979");
@@ -5486,7 +5490,7 @@ fn main() -> i32 {
 
     assertNativeAndCParity(selfHost->native, guard.path(), "lir_num_endian", kSrc);
 
-    if (StriaTest::hasExecutableInPath("objdump")) {
+    if (StriaTest::hasGnuObjdump()) {
         const std::string dis = disassembleNativeBinary(guard.path() / "lir_num_endian_native");
         ASSERT_FALSE(dis.empty());
         const std::string_view fnWin = extractWindowBetweenSentinels(dis, "0x61616161", "0x62626262");
@@ -5749,7 +5753,7 @@ fn main() -> i32 needs Alloc {
 
     assertNativeAndCParity(selfHost->native, guard.path(), "lir_slice_mem_cf", kSrc);
 
-    if (StriaTest::hasExecutableInPath("objdump")) {
+    if (StriaTest::hasGnuObjdump()) {
         const std::string dis = disassembleNativeBinary(guard.path() / "lir_slice_mem_cf_native");
         ASSERT_FALSE(dis.empty());
         const std::string_view fnWin = extractWindowBetweenSentinels(dis, "0x63636363", "0x64646464");
@@ -5803,7 +5807,7 @@ fn main() -> i32 needs Alloc {
     EXPECT_TRUE(bvRun.stderrText.empty()) << bvRun.stderrText;
     const uint64_t expectedBreakVal = ((((5ULL ^ 0x67676767ULL) + 0x11223344ULL) + 21ULL) + 50ULL) ^ 0x68686868ULL;
     EXPECT_EQ(bvRun.stdoutText, std::to_string(expectedBreakVal) + "\n");
-    if (StriaTest::hasExecutableInPath("objdump")) {
+    if (StriaTest::hasGnuObjdump()) {
         const std::string dis = disassembleNativeBinary(bvNat);
         ASSERT_FALSE(dis.empty());
         const std::string_view fnWin = extractWindowBetweenSentinels(dis, "0x67676767", "0x68686868");
@@ -5902,8 +5906,8 @@ fn exercise_sys_and_tco(seed: u64) -> u64 {
     let expect_bt: u64 = ((750000u64 ^ 0x6B6B_6B6Bu64) +% u64.from(lir_folded)) ^ 0x6C6C_6C6Cu64
     assert((c0 == 42) and (s0 == 31250125000u64) and (ev == expect_ev) and (od == expect_ev) and (bt == expect_bt))
 
-    // Direct Linux syscall (getpid = 39), slice_ptr, mut_slice_ptr, cstr_ptr, raw_copy, entropy, signal flag.
-    let pid = Sys.syscall0(39i64)
+    // Direct OS syscall (getpid = 39 on Linux, 20 on FreeBSD), slice_ptr, mut_slice_ptr, cstr_ptr, raw_copy, entropy, signal flag.
+    let pid = Sys.syscall0(if target.os == .FreeBSD { 20i64 } else { 39i64 })
     assert(pid > 0i64)
     let cs: CStr = "ok_sys"
     let cp = Sys.cstr_ptr(cs)
@@ -5941,7 +5945,7 @@ fn exercise_sys_and_tco(seed: u64) -> u64 {
 
 fn main() -> i32 {
     io.print("res=")
-    let seed: u64 = if Sys.syscall0(39i64) > 0i64 { 7u64 } else { 0u64 }
+    let seed: u64 = if Sys.syscall0(if target.os == .FreeBSD { 20i64 } else { 39i64 }) > 0i64 { 7u64 } else { 0u64 }
     io.println(exercise_sys_and_tco(seed))
     0
 }
@@ -5966,7 +5970,7 @@ fn main() -> i32 {
     EXPECT_FALSE(cr.stdoutText.empty());
     EXPECT_EQ(nr.stdoutText, cr.stdoutText);
 
-    if (StriaTest::hasExecutableInPath("objdump")) {
+    if (StriaTest::hasGnuObjdump()) {
         const std::string dis = disassembleNativeBinary(natBin);
         ASSERT_FALSE(dis.empty());
         const std::string_view fnWin = extractWindowBetweenSentinels(dis, "0x65656565", "0x66666666");
@@ -6387,7 +6391,7 @@ pub fn main() -> i32 needs Alloc {
     EXPECT_FALSE(runC.stdoutText.empty());
     EXPECT_EQ(runNat.stdoutText, runC.stdoutText);
 
-    if (StriaTest::hasExecutableInPath("objdump")) {
+    if (StriaTest::hasGnuObjdump()) {
         const std::string dis = disassembleNativeBinary(natBin);
         ASSERT_FALSE(dis.empty());
         const std::string_view fnWin = extractWindowBetweenSentinels(dis, "0x51515151", "\tret");
@@ -6597,7 +6601,7 @@ pub fn main() -> i32 {
     EXPECT_FALSE(runC.stdoutText.empty());
     EXPECT_EQ(runNat.stdoutText, runC.stdoutText);
 
-    if (StriaTest::hasExecutableInPath("objdump")) {
+    if (StriaTest::hasGnuObjdump()) {
         const std::string dis = disassembleNativeBinary(natBin);
         ASSERT_FALSE(dis.empty());
         const std::string_view hotWin = extractWindowBetweenSentinels(dis, "0x53535353", "\tret");
@@ -7854,6 +7858,6 @@ ffi_modules = ["main"]
     }
 }
 
-#endif // defined(__linux__) && defined(__x86_64__)
+#endif // (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 
 } // namespace NativeLirBackendDetail

@@ -16,7 +16,7 @@
 #include <string_view>
 #include <vector>
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -25,7 +25,7 @@
 
 namespace SelfHostBootstrapDetail {
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 
 using StriaSelfHost::buildStandaloneProgram;
 using StriaSelfHost::copyDirExcludingCache;

@@ -382,7 +382,7 @@ TEST(CLibraryEmitTest, StaticLibCdylibAndSelfHostHeadersWorkWithStrictC11AndCpp2
         }
     }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
     // 4. Emit C library TU and header via the self-hosted compiler and run C11/C++23 consumers.
     {
         const auto selfHost = StriaTest::ensureSelfHostNative();
@@ -779,7 +779,7 @@ int main()
     EXPECT_NE(buildHdrEmptyEq.exitCode, 0);
     EXPECT_FALSE(buildHdrEmptyEq.stderrText.empty());
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
     // Verify self-hosted compiler parity on edge header, W_CLIB_SKIPPED_FN warning, prefix sanitization, and CLI
     // checks.
     {

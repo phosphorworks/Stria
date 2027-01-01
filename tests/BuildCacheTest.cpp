@@ -482,7 +482,7 @@ TEST(BuildCacheTest, BootstrapBuildNativeRunCheckInvalidationNoCacheReadOnlyAndF
     EXPECT_EQ(ffiR2.stdoutText, "202\n");
 }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 TEST(BuildCacheTest, SelfHostBuildNativeRunCheckInvalidationNoCacheReadOnlyAndFfiBypass)
 {
     const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");

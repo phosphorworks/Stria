@@ -1098,7 +1098,7 @@ TEST(SpirvGraphicsShaderTest, ComputeSpirv15UnifiedBindingsSpirvValAndCpuDispatc
     EXPECT_NE(qr.human.find("@compute compute_spv15.sample_and_reduce"), std::string::npos);
 }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 TEST(SpirvGraphicsShaderTest, SelfHostC11NativeParitySpirvValToolingAndNegatives)
 {
     const auto selfHost = StriaTest::ensureSelfHostNative();

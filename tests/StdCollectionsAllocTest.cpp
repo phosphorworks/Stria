@@ -398,7 +398,7 @@ TEST(StdCollectionsAllocTest, BootstrapC11EndToEndZeroLeaks)
     compileAndRunStrictC11(cPath, guard.path(), "collections-alloc-algo-ok\n", "coll_alloc_boot");
 }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 
 TEST(StdCollectionsAllocTest, SelfHostC11AndInlineTestsParity)
 {
@@ -477,6 +477,6 @@ TEST(StdCollectionsAllocTest, SelfHostNativeX86_64EndToEndZeroLeaks)
     EXPECT_EQ(runRes.stdoutText, "collections-alloc-algo-ok\n");
 }
 
-#endif // defined(__linux__) && defined(__x86_64__)
+#endif // (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 
 } // namespace StdCollectionsAllocTestDetail

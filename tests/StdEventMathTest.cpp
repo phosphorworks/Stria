@@ -220,7 +220,7 @@ constexpr const char* kStdSubmodules[] = {
 
 TEST(StdEventMathTest, InlineTestsPassForEventMathAndCNode)
 {
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
     const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
     const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
@@ -236,7 +236,7 @@ TEST(StdEventMathTest, InlineTestsPassForEventMathAndCNode)
             stem.resize(stem.size() - 6);
         }
         const std::string modFilter = "std/" + stem + "::";
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
         const ProcResult res = StriaSelfHost::runStdModuleInlineTests(selfHost->native, stdDir / mod, modFilter);
 #else
         const ProcResult res =
@@ -306,7 +306,7 @@ TEST(StdEventMathTest, RejectsInvalidBorrowMovesAndMutViewAliasing)
     }
 }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 TEST(StdEventMathTest, SelfHostNativeChecksAndEmitsEventMathAndCNode)
 {
     const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
@@ -1116,7 +1116,7 @@ TEST(StdEventMathTest, StdMathLibmReferenceAccuracyC11AndNative)
     const auto c11Bits = parseBitLines(cRun.stdoutText);
     verifyAll(c11Bits, "stria-bootstrap-c11");
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
     // 2. Self-hosted native x86-64 ELF64 verification and bit-exact parity with C11.
     const auto selfHost = StriaTest::ensureSelfHostNative(compilers[0]);
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();

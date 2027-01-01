@@ -376,7 +376,7 @@ for s in samples:
 
 TEST(StdSpecUnicodeRegexEncodingTest, InlineTestsPassForUnicodeNorm)
 {
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
     const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
     const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
@@ -387,7 +387,7 @@ TEST(StdSpecUnicodeRegexEncodingTest, InlineTestsPassForUnicodeNorm)
 #endif
 
     const std::string modFilter = "std/unicode/norm::";
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
     const ProcResult res =
         StriaSelfHost::runStdModuleInlineTests(selfHost->native, stdDir / "unicode/norm.stria", modFilter);
 #else
@@ -487,7 +487,7 @@ TEST(StdSpecUnicodeRegexEncodingTest, UnicodeCrossValidationMatchesPythonOracle)
     EXPECT_EQ(striaRes.stdoutText, pyRes.stdoutText);
 }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 TEST(StdSpecUnicodeRegexEncodingTest, SelfHostChecksSixTargetsAndRunsC11AndNativeElf64)
 {
     const auto compilers = StriaTest::detectCCompilers();

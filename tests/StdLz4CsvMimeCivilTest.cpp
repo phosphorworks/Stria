@@ -852,7 +852,7 @@ fn main() needs Alloc {
     EXPECT_EQ(runRes.stdoutText, "tzif-interop-ok\n");
 }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 TEST(StdLz4CsvMimeCivilTest, SelfHostNativeCrossTargetsAndNativeElf64)
 {
     const auto compilers = StriaTest::detectCCompilers();

@@ -1429,7 +1429,7 @@ TEST(CliWorkflowTest, DepfileEmissionEscapingCacheRefreshAndValidation)
 
     ASSERT_NO_FATAL_FAILURE(verifyDepfileWorkflowForCompiler(STRIA_BIN_PATH, guard.path() / "bootstrap", cc));
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
     const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
     ASSERT_NO_FATAL_FAILURE(verifyDepfileWorkflowForCompiler(selfHost->native.string(), guard.path() / "selfhost", cc));
@@ -1769,7 +1769,7 @@ test "add works" {
     const auto testRes = StriaTest::runCommand({STRIA_BIN_PATH, "test", "--jobs=2", srcFile.string()});
     ASSERT_EQ(testRes.exitCode, 0) << testRes.stdoutText << testRes.stderrText;
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
     const auto tinyNatSrc = guard.path() / "tiny_nat.stria";
     ASSERT_TRUE(StriaTest::writeTextFile(tinyNatSrc, "module tiny_nat\nfn main() -> i32 { 0 }\n"));
     const auto tinyNatOut = guard.path() / "tiny_nat_bin";

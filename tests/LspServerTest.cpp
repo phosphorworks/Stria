@@ -9,7 +9,7 @@
 #include "Source.h"
 #include "TestHelpers.h"
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 #include <fcntl.h>
 #endif
 
@@ -1517,7 +1517,7 @@ TEST(LspServerTest, CodeActionsPropagateMissingNeedsAndUnhandledFails)
         "fail \"msg\"");
 }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 TEST(LspServerTest, SelfHostShaderGpuAndSamplerCompletionParity)
 {
     using namespace LspServerTestDetail;

@@ -14,7 +14,7 @@
 #include <string_view>
 #include <vector>
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 #include <arpa/inet.h>
 #include <cerrno>
 #include <fcntl.h>
@@ -1593,7 +1593,7 @@ TEST(StdCryptoTlsX509ConformanceTest, BootstrapC11EndToEndCryptoTlsX509Conforman
     }
 }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 
 void runOpenSslChecked(const std::vector<std::string>& args)
 {

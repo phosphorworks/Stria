@@ -7,7 +7,7 @@
 
 #include <gtest/gtest.h>
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -20,7 +20,7 @@
 
 namespace SelfHostCliWorkflowsDetail {
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 
 using StriaSelfHost::copyDirExcludingCache;
 using StriaSelfHost::readFileBytes;
@@ -2124,6 +2124,6 @@ test "total sum is nonzero" {
     ASSERT_NO_FATAL_FAILURE(verifyCli(selfHost->native.string(), "selfhost", true));
 }
 
-#endif // defined(__linux__) && defined(__x86_64__)
+#endif // (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 
 } // namespace SelfHostCliWorkflowsDetail

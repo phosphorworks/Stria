@@ -698,7 +698,7 @@ TEST(CppExportAbiTest, OpaqueHandlesSlicesErrorsCallbacksC11AndCpp23)
         }
     }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
     // Self-hosted compiler full parity: staticlib, C header, C++23 header, and strict C11/C++23 consumers.
     {
         const auto selfHost = StriaTest::ensureSelfHostNative();
@@ -1083,7 +1083,7 @@ int main()
         EXPECT_EQ(rr.stdoutText, expectedOut);
     }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
     {
         const auto selfHost = StriaTest::ensureSelfHostNative();
         ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
@@ -1285,7 +1285,7 @@ TEST(CppExportAbiTest, CppHeaderCliValidationAndCacheInvalidation)
 
     ASSERT_NO_FATAL_FAILURE(checkCache(STRIA_BOOTSTRAP_BIN_PATH, "cache_boot"));
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
     {
         const auto selfHost = StriaTest::ensureSelfHostNative();
         ASSERT_TRUE(selfHost.has_value()) << selfHost.error();

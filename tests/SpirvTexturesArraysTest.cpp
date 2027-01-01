@@ -1068,7 +1068,7 @@ TEST(SpirvTexturesArraysTest, BootstrapNegativeDiagnostics)
     }
 }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 TEST(SpirvTexturesArraysTest, SelfHostByteParitySpirvValNativeElfAndNegatives)
 {
     const auto selfHost = StriaTest::ensureSelfHostNative();
