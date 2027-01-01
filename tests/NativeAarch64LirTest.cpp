@@ -3523,4 +3523,243 @@ ffi_modules = ["main"]
         NativeAarch64LirDetail::verifyGuardedQemuParity(projDir, linuxBin, guard.path(), "a64_lir_perf_pr_a"));
 }
 
+TEST(NativeAarch64LirTest, Aarch64LirDeepNestedCyclicAndLargeAggTypeGraphParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const std::string stdDir = selfHost->stdDir.string();
+
+    const auto tmpDir = StriaTest::makeUniqueTempDir("stria_a64_lir_deep_cyclic_");
+    ASSERT_FALSE(tmpDir.empty());
+    const StriaTest::TempDirGuard guard(tmpDir);
+    const auto srcPath = guard.path() / "a64_deep_cyclic.stria";
+
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, R"stria(module main
+
+import std/core as core
+import std/io as io
+import std/mem as mem
+
+struct CountingAlloc {
+    inner: mem.FixedBufferAllocator,
+    alloc_calls: usize,
+    free_calls: usize,
+    cur_live: usize,
+}
+
+impl CountingAlloc {
+    pub fn new(byte_cap: usize) -> CountingAlloc needs Alloc {
+        CountingAlloc.{
+            inner: mem.FixedBufferAllocator.new(byte_cap),
+            alloc_calls: 0usize,
+            free_calls: 0usize,
+            cur_live: 0usize,
+        }
+    }
+}
+
+impl mem.Allocator for CountingAlloc {
+    pub fn alloc(inout self: Self, size: usize, align: usize) -> mem.AllocBlock fails mem.AllocError {
+        self.alloc_calls = self.alloc_calls + 1usize
+        self.cur_live = self.cur_live + 1usize
+        mem.FixedBufferAllocator.alloc(inout self.inner, size, align)?
+    }
+
+    pub fn realloc(
+        inout self: Self,
+        block: mem.AllocBlock,
+        new_size: usize,
+        new_align: usize,
+    ) -> mem.AllocBlock fails mem.AllocError {
+        mem.FixedBufferAllocator.realloc(inout self.inner, block, new_size, new_align)?
+    }
+
+    pub fn free(inout self: Self, block: mem.AllocBlock) fails mem.AllocError {
+        self.free_calls = self.free_calls + 1usize
+        self.cur_live = self.cur_live - 1usize
+        mem.FixedBufferAllocator.free(inout self.inner, block)?
+    }
+
+    pub fn read_bytes(in self: Self, block: mem.AllocBlock, offset: usize, inout dst: view mut [u8]) fails mem.AllocError {
+        mem.FixedBufferAllocator.read_bytes(in self.inner, block, offset, inout dst)?
+    }
+
+    pub fn write_bytes(inout self: Self, block: mem.AllocBlock, offset: usize, src: view [u8]) fails mem.AllocError {
+        mem.FixedBufferAllocator.write_bytes(inout self.inner, block, offset, src)?
+    }
+}
+
+struct D01 { leaf: u32 }
+struct D02 { arr: [D01; 2] }
+struct D04 { pair: (D02, u32) }
+struct D06 { opt: Option[D04] }
+struct D08 { items: Vec[D06] }
+struct D10 { label: String, inner: D08 }
+struct D11 { elems: [D10; 1] }
+struct D13 { group: Vec[D11] }
+struct D15 { holder: D13, tick: u32 }
+struct D16 { world: D15 }
+struct D17 { session: D16, paused: bool }
+
+enum ProcState {
+    Menu,
+    Sleep,
+    Starve,
+    Active,
+}
+
+struct DeepManager {
+    game: Option[D17],
+    state: ProcState,
+}
+
+impl DeepManager {
+    pub fn wake_from_sleep(inout self: Self) {
+        match self.state {
+            .Sleep | .Starve => {
+                match core.replace(inout self.game, Option.[D17].None) {
+                    .Some(g_val) => {
+                        var g = move g_val
+                        g.session.world.tick = g.session.world.tick + 10u32
+                        self.state = ProcState.Active
+                        self.game = Option.[D17].Some(move g)
+                    }
+                    .None => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+struct TreeNode {
+    val: i64,
+    children: Vec[TreeNode],
+}
+
+fn sum_tree(in node: TreeNode) -> i64 {
+    var acc = node.val
+    let n = Vec.len(node.children)
+    for i in 0usize..n {
+        acc = acc + sum_tree(in node.children[i])
+    }
+    acc
+}
+
+struct LargeBuf {
+    words: [u64; 20000],
+    tag: u64,
+}
+
+fn touch_large_buf(inout b: LargeBuf, seed: u64) -> u64 {
+    b.words[0usize] = seed + 1u64
+    b.words[19999usize] = seed + 2u64
+    b.tag = seed + 3u64
+    b.words[0usize] + b.words[19999usize] + b.tag
+}
+
+fn main() -> i32 needs Alloc {
+    var ca = CountingAlloc.new(131072usize)
+    var mgr_tick: u32 = 0u32
+    var tree_sum: i64 = 0i64
+    with Alloc = ca {
+        var d08_items = Vec.[D06].new()
+        Vec.push(inout d08_items, D06.{ opt: Option.[D04].Some(D04.{ pair: (D02.{ arr: [D01.{ leaf: 5u32 }, D01.{ leaf: 7u32 }] }, 3u32) }) })
+        var d13_group = Vec.[D11].new()
+        Vec.push(inout d13_group, D11.{ elems: [D10.{ label: String.from_str("rw"), inner: D08.{ items: move d08_items } }] })
+        var mgr = DeepManager.{
+            game: Option.[D17].Some(D17.{
+                session: D16.{ world: D15.{ holder: D13.{ group: move d13_group }, tick: 32u32 } },
+                paused: false,
+            }),
+            state: ProcState.Sleep,
+        }
+        DeepManager.wake_from_sleep(inout mgr)
+        match core.replace(inout mgr.game, Option.[D17].None) {
+            .Some(g) => { mgr_tick = g.session.world.tick }
+            .None => {}
+        }
+
+        var c0 = Vec.[TreeNode].new()
+        Vec.push(inout c0, TreeNode.{ val: 11i64, children: Vec.[TreeNode].new() })
+        Vec.push(inout c0, TreeNode.{ val: 19i64, children: Vec.[TreeNode].new() })
+        var root = TreeNode.{ val: 7i64, children: move c0 }
+        tree_sum = sum_tree(in root)
+    }
+    assert(ca.alloc_calls > 0usize)
+    assert(ca.cur_live == 0usize)
+
+    var big = LargeBuf.{ ..zeroed }
+    let big_sum = touch_large_buf(inout big, 100u64)
+
+    let out = String.fmt("ok {} {} {}", mgr_tick, tree_sum, big_sum)
+    io.println(String.as_str(out))
+    0
+}
+)stria"));
+
+    std::filesystem::path linuxBin;
+    for (const std::string_view target : {"aarch64-linux-elf", "aarch64-freebsd-elf", "aarch64-macos-macho"}) {
+        const auto bin1 = guard.path() / ("a64_deep_cyclic_" + std::string(target));
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::compileAarch64(selfHost->native, srcPath, target, bin1, false));
+        std::string bytes1;
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyAarch64Container(bin1, target, false, bytes1));
+        std::string binDis;
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyDisasmClean(bin1, target, binDis));
+
+        const auto bin2 = guard.path() / ("a64_deep_cyclic_" + std::string(target) + "_2");
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::compileAarch64(selfHost->native, srcPath, target, bin2, false));
+        std::string bytes2;
+        ASSERT_TRUE(NativeAarch64LirDetail::readBinaryFile(bin2, bytes2));
+        EXPECT_EQ(bytes1, bytes2) << target;
+        if (target == "aarch64-linux-elf") {
+            linuxBin = bin1;
+        }
+    }
+
+    ASSERT_NO_FATAL_FAILURE(
+        NativeAarch64LirDetail::verifyGuardedQemuParity(srcPath, linuxBin, guard.path(), "a64_deep_cyclic"));
+
+    // Verify unsupported layouts nested past depth 16 still fail closed on AArch64.
+    const auto badPackedSrc = guard.path() / "a64_deep_packed_reject.stria";
+    const auto badPackedBin = guard.path() / "a64_deep_packed_reject_bin";
+    ASSERT_TRUE(StriaTest::writeTextFile(badPackedSrc, R"stria(module main
+
+@packed
+struct BadLeaf { a: u8, b: u32 }
+struct N01 { x: BadLeaf }
+struct N02 { x: N01 }
+struct N03 { x: N02 }
+struct N04 { x: N03 }
+struct N05 { x: N04 }
+struct N06 { x: N05 }
+struct N07 { x: N06 }
+struct N08 { x: N07 }
+struct N09 { x: N08 }
+struct N10 { x: N09 }
+struct N11 { x: N10 }
+struct N12 { x: N11 }
+struct N13 { x: N12 }
+struct N14 { x: N13 }
+struct N15 { x: N14 }
+struct N16 { x: N15 }
+struct N17 { x: N16 }
+struct N18 { x: N17 }
+
+fn touch(inout w: N18) -> u8 { w.x.x.x.x.x.x.x.x.x.x.x.x.x.x.x.x.x.x.a }
+
+fn main() -> i32 {
+    var w = N18.{ ..zeroed }
+    i32.from(touch(inout w))
+}
+)stria"));
+    const StriaTest::ProcResult bBad =
+        StriaTest::runCommandWithEnv({selfHost->native.string(), "build-native", "--no-cache", "--target",
+                                      "aarch64-linux-elf", badPackedSrc.string(), "-o", badPackedBin.string()},
+                                     {{"STRIA_STD_DIR", stdDir}, {"PATH", std::string("")}});
+    EXPECT_NE(bBad.exitCode, 0);
+    EXPECT_NE(bBad.stderrText.find("E_EMIT_AARCH64"), std::string::npos) << bBad.stderrText;
+}
+
 #endif // defined(__linux__) && defined(__x86_64__)

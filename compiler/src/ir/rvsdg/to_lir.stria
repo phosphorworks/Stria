@@ -128,7 +128,7 @@ fn is_lir_simd_vec(in tp: types.TypePool, ty: u32) -> bool {
 
 fn is_sub_simd(in tp: types.TypePool, ty: u32) -> bool needs Alloc {
     let u = emit_native_model.unwrap_distinct(tp, ty)
-    (types.kind_of(tp, u) == types.TK_SIMD_VEC) and (!is_lir_simd_vec(tp, u)) and is_lir_agg_d(tp, u, 0u32)
+    (types.kind_of(tp, u) == types.TK_SIMD_VEC) and (!is_lir_simd_vec(tp, u)) and is_lir_agg(tp, u)
 }
 
 fn simd_vreg_width(in tp: types.TypePool, ty: u32) -> u8 {
@@ -158,12 +158,25 @@ fn is_lir_scalar(in tp: types.TypePool, ty: u32) -> bool {
     is_lir_scalar_gp(tp, ty) or is_lir_scalar_float(tp, ty) or is_lir_simd_vec(tp, ty)
 }
 
-// Checks recursively that a type uses only native-supported concrete layouts.
-fn is_lir_type_layout_ok(in tp: types.TypePool, ty: u32, depth: u32) -> bool needs Alloc {
-    if depth >= 16u32 { return false }
+// Bounds stack-allocated aggregate values safely within signed 32-bit frame displacements.
+const MAX_LIR_AGG_BYTES: u64 = 16777216u64
+
+fn is_lir_layout_compound_kind(k: u8) -> bool {
+    (k == types.TK_STRUCT) or (k == types.TK_ARRAY) or (k == types.TK_TUPLE) or
+        (k == types.TK_OPTION) or (k == types.TK_VIEW_SLICE) or (k == types.TK_VEC) or
+        (k == types.TK_TEMP_VEC) or (k == types.TK_ENUM) or (k == types.TK_ERROR_UNION) or
+        (k == types.TK_TABLE) or (k == types.TK_TABLE_ROW) or (k == types.TK_ATOMIC) or
+        (k == types.TK_ARC_BOX) or (k == types.TK_WEAK_BOX) or (k == types.TK_WEAK_LOCK)
+}
+
+// Checks recursively that a type graph uses only native-supported concrete layouts.
+fn is_lir_type_layout_ok_v(in tp: types.TypePool, ty: u32, inout visited: Vec[u32]) -> bool needs Alloc {
     let u = emit_native_model.unwrap_distinct(tp, ty)
     let k = types.kind_of(tp, u)
     if k == types.TK_BIT_UINT { return false }
+    if !is_lir_layout_compound_kind(k) { return true }
+    if vec_find_u32(visited, u) < Vec.len(visited) { return true }
+    Vec.push(inout visited, u)
     if k == types.TK_STRUCT {
         let sp = usize.from(types.payload_of(tp, u))
         if tp.structs[sp].is_opaque or (tp.structs[sp].layout_kind == types.LAYOUT_PACKED) {
@@ -173,7 +186,7 @@ fn is_lir_type_layout_ok(in tp: types.TypePool, ty: u32, depth: u32) -> bool nee
         if !types.layout_of(tp, u).valid { return false }
         let n = Vec.len(tp.structs[sp].fields)
         for fi in 0usize..n {
-            if !is_lir_type_layout_ok(tp, tp.structs[sp].fields[fi].ty, depth + 1u32) {
+            if !is_lir_type_layout_ok_v(tp, tp.structs[sp].fields[fi].ty, inout visited) {
                 return false
             }
         }
@@ -181,13 +194,13 @@ fn is_lir_type_layout_ok(in tp: types.TypePool, ty: u32, depth: u32) -> bool nee
     }
     if k == types.TK_ARRAY {
         let et = tp.arrays[usize.from(types.payload_of(tp, u))].elem
-        return is_lir_type_layout_ok(tp, et, depth + 1u32)
+        return is_lir_type_layout_ok_v(tp, et, inout visited)
     }
     if k == types.TK_TUPLE {
         let p = usize.from(types.payload_of(tp, u))
         let n = Vec.len(tp.tuples[p].elems)
         for i in 0usize..n {
-            if !is_lir_type_layout_ok(tp, tp.tuples[p].elems[i], depth + 1u32) {
+            if !is_lir_type_layout_ok_v(tp, tp.tuples[p].elems[i], inout visited) {
                 return false
             }
         }
@@ -195,19 +208,19 @@ fn is_lir_type_layout_ok(in tp: types.TypePool, ty: u32, depth: u32) -> bool nee
     }
     if k == types.TK_OPTION {
         let inner = tp.options[usize.from(types.payload_of(tp, u))]
-        return is_lir_type_layout_ok(tp, inner, depth + 1u32)
+        return is_lir_type_layout_ok_v(tp, inner, inout visited)
     }
     if k == types.TK_VIEW_SLICE {
         let et = tp.view_slices[usize.from(types.payload_of(tp, u))].elem
-        return is_lir_type_layout_ok(tp, et, depth + 1u32)
+        return is_lir_type_layout_ok_v(tp, et, inout visited)
     }
     if k == types.TK_VEC {
         let et = tp.vecs[usize.from(types.payload_of(tp, u))]
-        return is_lir_type_layout_ok(tp, et, depth + 1u32)
+        return is_lir_type_layout_ok_v(tp, et, inout visited)
     }
     if k == types.TK_TEMP_VEC {
         let et = tp.temp_vecs[usize.from(types.payload_of(tp, u))]
-        return is_lir_type_layout_ok(tp, et, depth + 1u32)
+        return is_lir_type_layout_ok_v(tp, et, inout visited)
     }
     if k == types.TK_ENUM {
         let ep = usize.from(types.payload_of(tp, u))
@@ -215,7 +228,7 @@ fn is_lir_type_layout_ok(in tp: types.TypePool, ty: u32, depth: u32) -> bool nee
         for vi in 0usize..vn {
             let pn = Vec.len(tp.enums[ep].variants[vi].payloads)
             for pi in 0usize..pn {
-                if !is_lir_type_layout_ok(tp, tp.enums[ep].variants[vi].payloads[pi], depth + 1u32) {
+                if !is_lir_type_layout_ok_v(tp, tp.enums[ep].variants[vi].payloads[pi], inout visited) {
                     return false
                 }
             }
@@ -226,7 +239,7 @@ fn is_lir_type_layout_ok(in tp: types.TypePool, ty: u32, depth: u32) -> bool nee
         let eup = usize.from(types.payload_of(tp, u))
         let vn = Vec.len(tp.error_unions[eup].variants)
         for vi in 0usize..vn {
-            if !is_lir_type_layout_ok(tp, tp.error_unions[eup].variants[vi], depth + 1u32) {
+            if !is_lir_type_layout_ok_v(tp, tp.error_unions[eup].variants[vi], inout visited) {
                 return false
             }
         }
@@ -236,7 +249,7 @@ fn is_lir_type_layout_ok(in tp: types.TypePool, ty: u32, depth: u32) -> bool nee
         let p = usize.from(types.payload_of(tp, u))
         let cn = Vec.len(tp.tables[p].cols)
         for ci in 0usize..cn {
-            if !is_lir_type_layout_ok(tp, tp.tables[p].cols[ci].ty, depth + 1u32) {
+            if !is_lir_type_layout_ok_v(tp, tp.tables[p].cols[ci].ty, inout visited) {
                 return false
             }
         }
@@ -244,35 +257,43 @@ fn is_lir_type_layout_ok(in tp: types.TypePool, ty: u32, depth: u32) -> bool nee
     }
     if k == types.TK_TABLE_ROW {
         let tbl_ty = tp.table_row_targets[usize.from(types.payload_of(tp, u))]
-        return is_lir_type_layout_ok(tp, tbl_ty, depth + 1u32)
+        return is_lir_type_layout_ok_v(tp, tbl_ty, inout visited)
     }
     if k == types.TK_ATOMIC {
         let ety = tp.atomics[usize.from(types.payload_of(tp, u))]
-        return is_lir_type_layout_ok(tp, ety, depth + 1u32)
+        return is_lir_type_layout_ok_v(tp, ety, inout visited)
     }
     if k == types.TK_ARC_BOX {
         let inner = tp.arc_boxes[usize.from(types.payload_of(tp, u))]
-        return is_lir_type_layout_ok(tp, inner, depth + 1u32)
+        return is_lir_type_layout_ok_v(tp, inner, inout visited)
     }
     if k == types.TK_WEAK_BOX {
         let inner = tp.weak_boxes[usize.from(types.payload_of(tp, u))]
-        return is_lir_type_layout_ok(tp, inner, depth + 1u32)
+        return is_lir_type_layout_ok_v(tp, inner, inout visited)
     }
     if k == types.TK_WEAK_LOCK {
         let inner = tp.weak_locks[usize.from(types.payload_of(tp, u))]
-        return is_lir_type_layout_ok(tp, inner, depth + 1u32)
+        return is_lir_type_layout_ok_v(tp, inner, inout visited)
     }
     true
 }
 
+fn is_lir_type_layout_ok(in tp: types.TypePool, ty: u32) -> bool needs Alloc {
+    let u = emit_native_model.unwrap_distinct(tp, ty)
+    let k = types.kind_of(tp, u)
+    if k == types.TK_BIT_UINT { return false }
+    if !is_lir_layout_compound_kind(k) { return true }
+    var visited = Vec.[u32].new()
+    is_lir_type_layout_ok_v(tp, u, inout visited)
+}
+
 fn is_lir_struct_layout_ok(in tp: types.TypePool, u: u32) -> bool needs Alloc {
     if types.kind_of(tp, u) != types.TK_STRUCT { return false }
-    is_lir_type_layout_ok(tp, u, 0u32)
+    is_lir_type_layout_ok(tp, u)
 }
 
 // Returns true for aggregates supported by LIR value lowering.
-fn is_lir_agg_d(in tp: types.TypePool, ty: u32, depth: u32) -> bool needs Alloc {
-    if depth >= 16u32 { return false }
+fn is_lir_agg_v(in tp: types.TypePool, ty: u32, inout visited: Vec[u32]) -> bool needs Alloc {
     let u = emit_native_model.unwrap_distinct(tp, ty)
     let k = types.kind_of(tp, u)
     if (k == types.TK_STRING) or (k == types.TK_TEMP_STR) or (k == types.TK_BUMP_ARENA) or (k == types.TK_ID) or
@@ -291,117 +312,145 @@ fn is_lir_agg_d(in tp: types.TypePool, ty: u32, depth: u32) -> bool needs Alloc 
     }
     if k == types.TK_CAP_HANDLER {
         let sz = emit_native_model.type_size(tp, u)
-        return (sz > 0u64) and (sz <= 131072u64)
+        return (sz > 0u64) and (sz <= MAX_LIR_AGG_BYTES)
     }
     if k == types.TK_ATOMIC {
         let ety = emit_native_model.unwrap_distinct(tp, tp.atomics[usize.from(types.payload_of(tp, u))])
         let esz = emit_native_model.type_size(tp, ety)
         return is_lir_scalar_gp(tp, ety) and ((esz == 1u64) or (esz == 2u64) or (esz == 4u64) or (esz == 8u64))
     }
+    let is_rec_agg = (k == types.TK_ARC_BOX) or (k == types.TK_WEAK_BOX) or (k == types.TK_WEAK_LOCK) or
+        (k == types.TK_VEC) or (k == types.TK_TEMP_VEC) or (k == types.TK_TABLE) or (k == types.TK_TABLE_ROW) or
+        (k == types.TK_STRUCT) or (k == types.TK_TUPLE) or (k == types.TK_ARRAY) or (k == types.TK_OPTION) or
+        ((k == types.TK_ENUM) and types.enum_has_payload(tp, u)) or (k == types.TK_ERROR_UNION)
+    if !is_rec_agg {
+        return false
+    }
+    if vec_find_u32(visited, u) < Vec.len(visited) { return true }
+    Vec.push(inout visited, u)
     if k == types.TK_ARC_BOX {
         let inner = tp.arc_boxes[usize.from(types.payload_of(tp, u))]
-        return is_lir_value_type_d(tp, inner, depth + 1u32)
+        return is_lir_value_type_v(tp, inner, inout visited)
     }
     if k == types.TK_WEAK_BOX {
         let inner = tp.weak_boxes[usize.from(types.payload_of(tp, u))]
-        return is_lir_value_type_d(tp, inner, depth + 1u32)
+        return is_lir_value_type_v(tp, inner, inout visited)
     }
     if k == types.TK_WEAK_LOCK {
         let inner = tp.weak_locks[usize.from(types.payload_of(tp, u))]
-        return is_lir_value_type_d(tp, inner, depth + 1u32)
+        return is_lir_value_type_v(tp, inner, inout visited)
     }
     if k == types.TK_VEC {
         let ety = tp.vecs[usize.from(types.payload_of(tp, u))]
-        return is_lir_value_type_d(tp, ety, depth + 1u32)
+        return is_lir_value_type_v(tp, ety, inout visited)
     }
     if k == types.TK_TEMP_VEC {
         let ety = tp.temp_vecs[usize.from(types.payload_of(tp, u))]
-        return is_lir_value_type_d(tp, ety, depth + 1u32)
+        return is_lir_value_type_v(tp, ety, inout visited)
     }
     if k == types.TK_TABLE {
-        if !is_lir_type_layout_ok(tp, u, 0u32) { return false }
+        let sz = emit_native_model.type_size(tp, u)
+        if (sz == 0u64) or (sz > MAX_LIR_AGG_BYTES) { return false }
         let p = usize.from(types.payload_of(tp, u))
         let cn = Vec.len(tp.tables[p].cols)
         for ci in 0usize..cn {
-            if !is_lir_value_type_d(tp, tp.tables[p].cols[ci].ty, depth + 1u32) {
+            if !is_lir_value_type_v(tp, tp.tables[p].cols[ci].ty, inout visited) {
                 return false
             }
         }
-        let sz = emit_native_model.type_size(tp, u)
-        return (sz > 0u64) and (sz <= 131072u64)
+        return true
     }
     if k == types.TK_TABLE_ROW {
-        let tbl_ty = tp.table_row_targets[usize.from(types.payload_of(tp, u))]
-        if !is_lir_agg_d(tp, tbl_ty, depth + 1u32) { return false }
         let sz = emit_native_model.type_size(tp, u)
-        return (sz > 0u64) and (sz <= 131072u64)
+        if (sz == 0u64) or (sz > MAX_LIR_AGG_BYTES) { return false }
+        let tbl_ty = emit_native_model.unwrap_distinct(tp, tp.table_row_targets[usize.from(types.payload_of(tp, u))])
+        if types.kind_of(tp, tbl_ty) != types.TK_TABLE { return false }
+        return is_lir_agg_v(tp, tbl_ty, inout visited)
     }
     if k == types.TK_STRUCT {
-        if !is_lir_struct_layout_ok(tp, u) { return false }
         let sp = usize.from(types.payload_of(tp, u))
+        if tp.structs[sp].is_opaque or (tp.structs[sp].layout_kind == types.LAYOUT_PACKED) {
+            return false
+        }
+        if types.struct_has_strided_std140_array(tp, u) { return false }
+        if !types.layout_of(tp, u).valid { return false }
+        let sz = emit_native_model.type_size(tp, u)
+        if (sz == 0u64) or (sz > MAX_LIR_AGG_BYTES) { return false }
         let n = Vec.len(tp.structs[sp].fields)
         for fi in 0usize..n {
-            if !is_lir_value_type_d(tp, tp.structs[sp].fields[fi].ty, depth + 1u32) {
+            if !is_lir_value_type_v(tp, tp.structs[sp].fields[fi].ty, inout visited) {
                 return false
             }
         }
-        let sz = emit_native_model.type_size(tp, u)
-        return (sz > 0u64) and (sz <= 131072u64)
+        return true
     }
     if k == types.TK_TUPLE {
-        if !is_lir_type_layout_ok(tp, u, 0u32) { return false }
+        let sz = emit_native_model.type_size(tp, u)
+        if (sz == 0u64) or (sz > MAX_LIR_AGG_BYTES) { return false }
         let p = usize.from(types.payload_of(tp, u))
         let n = Vec.len(tp.tuples[p].elems)
         for i in 0usize..n {
-            if !is_lir_value_type_d(tp, tp.tuples[p].elems[i], depth + 1u32) {
+            if !is_lir_value_type_v(tp, tp.tuples[p].elems[i], inout visited) {
                 return false
             }
         }
-        let sz = emit_native_model.type_size(tp, u)
-        return (sz > 0u64) and (sz <= 131072u64)
+        return true
     }
     if k == types.TK_ARRAY {
-        if !is_lir_type_layout_ok(tp, u, 0u32) { return false }
-        let ety = tp.arrays[usize.from(types.payload_of(tp, u))].elem
-        if !is_lir_value_type_d(tp, ety, depth + 1u32) { return false }
         let sz = emit_native_model.type_size(tp, u)
-        return (sz > 0u64) and (sz <= 131072u64)
+        if (sz == 0u64) or (sz > MAX_LIR_AGG_BYTES) { return false }
+        let ety = tp.arrays[usize.from(types.payload_of(tp, u))].elem
+        return is_lir_value_type_v(tp, ety, inout visited)
     }
     if k == types.TK_OPTION {
-        if !is_lir_type_layout_ok(tp, u, 0u32) { return false }
-        let inner = tp.options[usize.from(types.payload_of(tp, u))]
-        if !is_lir_value_type_d(tp, inner, depth + 1u32) { return false }
         let sz = emit_native_model.type_size(tp, u)
-        return (sz > 0u64) and (sz <= 131072u64)
+        if (sz == 0u64) or (sz > MAX_LIR_AGG_BYTES) { return false }
+        let inner = tp.options[usize.from(types.payload_of(tp, u))]
+        return is_lir_value_type_v(tp, inner, inout visited)
     }
     if (k == types.TK_ENUM) and types.enum_has_payload(tp, u) {
-        if !is_lir_type_layout_ok(tp, u, 0u32) { return false }
+        let sz = emit_native_model.type_size(tp, u)
+        if (sz == 0u64) or (sz > MAX_LIR_AGG_BYTES) { return false }
         let ep = usize.from(types.payload_of(tp, u))
         let vn = Vec.len(tp.enums[ep].variants)
         for vi in 0usize..vn {
             let pn = Vec.len(tp.enums[ep].variants[vi].payloads)
             for pi in 0usize..pn {
-                if !is_lir_value_type_d(tp, tp.enums[ep].variants[vi].payloads[pi], depth + 1u32) {
+                if !is_lir_value_type_v(tp, tp.enums[ep].variants[vi].payloads[pi], inout visited) {
                     return false
                 }
             }
         }
-        let sz = emit_native_model.type_size(tp, u)
-        return (sz > 0u64) and (sz <= 131072u64)
+        return true
     }
     if k == types.TK_ERROR_UNION {
-        if !is_lir_type_layout_ok(tp, u, 0u32) { return false }
+        let sz = emit_native_model.type_size(tp, u)
+        if (sz == 0u64) or (sz > MAX_LIR_AGG_BYTES) { return false }
         let eup = usize.from(types.payload_of(tp, u))
         let vn = Vec.len(tp.error_unions[eup].variants)
         for vi in 0usize..vn {
-            if !is_lir_value_type_d(tp, tp.error_unions[eup].variants[vi], depth + 1u32) {
+            if !is_lir_value_type_v(tp, tp.error_unions[eup].variants[vi], inout visited) {
                 return false
             }
         }
-        let sz = emit_native_model.type_size(tp, u)
-        return (sz > 0u64) and (sz <= 131072u64)
+        return true
     }
     false
+}
+
+fn is_lir_agg(in tp: types.TypePool, ty: u32) -> bool needs Alloc {
+    let u = emit_native_model.unwrap_distinct(tp, ty)
+    let k = types.kind_of(tp, u)
+    if (k == types.TK_STRING) or (k == types.TK_TEMP_STR) or (k == types.TK_BUMP_ARENA) or (k == types.TK_ID) or
+        (k == types.TK_I128) or (k == types.TK_U128) or (k == types.TK_JOIN_HANDLE) or
+        (k == types.TK_MAT2) or (k == types.TK_MAT3) or (k == types.TK_MAT4) {
+        return true
+    }
+    if emit_native_model.is_unit_or_never(tp, u) or is_lir_scalar(tp, u) or (k == types.TK_STR) or (k == types.TK_VIEW_SLICE) {
+        return false
+    }
+    var visited = Vec.[u32].new()
+    is_lir_agg_v(tp, u, inout visited)
 }
 
 fn is_error_assignable_to(in tp: types.TypePool, src_err: u32, dst_err: u32) -> bool {
@@ -435,37 +484,38 @@ fn is_error_assignable_to(in tp: types.TypePool, src_err: u32, dst_err: u32) -> 
 fn is_lir_byval_agg(in tp: types.TypePool, ty: u32) -> bool needs Alloc {
     let u = emit_native_model.unwrap_distinct(tp, ty)
     if types.needs_drop(tp, u) or types.is_interior_mut(tp, u) { return false }
-    is_lir_agg_d(tp, u, 0u32)
+    is_lir_agg(tp, u)
 }
 
-fn is_lir_slice_d(in tp: types.TypePool, ty: u32, depth: u32) -> bool needs Alloc {
-    if depth >= 16u32 { return false }
+fn is_lir_slice(in tp: types.TypePool, ty: u32) -> bool needs Alloc {
     let u = emit_native_model.unwrap_distinct(tp, ty)
     let k = types.kind_of(tp, u)
     if k == types.TK_STR { return true }
     if k == types.TK_VIEW_SLICE {
         let ety = emit_native_model.slice_elem_type(tp, u)
-        return is_lir_value_type_d(tp, ety, depth + 1u32)
+        var visited = Vec.[u32].new()
+        Vec.push(inout visited, u)
+        return is_lir_value_type_v(tp, ety, inout visited)
     }
     false
-}
-
-fn is_lir_slice(in tp: types.TypePool, ty: u32) -> bool needs Alloc {
-    is_lir_slice_d(tp, ty, 0u32)
 }
 
 fn is_lir_vec(in tp: types.TypePool, ty: u32) -> bool needs Alloc {
     let u = emit_native_model.unwrap_distinct(tp, ty)
     if types.kind_of(tp, u) != types.TK_VEC { return false }
     let ety = tp.vecs[usize.from(types.payload_of(tp, u))]
-    is_lir_value_type_d(tp, ety, 1u32)
+    var visited = Vec.[u32].new()
+    Vec.push(inout visited, u)
+    is_lir_value_type_v(tp, ety, inout visited)
 }
 
 fn is_lir_temp_vec(in tp: types.TypePool, ty: u32) -> bool needs Alloc {
     let u = emit_native_model.unwrap_distinct(tp, ty)
     if types.kind_of(tp, u) != types.TK_TEMP_VEC { return false }
     let ety = tp.temp_vecs[usize.from(types.payload_of(tp, u))]
-    is_lir_value_type_d(tp, ety, 1u32)
+    var visited = Vec.[u32].new()
+    Vec.push(inout visited, u)
+    is_lir_value_type_v(tp, ety, inout visited)
 }
 
 fn is_lir_vec_or_temp(in tp: types.TypePool, ty: u32) -> bool needs Alloc {
@@ -496,7 +546,7 @@ fn is_lir_string_or_temp(in tp: types.TypePool, ty: u32) -> bool {
 
 fn is_lir_table(in tp: types.TypePool, ty: u32) -> bool needs Alloc {
     let u = emit_native_model.unwrap_distinct(tp, ty)
-    (types.kind_of(tp, u) == types.TK_TABLE) and is_lir_agg_d(tp, u, 0u32)
+    (types.kind_of(tp, u) == types.TK_TABLE) and is_lir_agg(tp, u)
 }
 
 fn is_lir_bump_arena(in tp: types.TypePool, ty: u32) -> bool {
@@ -507,22 +557,34 @@ fn is_lir_bump_arena(in tp: types.TypePool, ty: u32) -> bool {
 fn is_lir_array(in tp: types.TypePool, ty: u32) -> bool needs Alloc {
     let u = emit_native_model.unwrap_distinct(tp, ty)
     if types.kind_of(tp, u) != types.TK_ARRAY { return false }
-    is_lir_agg_d(tp, u, 0u32)
+    is_lir_agg(tp, u)
 }
 
-fn is_lir_value_type_d(in tp: types.TypePool, ty: u32, depth: u32) -> bool needs Alloc {
-    if depth >= 16u32 { return false }
+fn is_lir_value_type_v(in tp: types.TypePool, ty: u32, inout visited: Vec[u32]) -> bool needs Alloc {
     let u = emit_native_model.unwrap_distinct(tp, ty)
-    emit_native_model.is_unit_or_never(tp, u) or is_lir_scalar(tp, u) or is_lir_slice_d(tp, u, depth) or is_lir_agg_d(tp, u, depth)
+    if emit_native_model.is_unit_or_never(tp, u) or is_lir_scalar(tp, u) { return true }
+    let k = types.kind_of(tp, u)
+    if k == types.TK_STR { return true }
+    if k == types.TK_VIEW_SLICE {
+        if vec_find_u32(visited, u) < Vec.len(visited) { return true }
+        Vec.push(inout visited, u)
+        return is_lir_value_type_v(tp, emit_native_model.slice_elem_type(tp, u), inout visited)
+    }
+    is_lir_agg_v(tp, u, inout visited)
 }
 
 fn is_lir_value_type(in tp: types.TypePool, ty: u32) -> bool needs Alloc {
-    is_lir_value_type_d(tp, ty, 0u32)
+    let u = emit_native_model.unwrap_distinct(tp, ty)
+    if emit_native_model.is_unit_or_never(tp, u) or is_lir_scalar(tp, u) { return true }
+    let k = types.kind_of(tp, u)
+    if k == types.TK_STR { return true }
+    var visited = Vec.[u32].new()
+    is_lir_value_type_v(tp, u, inout visited)
 }
 
 fn is_lir_borrowed_agg_type(in tp: types.TypePool, ty: u32) -> bool needs Alloc {
     let u = emit_native_model.unwrap_distinct(tp, ty)
-    is_lir_agg_d(tp, u, 0u32) or is_lir_struct_layout_ok(tp, u) or is_lir_vec(tp, u) or is_lir_string(tp, u)
+    is_lir_agg(tp, u) or is_lir_struct_layout_ok(tp, u) or is_lir_vec(tp, u) or is_lir_string(tp, u)
 }
 
 fn is_lir_ret_pair_type(in tp: types.TypePool, ty: u32, ret_abi: u8) -> bool needs Alloc {
@@ -739,7 +801,7 @@ fn fallible_call_ok_err_types(in sr: sema.SemaResult, in g: rvsdg.RvsdgGraph, iv
 }
 
 fn is_const_val_materializable(in sr: sema.SemaResult, val_idx: u32, ty: u32, depth: u32) -> bool {
-    if depth >= 16u32 { return false }
+    if depth >= 64u32 { return false }
     if usize.from(val_idx) >= Vec.len(sr.const_vals) { return false }
     let cv = sr.const_vals[usize.from(val_idx)]
     let u = emit_native_model.unwrap_distinct(sr.types, ty)
@@ -1041,7 +1103,7 @@ fn is_supported_fn_signature(in ctx: LirTargetContext, in sr: sema.SemaResult, f
         if is_readonly_in_agg_param(sr, p.mode, p.ty, p.local_id) {
             continue
         }
-        if ((p.mode == types.PARAM_IN) or (p.mode == types.PARAM_MOVE)) and is_lir_agg_d(sr.types, pty, 0u32) {
+        if ((p.mode == types.PARAM_IN) or (p.mode == types.PARAM_MOVE)) and is_lir_agg(sr.types, pty) {
             continue
         }
         return false
@@ -1742,7 +1804,7 @@ fn gate_check_region(
         }
         if op == rvsdg.OP_SIMD_CONSTRUCT {
             let is_sub_vec = (types.kind_of(sr.types, u_ty) == types.TK_SIMD_VEC) and
-                is_lir_agg_d(sr.types, u_ty, 0u32)
+                is_lir_agg(sr.types, u_ty)
             if ((!is_lir_simd_vec(sr.types, ty)) and (!is_sub_vec)) {
                 gc.ok = false
                 return
@@ -2708,7 +2770,7 @@ fn gate_check_region(
                 cur = g.node_next_in_region[ci]
                 continue
             }
-            if !is_lir_agg_d(sr.types, ty, 0u32) {
+            if !is_lir_agg(sr.types, ty) {
                 gc.ok = false
                 return
             }
@@ -2732,7 +2794,7 @@ fn gate_check_region(
             continue
         }
         if op == rvsdg.OP_ENUM_CONSTRUCT {
-            if !is_lir_agg_d(sr.types, ty, 0u32) {
+            if !is_lir_agg(sr.types, ty) {
                 gc.ok = false
                 return
             }
@@ -3171,7 +3233,7 @@ fn gate_check_region(
             }
             if aop == 0u32 {
                 if (ic != 2u32) or (types.kind_of(sr.types, u_ty) != types.TK_ATOMIC) or
-                    (!is_lir_agg_d(sr.types, u_ty, 0u32)) or
+                    (!is_lir_agg(sr.types, u_ty)) or
                     (!is_lir_scalar_gp(sr.types, g.node_types[usize.from(g.input_pool[is_ + 1usize])])) {
                     gc.ok = false
                     return
@@ -3179,14 +3241,14 @@ fn gate_check_region(
             } else if aop == 1u32 {
                 let aty = emit_native_model.unwrap_distinct(sr.types, g.node_types[usize.from(g.input_pool[is_ + 1usize])])
                 if (ic != 2u32) or (types.kind_of(sr.types, aty) != types.TK_ATOMIC) or
-                    (!is_lir_agg_d(sr.types, aty, 0u32)) or (!is_lir_scalar_gp(sr.types, ty)) {
+                    (!is_lir_agg(sr.types, aty)) or (!is_lir_scalar_gp(sr.types, ty)) {
                     gc.ok = false
                     return
                 }
             } else if (aop >= 2u32) and (aop <= 10u32) {
                 let aty = emit_native_model.unwrap_distinct(sr.types, g.node_types[usize.from(g.input_pool[is_ + 1usize])])
                 if (ic != 3u32) or (types.kind_of(sr.types, aty) != types.TK_ATOMIC) or
-                    (!is_lir_agg_d(sr.types, aty, 0u32)) or
+                    (!is_lir_agg(sr.types, aty)) or
                     (!is_lir_scalar_gp(sr.types, g.node_types[usize.from(g.input_pool[is_ + 2usize])])) or
                     ((aop != 2u32) and (!is_lir_scalar_gp(sr.types, ty))) {
                     gc.ok = false
@@ -3195,7 +3257,7 @@ fn gate_check_region(
             } else if (aop == 11u32) or (aop == 12u32) {
                 let aty = emit_native_model.unwrap_distinct(sr.types, g.node_types[usize.from(g.input_pool[is_ + 1usize])])
                 if (ic != 4u32) or (types.kind_of(sr.types, aty) != types.TK_ATOMIC) or
-                    (!is_lir_agg_d(sr.types, aty, 0u32)) or
+                    (!is_lir_agg(sr.types, aty)) or
                     (!is_lir_scalar_gp(sr.types, g.node_types[usize.from(g.input_pool[is_ + 2usize])])) or
                     (!is_lir_scalar_gp(sr.types, g.node_types[usize.from(g.input_pool[is_ + 3usize])])) or
                     (!is_lir_scalar_gp(sr.types, ty)) {
@@ -3252,7 +3314,7 @@ fn gate_check_region(
             }
             if aop == 0u32 {
                 if (ic != 2u32) or (types.kind_of(sr.types, u_ty) != types.TK_ARC_BOX) or
-                    (!is_lir_agg_d(sr.types, u_ty, 0u32)) {
+                    (!is_lir_agg(sr.types, u_ty)) {
                     gc.ok = false
                     return
                 }
@@ -3260,7 +3322,7 @@ fn gate_check_region(
                 let aty = emit_native_model.unwrap_distinct(sr.types, g.node_types[usize.from(g.input_pool[is_ + 1usize])])
                 let want_k = if aop == 1u32 { types.TK_ARC_BOX } else { types.TK_WEAK_BOX }
                 if (ic != 2u32) or (types.kind_of(sr.types, u_ty) != want_k) or
-                    (types.kind_of(sr.types, aty) != types.TK_ARC_BOX) or (!is_lir_agg_d(sr.types, aty, 0u32)) {
+                    (types.kind_of(sr.types, aty) != types.TK_ARC_BOX) or (!is_lir_agg(sr.types, aty)) {
                     gc.ok = false
                     return
                 }
@@ -3286,13 +3348,13 @@ fn gate_check_region(
             } else if aop == 7u32 {
                 let aty = emit_native_model.unwrap_distinct(sr.types, g.node_types[usize.from(g.input_pool[is_ + 1usize])])
                 if (ic != 2u32) or (types.kind_of(sr.types, u_ty) != types.TK_OPTION) or
-                    (types.kind_of(sr.types, aty) != types.TK_ARC_BOX) or (!is_lir_agg_d(sr.types, u_ty, 0u32)) {
+                    (types.kind_of(sr.types, aty) != types.TK_ARC_BOX) or (!is_lir_agg(sr.types, u_ty)) {
                     gc.ok = false
                     return
                 }
             } else if aop == 8u32 {
                 if (ic != 1u32) or (types.kind_of(sr.types, u_ty) != types.TK_WEAK_BOX) or
-                    (!is_lir_agg_d(sr.types, u_ty, 0u32)) {
+                    (!is_lir_agg(sr.types, u_ty)) {
                     gc.ok = false
                     return
                 }
@@ -3306,13 +3368,13 @@ fn gate_check_region(
             } else if aop == 10u32 {
                 let wty = emit_native_model.unwrap_distinct(sr.types, g.node_types[usize.from(g.input_pool[is_ + 1usize])])
                 if (ic != 2u32) or (types.kind_of(sr.types, u_ty) != types.TK_OPTION) or
-                    (types.kind_of(sr.types, wty) != types.TK_WEAK_BOX) or (!is_lir_agg_d(sr.types, u_ty, 0u32)) {
+                    (types.kind_of(sr.types, wty) != types.TK_WEAK_BOX) or (!is_lir_agg(sr.types, u_ty)) {
                     gc.ok = false
                     return
                 }
             } else if aop == 11u32 {
                 if (ctx.target_os == emit_native_model.TARGET_OS_FREEBSD) or (ic != 2u32) or
-                    (types.kind_of(sr.types, u_ty) != types.TK_WEAK_LOCK) or (!is_lir_agg_d(sr.types, u_ty, 0u32)) {
+                    (types.kind_of(sr.types, u_ty) != types.TK_WEAK_LOCK) or (!is_lir_agg(sr.types, u_ty)) {
                     gc.ok = false
                     return
                 }
@@ -3337,7 +3399,7 @@ fn gate_check_region(
                 return
             }
             let aty = emit_native_model.unwrap_distinct(sr.types, g.node_types[usize.from(g.input_pool[is_ + 1usize])])
-            if (types.kind_of(sr.types, aty) != types.TK_ARC_BOX) or (!is_lir_agg_d(sr.types, aty, 0u32)) {
+            if (types.kind_of(sr.types, aty) != types.TK_ARC_BOX) or (!is_lir_agg(sr.types, aty)) {
                 gc.ok = false
                 return
             }
@@ -3352,7 +3414,7 @@ fn gate_check_region(
             }
             if is_dyn_fn {
                 let fty = emit_native_model.unwrap_distinct(sr.types, g.node_types[usize.from(g.input_pool[is_ + 2usize])])
-                if (types.kind_of(sr.types, fty) != types.TK_FN_TYPE) or (!is_lir_agg_d(sr.types, fty, 0u32)) {
+                if (types.kind_of(sr.types, fty) != types.TK_FN_TYPE) or (!is_lir_agg(sr.types, fty)) {
                     gc.ok = false
                     return
                 }
@@ -3381,7 +3443,7 @@ fn gate_check_region(
                 return
             }
             let lty = emit_native_model.unwrap_distinct(sr.types, g.node_types[usize.from(g.input_pool[is_ + 1usize])])
-            if (types.kind_of(sr.types, lty) != types.TK_WEAK_LOCK) or (!is_lir_agg_d(sr.types, lty, 0u32)) {
+            if (types.kind_of(sr.types, lty) != types.TK_WEAK_LOCK) or (!is_lir_agg(sr.types, lty)) {
                 gc.ok = false
                 return
             }
@@ -3634,7 +3696,7 @@ fn gate_check_region(
             if ((sub == 3u32) or (sub == 4u32)) and ((ic != 3u32) or
                 (!is_lir_scalar_gp(sr.types, g.node_types[usize.from(g.input_pool[is_ + 1usize])])) or
                 (!is_lir_scalar_gp(sr.types, g.node_types[usize.from(g.input_pool[is_ + 2usize])])) or
-                (!is_lir_type_layout_ok(sr.types, pty, 0u32))) {
+                (!is_lir_type_layout_ok(sr.types, pty))) {
                 gc.ok = false
                 return
             }
@@ -4496,7 +4558,7 @@ fn emit_cleanups_down_to(
     is_error: bool,
     depth: u32,
 ) needs Alloc {
-    if (depth >= 16u32) or lo.cur_terminated { return }
+    if (depth >= 64u32) or lo.cur_terminated { return }
     let top = Vec.len(lo.cleanups)
     var i = top
     loop {
@@ -18931,7 +18993,7 @@ pub fn build_optimized_lir_for_lambda(
         } else {
             if (!is_lir_scalar(sr.types, pty)) and (!is_lir_slice(sr.types, pty)) and
                 (!is_readonly_in_agg_param(sr, p.mode, p.ty, p.local_id)) and
-                (!(((p.mode == types.PARAM_IN) or (p.mode == types.PARAM_MOVE)) and is_lir_agg_d(sr.types, pty, 0u32))) {
+                (!(((p.mode == types.PARAM_IN) or (p.mode == types.PARAM_MOVE)) and is_lir_agg(sr.types, pty))) {
                 return Option.[lir.LirFunc].None
             }
             if (p.mode != types.PARAM_IN_BORROW) and

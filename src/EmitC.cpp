@@ -5014,8 +5014,41 @@ private:
         }
     }
 
+    void emitDropHelperDecl(TypeId tid)
+    {
+        if (tid == kErrorType || !m_sema.types.needsDrop(tid)) {
+            return;
+        }
+        const TypeKind k = m_sema.types.kindOf(tid);
+        if (k == TypeKind::String) {
+            m_out << "STRIA_MAYBE_UNUSED static inline void " << dropFnName(tid) << "(stria_string* s);\n";
+            return;
+        }
+        if (k == TypeKind::BumpArena) {
+            m_out << "STRIA_MAYBE_UNUSED static inline void " << dropFnName(tid) << "(stria_bump_arena* a);\n";
+            return;
+        }
+        if (k == TypeKind::Vec) {
+            const TypeId elem = m_sema.types.vecInfo(tid).elem;
+            m_out << "STRIA_MAYBE_UNUSED static inline void " << dropFnName(tid) << "(" << cType(tid) << "* v);\n"
+                  << "STRIA_MAYBE_UNUSED static inline void " << dropFnName(tid) << "_stack(" << cType(tid) << "* v, "
+                  << cType(elem) << "* sbuf);\n";
+            return;
+        }
+        if (k == TypeKind::Table || k == TypeKind::TableRow || k == TypeKind::Struct || k == TypeKind::Tuple
+            || k == TypeKind::Array || k == TypeKind::Option || k == TypeKind::Enum || k == TypeKind::Distinct
+            || k == TypeKind::WeakLock || k == TypeKind::JoinHandle || k == TypeKind::ArcBox || k == TypeKind::WeakBox
+            || k == TypeKind::ErrorUnion) {
+            m_out << "STRIA_MAYBE_UNUSED static inline void " << dropFnName(tid) << "(" << cType(tid) << "* p);\n";
+        }
+    }
+
     void emitDropHelpers()
     {
+        // Forward-declare all drop helpers first so mutually recursive cyclic types compile in C11.
+        for (TypeId tid = 1; tid < m_sema.types.count(); ++tid) {
+            emitDropHelperDecl(tid);
+        }
         std::unordered_set<TypeId> emitted;
         for (TypeId tid = 1; tid < m_sema.types.count(); ++tid) {
             emitDropHelperRecursive(tid, emitted);
