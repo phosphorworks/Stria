@@ -31,6 +31,7 @@ using NativeUtil::unquoteStringLit;
 constexpr uint8_t kRax = 0;
 constexpr uint8_t kRcx = 1;
 constexpr uint8_t kRdx = 2;
+constexpr uint8_t kRbx = 3;
 constexpr uint8_t kRsp = 4;
 constexpr uint8_t kRbp = 5;
 constexpr uint8_t kRsi = 6;
@@ -39,6 +40,7 @@ constexpr uint8_t kR8 = 8;
 constexpr uint8_t kR9 = 9;
 constexpr uint8_t kR10 = 10;
 constexpr uint8_t kR11 = 11;
+constexpr uint8_t kR12 = 12;
 
 constexpr uint8_t kCcNo = 0x1;
 constexpr uint8_t kCcB = 0x2;
@@ -8864,16 +8866,19 @@ private:
                         const uint32_t advanceLbl = m_cb.newLabel();
                         const uint32_t doneLbl = m_cb.newLabel();
 
-                        // Keep (cur_ptr, rem_len) in syscall-preserved registers (rsi, r8).
-                        // FreeBSD cpu_set_syscall_retval clobbers rdx, so reload rdx every iteration.
-                        m_cb.leaRipRodata(kRsi, off);
-                        m_cb.movRI64(kR8, decoded.size());
+                        // Hold (cur_ptr, rem_len) in saved callee-saved registers across syscall.
+                        // FreeBSD/amd64 fast_syscall_common zeroes rdi, rsi, rdx, r8, r9, and r10 on sysretq.
+                        m_cb.pushReg(kRbx);
+                        m_cb.pushReg(kR12);
+                        m_cb.leaRipRodata(kRbx, off);
+                        m_cb.movRI64(kR12, decoded.size());
                         m_cb.bindLabel(loopLbl);
-                        m_cb.testRR(kR8, kR8, true);
+                        m_cb.testRR(kR12, kR12, true);
                         m_cb.jccLabel(kCcE, doneLbl);
                         m_cb.movRI32(kRax, isFreeBsd ? kFreeBsdX64SysWrite : kLinuxX64SysWrite);
                         m_cb.movRI32(kRdi, fd); // stdout or stderr
-                        m_cb.movRR(kRdx, kR8, true);
+                        m_cb.movRR(kRsi, kRbx, true);
+                        m_cb.movRR(kRdx, kR12, true);
                         m_cb.syscall();
                         if (isFreeBsd) {
                             // FreeBSD sets CF=1 with positive errno in RAX on failure. Normalize to -errno.
@@ -8890,10 +8895,12 @@ private:
                         m_cb.jccLabel(kCcE, loopLbl);
                         m_cb.jmpLabel(doneLbl);
                         m_cb.bindLabel(advanceLbl);
-                        m_cb.addRR(kRsi, kRax, true);
-                        m_cb.subRR(kR8, kRax, true);
+                        m_cb.addRR(kRbx, kRax, true);
+                        m_cb.subRR(kR12, kRax, true);
                         m_cb.jccLabel(kCcA, loopLbl);
                         m_cb.bindLabel(doneLbl);
+                        m_cb.popReg(kR12);
+                        m_cb.popReg(kRbx);
                     }
                     return true;
                 }
