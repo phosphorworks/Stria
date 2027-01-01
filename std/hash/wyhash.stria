@@ -20,8 +20,8 @@ fn read_le_u32(data: view [u8], off: usize) -> u64 {
     (u64.from(data[off + 3usize]) << 24u64)
 }
 
-fn read_le_u64(data: view [u8], off: usize) -> u64 {
-    read_le_u32(data, off) | (read_le_u32(data, off + 4usize) << 32u64)
+fn read_le_u64x2(data: view [u8], off: usize) -> [u64; 2] {
+    bitcast.[[u64; 2]](u8x16.load(data, off))
 }
 
 // Computes a fast 64-bit wyhash digest of a byte slice using seed.
@@ -52,9 +52,12 @@ pub fn hash_bytes(data: view [u8], seed: u64) -> u64 {
                 if rem <= 48usize {
                     break
                 }
-                s = wymix(read_le_u64(data, pos) ^ WY_S1, read_le_u64(data, pos + 8usize) ^ s)
-                see1 = wymix(read_le_u64(data, pos + 16usize) ^ WY_S2, read_le_u64(data, pos + 24usize) ^ see1)
-                see2 = wymix(read_le_u64(data, pos + 32usize) ^ WY_S3, read_le_u64(data, pos + 40usize) ^ see2)
+                let p0 = read_le_u64x2(data, pos)
+                let p1 = read_le_u64x2(data, pos + 16usize)
+                let p2 = read_le_u64x2(data, pos + 32usize)
+                s = wymix(p0[0usize] ^ WY_S1, p0[1usize] ^ s)
+                see1 = wymix(p1[0usize] ^ WY_S2, p1[1usize] ^ see1)
+                see2 = wymix(p2[0usize] ^ WY_S3, p2[1usize] ^ see2)
                 pos = pos + 48usize
                 rem = rem - 48usize
             }
@@ -64,12 +67,14 @@ pub fn hash_bytes(data: view [u8], seed: u64) -> u64 {
             if rem <= 16usize {
                 break
             }
-            s = wymix(read_le_u64(data, pos) ^ WY_S1, read_le_u64(data, pos + 8usize) ^ s)
+            let p = read_le_u64x2(data, pos)
+            s = wymix(p[0usize] ^ WY_S1, p[1usize] ^ s)
             pos = pos + 16usize
             rem = rem - 16usize
         }
-        a = read_le_u64(data, total - 16usize)
-        b = read_le_u64(data, total - 8usize)
+        let tail = read_le_u64x2(data, total - 16usize)
+        a = tail[0usize]
+        b = tail[1usize]
     }
 
     a = a ^ WY_S1
@@ -107,4 +112,103 @@ test "wyhash determinism seed sensitivity and length coverage" {
     assert(wu1 != wu2)
     assert(wu1 != wu1_s)
     assert(wu1 == hash_u64(1u64, 0u64))
+}
+
+fn ref_wy_read8(data: view [u8], off: usize) -> u64 {
+    let b0 = u64.from(data[off])
+    let b1 = u64.from(data[off + 1usize]) << 8u64
+    let b2 = u64.from(data[off + 2usize]) << 16u64
+    let b3 = u64.from(data[off + 3usize]) << 24u64
+    let b4 = u64.from(data[off + 4usize]) << 32u64
+    let b5 = u64.from(data[off + 5usize]) << 40u64
+    let b6 = u64.from(data[off + 6usize]) << 48u64
+    let b7 = u64.from(data[off + 7usize]) << 56u64
+    b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7
+}
+
+fn ref_wyhash_bytes(data: view [u8], seed: u64) -> u64 {
+    let total = Slice.len(data)
+    var s = seed ^ wymix(seed ^ WY_S0, WY_S1)
+    var a: u64 = 0u64
+    var b: u64 = 0u64
+    if total <= 16usize {
+        if total >= 4usize {
+            a = (read_le_u32(data, 0usize) << 32u64) | read_le_u32(data, (total >> 3usize) << 2usize)
+            b = (read_le_u32(data, total - 4usize) << 32u64) | read_le_u32(data, (total - 4usize) - ((total >> 3usize) << 2usize))
+        } else if total > 0usize {
+            a = (u64.from(data[0usize]) << 16u64) |
+            (u64.from(data[total >> 1usize]) << 8u64) |
+            u64.from(data[total - 1usize])
+        }
+    } else {
+        var i = total
+        var off: usize = 0usize
+        if i > 48usize {
+            var see1 = s
+            var see2 = s
+            loop {
+                if i <= 48usize {
+                    break
+                }
+                s = wymix(ref_wy_read8(data, off) ^ WY_S1, ref_wy_read8(data, off + 8usize) ^ s)
+                see1 = wymix(ref_wy_read8(data, off + 16usize) ^ WY_S2, ref_wy_read8(data, off + 24usize) ^ see1)
+                see2 = wymix(ref_wy_read8(data, off + 32usize) ^ WY_S3, ref_wy_read8(data, off + 40usize) ^ see2)
+                off = off + 48usize
+                i = i - 48usize
+            }
+            s = s ^ see1 ^ see2
+        }
+        loop {
+            if i <= 16usize {
+                break
+            }
+            s = wymix(ref_wy_read8(data, off) ^ WY_S1, ref_wy_read8(data, off + 8usize) ^ s)
+            off = off + 16usize
+            i = i - 16usize
+        }
+        a = ref_wy_read8(data, total - 16usize)
+        b = ref_wy_read8(data, total - 8usize)
+    }
+    a = a ^ WY_S1
+    b = b ^ s
+    let p = u64.mul_wide(a, b)
+    wymix(u64.trunc(p) ^ WY_S0 ^ u64.from(total), u64.trunc(p >> 64u128) ^ WY_S1)
+}
+
+test "wyhash exact reference and unaligned offset parity across lengths up to 2048" {
+    let max_n: usize = 2048usize
+    var buf = Vec.[u8].with_capacity(max_n + 16usize)
+    for i in 0usize..(max_n + 16usize) {
+        Vec.push(inout buf, u8.trunc(((i * 41usize) + 7usize) & 0xFFusize))
+    }
+    let full_v = Vec.as_slice(buf)
+    let seed: u64 = 0x9E3779B97F4A7C15u64
+
+    var aligned = Vec.[u8].with_capacity(max_n)
+    for n in 0usize..257usize {
+        let off = (n % 15usize) + 1usize
+        let unaligned_v = Slice.sub(full_v, off, off + n)
+        Vec.clear(inout aligned)
+        Vec.extend_from_slice(inout aligned, unaligned_v)
+        let aligned_v = Vec.as_slice(aligned)
+        let want = ref_wyhash_bytes(aligned_v, seed)
+        assert(hash_bytes(aligned_v, seed) == want)
+        assert(hash_bytes(unaligned_v, seed) == want)
+    }
+
+    let large_lens: [usize; 10] = [
+        300usize, 480usize, 511usize, 512usize, 513usize,
+        1023usize, 1024usize, 1025usize, 2047usize, 2048usize,
+    ]
+    for li in 0usize..10usize {
+        let n = large_lens[li]
+        let off = (li % 15usize) + 1usize
+        let unaligned_v = Slice.sub(full_v, off, off + n)
+        Vec.clear(inout aligned)
+        Vec.extend_from_slice(inout aligned, unaligned_v)
+        let aligned_v = Vec.as_slice(aligned)
+        let want = ref_wyhash_bytes(aligned_v, seed)
+        assert(hash_bytes(aligned_v, seed) == want)
+        assert(hash_bytes(unaligned_v, seed) == want)
+    }
 }
