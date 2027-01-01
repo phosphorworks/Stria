@@ -58,8 +58,8 @@ pub fn decode_next(bytes: view [u8], offset: usize) -> DecodeResult {
             }
         }
         let cp = ((u32.from(b0 & 0x0Fu8)) << 12u32) |
-            ((u32.from(b1 & 0x3Fu8)) << 6u32) |
-            u32.from(b2 & 0x3Fu8)
+        ((u32.from(b1 & 0x3Fu8)) << 6u32) |
+        u32.from(b2 & 0x3Fu8)
         return DecodeResult.{ ok: true, codepoint: cp, len: 3usize }
     }
     if (b0 >= 0xF0u8) and (b0 <= 0xF4u8) {
@@ -86,9 +86,9 @@ pub fn decode_next(bytes: view [u8], offset: usize) -> DecodeResult {
             }
         }
         let cp = ((u32.from(b0 & 0x07u8)) << 18u32) |
-            ((u32.from(b1 & 0x3Fu8)) << 12u32) |
-            ((u32.from(b2 & 0x3Fu8)) << 6u32) |
-            u32.from(b3 & 0x3Fu8)
+        ((u32.from(b1 & 0x3Fu8)) << 12u32) |
+        ((u32.from(b2 & 0x3Fu8)) << 6u32) |
+        u32.from(b3 & 0x3Fu8)
         return DecodeResult.{ ok: true, codepoint: cp, len: 4usize }
     }
     DecodeResult.{ ok: false, codepoint: 0u32, len: 0usize }
@@ -99,14 +99,38 @@ pub fn is_valid_utf8(bytes: view [u8]) -> bool {
     let n = Slice.len(bytes)
     var pos: usize = 0usize
     loop {
+        loop {
+            if (n - pos) < 32usize {
+                break
+            }
+            let v0 = u8x16.load(bytes, pos)
+            let v1 = u8x16.load(bytes, pos +% 16usize)
+            if vec.bitmask(v0 | v1) != 0u32 {
+                break
+            }
+            pos = pos +% 32usize
+        }
+        if (n - pos) >= 16usize {
+            let v = u8x16.load(bytes, pos)
+            let m = vec.bitmask(v)
+            if m == 0u32 {
+                pos = pos +% 16usize
+                continue
+            }
+            pos = pos +% usize.from(u32.ctz(m))
+        }
         if pos >= n {
             return true
+        }
+        if bytes[pos] <= 0x7Fu8 {
+            pos = pos +% 1usize
+            continue
         }
         let dec = decode_next(bytes, pos)
         if !dec.ok {
             return false
         }
-        pos = pos + dec.len
+        pos = pos +% dec.len
     }
 }
 
@@ -156,15 +180,44 @@ pub fn char_count(bytes: view [u8]) -> Option[usize] {
     var pos: usize = 0usize
     var count: usize = 0usize
     loop {
+        loop {
+            if (n - pos) < 32usize {
+                break
+            }
+            let v0 = u8x16.load(bytes, pos)
+            let v1 = u8x16.load(bytes, pos +% 16usize)
+            if vec.bitmask(v0 | v1) != 0u32 {
+                break
+            }
+            pos = pos +% 32usize
+            count = count +% 32usize
+        }
+        if (n - pos) >= 16usize {
+            let v = u8x16.load(bytes, pos)
+            let m = vec.bitmask(v)
+            if m == 0u32 {
+                pos = pos +% 16usize
+                count = count +% 16usize
+                continue
+            }
+            let prefix = usize.from(u32.ctz(m))
+            pos = pos +% prefix
+            count = count +% prefix
+        }
         if pos >= n {
             return Option.[usize].Some(count)
+        }
+        if bytes[pos] <= 0x7Fu8 {
+            pos = pos +% 1usize
+            count = count +% 1usize
+            continue
         }
         let dec = decode_next(bytes, pos)
         if !dec.ok {
             return Option.[usize].None
         }
-        pos = pos + dec.len
-        count = count + 1usize
+        pos = pos +% dec.len
+        count = count +% 1usize
     }
 }
 
@@ -225,5 +278,79 @@ test "utf8 validation encoding decoding and counting" {
     match char_count(Slice.as_view(surr_hi)) {
         .Some(_) => assert(false),
         .None => {},
+    }
+}
+
+test "utf8 simd ascii fast path and invalid sequences across 16-byte boundaries" {
+    var ascii_buf = Vec.[u8].with_capacity(128usize)
+    for len in 0usize..70usize {
+        Vec.clear(inout ascii_buf)
+        for i in 0usize..len {
+            Vec.push(inout ascii_buf, u8.trunc(0x20usize +% (i % 95usize)))
+        }
+        let v = Vec.as_slice(ascii_buf)
+        assert(is_valid_utf8(v))
+        assert((char_count(v) ?? 9999usize) == len)
+    }
+
+    // Valid multi-byte sequences placed at every offset 0..35, including across 16-byte boundaries.
+    let valid_seqs: [[u8; 4]; 3] = [
+        [0xC3u8, 0xA9u8, 0u8, 0u8],
+        [0xE2u8, 0x82u8, 0xACu8, 0u8],
+        [0xF0u8, 0x9Fu8, 0x98u8, 0x80u8],
+    ]
+    let valid_lens: [usize; 3] = [2usize, 3usize, 4usize]
+    for si in 0usize..3usize {
+        for off in 0usize..36usize {
+            var buf = Vec.[u8].with_capacity(80usize)
+            for _ in 0usize..off {
+                Vec.push(inout buf, 'a')
+            }
+            for k in 0usize..valid_lens[si] {
+                Vec.push(inout buf, valid_seqs[si][k])
+            }
+            for _ in 0usize..35usize {
+                Vec.push(inout buf, 'z')
+            }
+            let v = Vec.as_slice(buf)
+            assert(is_valid_utf8(v))
+            assert((char_count(v) ?? 9999usize) == (off + 1usize + 35usize))
+        }
+    }
+
+    // Invalid sequences placed at every offset 0..35 must fail both is_valid_utf8 and char_count.
+    let bad_seqs: [[u8; 4]; 9] = [
+        [0xC0u8, 0xAFu8, 0u8, 0u8],
+        [0xC1u8, 0xBFu8, 0u8, 0u8],
+        [0xE0u8, 0x9Fu8, 0xBFu8, 0u8],
+        [0xF0u8, 0x8Fu8, 0xBFu8, 0xBFu8],
+        [0xEDu8, 0xA0u8, 0x80u8, 0u8],
+        [0xEDu8, 0xBFu8, 0xBFu8, 0u8],
+        [0xF4u8, 0x90u8, 0x80u8, 0x80u8],
+        [0xE2u8, 0x82u8, 0u8, 0u8],
+        [0x80u8, 0u8, 0u8, 0u8],
+    ]
+    let bad_lens: [usize; 9] = [2usize, 2usize, 3usize, 4usize, 3usize, 3usize, 4usize, 2usize, 1usize]
+    for bi in 0usize..9usize {
+        for off in 0usize..36usize {
+            var buf = Vec.[u8].with_capacity(80usize)
+            for _ in 0usize..off {
+                Vec.push(inout buf, 'x')
+            }
+            for k in 0usize..bad_lens[bi] {
+                Vec.push(inout buf, bad_seqs[bi][k])
+            }
+            if bi != 7usize {
+                for _ in 0usize..20usize {
+                    Vec.push(inout buf, 'y')
+                }
+            }
+            let v = Vec.as_slice(buf)
+            assert(!is_valid_utf8(v))
+            match char_count(v) {
+                .Some(_) => assert(false),
+                .None => {},
+            }
+        }
     }
 }
