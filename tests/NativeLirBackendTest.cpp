@@ -10924,6 +10924,332 @@ fn main() -> i32 needs Alloc {
     }
 }
 
+TEST(NativeLirBackendTest, LirSroaMemcpyRotateIdiomBitmaskBceAndDeadPhiParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const auto tmpDir = StriaTest::makeUniqueTempDir("stria_lir_sroa_rotl_bce_");
+    ASSERT_FALSE(tmpDir.empty());
+    const StriaTest::TempDirGuard guard(tmpDir);
+    const std::string stdDir = (std::filesystem::path(STRIA_SOURCE_DIR) / "std").string();
+
+    const auto srcPath = guard.path() / "sroa_rotl_bce.stria";
+    const auto cBin = guard.path() / "sroa_rotl_bce_c";
+    const auto natBin = guard.path() / "sroa_rotl_bce_nat";
+    const auto a64Obj = guard.path() / "sroa_rotl_bce_a64.o";
+
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, R"stria(module sroa_rotl_bce
+
+import std/io as io
+
+@flat @zero_pad
+struct Rng4 {
+    s0: u64,
+    s1: u64,
+    s2: u64,
+    s3: u64,
+}
+
+@flat
+struct PaddedPair {
+    tag: u8,
+    val: u64,
+}
+
+fn rotl64(x: u64, k: u32) -> u64 {
+    (x << k) | (x >> (64u32 - k))
+}
+
+fn xoshiro_step(inout r: Rng4) -> u64 {
+    let out = rotl64(r.s0 +% r.s3, 23u32) +% r.s0
+    let t = r.s1 << 17u64
+    r.s2 = r.s2 ^ r.s0
+    r.s3 = r.s3 ^ r.s1
+    r.s1 = r.s1 ^ r.s2
+    r.s0 = r.s0 ^ r.s3
+    r.s2 = r.s2 ^ t
+    r.s3 = rotl64(r.s3, 45u32)
+    out
+}
+
+pub fn sroa_xoshiro_kernel(inout rng: Rng4, n: usize) -> u64 {
+    var rstate = rng
+    var acc: u64 = 0u64
+    for _ in 0usize..n {
+        acc = acc ^ xoshiro_step(inout rstate)
+    }
+    rng = rstate
+    acc
+}
+
+pub fn padded_struct_copy_kernel(inout dst: PaddedPair, in src: PaddedPair, n: u64) -> u64 {
+    var cur = src
+    for i in 0u64..n {
+        cur.tag = cur.tag +% 1u8
+        cur.val = cur.val +% i
+    }
+    dst = cur
+    u64.from(dst.tag) +% dst.val
+}
+
+pub fn rotl_u32_and_u64(x64: u64, x32: u32, dyn_k: u32) -> u64 {
+    let a = (x64 << 23u64) | (x64 >> 41u64)
+    let b = (x64 >> 19u64) | (x64 << 45u64)
+    let c = (x32 << 7u32) | (x32 >> 25u32)
+    let d = (x32 >> 11u32) +% (x32 << 21u32)
+    let e = u64.rotl(x64, dyn_k)
+    let f = u32.rotr(x32, dyn_k)
+    a ^ b ^ u64.from(c ^ d ^ f) ^ e
+}
+
+pub fn signed_shift_not_rotate(x: i64, y: i32) -> i64 {
+    let a = (x << 23i64) | (x >> 41i64)
+    let b = (y << 7i32) | (y >> 25i32)
+    a ^ i64.from(b)
+}
+
+pub fn bitmask_and_guard_bce_kernel(
+    xs: view [u64],
+    out: view mut [u8],
+    width: usize,
+    height: usize,
+    flag: bool,
+) -> u64 {
+    let w8: [u32; 8] = [3u32, 7u32, 11u32, 13u32, 17u32, 19u32, 23u32, 29u32]
+    let p6: [u32; 6] = [101u32, 103u32, 107u32, 109u32, 113u32, 127u32]
+    var acc: u64 = 0u64
+    let n = Slice.len(xs)
+    for i in 0usize..n {
+        let v = xs[i]
+        var idx: usize = 0usize
+        if (i & 1usize) == 0usize {
+            idx = usize.from(v & 3u64)
+        } else {
+            idx = usize.from(v & 7u64)
+        }
+        let ep = usize.from(u16.trunc(v) & 1u16) << 1usize
+        acc = acc +% u64.from(w8[usize.from(v & 7u64)] +% w8[idx] +% p6[ep] +% p6[ep +% 1usize])
+    }
+
+    var dst = out
+    let out_len = Slice.len(dst)
+    var pos: usize = 0usize
+    for _ in 0usize..height {
+        for _ in 0usize..width {
+            if flag {
+                if (out_len < 16usize) or (pos > (out_len - 16usize)) {
+                    break
+                }
+                u8x16.store(inout dst, pos, u8x16.splat(0x5Au8))
+                pos = pos +% 4usize
+            }
+            if (out_len < 3usize) or (pos > (out_len - 3usize)) {
+                break
+            }
+            dst[pos] = 0xE2u8
+            dst[pos +% 1usize] = 0x96u8
+            dst[pos +% 2usize] = 0x80u8
+            pos = pos +% 3usize
+        }
+    }
+    acc +% u64.from(pos)
+}
+
+pub fn dead_phi_loop_kernel(xs: view [f32], ys: view [f32], n: usize) -> f32 {
+    var acc_x: f32 = 0.0f32
+    var acc_y: f32 = 0.0f32
+    var dx: f32 = 0.0f32
+    var dy: f32 = 0.0f32
+    for i in 0usize..n {
+        dx = xs[i] - 1.5f32
+        dy = ys[i] - 2.5f32
+        if dx > 10.0f32 {
+            dx = dx - 20.0f32
+        } else if dx < -10.0f32 {
+            dx = dx + 20.0f32
+        }
+        if dy > 10.0f32 {
+            dy = dy - 20.0f32
+        } else if dy < -10.0f32 {
+            dy = dy + 20.0f32
+        }
+        acc_x = acc_x + dx
+        acc_y = acc_y + dy
+    }
+    acc_x + acc_y
+}
+
+struct Buf64 {
+    data: [u8; 64],
+}
+
+pub fn main() -> i32 {
+    var rng = Rng4.{
+        s0: 0x1234_5678_9ABC_DEF0u64,
+        s1: 0x0FED_CBA9_8765_4321u64,
+        s2: 0xCAFE_BABE_DEAD_BEEFu64,
+        s3: 0x0123_4567_89AB_CDEFu64,
+    }
+    let h_rng = sroa_xoshiro_kernel(inout rng, 64usize)
+    let h_state = rng.s0 ^ rng.s1 ^ rng.s2 ^ rng.s3
+
+    let psrc = PaddedPair.{ tag: 5u8, val: 100u64 }
+    var pdst = PaddedPair.{ tag: 0u8, val: 0u64 }
+    let h_pad = padded_struct_copy_kernel(inout pdst, psrc, 12u64)
+
+    let h_rot = rotl_u32_and_u64(0x89AB_CDEF_0123_4567u64, 0xA5B6_C7D8u32, 9u32) ^
+        rotl_u32_and_u64(0xF0E1_D2C3_B4A5_9687u64, 0x8000_0001u32, 0u32)
+
+    let h_sgn = bitcast.[u64](signed_shift_not_rotate(-1i64, -5i32)) ^
+        bitcast.[u64](signed_shift_not_rotate(-0x1234_5678_9ABCi64, -2147483647 - 1))
+
+    let xs: [u64; 8] = [0u64, 1u64, 7u64, 8u64, 15u64, 16u64, 255u64, 0xFFFF_FFFF_FFFF_FFFFu64]
+    var buf = Buf64.{ ..zeroed }
+    let h_bce = bitmask_and_guard_bce_kernel(Slice.as_view(xs), Slice.as_mut(inout buf.data), 4usize, 2usize, true)
+
+    let fxs: [f32; 4] = [1.0f32, 15.0f32, -12.0f32, 3.5f32]
+    let fys: [f32; 4] = [-14.0f32, 2.0f32, 16.0f32, 4.5f32]
+    let fsum = dead_phi_loop_kernel(Slice.as_view(fxs), Slice.as_view(fys), 4usize)
+
+    io.println(h_rng)
+    io.println(h_state)
+    io.println(h_pad)
+    io.println(h_rot)
+    io.println(h_sgn)
+    io.println(h_bce)
+    io.println(u64.from(buf.data[0usize]) +% u64.from(buf.data[4usize]) +% u64.from(buf.data[5usize]) +% u64.from(buf.data[6usize]))
+    io.println(bitcast.[u32](fsum))
+    0
+}
+)stria"));
+
+    const ProcResult bC =
+        runCommandWithEnv({selfHost->native.string(), "build", "--backend=c", srcPath.string(), "-o", cBin.string()},
+                          {{"STRIA_STD_DIR", stdDir}});
+    ASSERT_EQ(bC.exitCode, 0) << bC.stderrText;
+    const ProcResult bNat = runCommandWithEnv(
+        {selfHost->native.string(), "build-native", "--no-cache", "--symbols", srcPath.string(), "-o", natBin.string()},
+        {{"STRIA_STD_DIR", stdDir}, {"PATH", std::string("")}});
+    ASSERT_EQ(bNat.exitCode, 0) << bNat.stderrText;
+
+    const ProcResult rC = runCommand({cBin.string()});
+    const ProcResult rNat = runCommand({natBin.string()});
+    ASSERT_EQ(rC.exitCode, 0) << rC.stderrText;
+    ASSERT_EQ(rNat.exitCode, 0) << rNat.stderrText;
+    EXPECT_TRUE(rC.stderrText.empty()) << rC.stderrText;
+    EXPECT_TRUE(rNat.stderrText.empty()) << rNat.stderrText;
+    EXPECT_EQ(rNat.stdoutText, rC.stdoutText);
+
+    if (StriaTest::hasGnuObjdump()) {
+        const ProcResult dis = runCommand({"objdump", "-d", "-M", "intel", natBin.string()});
+        ASSERT_EQ(dis.exitCode, 0) << dis.stderrText;
+        auto extractFn = [&](std::string_view name) -> std::string_view {
+            const std::string hdr = "<" + std::string(name) + ">:";
+            const size_t pos = dis.stdoutText.find(hdr);
+            if (pos == std::string::npos) {
+                return {};
+            }
+            const size_t end = dis.stdoutText.find("\n\n", pos);
+            return (end == std::string::npos) ? std::string_view(dis.stdoutText).substr(pos)
+                                              : std::string_view(dis.stdoutText).substr(pos, end - pos);
+        };
+
+        const std::string_view sroaWin = extractFn("sroa_xoshiro_kernel");
+        ASSERT_FALSE(sroaWin.empty());
+        EXPECT_NE(sroaWin.find("\trol "), std::string_view::npos) << sroaWin;
+        EXPECT_EQ(sroaWin.find("lea    rbx,[rbp-"), std::string_view::npos) << sroaWin;
+
+        const std::string_view rotWin = extractFn("rotl_u32_and_u64");
+        ASSERT_FALSE(rotWin.empty());
+        EXPECT_NE(rotWin.find("\trol "), std::string_view::npos) << rotWin;
+        EXPECT_NE(rotWin.find("\tror "), std::string_view::npos) << rotWin;
+
+        const std::string_view sgnWin = extractFn("signed_shift_not_rotate");
+        ASSERT_FALSE(sgnWin.empty());
+        EXPECT_NE(sgnWin.find("\tsar "), std::string_view::npos) << sgnWin;
+        EXPECT_EQ(sgnWin.find("\trol "), std::string_view::npos) << sgnWin;
+        EXPECT_EQ(sgnWin.find("\tror "), std::string_view::npos) << sgnWin;
+
+        const std::string_view bceWin = extractFn("bitmask_and_guard_bce_kernel");
+        ASSERT_FALSE(bceWin.empty());
+        EXPECT_EQ(bceWin.find(",0x8\n"), std::string_view::npos) << bceWin;
+        EXPECT_EQ(bceWin.find(",0x6\n"), std::string_view::npos) << bceWin;
+        EXPECT_EQ(bceWin.find("<_start+"), std::string_view::npos) << bceWin;
+    }
+
+    const ProcResult bA64 =
+        runCommandWithEnv({selfHost->native.string(), "build-native", "--no-cache", "--target", "aarch64-linux-elf",
+                           "--emit-obj", srcPath.string(), "-o", a64Obj.string()},
+                          {{"STRIA_STD_DIR", stdDir}, {"PATH", std::string("")}});
+    ASSERT_EQ(bA64.exitCode, 0) << bA64.stderrText;
+    if (StriaTest::hasExecutableInPath("llvm-objdump")) {
+        const ProcResult dis = runCommand({"llvm-objdump", "-d", a64Obj.string()});
+        ASSERT_EQ(dis.exitCode, 0) << dis.stderrText;
+        EXPECT_EQ(dis.stdoutText.find("<unknown>"), std::string::npos);
+        EXPECT_EQ(dis.stdoutText.find(".word"), std::string::npos);
+        EXPECT_NE(dis.stdoutText.find("\tror\t"), std::string::npos);
+    }
+}
+
+TEST(NativeLirBackendTest, LirBitmaskAndGuardBceNegativeTrapsPreserved)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const auto tmpDir = StriaTest::makeUniqueTempDir("stria_lir_bce_neg_trap_");
+    ASSERT_FALSE(tmpDir.empty());
+    const StriaTest::TempDirGuard guard(tmpDir);
+    const std::string stdDir = (std::filesystem::path(STRIA_SOURCE_DIR) / "std").string();
+
+    // Verify ((x & 3) << 1) still traps at index 6 on a length-6 array.
+    const auto srcMask = guard.path() / "neg_mask_oob.stria";
+    const auto binMask = guard.path() / "neg_mask_oob";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcMask, R"stria(module neg_mask_oob
+pub fn pick(x: u64) -> u32 {
+    let arr: [u32; 6] = [1u32, 2u32, 3u32, 4u32, 5u32, 6u32]
+    let idx = usize.from(x & 3u64) << 1usize
+    arr[idx]
+}
+pub fn main() -> i32 {
+    i32.trunc(pick(3u64))
+}
+)stria"));
+    const ProcResult bMask = runCommandWithEnv(
+        {selfHost->native.string(), "build-native", "--no-cache", srcMask.string(), "-o", binMask.string()},
+        {{"STRIA_STD_DIR", stdDir}, {"PATH", std::string("")}});
+    ASSERT_EQ(bMask.exitCode, 0) << bMask.stderrText;
+    const ProcResult rMask = runCommand({binMask.string()});
+    EXPECT_NE(rMask.exitCode, 0);
+
+    // Verify guard pos <= len - 2 still traps when accessing pos + 2.
+    const auto srcGuard = guard.path() / "neg_guard_oob.stria";
+    const auto binGuard = guard.path() / "neg_guard_oob";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcGuard, R"stria(module neg_guard_oob
+struct Buf10 {
+    data: [u8; 10],
+}
+pub fn write_past_guard(out: view mut [u8], pos: usize) -> u8 {
+    let n = Slice.len(out)
+    if (n < 2usize) or (pos > (n - 2usize)) {
+        return 0u8
+    }
+    out[pos +% 2usize] = 9u8
+    out[pos +% 2usize]
+}
+pub fn main() -> i32 {
+    var b = Buf10.{ ..zeroed }
+    i32.from(write_past_guard(Slice.as_mut(inout b.data), 8usize))
+}
+)stria"));
+    const ProcResult bGuard = runCommandWithEnv(
+        {selfHost->native.string(), "build-native", "--no-cache", srcGuard.string(), "-o", binGuard.string()},
+        {{"STRIA_STD_DIR", stdDir}, {"PATH", std::string("")}});
+    ASSERT_EQ(bGuard.exitCode, 0) << bGuard.stderrText;
+    const ProcResult rGuard = runCommand({binGuard.string()});
+    EXPECT_NE(rGuard.exitCode, 0);
+}
+
 #endif // defined(__linux__) && defined(__x86_64__)
 
 } // namespace NativeLirBackendDetail

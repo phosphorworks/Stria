@@ -6662,14 +6662,29 @@ fn emit_lir_inst(
                     if checked { emit_narrow_range_check_reg(inout em, out_r, w, sgn) } else { normalize_gp_reg(inout em.cb, out_r, w, sgn) }
                 }
             } else if op == lir.LI_BIT_AND {
-                x86_64.and_ri64(inout em.cb, out_r, imm32)
-                normalize_gp_reg(inout em.cb, out_r, w, sgn)
+                if w == 32u8 {
+                    x86_64.and_ri32(inout em.cb, out_r, imm32)
+                    normalize_gp_reg_from32(inout em.cb, out_r, w, sgn)
+                } else {
+                    x86_64.and_ri64(inout em.cb, out_r, imm32)
+                    normalize_gp_reg(inout em.cb, out_r, w, sgn)
+                }
             } else if op == lir.LI_BIT_OR {
-                x86_64.or_ri64(inout em.cb, out_r, imm32)
-                normalize_gp_reg(inout em.cb, out_r, w, sgn)
+                if w == 32u8 {
+                    x86_64.or_ri32(inout em.cb, out_r, imm32)
+                    normalize_gp_reg_from32(inout em.cb, out_r, w, sgn)
+                } else {
+                    x86_64.or_ri64(inout em.cb, out_r, imm32)
+                    normalize_gp_reg(inout em.cb, out_r, w, sgn)
+                }
             } else {
-                x86_64.xor_ri64(inout em.cb, out_r, imm32)
-                normalize_gp_reg(inout em.cb, out_r, w, sgn)
+                if w == 32u8 {
+                    x86_64.xor_ri32(inout em.cb, out_r, imm32)
+                    normalize_gp_reg_from32(inout em.cb, out_r, w, sgn)
+                } else {
+                    x86_64.xor_ri64(inout em.cb, out_r, imm32)
+                    normalize_gp_reg(inout em.cb, out_r, w, sgn)
+                }
             }
             store_gp_dst(inout em, f, dst, out_r, saved_bytes)
             return
@@ -6716,14 +6731,29 @@ fn emit_lir_inst(
                 if checked { emit_narrow_range_check_reg(inout em, out_r, w, sgn) } else { normalize_gp_reg(inout em.cb, out_r, w, sgn) }
             }
         } else if op == lir.LI_BIT_AND {
-            x86_64.and_rr64(inout em.cb, out_r, br)
-            normalize_gp_reg(inout em.cb, out_r, w, sgn)
+            if w == 32u8 {
+                x86_64.and_rr32(inout em.cb, out_r, br)
+                normalize_gp_reg_from32(inout em.cb, out_r, w, sgn)
+            } else {
+                x86_64.and_rr64(inout em.cb, out_r, br)
+                normalize_gp_reg(inout em.cb, out_r, w, sgn)
+            }
         } else if op == lir.LI_BIT_OR {
-            x86_64.or_rr64(inout em.cb, out_r, br)
-            normalize_gp_reg(inout em.cb, out_r, w, sgn)
+            if w == 32u8 {
+                x86_64.or_rr32(inout em.cb, out_r, br)
+                normalize_gp_reg_from32(inout em.cb, out_r, w, sgn)
+            } else {
+                x86_64.or_rr64(inout em.cb, out_r, br)
+                normalize_gp_reg(inout em.cb, out_r, w, sgn)
+            }
         } else {
-            x86_64.xor_rr64(inout em.cb, out_r, br)
-            normalize_gp_reg(inout em.cb, out_r, w, sgn)
+            if w == 32u8 {
+                x86_64.xor_rr32(inout em.cb, out_r, br)
+                normalize_gp_reg_from32(inout em.cb, out_r, w, sgn)
+            } else {
+                x86_64.xor_rr64(inout em.cb, out_r, br)
+                normalize_gp_reg(inout em.cb, out_r, w, sgn)
+            }
         }
         store_gp_dst(inout em, f, dst, out_r, saved_bytes)
         return
@@ -7075,6 +7105,16 @@ fn emit_lir_inst(
         let ar = load_gp_operand(inout em, f, s0, x86_64.R10, saved_bytes)
         let dr = f.vreg_phys[usize.from(dst)]
         let out_r = if dr != lir.PHYS_NONE { dr } else { x86_64.R10 }
+        if (w == 32u8) and (!sgn) {
+            let s0_u32_or_less = (f.vreg_width[usize.from(s0)] <= 32u8) and (f.vreg_signed[usize.from(s0)] == 0u8)
+            if out_r != ar {
+                x86_64.mov_rr32(inout em.cb, out_r, ar)
+            } else if !s0_u32_or_less {
+                x86_64.mov_rr32(inout em.cb, out_r, out_r)
+            }
+            store_gp_dst(inout em, f, dst, out_r, saved_bytes)
+            return
+        }
         if out_r != ar { x86_64.mov_rr64(inout em.cb, out_r, ar) }
         normalize_gp_reg(inout em.cb, out_r, w, sgn)
         store_gp_dst(inout em, f, dst, out_r, saved_bytes)
@@ -7121,6 +7161,61 @@ fn emit_lir_inst(
             x86_64.mov_ri32(inout em.cb, out_r, u32.from(w))
             x86_64.bind_label(inout em.cb, done_lbl)
             store_gp_dst(inout em, f, dst, out_r, saved_bytes)
+            return
+        }
+        if ((aux == lir.BITOP_ROTL) or (aux == lir.BITOP_ROTR)) and ((w == 64u8) or (w == 32u8)) {
+            let dst_sgn = f.vreg_signed[usize.from(dst)] != 0u8
+            let (b_is_c, sh_raw) = try_const_i_vreg(f, s1)
+            if b_is_c {
+                let sh = u8.trunc(sh_raw & u64.from(w - 1u8))
+                if out_r != ar {
+                    if (w == 32u8) and (!dst_sgn) {
+                        x86_64.mov_rr32(inout em.cb, out_r, ar)
+                    } else {
+                        x86_64.mov_rr64(inout em.cb, out_r, ar)
+                    }
+                }
+                if sh != 0u8 {
+                    if aux == lir.BITOP_ROTL {
+                        if w == 64u8 { x86_64.rol_ri64(inout em.cb, out_r, sh) } else { x86_64.rol_ri32(inout em.cb, out_r, sh) }
+                    } else {
+                        if w == 64u8 { x86_64.ror_ri64(inout em.cb, out_r, sh) } else { x86_64.ror_ri32(inout em.cb, out_r, sh) }
+                    }
+                }
+                if w == 32u8 {
+                    if dst_sgn {
+                        x86_64.movsx_r64_r32(inout em.cb, out_r, out_r)
+                    } else if (sh == 0u8) and (out_r == ar) {
+                        x86_64.mov_rr32(inout em.cb, out_r, out_r)
+                    }
+                }
+                store_gp_dst(inout em, f, dst, out_r, saved_bytes)
+                return
+            }
+            // Variable rotate uses RCX (reserved by regalloc clobbers).
+            let br = load_gp_operand(inout em, f, s1, x86_64.R11, saved_bytes)
+            var rot_r = if (dr != lir.PHYS_NONE) and (dr != x86_64.RCX) { dr } else { x86_64.R10 }
+            if rot_r == br {
+                x86_64.mov_rr64(inout em.cb, x86_64.R11, br)
+                x86_64.mov_rr64(inout em.cb, rot_r, ar)
+                x86_64.mov_rr64(inout em.cb, x86_64.RCX, x86_64.R11)
+            } else {
+                if rot_r != ar {
+                    x86_64.mov_rr64(inout em.cb, rot_r, ar)
+                }
+                if br != x86_64.RCX {
+                    x86_64.mov_rr64(inout em.cb, x86_64.RCX, br)
+                }
+            }
+            if aux == lir.BITOP_ROTL {
+                if w == 64u8 { x86_64.rol_cl64(inout em.cb, rot_r) } else { x86_64.rol_cl32(inout em.cb, rot_r) }
+            } else {
+                if w == 64u8 { x86_64.ror_cl64(inout em.cb, rot_r) } else { x86_64.ror_cl32(inout em.cb, rot_r) }
+            }
+            if w == 32u8 {
+                normalize_gp_reg(inout em.cb, rot_r, 32u8, dst_sgn)
+            }
+            store_gp_dst(inout em, f, dst, rot_r, saved_bytes)
             return
         }
         if aux >= lir.BITOP_ILOG2 {
@@ -10811,7 +10906,10 @@ fn emit_lir_function_impl(
             if (op == lir.LI_STRING_PUSH_CHAR) or (op == lir.LI_TEMP_PUSH_CHAR) { has_utf8_push = true }
             if (op == lir.LI_DROP_SLOT) or (op == lir.LI_BUMP_ARENA_NEW) or
                 (op == lir.LI_VEC_CONTAINER_OP) or (op == lir.LI_TABLE_OP) or
-                ((op == lir.LI_INT_BITOP) and (f.inst_aux[ci] >= lir.BITOP_ILOG2)) or
+                ((op == lir.LI_INT_BITOP) and (f.inst_aux[ci] >= lir.BITOP_ILOG2) and
+                    (!(((f.inst_aux[ci] == lir.BITOP_ROTL) or (f.inst_aux[ci] == lir.BITOP_ROTR)) and
+                        ((f.vreg_width[usize.from(f.inst_src0[ci])] == 64u8) or
+                            (f.vreg_width[usize.from(f.inst_src0[ci])] == 32u8))))) or
                 (op == lir.LI_INT_CHECKED_OP) or (op == lir.LI_INT_DIV_OP) or (op == lir.LI_INT_MUL_WIDE) or
                 (op == lir.LI_CAST_TRY_FROM) or (op == lir.LI_IO_PRINT) or (op == lir.LI_SLICE_OP) or
                 (op == lir.LI_CONT_EXT_OP) or (op == lir.LI_MEM_OP) or (op == lir.LI_SYSCALL) or
