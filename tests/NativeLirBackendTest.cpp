@@ -17,6 +17,7 @@
 #include <fstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 #endif
 
@@ -6124,6 +6125,559 @@ fn main() -> i32 needs Alloc {
                               "\"IntBitOp\"", "\"IntCheckedOp\"", "\"IntDivOp\"", "\"IntMulWide\"", "\"FloatClassify\"",
                               "\"FloatRound\"", "\"CastTryFrom\"", "\"EndianConv\"", "\"IoPrint\"", "\"SliceOp\"",
                               "\"ContExtOp\"", "\"MemOp\"", "\"SysSyscall\"", "\"SysOp\""}) {
+        EXPECT_NE(irBoot.stdoutText.find(opTag), std::string::npos) << "Bootstrap missing RVSDG op " << opTag;
+        EXPECT_NE(irSelf.stdoutText.find(opTag), std::string::npos) << "Self-host missing RVSDG op " << opTag;
+    }
+    EXPECT_EQ(irBoot.stdoutText.find("\"OpaqueExpr\""), std::string::npos) << irBoot.stdoutText;
+    EXPECT_EQ(irBoot.stdoutText.find("\"OpaqueStmt\""), std::string::npos) << irBoot.stdoutText;
+    EXPECT_EQ(irSelf.stdoutText.find("\"OpaqueExpr\""), std::string::npos) << irSelf.stdoutText;
+    EXPECT_EQ(irSelf.stdoutText.find("\"OpaqueStmt\""), std::string::npos) << irSelf.stdoutText;
+}
+
+TEST(NativeLirBackendTest, LirSimd128AllTypesOpsAndTrapsParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto compilers = StriaTest::detectCCompilers();
+    if (compilers.empty()) {
+        GTEST_SKIP() << "no C compiler found";
+    }
+    const auto selfHost = StriaTest::ensureSelfHostNative(compilers[0]);
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto tmpDir = StriaTest::makeUniqueTempDir("stria_lir_simd128_all");
+    ASSERT_FALSE(tmpDir.empty());
+    const StriaTest::TempDirGuard guard(tmpDir);
+
+    constexpr std::string_view kSrc = R"(module main
+import std/io as io
+
+struct SimdPair {
+    a: f32x4,
+    b: f64x2,
+}
+
+fn store_slice_inner(inout dst: view mut [f32], v: f32x4) {
+    f32x4.store(inout dst, 0usize, v)
+}
+
+fn ptr_backed_slice_simd(inout sl: view mut [f32], v: f32x4) -> f32x4 {
+    let before = f32x4.load(sl, 0usize)
+    store_slice_inner(inout sl, v + before)
+    f32x4.load(sl, 0usize)
+}
+
+fn mix_u64(h: u64, v: u64) -> u64 {
+    (h ^ v) *% 1099511628211u64
+}
+
+fn bump_pair(inout sp: SimdPair, d: f32x4) {
+    sp.a = sp.a + d
+    sp.b = sp.b + f64x2.new(f64.from(d.x), f64.from(d.w))
+}
+
+fn simd_all_types_kernel(zero_f32: f32, zero_f64: f64, dyn_lane: usize) -> u64 needs Alloc {
+    if dyn_lane == 0x5151_5151usize { return 0u64 }
+    var p: u32 = 0x1020_3040u32
+    let q: u32 = p ^ 0x0102_0304u32
+
+    // f32x4 arithmetic, swizzle, lane mutation, load/store, min/max with NaN and -0.0, fma, rounding.
+    let nan32 = zero_f32 / zero_f32
+    let nz32 = -zero_f32
+    var vf = f32x4.new(1.5f32, -2.25f32, 3.75f32, -4.5f32)
+    vf.y = -2.5f32
+    let vf2 = f32x4.splat(2.0f32)
+    let vf_arith = ((vf + vf2) - f32x4.new(0.5f32, 0.5f32, 0.5f32, 0.5f32)) * vf2 / vf2
+    let vf_sw = vf_arith.wzyx
+    let vf_fma = vec.fma(vf_sw, vf2, vf)
+    let vf_abs = vec.abs(vf_fma)
+    let vf_sq = vec.sqrt(vf_abs)
+    let vf_rnd = vec.floor(vf_fma) + vec.ceil(vf_fma) + vec.trunc(vf_fma) + vec.round(vf_fma)
+    let vf_nan = f32x4.new(nan32, nz32, zero_f32, 2.0f32)
+    let vf_oth = f32x4.new(5.0f32, zero_f32, nz32, nan32)
+    let vf_mn = vec.min(vf_nan, vf_oth)
+    let vf_mx = vec.max(vf_nan, vf_oth)
+    let vf_ex = vec.extract(vf_fma, dyn_lane)
+    let vf_ins = vec.insert(vf_fma, dyn_lane, vf_ex + 1.0f32)
+    let vf_ins_c = vec.insert(vf_ins, 3usize, -9.25f32)
+    var f32_buf: [f32; 8] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 2.0f32, 3.0f32, 4.0f32]
+    let f32_snap = f32_buf
+    f32x4.store(inout f32_buf, 1usize, vf_ins_c)
+    assert(f32_snap[1usize] == 0.0f32)
+    assert(f32_snap[4usize] == 1.0f32)
+    let vf_reloaded = f32x4.load(f32_buf, 1usize)
+    assert(vf_reloaded == vf_ins_c)
+    assert(vf_reloaded != vf2)
+    var sl_buf: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    var sl_mut = Slice.as_mut(inout sl_buf)
+    let vf_ptr_sl = ptr_backed_slice_simd(inout sl_mut, vf_reloaded)
+    assert(vf_ptr_sl == vf_reloaded)
+    let vf_dot = vec.dot(vf_reloaded, vf_sw)
+    let vf_sum = vec.sum(vf_reloaded)
+    let vf_rmin = vec.reduce_min(f32x4.new(nan32, 3.0f32, -1.5f32, 2.0f32))
+    let vf_rmax = vec.reduce_max(f32x4.new(nan32, 3.0f32, -1.5f32, 2.0f32))
+    let vf_rmin_sz = vec.reduce_min(f32x4.new(zero_f32, nz32, 1.0f32, 2.0f32))
+    let vf_rmax_sz = vec.reduce_max(f32x4.new(nz32, zero_f32, -1.0f32, -2.0f32))
+    assert(bitcast.[u32](vf_rmin_sz) == 0x8000_0000u32)
+    assert(bitcast.[u32](vf_rmax_sz) == 0u32)
+
+    // f64x2 ops including NaN/signed-zero min/max, fma, rounding, swizzle.
+    let nan64 = zero_f64 / zero_f64
+    let nz64 = -zero_f64
+    var vd = f64x2.new(1.75, -3.25)
+    vd.x = 2.25
+    let vd2 = f64x2.splat(4.0)
+    let vd_fma = vec.fma(vd, vd2, f64x2.new(-0.5, 1.5))
+    let vd_sw = vd_fma.yx
+    let vd_sq = vec.sqrt(vec.abs(vd_sw))
+    let vd_rnd = vec.floor(vd_fma) + vec.ceil(vd_fma) + vec.trunc(vd_fma) + vec.round(vd_fma)
+    let vd_mn = vec.min(f64x2.new(nan64, nz64), f64x2.new(7.0, zero_f64))
+    let vd_mx = vec.max(f64x2.new(nan64, nz64), f64x2.new(7.0, zero_f64))
+    let vd_sum = vec.sum(vd_sq) + vec.dot(vd_fma, vd_sw) + vec.reduce_min(vd_fma) + vec.reduce_max(vd_fma)
+    let vd_rmin_sz = vec.reduce_min(f64x2.new(zero_f64, nz64))
+    let vd_rmax_sz = vec.reduce_max(f64x2.new(nz64, zero_f64))
+    assert(bitcast.[u64](vd_rmin_sz) == 0x8000_0000_0000_0000u64)
+    assert(bitcast.[u64](vd_rmax_sz) == 0u64)
+
+    // i32x4 / u32x4 wrapping, bitwise, abs (with INT_MIN), min/max, select, bitmask, any/all, bitcast.
+    let i4a = i32x4.new(-2147483648, -7, 0, 19)
+    let i4b = i32x4.new(5, -3, 12, -20)
+    let i4_arith = ((i4a +% i4b) -% i32x4.splat(1)) *% i32x4.new(2, 3, -1, 4)
+    let i4_abs = vec.abs(i4a)
+    let i4_mn = vec.min(i4a, i4b)
+    let i4_mx = vec.max(i4a, i4b)
+    let i4_mask = i32x4.new(-1, 0, -1, 0)
+    let i4_sel = vec.select(i4_mask, i4_arith, i4_abs)
+    let i4_bm = vec.bitmask(i4_mask)
+    let i4_any = vec.any(i4_mask)
+    let i4_all = vec.all(i4_mask)
+    let i4_all2 = vec.all(i32x4.splat(-1))
+    let i4_any0 = vec.any(i32x4.splat(0))
+    let u4a = bitcast.[u32x4](i4_sel)
+    let u4b = u32x4.new(10u32, 20u32, 30u32, 40u32)
+    let u4_mm = vec.min(u4a, u4b) ^ vec.max(u4a, u4b)
+    let u4_bit = (~u4_mm) | (u4a & u4b)
+    let u4_sum = vec.sum(u4_bit) +% vec.reduce_min(u4_bit) +% vec.reduce_max(u4_bit)
+
+    // i16x8 / u16x8 saturating, wrapping mul, abs, min/max, select, bitmask, extract/insert.
+    let i8a = i16x8.new(-32768i16, -500i16, 0i16, 30000i16, 123i16, -456i16, 789i16, 32767i16)
+    let i8b = i16x8.splat(5000i16)
+    let i8_sat = (i8a +| i8b) -| i16x8.splat(1000i16)
+    let i8_mul = i8a *% i16x8.splat(3i16)
+    let i8_abs = vec.abs(i8a)
+    let i8_mm = vec.min(i8_sat, i8_mul) +% vec.max(i8_abs, i8b)
+    let i8_ins = vec.insert(i8_mm, dyn_lane, 77i16)
+    let i8_ex = vec.extract(i8_ins, dyn_lane)
+    let u8_16a = u16x8.splat(60000u16)
+    let u8_16b = u16x8.splat(10000u16)
+    let u8_16s = (u8_16a +| u8_16b) -| u16x8.splat(5000u16)
+    let u8_16mm = vec.min(u8_16s, u8_16a) +% vec.max(u8_16s, u8_16b)
+
+    // i8x16 / u8x16 saturating, wrapping mul, abs, min/max, bitmask, load/store.
+    let b16a = i8x16.splat(-128i8)
+    let b16b = i8x16.splat(100i8)
+    let b16_sat = (b16a -| b16b) +| i8x16.splat(50i8)
+    let b16_mul = b16b *% i8x16.splat(3i8)
+    let b16_abs = vec.abs(b16a)
+    let b16_mm = vec.min(b16_sat, b16_mul) ^ vec.max(b16_abs, b16b)
+    let ub16a = u8x16.splat(220u8)
+    let ub16b = u8x16.splat(90u8)
+    let ub16s = (ub16a +| ub16b) -| ub16b
+    let ub16m = ub16a *% u8x16.splat(5u8)
+    let ub16_bm = vec.bitmask(ub16a)
+    var b_arr: [u8; 20] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    u8x16.store(inout b_arr, 2usize, ub16s ^ ub16m)
+    let ub16_ld = u8x16.load(b_arr, 2usize)
+
+    // i64x2 / u64x2 wrapping add/sub/mul, abs, min/max, bitmask, select, sum.
+    let q2a = i64x2.new(-9223372036854775807i64 -% 1i64, 1234567890123i64)
+    let q2b = i64x2.new(987654321i64, -42i64)
+    let q2_op = ((q2a +% q2b) -% i64x2.splat(7i64)) *% i64x2.new(3i64, -5i64)
+    let q2_abs = vec.abs(q2a)
+    let q2_mm = vec.min(q2a, q2b) +% vec.max(q2a, q2b)
+    let uq2a = u64x2.new(0xFFFF_FFFF_0000_0001u64, 17u64)
+    let uq2b = u64x2.new(5u64, 0x8000_0000_0000_0000u64)
+    let uq2_mm = vec.min(uq2a, uq2b) ^ vec.max(uq2a, uq2b)
+    let q2_bm = vec.bitmask(i64x2.new(-1i64, 0i64))
+
+    // Vec[f32x4] container ops, fixed array [f32x4; 2], for-in slice, and struct SROA/inout.
+    var vecs = Vec.[f32x4].new()
+    Vec.push(inout vecs, vf_reloaded)
+    Vec.push(inout vecs, vf_sw)
+    Vec.insert(inout vecs, 1usize, vf_sq)
+    let removed = Vec.remove(inout vecs, 1usize)
+    Vec.resize(inout vecs, 4usize, f32x4.new(11.0f32, 22.0f32, 33.0f32, 44.0f32))
+    assert(vecs[3usize].z == 33.0f32)
+    assert(vecs[3usize].w == 44.0f32)
+    var v_acc = removed
+    for item in Vec.as_slice(vecs) {
+        v_acc = v_acc + item
+    }
+    var arr4: [f32x4; 2] = [vf_reloaded, vf_sw]
+    arr4[1usize] = arr4[0usize] + f32x4.splat(1.0f32)
+    var sp = SimdPair.{ a: arr4[1usize], b: vd_fma }
+    bump_pair(inout sp, v_acc)
+
+    var h: u64 = 14695981039346656037u64
+    h = mix_u64(h, u64.from(bitcast.[u32](vf_dot)))
+    h = mix_u64(h, u64.from(bitcast.[u32](vf_sum)))
+    h = mix_u64(h, u64.from(bitcast.[u32](vf_rmin)))
+    h = mix_u64(h, u64.from(bitcast.[u32](vf_rmax)))
+    h = mix_u64(h, u64.from(bitcast.[u32](vec.sum(vf_rnd))))
+    h = mix_u64(h, u64.from(bitcast.[u32](vf_mn.x)))
+    h = mix_u64(h, u64.from(bitcast.[u32](vf_mn.y)))
+    h = mix_u64(h, u64.from(bitcast.[u32](vf_mx.y)))
+    h = mix_u64(h, u64.from(bitcast.[u32](vf_mx.z)))
+    h = mix_u64(h, bitcast.[u64](vd_sum))
+    h = mix_u64(h, bitcast.[u64](vec.sum(vd_rnd)))
+    h = mix_u64(h, bitcast.[u64](vd_mn.x))
+    h = mix_u64(h, bitcast.[u64](vd_mn.y))
+    h = mix_u64(h, bitcast.[u64](vd_mx.y))
+    h = mix_u64(h, u64.from(i4_bm))
+    h = mix_u64(h, if i4_any and (!i4_all) and i4_all2 and (!i4_any0) { 1u64 } else { 0u64 })
+    h = mix_u64(h, u64.from(u4_sum))
+    h = mix_u64(h, u64.from(bitcast.[u32](vec.sum(i4_mn))))
+    h = mix_u64(h, u64.from(bitcast.[u32](vec.sum(i4_mx))))
+    h = mix_u64(h, u64.from(u16.trunc(i8_ex)))
+    h = mix_u64(h, u64.from(u16.trunc(vec.sum(i8_ins))))
+    h = mix_u64(h, u64.from(vec.sum(u8_16mm)))
+    h = mix_u64(h, u64.from(u8.trunc(vec.sum(b16_mm))))
+    h = mix_u64(h, u64.from(vec.sum(ub16_ld)))
+    h = mix_u64(h, u64.from(ub16_bm))
+    h = mix_u64(h, u64.trunc(vec.sum(q2_op)))
+    h = mix_u64(h, u64.trunc(vec.sum(q2_abs)))
+    h = mix_u64(h, u64.trunc(vec.sum(q2_mm)))
+    h = mix_u64(h, vec.sum(uq2_mm))
+    h = mix_u64(h, u64.from(q2_bm))
+    h = mix_u64(h, u64.from(bitcast.[u32](vec.sum(sp.a))))
+    h = mix_u64(h, bitcast.[u64](vec.sum(sp.b)))
+    h = mix_u64(h, u64.from(q))
+    h
+}
+
+pub fn main() -> i32 needs Alloc {
+    io.println(simd_all_types_kernel(0.0f32, 0.0, 2usize))
+    0
+}
+)";
+
+    const auto srcPath = tmpDir / "simd_all.stria";
+    const auto cPath = tmpDir / "simd_all.c";
+    const auto cBin = tmpDir / "simd_all_c11";
+    const auto natBin = tmpDir / "simd_all_native";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kSrc));
+
+    const ProcResult emitC =
+        runCommandWithEnv({selfHost->native.string(), "emit-c", srcPath.string(), "-o", cPath.string()},
+                          {{"STRIA_STD_DIR", stdDirString()}});
+    ASSERT_EQ(emitC.exitCode, 0) << emitC.stderrText;
+    std::string buildErr;
+    ASSERT_TRUE(StriaSelfHost::buildStandaloneProgram(cPath, compilers[0], cBin, buildErr)) << buildErr;
+
+    const ProcResult buildNat = runCommandWithEnv(
+        {selfHost->native.string(), "build-native", "--no-cache", srcPath.string(), "-o", natBin.string()},
+        {{"STRIA_STD_DIR", stdDirString()}, {"PATH", ""}});
+    ASSERT_EQ(buildNat.exitCode, 0) << buildNat.stderrText;
+
+    const ProcResult runC = runCommand({cBin.string()});
+    const ProcResult runNat = runCommand({natBin.string()});
+    ASSERT_EQ(runC.exitCode, 0) << runC.stderrText;
+    ASSERT_EQ(runNat.exitCode, 0) << runNat.stderrText;
+    EXPECT_TRUE(runC.stderrText.empty()) << runC.stderrText;
+    EXPECT_TRUE(runNat.stderrText.empty()) << runNat.stderrText;
+    EXPECT_FALSE(runC.stdoutText.empty());
+    EXPECT_EQ(runNat.stdoutText, runC.stdoutText);
+
+    if (StriaTest::hasExecutableInPath("objdump")) {
+        const std::string dis = disassembleNativeBinary(natBin);
+        ASSERT_FALSE(dis.empty());
+        const std::string_view fnWin = extractWindowBetweenSentinels(dis, "0x51515151", "\tret");
+        ASSERT_FALSE(fnWin.empty());
+        expectLirMem2RegConstFold(fnWin, "simd_all_types_kernel");
+    }
+
+    // Verify OOB traps fire for SimdLoad (including wraparound offset), SimdStore, SimdExtract, and SimdInsert.
+    const std::vector<std::pair<std::string, std::string>> trapCases = {
+        {"load_oob", R"(module main
+fn bad_load(sl: view [f32], off: usize) -> f32 { f32x4.load(sl, off).x }
+pub fn main() -> i32 {
+    let a: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+    i32.trunc(bad_load(Slice.as_view(a), 1usize))
+}
+)"},
+        {"load_wrap", R"(module main
+fn bad_wrap(sl: view [f32], off: usize) -> f32 { f32x4.load(sl, off).x }
+pub fn main() -> i32 {
+    let a: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+    i32.trunc(bad_wrap(Slice.as_view(a), 0xFFFF_FFFF_FFFF_FFFFusize))
+}
+)"},
+        {"store_oob", R"(module main
+fn bad_store(inout sl: view mut [f32], off: usize) { f32x4.store(inout sl, off, f32x4.splat(1.0f32)) }
+pub fn main() -> i32 {
+    var a: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    var sl = Slice.as_mut(inout a)
+    bad_store(inout sl, 1usize)
+    0
+}
+)"},
+        {"extract_oob", R"(module main
+fn bad_ex(v: f32x4, lane: usize) -> f32 { vec.extract(v, lane) }
+pub fn main() -> i32 {
+    i32.trunc(bad_ex(f32x4.splat(1.0f32), 4usize))
+}
+)"},
+        {"insert_oob", R"(module main
+fn bad_ins(v: f32x4, lane: usize) -> f32 { vec.insert(v, lane, 2.0f32).x }
+pub fn main() -> i32 {
+    i32.trunc(bad_ins(f32x4.splat(1.0f32), 4usize))
+}
+)"},
+    };
+    for (const auto& [name, code] : trapCases) {
+        SCOPED_TRACE(name);
+        const auto tSrc = tmpDir / (name + ".stria");
+        const auto tBin = tmpDir / (name + "_bin");
+        ASSERT_TRUE(StriaTest::writeTextFile(tSrc, code));
+        const ProcResult bRes = runCommandWithEnv(
+            {selfHost->native.string(), "build-native", "--no-cache", tSrc.string(), "-o", tBin.string()},
+            {{"STRIA_STD_DIR", stdDirString()}, {"PATH", ""}});
+        ASSERT_EQ(bRes.exitCode, 0) << bRes.stderrText;
+        const ProcResult rRes = runCommand({tBin.string()});
+        EXPECT_NE(rRes.exitCode, 0) << "expected OOB trap for " << name;
+        EXPECT_NE(rRes.stderrText.find("index out of bounds"), std::string::npos) << rRes.stderrText;
+    }
+}
+
+TEST(NativeLirBackendTest, LirSimd128ZeroSpillLoopDisasmHighPressureAndAbiParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto compilers = StriaTest::detectCCompilers();
+    if (compilers.empty()) {
+        GTEST_SKIP() << "no C compiler found";
+    }
+    const auto selfHost = StriaTest::ensureSelfHostNative(compilers[0]);
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto tmpDir = StriaTest::makeUniqueTempDir("stria_lir_simd128_abi");
+    ASSERT_FALSE(tmpDir.empty());
+    const StriaTest::TempDirGuard guard(tmpDir);
+
+    constexpr std::string_view kSrc = R"(module main
+import std/io as io
+
+fn hot_simd_construct_lane_loop(n: usize, a_in: f32x4, b_in: f32x4) -> u64 {
+    if n == 0x5353_5353usize { return 0u64 }
+    var p: u32 = 0x1020_3040u32
+    let q: u32 = p ^ 0x0102_0304u32
+    var acc = a_in
+    var cur = b_in
+    for _i in 0usize..n {
+        let built = f32x4.new(acc.x + cur.w, acc.y * cur.z, acc.z - cur.y, acc.w + cur.x)
+        let sw = built.wzyx
+        acc = (acc + sw) * f32x4.splat(0.5f32)
+        cur = cur + f32x4.new(0.25f32, -0.125f32, 0.5f32, -0.25f32)
+    }
+    u64.from(bitcast.[u32](vec.dot(acc, cur))) +% u64.from(q)
+}
+
+fn high_pressure_16_xmm(base: f32x4) -> f32x4 {
+    let v0 = base + f32x4.new(1.0f32, 2.0f32, 3.0f32, 4.0f32)
+    let v1 = v0 * f32x4.splat(1.25f32) + f32x4.new(0.5f32, 1.5f32, 2.5f32, 3.5f32)
+    let v2 = v1 + f32x4.new(2.0f32, -1.0f32, 4.0f32, -3.0f32)
+    let v3 = v2 - f32x4.new(0.25f32, 0.5f32, 0.75f32, 1.0f32)
+    let v4 = v3.wzyx + v0
+    let v5 = v4 + f32x4.new(5.0f32, 6.0f32, 7.0f32, 8.0f32)
+    let v6 = v5 - v1
+    let v7 = v6 + f32x4.new(-2.0f32, 3.0f32, -4.0f32, 5.0f32)
+    let v8 = v7.yxwz + v2
+    let v9 = v8 + f32x4.new(1.0f32, -2.0f32, 3.0f32, -4.0f32)
+    let v10 = v9 - v3
+    let v11 = v10 + f32x4.new(0.125f32, 0.25f32, 0.375f32, 0.5f32)
+    let v12 = v11 + v4
+    let v13 = v12 - v5
+    let v14 = v13 + v6
+    let v15 = v14 - v7
+    let s0 = v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7
+    let s1 = v8 + v9 + v10 + v11 + v12 + v13 + v14 + v15
+    s0 + s1
+}
+
+fn sum_ten_f32x4(
+    v0: f32x4, v1: f32x4, v2: f32x4, v3: f32x4, v4: f32x4,
+    v5: f32x4, v6: f32x4, v7: f32x4, v8: f32x4, v9: f32x4,
+) -> f32x4 {
+    (v0 + v1 + v2 + v3 + v4) + (v5 + v6 + v7 + v8 + v9)
+}
+
+fn pair_f32x4(a: f32x4, b: f32x4) -> (f32x4, f32x4) {
+    (a + b, a - b)
+}
+
+fn mutate_inout_f32x4(inout v: f32x4, d: f32x4) {
+    v = (v + d).wzyx
+}
+
+@tailcall
+fn tco_simd_acc(n: u32, acc: f32x4, step: f32x4) -> f32x4 {
+    if n == 0u32 {
+        return acc
+    }
+    tco_simd_acc(n - 1u32, acc + step, step)
+}
+
+// Keep this helper on the AST emitter with a capturing closure to test bidirectional LIR/AST SIMD ABI.
+fn ast_simd_interop(a: f32x4, b: f32x4) -> f32x4 {
+    let bias: f32 = 0.5f32
+    let add_bias = |x: f32| -> f32 { x + bias }
+    let c = f32x4.splat(add_bias(1.0f32))
+    let s = sum_ten_f32x4(a, b, c, a, b, c, a, b, c, a + b)
+    let (p0, p1) = pair_f32x4(s, c)
+    p0 + p1
+}
+
+pub fn main() -> i32 {
+    let a = f32x4.new(1.0f32, 2.0f32, 3.0f32, 4.0f32)
+    let b = f32x4.new(0.5f32, -1.5f32, 2.5f32, -3.5f32)
+    let hot = hot_simd_construct_lane_loop(16usize, a, b)
+    let hp = high_pressure_16_xmm(a)
+    let ten = sum_ten_f32x4(
+        a, b, a + b, a - b, hp,
+        f32x4.new(10.0f32, 20.0f32, 30.0f32, 40.0f32),
+        f32x4.new(-1.0f32, -2.0f32, -3.0f32, -4.0f32),
+        f32x4.new(0.25f32, 0.5f32, 0.75f32, 1.0f32),
+        f32x4.new(11.0f32, 22.0f32, 33.0f32, 44.0f32),
+        f32x4.new(100.0f32, 200.0f32, 300.0f32, 400.0f32),
+    )
+    let (pr0, pr1) = pair_f32x4(ten, hp)
+    var mv = pr0
+    mutate_inout_f32x4(inout mv, pr1)
+    let interop = ast_simd_interop(a, b)
+    let tco = tco_simd_acc(50000u32, f32x4.splat(0.0f32), f32x4.new(0.25f32, 0.5f32, 1.0f32, 2.0f32))
+    io.println(hot)
+    io.println(bitcast.[u32](hp.x))
+    io.println(bitcast.[u32](hp.y))
+    io.println(bitcast.[u32](hp.z))
+    io.println(bitcast.[u32](hp.w))
+    io.println(bitcast.[u32](ten.z))
+    io.println(bitcast.[u32](ten.w))
+    io.println(bitcast.[u32](mv.x))
+    io.println(bitcast.[u32](mv.w))
+    io.println(bitcast.[u32](interop.z))
+    io.println(bitcast.[u32](interop.w))
+    io.println(bitcast.[u32](tco.x))
+    io.println(bitcast.[u32](tco.w))
+    0
+}
+)";
+
+    const auto srcPath = tmpDir / "simd_abi.stria";
+    const auto cPath = tmpDir / "simd_abi.c";
+    const auto cBin = tmpDir / "simd_abi_c11";
+    const auto natBin = tmpDir / "simd_abi_native";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kSrc));
+
+    const ProcResult emitC =
+        runCommandWithEnv({selfHost->native.string(), "emit-c", srcPath.string(), "-o", cPath.string()},
+                          {{"STRIA_STD_DIR", stdDirString()}});
+    ASSERT_EQ(emitC.exitCode, 0) << emitC.stderrText;
+    std::string buildErr;
+    ASSERT_TRUE(StriaSelfHost::buildStandaloneProgram(cPath, compilers[0], cBin, buildErr)) << buildErr;
+
+    const ProcResult buildNat = runCommandWithEnv(
+        {selfHost->native.string(), "build-native", "--no-cache", srcPath.string(), "-o", natBin.string()},
+        {{"STRIA_STD_DIR", stdDirString()}, {"PATH", ""}});
+    ASSERT_EQ(buildNat.exitCode, 0) << buildNat.stderrText;
+
+    const ProcResult runC = runCommand({cBin.string()});
+    const ProcResult runNat = runCommand({natBin.string()});
+    ASSERT_EQ(runC.exitCode, 0) << runC.stderrText;
+    ASSERT_EQ(runNat.exitCode, 0) << runNat.stderrText;
+    EXPECT_TRUE(runC.stderrText.empty()) << runC.stderrText;
+    EXPECT_TRUE(runNat.stderrText.empty()) << runNat.stderrText;
+    EXPECT_FALSE(runC.stdoutText.empty());
+    EXPECT_EQ(runNat.stdoutText, runC.stdoutText);
+
+    if (StriaTest::hasExecutableInPath("objdump")) {
+        const std::string dis = disassembleNativeBinary(natBin);
+        ASSERT_FALSE(dis.empty());
+        const std::string_view hotWin = extractWindowBetweenSentinels(dis, "0x53535353", "\tret");
+        ASSERT_FALSE(hotWin.empty());
+        expectLirMem2RegConstFold(hotWin, "hot_simd_construct_lane_loop");
+        EXPECT_NE(hotWin.find("\tunpcklps "), std::string_view::npos) << hotWin;
+        EXPECT_NE(hotWin.find("\tmovlhps "), std::string_view::npos) << hotWin;
+        EXPECT_NE(hotWin.find("\tpshufd "), std::string_view::npos) << hotWin;
+        EXPECT_NE(hotWin.find("\taddps "), std::string_view::npos) << hotWin;
+        EXPECT_NE(hotWin.find("\tmulps "), std::string_view::npos) << hotWin;
+        // Verify zero 16-byte stack spills on SimdConstruct, SimdLane, SimdSwizzle, and arithmetic.
+        EXPECT_EQ(hotWin.find("PTR [rbp"), std::string_view::npos)
+            << "expected zero rbp stack spills in hot_simd_construct_lane_loop:\n"
+            << hotWin;
+        EXPECT_EQ(hotWin.find("PTR [rsp"), std::string_view::npos)
+            << "expected zero rsp stack spills in hot_simd_construct_lane_loop:\n"
+            << hotWin;
+    }
+}
+
+TEST(NativeLirBackendTest, LirSimd128QueryIrJsonParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto compilers = StriaTest::detectCCompilers();
+    if (compilers.empty()) {
+        GTEST_SKIP() << "no C compiler found";
+    }
+    const auto selfHost = StriaTest::ensureSelfHostNative(compilers[0]);
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto tmpDir = StriaTest::makeUniqueTempDir("stria_lir_simd_ir_parity");
+    ASSERT_FALSE(tmpDir.empty());
+    const StriaTest::TempDirGuard guard(tmpDir);
+
+    const auto projDir = tmpDir / "proj";
+    ASSERT_TRUE(
+        StriaTest::writeTextFile(projDir / "stria.toml", "[package]\nname = \"simd_ir\"\nversion = \"0.1.0\"\n"));
+
+    constexpr std::string_view kIrSrc = R"(module main
+
+fn all_simd_ops(a: f32x4, b: f32x4, mask: i32x4, src: view [f32], inout dst: view mut [f32]) -> f32 {
+    let ld = f32x4.load(src, 0usize)
+    let c = f32x4.new(a.x, b.y, ld.z, ld.w)
+    let s = f32x4.splat(2.0f32)
+    let sw = c.wzyx
+    let sel = vec.select(mask, sw, s)
+    let bm = vec.bitmask(mask)
+    let any_b = vec.any(mask)
+    let all_b = vec.all(mask)
+    let r = vec.trunc(sel) + vec.round(sel) + vec.floor(sel) + vec.ceil(sel)
+    let ex = vec.extract(r, 1usize)
+    let ins = vec.insert(r, 2usize, ex)
+    f32x4.store(inout dst, 0usize, ins)
+    let mn = vec.reduce_min(ins)
+    let mx = vec.reduce_max(ins)
+    vec.dot(ins, vec.abs(c)) + vec.sum(ins) + mn + mx + f32.from(bm) + (if any_b or all_b { 1.0f32 } else { 0.0f32 })
+}
+
+pub fn main() -> i32 {
+    let arr: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+    var out_arr: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    var out_sl = Slice.as_mut(inout out_arr)
+    i32.trunc(all_simd_ops(f32x4.splat(1.0f32), f32x4.splat(2.0f32), i32x4.splat(-1), Slice.as_view(arr), inout out_sl))
+}
+)";
+
+    ASSERT_TRUE(StriaTest::writeTextFile(projDir / "src" / "main.stria", kIrSrc));
+    const ProcResult irBoot =
+        runCommandWithEnv({STRIA_BIN_PATH, "query", "ir", projDir.string(), "all_simd_ops", "--json"},
+                          {{"STRIA_STD_DIR", stdDirString()}});
+    const ProcResult irSelf =
+        runCommandWithEnv({selfHost->native.string(), "query", "ir", projDir.string(), "all_simd_ops", "--json"},
+                          {{"STRIA_STD_DIR", stdDirString()}});
+    ASSERT_EQ(irBoot.exitCode, 0) << irBoot.stderrText;
+    ASSERT_EQ(irSelf.exitCode, 0) << irSelf.stderrText;
+    EXPECT_EQ(irBoot.stdoutText, irSelf.stdoutText);
+    for (const char* opTag : {"\"SimdLoad\"", "\"SimdStore\"", "\"SimdSelect\"", "\"SimdBitmask\"", "\"SimdAnyAll\"",
+                              "\"SimdReduceMinMax\"", "\"SimdRound\"", "\"SimdConstruct\"", "\"SimdSplat\"",
+                              "\"SimdLane\"", "\"SimdSwizzle\"", "\"SimdExtract\"", "\"SimdInsert\"", "\"SimdAbs\"",
+                              "\"SimdDot\"", "\"SimdSum\"", "\"SimdFloor\"", "\"SimdCeil\""}) {
         EXPECT_NE(irBoot.stdoutText.find(opTag), std::string::npos) << "Bootstrap missing RVSDG op " << opTag;
         EXPECT_NE(irSelf.stdoutText.find(opTag), std::string::npos) << "Self-host missing RVSDG op " << opTag;
     }
