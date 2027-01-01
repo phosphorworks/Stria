@@ -61,6 +61,32 @@ uint64_t readLe64(std::string_view b, size_t off)
     return static_cast<uint64_t>(readLe32(b, off)) | (static_cast<uint64_t>(readLe32(b, off + 4U)) << 32U);
 }
 
+uint64_t elfExecTextSize(std::string_view b)
+{
+    if (b.size() < 64U) {
+        return 0U;
+    }
+    const uint64_t phoff = readLe64(b, 32U);
+    const uint16_t phentsize = readLe16(b, 54U);
+    const uint16_t phnum = readLe16(b, 56U);
+    if (phentsize < 56U || phoff > b.size()) {
+        return 0U;
+    }
+    for (uint16_t i = 0U; i < phnum; ++i) {
+        const uint64_t stride = static_cast<uint64_t>(i) * static_cast<uint64_t>(phentsize);
+        if (stride > b.size() - phoff || b.size() - phoff - stride < 56U) {
+            break;
+        }
+        const size_t off = static_cast<size_t>(phoff + stride);
+        const uint32_t pType = readLe32(b, off);
+        const uint32_t pFlags = readLe32(b, off + 4U);
+        if (pType == 1U && (pFlags & 1U) != 0U) {
+            return readLe64(b, off + 32U);
+        }
+    }
+    return 0U;
+}
+
 void verifyAarch64Container(const std::filesystem::path& path, std::string_view target, bool expectObject,
                             std::string& bytesOut)
 {
@@ -4062,6 +4088,247 @@ pub fn main() -> i32 needs Alloc {
     }
     ASSERT_NO_FATAL_FAILURE(
         NativeAarch64LirDetail::verifyGuardedQemuParity(srcPath, linuxBin, guard.path(), "a64_simd256"));
+}
+
+TEST(NativeAarch64LirTest, MultiMibTextVeneersAndFarAdrAcrossAarch64Targets)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_a64_multi_mib_veneers");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    // Generate a multi-MiB module with early trap branches, with_alloc, and signal handlers.
+    std::ostringstream src;
+    src << "module a64_multi_mib_veneers\n\n"
+        << "import std/mem as mem\n"
+        << "import std/os/signals as signals\n\n"
+        << "pub fn early_with_alloc_and_sig(a: i64, b: i64, xs: view [i32], idx: usize) -> i64 needs Alloc {\n"
+        << "    let sig_flag = signals.SignalFlag.install(signals.SIGINT) catch |_| signals.SignalFlag.new()\n"
+        << "    var ta = mem.TestingAllocator.with_capacity(4096usize, 64usize)\n"
+        << "    var out: i64 = 0i64\n"
+        << "    with Alloc = ta {\n"
+        << "        var v = Vec.[i64].with_capacity(4usize)\n"
+        << "        Vec.push(inout v, a + b)\n"
+        << "        Vec.push(inout v, a / (b | 1i64))\n"
+        << "        out = v[0usize] +% v[1usize] +% i64.from(xs[idx])\n"
+        << "    }\n"
+        << "    if signals.SignalFlag.is_set(in sig_flag) { out +% 1i64 } else { out }\n"
+        << "}\n\n";
+
+    constexpr int kHelperFns = 220;
+    constexpr int kStepsPerFn = 140;
+    for (int f = 0; f < kHelperFns; ++f) {
+        src << "fn pad_fn_" << f << "(x: i64, y: i64, xs: view [i32], idx: usize) -> i64 {\n"
+            << "    var acc: i64 = (x / (y | 1i64)) +% i64.from(xs[idx])\n";
+        for (int s = 0; s < kStepsPerFn; ++s) {
+            const uint64_t k1 = 0x1020304050607081ULL + static_cast<uint64_t>(f) * 0x10001ULL
+                + static_cast<uint64_t>(s) * 0x01010101ULL;
+            const uint64_t k2 = 0x0F1E2D3C4B5A6977ULL + static_cast<uint64_t>(f) * 0x20003ULL
+                + static_cast<uint64_t>(s) * 0x02030507ULL;
+            src << "    acc = (acc + (y ^ " << (k1 & 0x7FFFFFFFFFFFFFFFULL) << "i64)) ^ (x +% "
+                << (k2 & 0x7FFFFFFFFFFFFFFFULL) << "i64)\n";
+        }
+        src << "    acc\n}\n\n";
+    }
+
+    src << "pub fn main() -> i32 needs Alloc {\n"
+        << "    let arr: [i32; 4] = [3, 5, 7, 11]\n"
+        << "    let sl = Slice.as_view(arr)\n"
+        << "    var acc = early_with_alloc_and_sig(19i64, 5i64, sl, 1usize)\n";
+    for (int f = 0; f < kHelperFns; ++f) {
+        src << "    acc = acc ^ pad_fn_" << f << "(acc, " << (f + 3) << "i64, sl, " << (f % 4) << "usize)\n";
+    }
+    src << "    i32.trunc(acc & 0x7Fi64)\n}\n";
+
+    const auto srcPath = guard.path() / "a64_multi_mib.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, src.str()));
+
+    const auto objPath = guard.path() / "a64_multi_mib.o";
+    ASSERT_NO_FATAL_FAILURE(
+        NativeAarch64LirDetail::compileAarch64(selfHost->native, srcPath, "aarch64-linux-elf", objPath, true));
+    std::string objBytes;
+    ASSERT_NO_FATAL_FAILURE(
+        NativeAarch64LirDetail::verifyAarch64Container(objPath, "aarch64-linux-elf", true, objBytes));
+    std::string objDisasm;
+    ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyDisasmClean(objPath, "aarch64-linux-elf obj", objDisasm));
+    if (!objDisasm.empty()) {
+        const std::string_view earlyWin =
+            NativeAarch64LirDetail::extractFunctionDisasm(objDisasm, "early_with_alloc_and_sig");
+        ASSERT_FALSE(earlyWin.empty());
+        EXPECT_NE(earlyWin.find("add\tx10, x10, w11, sxtw"), std::string_view::npos) << earlyWin;
+        EXPECT_NE(objDisasm.find("add\tx11, x11, w12, sxtw"), std::string_view::npos);
+    }
+
+    for (const std::string_view target : {"aarch64-linux-elf", "aarch64-freebsd-elf"}) {
+        const auto binPath = guard.path() / ("a64_multi_mib_" + std::string(target));
+        ASSERT_NO_FATAL_FAILURE(
+            NativeAarch64LirDetail::compileAarch64(selfHost->native, srcPath, target, binPath, false));
+        std::string binBytes;
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyAarch64Container(binPath, target, false, binBytes));
+        EXPECT_GT(NativeAarch64LirDetail::elfExecTextSize(binBytes), 1572864U) << target;
+        std::string binDis;
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyDisasmClean(binPath, target, binDis));
+    }
+}
+
+TEST(NativeAarch64LirTest, OversizedSingleFunctionLongConditionalBranches)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_a64_oversized_fn");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    // Build a single function larger than 1.1 MiB with an intra-function conditional branch across it.
+    std::ostringstream src;
+    src << "module a64_oversized_fn\n\n"
+        << "pub fn huge_branch_fn(flag: bool, x: i64, y: i64) -> i64 {\n"
+        << "    var acc: i64 = x\n"
+        << "    if flag {\n";
+    constexpr int kSteps = 22000;
+    for (int s = 0; s < kSteps; ++s) {
+        const uint64_t k1 = 0x1122334455667781ULL + static_cast<uint64_t>(s) * 0x0101010101ULL;
+        const uint64_t k2 = 0x0F1E2D3C4B5A6973ULL + static_cast<uint64_t>(s) * 0x020305070BULL;
+        src << "        acc = (acc + (y ^ " << (k1 & 0x7FFFFFFFFFFFFFFFULL) << "i64)) ^ (x +% "
+            << (k2 & 0x7FFFFFFFFFFFFFFFULL) << "i64)\n";
+    }
+    src << "    } else {\n"
+        << "        acc = acc +% y +% 7i64\n"
+        << "    }\n"
+        << "    acc\n"
+        << "}\n\n"
+        << "pub fn main() -> i32 {\n"
+        << "    let a = huge_branch_fn(true, 11i64, 29i64)\n"
+        << "    let b = huge_branch_fn(false, 11i64, 29i64)\n"
+        << "    i32.trunc((a ^ b) & 0x7Fi64)\n"
+        << "}\n";
+
+    const auto srcPath = guard.path() / "a64_oversized_fn.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, src.str()));
+
+    const auto objPath = guard.path() / "a64_oversized_fn.o";
+    ASSERT_NO_FATAL_FAILURE(
+        NativeAarch64LirDetail::compileAarch64(selfHost->native, srcPath, "aarch64-linux-elf", objPath, true));
+    std::string objBytes;
+    ASSERT_NO_FATAL_FAILURE(
+        NativeAarch64LirDetail::verifyAarch64Container(objPath, "aarch64-linux-elf", true, objBytes));
+    std::string objDisasm;
+    ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyDisasmClean(objPath, "aarch64-linux-elf obj", objDisasm));
+    if (!objDisasm.empty()) {
+        const std::string_view fnWin = NativeAarch64LirDetail::extractFunctionDisasm(objDisasm, "huge_branch_fn");
+        ASSERT_FALSE(fnWin.empty());
+        // Long conditional branches emit an inverted short skip (+8) followed by an unconditional B.
+        auto parseHex = [](std::string_view s, uint64_t& out) -> bool {
+            if (s.empty()) {
+                return false;
+            }
+            uint64_t v = 0U;
+            for (const char c : s) {
+                uint64_t d = 0U;
+                if (c >= '0' && c <= '9') {
+                    d = static_cast<uint64_t>(c - '0');
+                } else if (c >= 'a' && c <= 'f') {
+                    d = 10U + static_cast<uint64_t>(c - 'a');
+                } else if (c >= 'A' && c <= 'F') {
+                    d = 10U + static_cast<uint64_t>(c - 'A');
+                } else {
+                    return false;
+                }
+                v = (v << 4U) | d;
+            }
+            out = v;
+            return true;
+        };
+        bool foundSkipPair = false;
+        bool prevWasSkip8 = false;
+        uint64_t prevSkipAddr = 0U;
+        size_t pos = 0U;
+        while (pos < fnWin.size()) {
+            const size_t nl = fnWin.find('\n', pos);
+            const std::string_view line =
+                (nl == std::string_view::npos) ? fnWin.substr(pos) : fnWin.substr(pos, nl - pos);
+            pos = (nl == std::string_view::npos) ? fnWin.size() : nl + 1U;
+            const size_t colon = line.find(':');
+            if (colon == std::string_view::npos) {
+                prevWasSkip8 = false;
+                continue;
+            }
+            size_t aStart = 0U;
+            while (aStart < colon && (line[aStart] == ' ' || line[aStart] == '\t')) {
+                ++aStart;
+            }
+            uint64_t addr = 0U;
+            if (!parseHex(line.substr(aStart, colon - aStart), addr)) {
+                prevWasSkip8 = false;
+                continue;
+            }
+            if (prevWasSkip8 && addr == prevSkipAddr + 4U && line.find("\tb\t") != std::string_view::npos) {
+                foundSkipPair = true;
+                break;
+            }
+            prevWasSkip8 = false;
+            const bool isCond = line.find("\tb.") != std::string_view::npos
+                || line.find("\tcbz\t") != std::string_view::npos || line.find("\tcbnz\t") != std::string_view::npos;
+            if (!isCond) {
+                continue;
+            }
+            const size_t ox = line.find("0x", colon);
+            if (ox == std::string_view::npos) {
+                continue;
+            }
+            size_t endHex = ox + 2U;
+            while (endHex < line.size()
+                   && ((line[endHex] >= '0' && line[endHex] <= '9') || (line[endHex] >= 'a' && line[endHex] <= 'f')
+                       || (line[endHex] >= 'A' && line[endHex] <= 'F'))) {
+                ++endHex;
+            }
+            uint64_t targetAddr = 0U;
+            if (parseHex(line.substr(ox + 2U, endHex - (ox + 2U)), targetAddr) && targetAddr == addr + 8U) {
+                prevWasSkip8 = true;
+                prevSkipAddr = addr;
+            }
+        }
+        EXPECT_TRUE(foundSkipPair);
+    }
+
+    const auto binPath = guard.path() / "a64_oversized_fn";
+    ASSERT_NO_FATAL_FAILURE(
+        NativeAarch64LirDetail::compileAarch64(selfHost->native, srcPath, "aarch64-linux-elf", binPath, false));
+    std::string binBytes;
+    ASSERT_NO_FATAL_FAILURE(
+        NativeAarch64LirDetail::verifyAarch64Container(binPath, "aarch64-linux-elf", false, binBytes));
+    EXPECT_GT(NativeAarch64LirDetail::elfExecTextSize(binBytes), 1153433U);
+    std::string binDis;
+    ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyDisasmClean(binPath, "aarch64-linux-elf", binDis));
+}
+
+TEST(NativeAarch64LirTest, TinyAarch64ElfSizeHasZeroVeneerOverhead)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_a64_tiny_elf");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto srcPath = guard.path() / "tiny.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, "module tiny\npub fn main() -> i32 { 0 }\n"));
+
+    const auto binPath = guard.path() / "tiny_a64";
+    ASSERT_NO_FATAL_FAILURE(
+        NativeAarch64LirDetail::compileAarch64(selfHost->native, srcPath, "aarch64-linux-elf", binPath, false));
+    std::string binBytes;
+    ASSERT_NO_FATAL_FAILURE(
+        NativeAarch64LirDetail::verifyAarch64Container(binPath, "aarch64-linux-elf", false, binBytes));
+    EXPECT_LE(binBytes.size(), 164U);
+    std::string binDis;
+    ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyDisasmClean(binPath, "aarch64-linux-elf", binDis));
 }
 
 #endif // defined(__linux__) && defined(__x86_64__)

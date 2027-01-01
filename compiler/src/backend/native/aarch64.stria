@@ -1153,6 +1153,8 @@ fn emit_aarch64_core(
     Vec.extend_from_slice(inout lir_wa_realloc, Vec.as_slice(em.with_alloc_tramp_realloc))
     Vec.extend_from_slice(inout lir_wa_free, Vec.as_slice(em.with_alloc_tramp_free))
 
+    var veneer_state = lir_isel_a64.new_branch_veneer_state()
+
     for fi in 0usize..fn_count {
         if sr.fns[fi].is_extern_c {
             if !allow_extern_calls {
@@ -1169,13 +1171,6 @@ fn emit_aarch64_core(
         }
         let cur_ret_ty = types.unwrap_distinct(sr.types, sr.fns[fi].return_type)
         let is_main = (sr.entry_main_fn_idx != sema.INVALID_INDEX) and (fi == usize.from(sr.entry_main_fn_idx))
-
-        let fn_lbl = em.fn_labels[fi]
-        bind_label(inout em, fn_lbl)
-        let fn_pos = em.cb.labels[usize.from(fn_lbl)]
-        if (target_os == TARGET_OS_MACOS) and is_main and (!main_is_fallible) {
-            entry_offset = fn_pos
-        }
 
         let lir_ctx = rvsdg_to_lir.LirTargetContext.{
             fn_to_rvsdg_idx: Vec.as_slice(fn_to_rvsdg_idx),
@@ -1194,10 +1189,19 @@ fn emit_aarch64_core(
             extern_got_index: Vec.as_slice(lir_extern_got_index),
         }
         let unit_ret = is_unit_or_never(sr.types, cur_ret_ty)
+        var fn_pos: u32 = 0u32
         match rvsdg_to_lir.build_optimized_lir_for_target(lir_ctx, pool, sr, rvsdg_mod_local, strings, fi) {
             .Some(lf_in) => {
                 var lf = move lf_in
                 lir_regalloc.allocate_registers_for_arch(inout lf, lir_regalloc.ARCH_A64)
+                let est_bytes = lir_isel_a64.estimate_a64_fn_bytes(lf, sr)
+                lir_isel_a64.maybe_flush_branch_veneers(inout em.cb, inout veneer_state, est_bytes)
+                let fn_lbl = em.fn_labels[fi]
+                bind_label(inout em, fn_lbl)
+                fn_pos = em.cb.labels[usize.from(fn_lbl)]
+                if (target_os == TARGET_OS_MACOS) and is_main and (!main_is_fallible) {
+                    entry_offset = fn_pos
+                }
                 lir_isel_a64.emit_lir_function(
                     inout em.cb,
                     inout rt_state,
@@ -1269,8 +1273,6 @@ fn emit_aarch64_core(
             }
             lam_emitted[li] = 1u8
             did_emit = true
-            let lam_lbl = em.lam_labels[li]
-            bind_label(inout em, lam_lbl)
             let lam_ctx = rvsdg_to_lir.LirTargetContext.{
                 fn_to_rvsdg_idx: Vec.as_slice(fn_to_rvsdg_idx),
                 fn_ret_abi: Vec.as_slice(empty_u8),
@@ -1293,6 +1295,10 @@ fn emit_aarch64_core(
                 .Some(lf_in) => {
                     var lf = move lf_in
                     lir_regalloc.allocate_registers_for_arch(inout lf, lir_regalloc.ARCH_A64)
+                    let est_bytes = lir_isel_a64.estimate_a64_fn_bytes(lf, sr)
+                    lir_isel_a64.maybe_flush_branch_veneers(inout em.cb, inout veneer_state, est_bytes)
+                    let lam_lbl = em.lam_labels[li]
+                    bind_label(inout em, lam_lbl)
                     lir_isel_a64.emit_lir_function(
                         inout em.cb,
                         inout rt_state,
@@ -1325,9 +1331,12 @@ fn emit_aarch64_core(
             ArmExternReloc.{ insn_offset: rt_state.extern_reloc_offs[er_i], fn_idx: rt_state.extern_reloc_fns[er_i] },
         )
     }
+    lir_isel_a64.maybe_flush_branch_veneers(inout em.cb, inout veneer_state, 65536u32)
     lir_isel_a64.emit_a64_cfn_cb_thunks(inout em.cb, inout rt_state, sr, Vec.as_slice(lir_fn_labels))
+    lir_isel_a64.maybe_flush_branch_veneers(inout em.cb, inout veneer_state, 65536u32)
     lir_isel_a64.emit_a64_conc_helpers(inout em.cb, inout rt_state, pool, sr)
-    lir_isel_a64.emit_a64_lir_runtime_and_drops(inout em.cb, inout rt_state, sr.types)
+    lir_isel_a64.maybe_flush_branch_veneers(inout em.cb, inout veneer_state, 262144u32)
+    lir_isel_a64.emit_a64_lir_runtime_and_drops_with_veneers(inout em.cb, inout rt_state, sr.types, inout veneer_state)
     if rt_state.need_rt_alloc {
         em.need_rt_alloc = true
     }
@@ -1338,11 +1347,14 @@ fn emit_aarch64_core(
         em.need_bss_caps = true
     }
     if wa_count > 0usize {
+        lir_isel_a64.maybe_flush_branch_veneers(inout em.cb, inout veneer_state, 65536u32)
         emit_with_alloc_trampolines(inout em, sr, dce.fns)
     }
     if em.need_rt_alloc {
+        lir_isel_a64.maybe_flush_branch_veneers(inout em.cb, inout veneer_state, 65536u32)
         emit_rt_alloc_stubs(inout em)
     }
+    lir_isel_a64.flush_oob_branch_veneers_final(inout em.cb, inout veneer_state)
 
     if em.failed or em.cb.has_encode_error or diag.has_errors(diags) {
         if em.cb.has_encode_error and (!diag.has_errors(diags)) {
@@ -1375,6 +1387,7 @@ fn init_aarch64_emitter(
             rodata_ptr_relocs: Vec.[obj_formats.RodataPtrReloc].new(),
             rodata: Vec.[u8].with_capacity(128usize),
             has_encode_error: false,
+            long_cond_branches: false,
         },
         fn_labels: Vec.[u32].with_capacity(fn_count),
         lam_labels: Vec.[u32].with_capacity(Vec.len(sr.lambdas)),
