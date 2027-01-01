@@ -126,6 +126,7 @@ pub const KERN_PROC: i32 = 14
 pub const KERN_PROC_ARGS: i32 = 7
 pub const KERN_PROC_PATHNAME: i32 = 12
 pub const KERN_PROC_ENV: i32 = 35
+pub const KERN_PROC_PS_STRINGS: i32 = 38
 
 // close_range flags for FreeBSD 14 (<unistd.h>).
 pub const CLOSE_RANGE_CLOEXEC: u32 = 4u32
@@ -549,6 +550,12 @@ struct MsgHdrBuf {
 @flat @align(8)
 struct FiodgnameArgBuf {
     bytes: [u8; 16],
+}
+
+// FreeBSD LP64 struct ps_strings (32 bytes, 8-byte aligned).
+@flat @align(8)
+struct PsStringsBuf {
+    bytes: [u8; 32],
 }
 
 // FreeBSD 14 LP64 struct rlimit (16 bytes, 8-byte aligned).
@@ -2140,11 +2147,19 @@ pub fn sysctl(mib: view [i32], inout old_buf: view mut [u8]) -> i64 {
     }
     var oldlen_buf = SizeBuf.{ ..zeroed }
     var oldlen_m = Slice.as_mut(inout oldlen_buf.bytes)
-    write_le_u64(inout oldlen_m, 0usize, u64.from(Slice.len(old_buf)))
     let mib_ptr = Sys.slice_ptr(Slice.as_view(mib_buf.bytes))
     let old_ptr = if Slice.len(old_buf) == 0usize { 0i64 } else { Sys.mut_slice_ptr(old_buf) }
     let oldlen_ptr = Sys.mut_slice_ptr(oldlen_m)
-    let r = Sys.syscall6(SYS_SYSCTL, mib_ptr, i64.trunc(namelen), old_ptr, oldlen_ptr, 0i64, 0i64)
+    var r: i64 = 0i64
+    var eintr_tries: u32 = 0u32
+    loop {
+        write_le_u64(inout oldlen_m, 0usize, u64.from(Slice.len(old_buf)))
+        r = Sys.syscall6(SYS_SYSCTL, mib_ptr, i64.trunc(namelen), old_ptr, oldlen_ptr, 0i64, 0i64)
+        if (r != EINTR_NEG) or (eintr_tries >= 64u32) {
+            break
+        }
+        eintr_tries = eintr_tries + 1u32
+    }
     if r < 0i64 {
         return r
     }
@@ -2172,21 +2187,143 @@ pub fn read_exe_path(inout buf: view mut [u8]) -> i64 {
     i64.trunc(n)
 }
 
-fn read_sysctl_vec(mib: view [i32]) -> (i32, Vec[u8]) needs Alloc {
-    var empty = Vec.[u8].new()
-    var es = Vec.as_mut_slice(inout empty)
-    let est = sysctl(mib, inout es)
-    if est < 0i64 {
-        return (i32.trunc(est), Vec.[u8].new())
+fn read_u64_from_addr(addr: u64) -> (i32, u64) {
+    let max_u64: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    if (addr == 0u64) or (addr > (max_u64 - 8u64)) {
+        return (-EIO, 0u64)
     }
-    var buf_cap = usize.trunc(est)
-    if buf_cap == 0usize {
+    var raw = SizeBuf.{ ..zeroed }
+    var m = Slice.as_mut(inout raw.bytes)
+    if Sys.raw_copy_from(inout m, addr, 8usize) != 8usize {
+        return (-EIO, 0u64)
+    }
+    (0, read_le_u64(Slice.as_view(raw.bytes), 0usize))
+}
+
+fn read_cstr_from_addr_bounded(addr: u64, max_total: usize, inout dst: Vec[u8]) -> i32 needs Alloc {
+    if addr == 0u64 {
+        return -EIO
+    }
+    let max_u64: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    var b: [u8; 1] = [0u8]
+    var off: usize = 0usize
+    loop {
+        if Vec.len(dst) >= max_total {
+            return -ENOMEM
+        }
+        let off_u64 = u64.from(off)
+        if addr > (max_u64 - off_u64) {
+            return -EIO
+        }
+        var m = Slice.as_mut(inout b)
+        let got = Sys.raw_copy_from(inout m, addr + off_u64, 1usize)
+        if got != 1usize {
+            return -EIO
+        }
+        if b[0usize] == 0u8 {
+            Vec.push(inout dst, 0u8)
+            return 0
+        }
+        if (Vec.len(dst) + 1usize) >= max_total {
+            return -ENOMEM
+        }
+        Vec.push(inout dst, b[0usize])
+        off = off + 1usize
+    }
+}
+
+// Reads NUL-delimited argv or envp directly from struct ps_strings via KERN_PROC_PS_STRINGS.
+fn read_ps_strings_vector(want_env: bool) -> (i32, Vec[u8]) needs Alloc {
+    let mib: [i32; 4] = [CTL_KERN, KERN_PROC, KERN_PROC_PS_STRINGS, getpid()]
+    var addr_buf = SizeBuf.{ ..zeroed }
+    var addr_m = Slice.as_mut(inout addr_buf.bytes)
+    let got = sysctl(Slice.as_view(mib), inout addr_m)
+    if got < 0i64 {
+        return (i32.trunc(got), Vec.[u8].new())
+    }
+    if got != 8i64 {
+        return (-EIO, Vec.[u8].new())
+    }
+    let max_u64: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    let ps_addr = read_le_u64(Slice.as_view(addr_buf.bytes), 0usize)
+    if (ps_addr == 0u64) or (ps_addr > (max_u64 - 32u64)) {
+        return (-EIO, Vec.[u8].new())
+    }
+    var ps_raw = PsStringsBuf.{ ..zeroed }
+    var ps_m = Slice.as_mut(inout ps_raw.bytes)
+    if Sys.raw_copy_from(inout ps_m, ps_addr, 32usize) != 32usize {
+        return (-EIO, Vec.[u8].new())
+    }
+    let ps_v = Slice.as_view(ps_raw.bytes)
+    let vec_ptr = read_le_u64(ps_v, if want_env { 16usize } else { 0usize })
+    let raw_cnt = read_le_i32(ps_v, if want_env { 24usize } else { 8usize })
+    if raw_cnt < 0 {
+        return (-EIO, Vec.[u8].new())
+    }
+    if raw_cnt == 0 {
         return (0, Vec.[u8].new())
     }
-    if buf_cap > 1_048_576usize {
+    if vec_ptr == 0u64 {
+        return (-EIO, Vec.[u8].new())
+    }
+    let max_entries: usize = 65536usize
+    let max_bytes: usize = 1_048_576usize
+    let count = usize.from(u32.trunc(raw_cnt))
+    if count > max_entries {
         return (-ENOMEM, Vec.[u8].new())
     }
-    var attempts: u32 = 0u32
+    var out = Vec.[u8].new()
+    for i in 0usize..count {
+        let byte_off = u64.from(i * 8usize)
+        if vec_ptr > (max_u64 - byte_off) {
+            return (-EIO, Vec.[u8].new())
+        }
+        let (ptr_rc, s_addr) = read_u64_from_addr(vec_ptr + byte_off)
+        if ptr_rc < 0 {
+            return (ptr_rc, Vec.[u8].new())
+        }
+        if s_addr == 0u64 {
+            break
+        }
+        let crc = read_cstr_from_addr_bounded(s_addr, max_bytes, inout out)
+        if crc < 0 {
+            return (crc, Vec.[u8].new())
+        }
+    }
+    (0, move out)
+}
+
+fn read_sysctl_vec(mib: view [i32]) -> (i32, Vec[u8]) needs Alloc {
+    let max_cap: usize = 1_048_576usize
+    var est: i64 = 0i64
+    var est_tries: u32 = 0u32
+    loop {
+        var empty = Vec.[u8].new()
+        var es = Vec.as_mut_slice(inout empty)
+        est = sysctl(mib, inout es)
+        if est >= 0i64 {
+            break
+        }
+        let ecode = i32.trunc(est)
+        if ((ecode == -EAGAIN) or (ecode == -EBUSY)) and (est_tries < 4u32) {
+            est_tries = est_tries + 1u32
+            continue
+        }
+        return (ecode, Vec.[u8].new())
+    }
+    var buf_cap = usize.trunc(est)
+    if buf_cap > max_cap {
+        return (-ENOMEM, Vec.[u8].new())
+    }
+    if buf_cap == 0usize {
+        buf_cap = 8192usize
+    } else if buf_cap <= (max_cap - 1024usize) {
+        buf_cap = buf_cap + 1024usize
+    } else {
+        buf_cap = max_cap
+    }
+    var oom_attempts: u32 = 0u32
+    var busy_attempts: u32 = 0u32
     loop {
         var buf = Vec.[u8].new()
         Vec.resize(inout buf, buf_cap, 0u8)
@@ -2200,28 +2337,55 @@ fn read_sysctl_vec(mib: view [i32]) -> (i32, Vec[u8]) needs Alloc {
             return (0, move buf)
         }
         let code = i32.trunc(got)
-        if (code == -ENOMEM) and (attempts < 4u32) and (buf_cap < 1_048_576usize) {
-            buf_cap = buf_cap * 2usize
-            if buf_cap > 1_048_576usize {
-                buf_cap = 1_048_576usize
+        if (code == -ENOMEM) and (oom_attempts < 8u32) and (buf_cap < max_cap) {
+            if buf_cap > (max_cap / 2usize) {
+                buf_cap = max_cap
+            } else {
+                buf_cap = buf_cap * 2usize
             }
-            attempts = attempts + 1u32
+            oom_attempts = oom_attempts + 1u32
+            continue
+        }
+        if ((code == -EAGAIN) or (code == -EBUSY)) and (busy_attempts < 4u32) {
+            busy_attempts = busy_attempts + 1u32
             continue
         }
         return (code, Vec.[u8].new())
     }
 }
 
-// Reads NUL-delimited process command-line arguments via KERN_PROC_ARGS.
+// Reads NUL-delimited process command-line arguments via KERN_PROC_ARGS, falling back to KERN_PROC_PS_STRINGS.
 pub fn read_cmdline_raw() -> (i32, Vec[u8]) needs Alloc {
     let mib: [i32; 4] = [CTL_KERN, KERN_PROC, KERN_PROC_ARGS, getpid()]
-    read_sysctl_vec(Slice.as_view(mib))
+    let (rc, raw) = read_sysctl_vec(Slice.as_view(mib))
+    if (rc == 0) and (Vec.len(raw) > 0usize) {
+        return (0, move raw)
+    }
+    let (ps_rc, ps_raw) = read_ps_strings_vector(false)
+    if ps_rc == 0 {
+        return (0, move ps_raw)
+    }
+    if rc == 0 {
+        return (0, move raw)
+    }
+    (rc, Vec.[u8].new())
 }
 
-// Reads NUL-delimited process environment entries via KERN_PROC_ENV.
+// Reads NUL-delimited process environment entries via KERN_PROC_ENV, falling back to KERN_PROC_PS_STRINGS.
 pub fn read_environ_checked() -> (i32, Vec[u8]) needs Alloc {
     let mib: [i32; 4] = [CTL_KERN, KERN_PROC, KERN_PROC_ENV, getpid()]
-    read_sysctl_vec(Slice.as_view(mib))
+    let (rc, raw) = read_sysctl_vec(Slice.as_view(mib))
+    if (rc == 0) and (Vec.len(raw) > 0usize) {
+        return (0, move raw)
+    }
+    let (ps_rc, ps_raw) = read_ps_strings_vector(true)
+    if ps_rc == 0 {
+        return (0, move ps_raw)
+    }
+    if rc == 0 {
+        return (0, move raw)
+    }
+    (rc, Vec.[u8].new())
 }
 
 // Looks up environment variable name from the FreeBSD process environment.
@@ -3967,6 +4131,33 @@ test "freebsd error decoding and pure buffer helpers work without syscalls" {
     var empty_mib = [0]
     let mib0 = Slice.sub(Slice.as_view(empty_mib), 0usize, 0usize)
     assert(sysctl(mib0, inout sm1) == EINVAL_NEG)
+    assert(KERN_PROC_PS_STRINGS == 38)
+    let (u64_zero_rc, u64_zero_v) = read_u64_from_addr(0u64)
+    assert((u64_zero_rc == -EIO) and (u64_zero_v == 0u64))
+    let (u64_wrap_rc, u64_wrap_v) = read_u64_from_addr(0xFFFF_FFFF_FFFF_FFF9u64)
+    assert((u64_wrap_rc == -EIO) and (u64_wrap_v == 0u64))
+    var cstr_dst = Vec.[u8].new()
+    assert(read_cstr_from_addr_bounded(0u64, 16usize, inout cstr_dst) == -EIO)
+    let cstr_sample: [u8; 4] = [65u8, 66u8, 67u8, 0u8]
+    let cstr_ptr = bitcast.[u64](Sys.slice_ptr(Slice.as_view(cstr_sample)))
+    assert(read_cstr_from_addr_bounded(cstr_ptr, 3usize, inout cstr_dst) == -ENOMEM)
+    var cstr_ok = Vec.[u8].new()
+    assert(read_cstr_from_addr_bounded(cstr_ptr, 4usize, inout cstr_ok) == 0)
+    assert(Vec.len(cstr_ok) == 4usize)
+    let cstr_ok_s = Vec.as_slice(cstr_ok)
+    assert((cstr_ok_s[0usize] == 65u8) and (cstr_ok_s[3usize] == 0u8))
+    if target.os == .FreeBSD {
+        for _ in 0u32..8u32 {
+            let (erc, eraw) = read_environ_checked()
+            assert((erc == 0) and (Vec.len(eraw) > 0usize))
+            let (prc, praw) = read_ps_strings_vector(true)
+            assert((prc == 0) and (Vec.len(praw) > 0usize))
+            let (crc, craw) = read_cmdline_raw()
+            assert((crc == 0) and (Vec.len(craw) > 0usize))
+            let (pcrc, pcraw) = read_ps_strings_vector(false)
+            assert((pcrc == 0) and (Vec.len(pcraw) > 0usize))
+        }
+    }
     assert(kevent(0, Slice.as_view(small_ro.bytes), -1, inout sm1, 0, 0i64) == -EINVAL)
     assert(kevent(0, Slice.as_view(small_ro.bytes), 1, inout sm1, 0, 0i64) == -EINVAL)
     assert(close_range(10u32, 5u32, 0u32) == -EINVAL)
