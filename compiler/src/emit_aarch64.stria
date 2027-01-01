@@ -83,6 +83,7 @@ const BSS_REALLOC_FN_OFF: u32 = 16u32
 const BSS_FREE_FN_OFF: u32 = 24u32
 const BSS_HEAP_CUR_OFF: u32 = 32u32
 const BSS_DEFAULT_RNG_STATE_OFF: u32 = 40u32
+const BSS_SCOPE_CANCEL_OFF: u32 = 48u32
 const BSS_SIG_FLAGS_OFF: u32 = 64u32
 const BSS_SIG_ACTIVE_OFF: u32 = 320u32
 const BSS_USER_CAP_BASE: u32 = 576u32
@@ -8014,6 +8015,7 @@ fn emit_aarch64_core(
         BSS_SIG_FLAGS_OFF,
         BSS_SIG_ACTIVE_OFF,
         BSS_DEFAULT_RNG_STATE_OFF,
+        BSS_SCOPE_CANCEL_OFF,
         BSS_USER_CAP_BASE,
         u64.from(BSS_HEAP_SIZE),
     )
@@ -8194,7 +8196,8 @@ fn emit_aarch64_core(
             allow_simd: true,
             allow_sync_ops: true,
             allow_closures_and_ffi: true,
-            allow_final_ops: false,
+            allow_final_ops: true,
+            allow_par_pool: false,
             target_os: if target_os == TARGET_OS_LINUX { emit_native_model.TARGET_OS_LINUX } else { emit_native_model.TARGET_OS_FREEBSD },
             has_with_alloc: wa_count > 0usize,
             with_alloc_tramp_count: wa_count,
@@ -8212,6 +8215,7 @@ fn emit_aarch64_core(
                     inout em.cb,
                     inout rt_state,
                     inout lf,
+                    pool,
                     sr,
                     rvsdg_mod_local,
                     strings,
@@ -8391,6 +8395,7 @@ fn emit_aarch64_core(
         if !did_emit { break }
     }
     lir_isel_a64.emit_a64_cfn_cb_thunks(inout em.cb, inout rt_state, sr, Vec.as_slice(lir_fn_labels))
+    lir_isel_a64.emit_a64_conc_helpers(inout em.cb, inout rt_state, pool, sr)
     lir_isel_a64.emit_a64_lir_runtime_and_drops(inout em.cb, inout rt_state, sr.types)
     if rt_state.need_rt_alloc {
         em.need_rt_alloc = true
@@ -9187,6 +9192,50 @@ test "emit_aarch64 lowers closures caps FFI i128 const arrays and 64KiB structs 
     assert(!diag.has_errors(diags))
     assert(em.lir_lowered_count == u32.trunc(Vec.len(sr.fns)))
     assert(em.need_bss_caps)
+
+    let fbsd = emit_program_aarch64_freebsd_elf64(pool, strings, sr, inout diags)
+    assert(!diag.has_errors(diags))
+    assert(Vec.len(fbsd) >= 128usize)
+
+    match emit_program_aarch64_payload_for_os(pool, strings, sr, TARGET_OS_MACOS, false, inout diags) {
+        .Some(payload) => {
+            match obj_formats.build_macho64_executable(payload) {
+                .Some(macho) => {
+                    assert(Vec.len(macho) >= 128usize)
+                    assert(bin.read_u32_le(Vec.as_slice(macho), 0usize) == 0xFEEDFACFu32)
+                }
+                .None => { assert(false) }
+            }
+        }
+        .None => { assert(false) }
+    }
+}
+
+test "emit_aarch64 lowers concurrency matrices auto-vec shader dispatch and sret Str eq via LIR" {
+    var sm = source.new()
+    var strings = intern.new()
+    var diags = diag.new()
+    var pool = ast.new()
+
+    let src = "module arm_final_lir\ntable Cell { x: f32, y: f32 }\n@flat @layout(std430) struct AddPush { scale: f32, p0: u32, p1: u32, p2: u32 }\n@compute(wg = (2, 1, 1), fp = .exact) pub fn add_k(gid: u32, push: AddPush, out: view mut [f32]) {\n    if usize.from(gid) < Slice.len(out) { out[usize.from(gid)] = f32.from(gid) * push.scale }\n}\nfn ret_str(flag: bool) -> Str { if flag { \"hello\" } else { \"world\" } }\nfn sret_str_eq(flag: bool) -> i64 { if ret_str(flag) == \"hello\" { 1i64 } else { 0i64 } }\nfn scope_fn(base: i64) -> i64 needs Alloc, Tasks {\n    var acc: i64 = 0i64\n    scope |s| {\n        let t = Scope.spawn(inout s, par || -> i64 { base +% 5i64 })\n        Scope.cancel(s)\n        let c = Scope.cancelled(s)\n        acc = Task.join(move t) +% (if c { 1i64 } else { 0i64 })\n    }\n    acc\n}\nfn thread_fn(x: i64) -> i64 needs Alloc, Threads {\n    let h = Thread.spawn(own || -> i64 { x *% 3i64 })\n    let _ = JoinHandle.is_finished(in h)\n    JoinHandle.join(move h)\n}\nfn table_each_fn(n: usize) -> f32 needs Alloc, Tasks {\n    var tbl = Cell.new(n)\n    for i in 0usize..n { let _ = Table.insert(inout tbl, Cell.{ x: f32.from(i32.trunc(i)), y: 2.0f32 }) }\n    Table.par_each(inout tbl.col.x, in tbl.col.y, par |_idx, inout x, y| { x = x + y })\n    var sum: f32 = 0.0f32\n    Table.each(in tbl.col.x, |_idx, x| { sum = sum + x })\n    sum\n}\nfn mat_fn(s: f32) -> f32 {\n    let m = mat2.diag(s)\n    let mt = gpu.transpose(m)\n    let mi = gpu.inverse(mt)\n    let v = f32x2.new(1.0f32, 2.0f32)\n    let r = mi * v\n    gpu.determinant(m) + r.x\n}\nfn dispatch_fn(buf: view mut [f32]) {\n    let push = AddPush.{ scale: 3.0f32, p0: 0u32, p1: 0u32, p2: 0u32 }\n    Shader.dispatch_cpu(add_k, (2u32, 1u32, 1u32), push, buf)\n}\nfn autovec_fn(inout dst: view mut [f32], a: view [f32], b: view [f32]) {\n    independent for i in 0usize..Slice.len(dst) { dst[i] = a[i] + b[i] }\n}\nfn main() -> i32 needs Alloc, Tasks, Threads {\n    var buf: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]\n    let a: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]\n    let b: [f32; 4] = [5.0f32, 6.0f32, 7.0f32, 8.0f32]\n    dispatch_fn(Slice.as_mut(inout buf))\n    var sl = Slice.as_mut(inout buf)\n    autovec_fn(inout sl, Slice.as_view(a), Slice.as_view(b))\n    let r0 = scope_fn(10i64) +% sret_str_eq(true)\n    let r1 = thread_fn(7i64)\n    let r2 = table_each_fn(8usize)\n    let r3 = mat_fn(2.0f32)\n    i32.trunc(r0 +% r1) +% i32.trunc(r2 + r3)\n}\n"
+    let prog = modules.program_from_single_source("arm_final_lir.stria", src, false, inout sm, inout strings, inout pool, inout diags)
+    assert(!diag.has_errors(diags))
+    let sr = sema.check_program(inout pool, prog, inout strings, inout diags)
+    assert(!diag.has_errors(diags))
+
+    var em = init_aarch64_emitter(pool, sr, TARGET_OS_LINUX, false, true)
+    var syms = Vec.[obj_formats.ObjectSymbol].new()
+    var entry_off: u32 = 0u32
+    assert(emit_aarch64_core(pool, strings, sr, TARGET_OS_LINUX, false, true, inout em, inout syms, inout entry_off, inout diags))
+    assert(!diag.has_errors(diags))
+    // Check that every non-kernel function lowers through SSA LIR with zero bailouts.
+    var expected_lir: u32 = 0u32
+    for fi in 0usize..Vec.len(sr.fns) {
+        if sr.fns[fi].has_body and (!sr.fns[fi].is_kernel) {
+            expected_lir = expected_lir + 1u32
+        }
+    }
+    assert(em.lir_lowered_count == expected_lir)
 
     let fbsd = emit_program_aarch64_freebsd_elf64(pool, strings, sr, inout diags)
     assert(!diag.has_errors(diags))

@@ -43,6 +43,7 @@ pub view struct LirTargetContext {
     allow_sync_ops: bool,
     allow_closures_and_ffi: bool,
     allow_final_ops: bool,
+    allow_par_pool: bool,
     target_os: u8,
     has_with_alloc: bool,
     with_alloc_tramp_count: usize,
@@ -69,6 +70,7 @@ fn x64_target_context(in em: emit_native_model.NativeEmitter) -> LirTargetContex
         allow_sync_ops: true,
         allow_closures_and_ffi: true,
         allow_final_ops: true,
+        allow_par_pool: true,
         target_os: em.target_os,
         has_with_alloc: em.has_with_alloc,
         with_alloc_tramp_count: Vec.len(em.with_alloc_tramp_alloc),
@@ -4280,7 +4282,7 @@ fn gate_check_region(
                 }
             } else if sub == 4u32 {
                 let tsp_idx = usize.from(g.node_aux2[ci])
-                if (ctx.target_os == emit_native_model.TARGET_OS_FREEBSD) or (ic != 2u32) or
+                if (ctx.allow_par_pool and (ctx.target_os == emit_native_model.TARGET_OS_FREEBSD)) or (ic != 2u32) or
                     (tsp_idx >= Vec.len(sr.thread_spawns)) {
                     gc.ok = false
                     return
@@ -4319,7 +4321,7 @@ fn gate_check_region(
                     }
                 }
             } else {
-                if (ctx.target_os == emit_native_model.TARGET_OS_FREEBSD) or (ic != 2u32) {
+                if (ctx.allow_par_pool and (ctx.target_os == emit_native_model.TARGET_OS_FREEBSD)) or (ic != 2u32) {
                     gc.ok = false
                     return
                 }
@@ -4350,7 +4352,7 @@ fn gate_check_region(
                 gc.ok = false
                 return
             }
-            if is_par {
+            if is_par and ctx.allow_par_pool {
                 let par_plan = emit_native_par.plan_table_par_each_for_target(ctx.target_os, pool, sr, strings, te_idx, lam_idx)
                 if par_plan.eligible {
                     gc.need_let_map = true
@@ -4439,7 +4441,7 @@ fn gate_check_region(
                         }
                     }
                     if (pool.flags[usize.from(ast_id)] & ast.FLAG_INDEPENDENT) != 0u32 {
-                        if ctx.allow_final_ops {
+                        if ctx.allow_final_ops and ctx.allow_par_pool {
                             let par_plan = emit_native_par.plan_independent_for_for_target(ctx.target_os, pool, sr, strings, ast_id)
                             if par_plan.eligible {
                                 gc.need_let_map = true
@@ -4488,7 +4490,7 @@ fn gate_check_region(
                     }
                 }
                 if (pool.flags[usize.from(ast_id)] & ast.FLAG_INDEPENDENT) != 0u32 {
-                    if ctx.allow_final_ops {
+                    if ctx.allow_final_ops and ctx.allow_par_pool {
                         let par_plan = emit_native_par.plan_independent_for_for_target(ctx.target_os, pool, sr, strings, ast_id)
                         if par_plan.eligible {
                             gc.need_let_map = true
@@ -7424,8 +7426,8 @@ fn lower_region(
             let lt = emit_native_model.unwrap_distinct(sr.types, g.node_types[usize.from(lhs_n)])
             let lk = types.kind_of(sr.types, lt)
             if ((op == rvsdg.OP_EQ) or (op == rvsdg.OP_NE)) and (lk == types.TK_STR) {
-                let (_, lp, ll) = get_node_val(lo, lhs_n)
-                let (_, rp, rl) = get_node_val(lo, rhs_n)
+                let (lp, ll) = extract_slice_ptr_len(inout f, lo, sr.types, g, lhs_n)
+                let (rp, rl) = extract_slice_ptr_len(inout f, lo, sr.types, g, rhs_n)
                 let is_ne = op == rvsdg.OP_NE
                 let eq_len_blk = lir.new_block(inout f, lo.cur_depth)
                 let ne_len_blk = lir.new_block(inout f, lo.cur_depth)
@@ -8026,14 +8028,14 @@ fn lower_region(
 
         // Slice length, Slice.sub, Vec, and String builtins.
         if op == rvsdg.OP_SLICE_LEN {
-            let (_, _, len_v) = get_node_val(lo, g.input_pool[is_])
+            let (_, len_v) = extract_slice_ptr_len(inout f, lo, sr.types, g, g.input_pool[is_])
             set_node_val(inout lo, cur, VAL_SCALAR, len_v, lir.INVALID_VREG)
             cur = g.node_next_in_region[ci]
             continue
         }
         if op == rvsdg.OP_SLICE_SUB {
             let base_n = g.input_pool[is_ + 1usize]
-            let (_, bptr, blen) = get_node_val(lo, base_n)
+            let (bptr, blen) = extract_slice_ptr_len(inout f, lo, sr.types, g, base_n)
             let (_, sv, _) = get_node_val(lo, g.input_pool[is_ + 2usize])
             let (_, ev, _) = get_node_val(lo, g.input_pool[is_ + 3usize])
             // Check start <= end and end <= base.len, trapping to TRAP_RANGE on failure.
@@ -9034,7 +9036,7 @@ fn lower_region(
             var ok_slot_ptr = lir.INVALID_VREG
             var pos_slot_ptr = lir.INVALID_VREG
             if is_fmt_to {
-                let (_, dp, dl) = get_node_val(lo, g.input_pool[is_ + 1usize])
+                let (dp, dl) = extract_slice_ptr_len(inout f, lo, sr.types, g, g.input_pool[is_ + 1usize])
                 dst_ptr = dp
                 dst_len = dl
                 let ok_aid = lir.add_stack_alloc(inout f, 8u32, 8u32)
@@ -9073,10 +9075,11 @@ fn lower_region(
                     let at = emit_native_model.unwrap_distinct(sr.types, fc[0usize].arg_types[aidx])
                     let ak = types.kind_of(sr.types, at)
                     let arg_n = g.input_pool[arg_base + aidx]
-                    let (_, av0, av1) = get_node_val(lo, arg_n)
+                    let (_, av0, _) = get_node_val(lo, arg_n)
                     if ak == types.TK_STR {
-                        seg_ptr = av0
-                        seg_len = av1
+                        let (sp_f, sl_f) = extract_slice_ptr_len(inout f, lo, sr.types, g, arg_n)
+                        seg_ptr = sp_f
+                        seg_len = sl_f
                     } else if (ak == types.TK_STRING) or (ak == types.TK_TEMP_STR) {
                         seg_ptr = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
                         seg_len = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
@@ -10067,6 +10070,12 @@ fn lower_region(
                     let dst = lir.new_vreg(inout f, lir.VCLASS_XMM, lir.VWIDTH_256, false)
                     let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_LOAD, dst, call_sret_ptr, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 32u32, 0u8)
                     set_node_val(inout lo, cur, VAL_SCALAR, dst, lir.INVALID_VREG)
+                } else if is_lir_slice(sr.types, rty) {
+                    let pv = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                    let lv = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                    let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_LOAD, pv, call_sret_ptr, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 8u32, 0u8)
+                    let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_LOAD, lv, call_sret_ptr, lir.INVALID_VREG, lir.INVALID_VREG, 8u64, 8u32, 0u8)
+                    set_node_val(inout lo, cur, VAL_PAIR, pv, lv)
                 } else {
                     set_node_val(inout lo, cur, VAL_PTR, call_sret_ptr, lir.INVALID_VREG)
                     push_temp_drop(inout lo, sr.types, cur, call_sret_ptr, rty)
@@ -12100,9 +12109,9 @@ fn lower_region(
             let lam_idx = usize.from(emit_native_model.node_tgt(sr, te_lam_expr))
             let (_, tbl_ptr, _) = get_node_val(lo, g.input_pool[is_ + 1usize])
 
-            // Try work-stealing parallel dispatch for Table.par_each on Linux.
+            // Try work-stealing parallel dispatch for Table.par_each when the target provides a parallel pool.
             var emitted_par_te = false
-            if is_par {
+            if is_par and ctx.allow_par_pool {
                 let par_plan = emit_native_par.plan_table_par_each_for_target(ctx.target_os, pool, sr, strings, te_idx, lam_idx)
                 if par_plan.eligible {
                     var par_args = Vec.[u32].with_capacity(1usize + Vec.len(par_plan.caps) * 2usize)
@@ -12847,7 +12856,7 @@ fn lower_region(
             let label_sym = if ast_id != ast.INVALID_NODE { pool.names[usize.from(ast_id)] } else { intern.INVALID_SYM }
 
             // Lower `independent for` loops through the work-stealing runtime before creating loop CFG blocks.
-            if ctx.allow_final_ops and (!ctx.emit_debug_info) and (ast_id != ast.INVALID_NODE) and
+            if ctx.allow_final_ops and ctx.allow_par_pool and (!ctx.emit_debug_info) and (ast_id != ast.INVALID_NODE) and
                 (pool.kinds[usize.from(ast_id)] == ast.NODE_FOR_STMT) and
                 ((pool.flags[usize.from(ast_id)] & ast.FLAG_INDEPENDENT) != 0u32) {
                 let is_tcol_pre = (!is_counted) and (g.node_ops[usize.from(g.input_pool[is_ + 1usize])] == rvsdg.OP_TABLE_COL)
