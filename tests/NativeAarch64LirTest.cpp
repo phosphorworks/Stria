@@ -12,6 +12,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 #endif
 
@@ -1444,6 +1445,307 @@ pub fn main() -> i32 {
 }
 )";
 
+constexpr std::string_view kSyncAtomicArcCrossOsProgram = R"(module a64_lir_sync
+
+import std/io as io
+import std/mem as mem
+
+struct SharedCounter {
+    v: Atomic[u32],
+    acc: Atomic[i64],
+}
+
+struct OwnedBundle {
+    arc: ArcBox[Vec[u32]],
+    hits: Atomic[u32],
+}
+
+@align(32)
+struct Aligned32 {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+}
+
+fn read_counter_leaf(in c: SharedCounter) -> u32 {
+    Atomic.load(c.v, .acquire)
+}
+
+pub fn exercise_atomics_and_sys(in c: SharedCounter, in sl: view [Atomic[u32]]) -> u64 {
+    var ab = Atomic.[bool].new(false)
+    let b0 = Atomic.swap(ab, true, .acq_rel)
+    let b1 = Atomic.compare_exchange(ab, true, false, .seq_cst, .acquire)
+    var a8 = Atomic.[u8].new(0x0Fu8)
+    let o8 = Atomic.fetch_or(a8, 0xF0u8, .acq_rel)
+    let x8 = Atomic.fetch_xor(a8, 0xAAu8, .acq_rel)
+    let a8_and = Atomic.fetch_and(a8, 0x0Fu8, .relaxed)
+    var s8 = Atomic.[i8].new(-5i8)
+    let mn8 = Atomic.fetch_min(s8, -12i8, .acq_rel)
+    let mx8 = Atomic.fetch_max(s8, 9i8, .acq_rel)
+    var a16 = Atomic.[i16].new(-10i16)
+    let mn16 = Atomic.fetch_min(a16, -25i16, .acq_rel)
+    let mx16 = Atomic.fetch_max(a16, 40i16, .acq_rel)
+    var a32 = Atomic.[u32].new(100u32)
+    let p_add = Atomic.fetch_add(a32, 23u32, .seq_cst)
+    let p_sub = Atomic.fetch_sub(a32, 13u32, .acq_rel)
+    let cas_ok = Atomic.compare_exchange(a32, 110u32, 250u32, .acq_rel, .acquire)
+    let cas_no = Atomic.compare_exchange_weak(a32, 110u32, 999u32, .relaxed, .relaxed)
+    Atomic.store(a32, 300u32, .release)
+    Atomic.fence(.acquire)
+    Atomic.fence(.seq_cst)
+    Atomic.compiler_fence(.acq_rel)
+    Atomic.spin_loop_hint()
+    let prev_c = Atomic.fetch_add(c.v, 7u32, .seq_cst)
+    let prev_acc = Atomic.fetch_add(c.acc, -5i64, .acq_rel)
+    let s0 = Atomic.fetch_add(sl[0usize], 11u32, .relaxed)
+    let s1 = Atomic.load(sl[1usize], .acquire)
+    let c_now = read_counter_leaf(c)
+
+    let raw_addr = Sys.atomic_u32_addr(c.v)
+    Sys.atomic_store_u32_rel(raw_addr, 41u32)
+    let sys_prev = Sys.atomic_fetch_add_u32_seq_cst(raw_addr, 19u32)
+    let sys_now = Sys.atomic_load_u32_acq(raw_addr)
+
+    var out: u64 = if (!b0) and b1 { 1u64 } else { 0u64 }
+    out = out +% u64.from(o8) +% u64.from(x8) +% u64.from(a8_and)
+    out = out +% u64.trunc(i64.from(mn8) +% i64.from(mx8))
+    out = out +% u64.trunc(i64.from(mn16) +% i64.from(mx16))
+    out = out +% u64.from(p_add) +% u64.from(p_sub) +% u64.from(Atomic.load(a32, .acquire))
+    out = out +% (if cas_ok and (!cas_no) { 1000u64 } else { 0u64 })
+    out = out +% u64.from(prev_c) +% u64.trunc(prev_acc) +% u64.from(s0 +% s1 +% c_now)
+    out = out +% u64.from(sys_prev +% sys_now)
+    out
+}
+
+pub fn hot_arc_with_ref_loop(in a: ArcBox[SharedCounter], n: usize) -> u64 {
+    var sum: u64 = 0u64
+    for i in 0usize..n {
+        let step = ArcBox.with_ref(a, |in sc: SharedCounter| -> u64 {
+            if (i & 3usize) == 3usize {
+                return u64.from(Atomic.load(sc.v, .relaxed))
+            }
+            let prev = Atomic.fetch_add(sc.v, 1u32, .relaxed)
+            sum = sum +% 1u64
+            u64.from(prev)
+        })
+        sum = sum +% step
+    }
+    sum
+}
+
+pub fn simd_live_across_arc_call(v: f32x4, in a: ArcBox[SharedCounter]) -> f32 {
+    let scaled = v * f32x4.new(1.5f32, 2.5f32, 3.5f32, 4.5f32)
+    let c1 = ArcBox.clone(a)
+    let c2 = ArcBox.clone(c1)
+    let cnt = ArcBox.strong_count(c2)
+    let out = scaled + f32x4.splat(f32.from(i32.trunc(cnt)))
+    vec.sum(out)
+}
+
+pub fn exercise_arc_weak_and_overaligned() -> u64 needs Alloc {
+    var total: u64 = 0u64
+    var xs = Vec.[u32].with_capacity(4usize)
+    Vec.push(inout xs, 10u32)
+    Vec.push(inout xs, 20u32)
+    Vec.push(inout xs, 30u32)
+    var a = ArcBox.[Vec[u32]].new(move xs)
+    assert(ArcBox.strong_count(a) == 1usize)
+    assert(ArcBox.weak_count(a) == 0usize)
+
+    let m1 = ArcBox.with_mut(inout a, |inout v: Vec[u32]| -> usize {
+        defer { v[1usize] = v[1usize] +% 4u32 }
+        if Vec.len(v) == 0usize {
+            return 0usize
+        }
+        v[0usize] = v[0usize] +% 5u32
+        Vec.len(v)
+    })
+    match m1 {
+        .Some(ln) => { total = total +% u64.from(ln) }
+        .None => assert(false),
+    }
+    let m1_early = ArcBox.with_mut(inout a, |inout v: Vec[u32]| -> usize {
+        defer { v[2usize] = v[2usize] +% 6u32 }
+        if Vec.len(v) >= 3usize {
+            return Vec.len(v)
+        }
+        0usize
+    })
+    match m1_early {
+        .Some(ln) => { total = total +% u64.from(ln) }
+        .None => assert(false),
+    }
+
+    let b = ArcBox.clone(a)
+    assert(ArcBox.ptr_eq(a, b))
+    assert(ArcBox.strong_count(a) == 2usize)
+
+    let m2 = ArcBox.with_mut(inout a, |inout v: Vec[u32]| -> usize { Vec.len(v) })
+    match m2 {
+        .Some(_) => assert(false),
+        .None => { total = total +% 7u64 }
+    }
+    match ArcBox.try_unwrap(move b) {
+        .Some(_) => assert(false),
+        .None => { total = total +% 11u64 }
+    }
+    assert(ArcBox.strong_count(a) == 1usize)
+
+    let w0 = WeakBox.[Vec[u32]].new()
+    assert(WeakBox.strong_count(w0) == 0usize)
+    let w1 = ArcBox.downgrade(a)
+    let w2 = WeakBox.clone(w1)
+    assert(WeakBox.ptr_eq(w1, w2))
+    assert(!WeakBox.ptr_eq(w0, w1))
+    assert(ArcBox.weak_count(a) == 2usize)
+    assert(WeakBox.weak_count(w1) == 2usize)
+    match WeakBox.upgrade(w1) {
+        .Some(up) => {
+            let s = ArcBox.with_ref(up, |in v: Vec[u32]| -> u64 {
+                u64.from(v[0usize] +% v[1usize] +% v[2usize])
+            })
+            total = total +% s
+        }
+        .None => assert(false),
+    }
+
+    var bundles = Vec.[OwnedBundle].new()
+    Vec.push(inout bundles, OwnedBundle.{ arc: ArcBox.clone(a), hits: Atomic.[u32].new(3u32) })
+    let bh = Atomic.fetch_add(bundles[0usize].hits, 2u32, .relaxed)
+    total = total +% u64.from(bh)
+    Vec.clear(inout bundles)
+
+    let al = ArcBox.[Aligned32].new(Aligned32.{ a: 11u64, b: 22u64, c: 33u64, d: 44u64 })
+    let al_sum = ArcBox.with_ref(al, |in x: Aligned32| -> u64 { x.a +% x.b +% x.c +% x.d })
+    total = total +% al_sum
+
+    match ArcBox.try_unwrap(move a) {
+        .Some(owned_v) => {
+            total = total +% u64.from(owned_v[0usize] +% owned_v[2usize])
+        }
+        .None => assert(false),
+    }
+    assert(WeakBox.strong_count(w2) == 0usize)
+    match WeakBox.upgrade(w2) {
+        .Some(_) => assert(false),
+        .None => { total = total +% 19u64 }
+    }
+    total
+}
+
+pub fn exercise_error_trace(t: ErrorTrace) -> u64 {
+    ErrorTrace.print(t)
+    let trace_len = ErrorTrace.len(t)
+    u64.from(trace_len) +% 17u64
+}
+
+fn run_all_under_ta(t: ErrorTrace) -> u64 needs Alloc {
+    let sc = SharedCounter.{ v: Atomic.[u32].new(2u32), acc: Atomic.[i64].new(50i64) }
+    var arr: [Atomic[u32]; 2] = [Atomic.[u32].new(3u32), Atomic.[u32].new(4u32)]
+    let r0 = exercise_atomics_and_sys(sc, Slice.as_view(arr))
+    let arc_sc = ArcBox.[SharedCounter].new(SharedCounter.{ v: Atomic.[u32].new(1u32), acc: Atomic.[i64].new(0i64) })
+    let r1 = hot_arc_with_ref_loop(arc_sc, 16usize)
+    let r_simd = simd_live_across_arc_call(f32x4.new(1.0f32, 2.0f32, 3.0f32, 4.0f32), arc_sc)
+    let r2 = exercise_arc_weak_and_overaligned()
+    let r3 = exercise_error_trace(t)
+    r0 ^ r1 ^ r2 ^ r3 ^ u64.from(bitcast.[u32](r_simd))
+}
+
+fn maybe_fail(flag: bool) -> u64 fails u32 {
+    if flag { fail 9u32 }
+    1u64
+}
+
+fn run_with_trace_and_ta() -> u64 needs Alloc {
+    var ta = mem.TestingAllocator.with_capacity(131072usize, 1024usize)
+    var res: u64 = 0u64
+    let _ = maybe_fail(true) catch |_, tr| {
+        with Alloc = ta {
+            res = run_all_under_ta(tr)
+        }
+        0u64
+    }
+    assert(!mem.TestingAllocator.has_leaks(in ta))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    res
+}
+
+pub fn main() -> i32 needs Alloc {
+    io.println(run_with_trace_and_ta())
+    0
+}
+)";
+
+constexpr std::string_view kWeakLockLinuxProgram = R"(module a64_lir_weak_lock
+
+import std/io as io
+import std/mem as mem
+import std/sync/rwlock as rwlock
+
+pub fn exercise_raw_rwlock() -> u64 {
+    let rw = rwlock.RawRwLock.new()
+    assert(!rwlock.RawRwLock.is_write_locked(in rw))
+    assert(rwlock.RawRwLock.try_lock_read(in rw))
+    let r1 = rwlock.RawRwLock.reader_count(in rw)
+    rwlock.RawRwLock.unlock_read(in rw)
+    let r0 = rwlock.RawRwLock.reader_count(in rw)
+    u64.from(r1) +% u64.from(r0)
+}
+
+pub fn weak_lock_early_return(in wl: WeakLock[Vec[u32]], early: bool) -> u64 needs Alloc {
+    var out: u64 = 0u64
+    weak_section (wl) {
+        out = 1u64
+    } upgrade |inout xs| {
+        defer { Vec.push(inout xs, 77u32) }
+        Vec.push(inout xs, 42u32)
+        if early {
+            return u64.from(Vec.len(xs)) +% 100u64
+        }
+        out = out +% u64.from(Vec.len(xs))
+    }
+    out
+}
+
+pub fn weak_lock_sum(in wl: WeakLock[Vec[u32]]) -> u64 {
+    var total: u64 = 0u64
+    weak_section (wl) {
+        total = 0u64
+    } upgrade |inout xs| {
+        for i in 0usize..Vec.len(xs) {
+            total = total +% u64.from(xs[i])
+        }
+    }
+    total
+}
+
+fn run_weak_lock_under_ta() -> u64 needs Alloc {
+    var init_v = Vec.[u32].new()
+    Vec.push(inout init_v, 9u32)
+    let wl = WeakLock.[Vec[u32]].new(move init_v)
+    let a = weak_lock_early_return(wl, true)
+    let b = weak_lock_early_return(wl, false)
+    let c = weak_lock_sum(wl)
+    let d = exercise_raw_rwlock()
+    a +% b +% c +% d
+}
+
+pub fn main() -> i32 needs Alloc {
+    var ta = mem.TestingAllocator.with_capacity(65536usize, 512usize)
+    var total: u64 = 0u64
+    with Alloc = ta {
+        total = run_weak_lock_under_ta()
+    }
+    assert(!mem.TestingAllocator.has_leaks(in ta))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    io.println(total)
+    0
+}
+)";
+
 #endif // defined(__linux__) && defined(__x86_64__)
 
 } // namespace NativeAarch64LirDetail
@@ -2128,6 +2430,192 @@ TEST(NativeAarch64LirTest, Simd128NeonAllTypesFmaSwizzleReductionsAbiAndWindowBo
         const StriaTest::ProcResult qRun = StriaTest::runCommand({"qemu-aarch64", oobLinuxBin.string()});
         EXPECT_NE(cRun.exitCode, 0);
         EXPECT_NE(qRun.exitCode, 0);
+    }
+}
+
+TEST(NativeAarch64LirTest, AtomicSysAtomicArcBoxWeakLockAndErrorTraceAcrossAarch64Targets)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_a64_lir_sync");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto projDir = guard.path() / "sync_proj";
+    std::filesystem::create_directories(projDir / "src");
+    ASSERT_TRUE(StriaTest::writeTextFile(projDir / "stria.toml", R"([package]
+name = "a64_lir_sync"
+version = "0.1.0"
+edition = "2026"
+entry = "src/main.stria"
+ffi_modules = ["a64_lir_sync"]
+)"));
+    const auto srcPath = projDir / "src" / "main.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, NativeAarch64LirDetail::kSyncAtomicArcCrossOsProgram));
+
+    // Verify object emission and clean ARMv8.0-A disassembly across all three AArch64 targets.
+    std::string linuxObjDisasm;
+    for (const std::string_view target : {"aarch64-linux-elf", "aarch64-freebsd-elf", "aarch64-macos-macho"}) {
+        const auto objPath = guard.path() / ("a64_lir_sync_" + std::string(target) + ".o");
+        ASSERT_NO_FATAL_FAILURE(
+            NativeAarch64LirDetail::compileAarch64(selfHost->native, projDir, target, objPath, true));
+        std::string objBytes;
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyAarch64Container(objPath, target, true, objBytes));
+        std::string objDis;
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyDisasmClean(objPath, target, objDis));
+        if (target == "aarch64-linux-elf") {
+            linuxObjDisasm = objDis;
+        }
+    }
+
+    if (!linuxObjDisasm.empty()) {
+        // Verify Atomic* and Sys.atomic_* emit ARMv8.0-A LL/SC, acquire/release, barriers, and yield without AST
+        // fallback.
+        const std::string_view atomWin =
+            NativeAarch64LirDetail::extractFunctionDisasm(linuxObjDisasm, "exercise_atomics_and_sys");
+        ASSERT_FALSE(atomWin.empty()) << linuxObjDisasm;
+        EXPECT_EQ(atomWin.find("sub\tsp, sp, x17"), std::string_view::npos) << atomWin;
+        EXPECT_NE(atomWin.find("ldaxrb\t"), std::string_view::npos) << atomWin;
+        EXPECT_NE(atomWin.find("stlxrb\t"), std::string_view::npos) << atomWin;
+        EXPECT_NE(atomWin.find("ldaxrh\t"), std::string_view::npos) << atomWin;
+        EXPECT_NE(atomWin.find("stlxrh\t"), std::string_view::npos) << atomWin;
+        EXPECT_NE(atomWin.find("ldaxr\t"), std::string_view::npos) << atomWin;
+        EXPECT_NE(atomWin.find("stlxr\t"), std::string_view::npos) << atomWin;
+        EXPECT_NE(atomWin.find("ldar\t"), std::string_view::npos) << atomWin;
+        EXPECT_NE(atomWin.find("stlr\t"), std::string_view::npos) << atomWin;
+        EXPECT_NE(atomWin.find("dmb\tishld"), std::string_view::npos) << atomWin;
+        EXPECT_NE(atomWin.find("dmb\tish\n"), std::string_view::npos) << atomWin;
+        EXPECT_NE(atomWin.find("yield"), std::string_view::npos) << atomWin;
+        EXPECT_NE(atomWin.find("clrex"), std::string_view::npos) << atomWin;
+
+        // Verify hot ArcBox.with_ref loop lowers inlined without indirect calls.
+        const std::string_view arcWin =
+            NativeAarch64LirDetail::extractFunctionDisasm(linuxObjDisasm, "hot_arc_with_ref_loop");
+        ASSERT_FALSE(arcWin.empty()) << linuxObjDisasm;
+        EXPECT_EQ(arcWin.find("sub\tsp, sp, x17"), std::string_view::npos) << arcWin;
+        EXPECT_EQ(arcWin.find("bl\t"), std::string_view::npos) << arcWin;
+        EXPECT_NE(arcWin.find("ldaxr\t"), std::string_view::npos) << arcWin;
+        EXPECT_NE(arcWin.find("stlxr\t"), std::string_view::npos) << arcWin;
+
+        // Verify 128-bit SIMD values live across ArcBox runtime calls preserve full Q8..Q15 registers.
+        const std::string_view qArcWin =
+            NativeAarch64LirDetail::extractFunctionDisasm(linuxObjDisasm, "simd_live_across_arc_call");
+        ASSERT_FALSE(qArcWin.empty()) << linuxObjDisasm;
+        EXPECT_EQ(qArcWin.find("sub\tsp, sp, x17"), std::string_view::npos) << qArcWin;
+        EXPECT_NE(qArcWin.find("bl\t"), std::string_view::npos) << qArcWin;
+        const bool hasQSave = (qArcWin.find("stur\tq8") != std::string_view::npos)
+            || (qArcWin.find("str\tq8") != std::string_view::npos)
+            || (qArcWin.find("stp\tq8") != std::string_view::npos);
+        EXPECT_TRUE(hasQSave) << qArcWin;
+
+        // Verify ErrorTrace lowers through LIR without AST fallback.
+        const std::string_view traceWin =
+            NativeAarch64LirDetail::extractFunctionDisasm(linuxObjDisasm, "exercise_error_trace");
+        ASSERT_FALSE(traceWin.empty()) << linuxObjDisasm;
+        EXPECT_EQ(traceWin.find("sub\tsp, sp, x17"), std::string_view::npos) << traceWin;
+    }
+
+    // Verify executable emission, clean disassembly, and byte-for-byte determinism across all three AArch64 targets.
+    std::filesystem::path linuxBin;
+    for (const std::string_view target : {"aarch64-linux-elf", "aarch64-freebsd-elf", "aarch64-macos-macho"}) {
+        const auto bin1 = guard.path() / ("a64_lir_sync_" + std::string(target));
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::compileAarch64(selfHost->native, projDir, target, bin1, false));
+        std::string bytes1;
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyAarch64Container(bin1, target, false, bytes1));
+        std::string binDis;
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyDisasmClean(bin1, target, binDis));
+
+        const auto bin2 = guard.path() / ("a64_lir_sync_" + std::string(target) + "_2");
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::compileAarch64(selfHost->native, projDir, target, bin2, false));
+        std::string bytes2;
+        ASSERT_TRUE(NativeAarch64LirDetail::readBinaryFile(bin2, bytes2));
+        EXPECT_EQ(bytes1, bytes2) << target;
+        if (target == "aarch64-linux-elf") {
+            linuxBin = bin1;
+        }
+    }
+
+    ASSERT_NO_FATAL_FAILURE(
+        NativeAarch64LirDetail::verifyGuardedQemuParity(projDir, linuxBin, guard.path(), "a64_lir_sync"));
+
+    // Verify Linux WeakLock lowers via LIR with defer, early return, and zero leaks.
+    const auto wlSrcPath = guard.path() / "a64_lir_weak_lock.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(wlSrcPath, NativeAarch64LirDetail::kWeakLockLinuxProgram));
+    const auto wlObjPath = guard.path() / "a64_lir_weak_lock.o";
+    ASSERT_NO_FATAL_FAILURE(
+        NativeAarch64LirDetail::compileAarch64(selfHost->native, wlSrcPath, "aarch64-linux-elf", wlObjPath, true));
+    std::string wlObjBytes;
+    ASSERT_NO_FATAL_FAILURE(
+        NativeAarch64LirDetail::verifyAarch64Container(wlObjPath, "aarch64-linux-elf", true, wlObjBytes));
+    std::string wlObjDis;
+    ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyDisasmClean(wlObjPath, "aarch64-linux-elf wl obj", wlObjDis));
+    if (!wlObjDis.empty()) {
+        const std::string_view wlWin =
+            NativeAarch64LirDetail::extractFunctionDisasm(wlObjDis, "weak_lock_early_return");
+        ASSERT_FALSE(wlWin.empty()) << wlObjDis;
+        EXPECT_EQ(wlWin.find("sub\tsp, sp, x17"), std::string_view::npos) << wlWin;
+        EXPECT_NE(wlWin.find("bl\t"), std::string_view::npos) << wlWin;
+
+        const std::string_view rwWin = NativeAarch64LirDetail::extractFunctionDisasm(wlObjDis, "exercise_raw_rwlock");
+        ASSERT_FALSE(rwWin.empty()) << wlObjDis;
+        EXPECT_EQ(rwWin.find("sub\tsp, sp, x17"), std::string_view::npos) << rwWin;
+    }
+
+    const auto wlBin1 = guard.path() / "a64_lir_weak_lock_linux";
+    const auto wlBin2 = guard.path() / "a64_lir_weak_lock_linux_2";
+    ASSERT_NO_FATAL_FAILURE(
+        NativeAarch64LirDetail::compileAarch64(selfHost->native, wlSrcPath, "aarch64-linux-elf", wlBin1, false));
+    ASSERT_NO_FATAL_FAILURE(
+        NativeAarch64LirDetail::compileAarch64(selfHost->native, wlSrcPath, "aarch64-linux-elf", wlBin2, false));
+    std::string wlBytes1;
+    std::string wlBytes2;
+    ASSERT_NO_FATAL_FAILURE(
+        NativeAarch64LirDetail::verifyAarch64Container(wlBin1, "aarch64-linux-elf", false, wlBytes1));
+    ASSERT_TRUE(NativeAarch64LirDetail::readBinaryFile(wlBin2, wlBytes2));
+    EXPECT_EQ(wlBytes1, wlBytes2);
+    std::string wlBinDis;
+    ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyDisasmClean(wlBin1, "aarch64-linux-elf wl", wlBinDis));
+    ASSERT_NO_FATAL_FAILURE(
+        NativeAarch64LirDetail::verifyGuardedQemuParity(wlSrcPath, wlBin1, guard.path(), "a64_lir_weak_lock"));
+
+    // Verify null and misaligned Sys.atomic_* addresses trap cleanly on all three AArch64 targets and under QEMU.
+    const std::pair<const char*, const char*> trapCases[] = {
+        {"sys_atomic_null_load", "module main\npub fn main() -> i32 { i32.trunc(Sys.atomic_load_u32_acq(0u64)) }\n"},
+        {"sys_atomic_misaligned_store",
+         "module main\npub fn main() -> i32 {\n    Sys.atomic_store_u32_rel(1u64, 5u32)\n    0\n}\n"},
+    };
+    for (const auto& [name, code] : trapCases) {
+        const auto tPkg = guard.path() / name;
+        std::filesystem::create_directories(tPkg / "src");
+        ASSERT_TRUE(StriaTest::writeTextFile(tPkg / "stria.toml", R"([package]
+name = "trap_sys_atom"
+version = "0.1.0"
+edition = "2026"
+entry = "src/main.stria"
+ffi_modules = ["main"]
+)"));
+        ASSERT_TRUE(StriaTest::writeTextFile(tPkg / "src" / "main.stria", code));
+        std::filesystem::path trapLinuxBin;
+        for (const std::string_view target : {"aarch64-linux-elf", "aarch64-freebsd-elf", "aarch64-macos-macho"}) {
+            const auto tBin = guard.path() / (std::string(name) + "_" + std::string(target));
+            ASSERT_NO_FATAL_FAILURE(
+                NativeAarch64LirDetail::compileAarch64(selfHost->native, tPkg, target, tBin, false));
+            std::string tBytes;
+            ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyAarch64Container(tBin, target, false, tBytes));
+            std::string tDis;
+            ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyDisasmClean(tBin, target, tDis));
+            if (target == "aarch64-linux-elf") {
+                trapLinuxBin = tBin;
+            }
+        }
+        if (StriaTest::hasExecutableInPath("qemu-aarch64")) {
+            const StriaTest::ProcResult qRun = StriaTest::runCommand({"qemu-aarch64", trapLinuxBin.string()});
+            EXPECT_NE(qRun.exitCode, 0) << name << " expected address validation trap";
+            EXPECT_NE(qRun.stderrText.find("invalid raw address"), std::string::npos)
+                << name << ": " << qRun.stderrText;
+        }
     }
 }
 
