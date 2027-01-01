@@ -7,10 +7,12 @@
 #include <gtest/gtest.h>
 #include <sys/stat.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -2453,18 +2455,18 @@ fn main() -> i32 {
     // Verify contiguous FreeBSD SYS_exit (1) + syscall sequence.
     EXPECT_TRUE(bytesContainSeq(x64Text, {0xB8U, 0x01U, 0x00U, 0x00U, 0x00U, 0x0FU, 0x05U}))
         << "expected contiguous FreeBSD SYS_exit (1) + syscall";
-    // Verify contiguous FreeBSD write_all syscall + rdx reload + JNC + neg rax + test rax, rax sequence.
-    EXPECT_TRUE(bytesContainSeq(x64Text, {0xB8U, 0x04U, 0x00U, 0x00U, 0x00U, 0xBFU, 0x01U, 0x00U, 0x00U,
-                                          0x00U, 0x4CU, 0x89U, 0xC2U, 0x0FU, 0x05U, 0x0FU, 0x83U, 0x03U,
-                                          0x00U, 0x00U, 0x00U, 0x48U, 0xF7U, 0xD8U, 0x48U, 0x85U, 0xC0U}))
-        << "expected contiguous FreeBSD SYS_write (4) + rdx reload + JNC + neg rax sequence";
+    // Verify contiguous FreeBSD write_all syscall + callee-saved (rsi, rdx) reload + JNC + neg rax + test rax, rax.
+    EXPECT_TRUE(bytesContainSeq(x64Text, {0xB8U, 0x04U, 0x00U, 0x00U, 0x00U, 0xBFU, 0x01U, 0x00U, 0x00U, 0x00U,
+                                          0x48U, 0x89U, 0xDEU, 0x4CU, 0x89U, 0xE2U, 0x0FU, 0x05U, 0x0FU, 0x83U,
+                                          0x03U, 0x00U, 0x00U, 0x00U, 0x48U, 0xF7U, 0xD8U, 0x48U, 0x85U, 0xC0U}))
+        << "expected contiguous FreeBSD SYS_write (4) + callee-saved reload + JNC + neg rax sequence";
     // Verify contiguous -EINTR (-4) retry and short-write advance sequences.
     EXPECT_TRUE(bytesContainSeq(
         x64Text,
         {0x48U, 0xB9U, 0xFCU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0x48U, 0x39U, 0xC8U, 0x0FU, 0x84U}))
         << "expected contiguous -EINTR (-4) retry check";
-    EXPECT_TRUE(bytesContainSeq(x64Text, {0x48U, 0x01U, 0xC6U, 0x49U, 0x29U, 0xC0U, 0x0FU, 0x87U}))
-        << "expected contiguous short-write pointer/length advance loop";
+    EXPECT_TRUE(bytesContainSeq(x64Text, {0x48U, 0x01U, 0xC3U, 0x49U, 0x29U, 0xC4U, 0x0FU, 0x87U}))
+        << "expected contiguous callee-saved short-write pointer/length advance loop";
     EXPECT_FALSE(bytesContainSeq(x64Text, {0xB8U, 0xE7U, 0x00U, 0x00U, 0x00U}))
         << "FreeBSD x86-64 must not emit Linux SYS_exit_group (231)";
 
@@ -4840,6 +4842,220 @@ pub fn banner_cstr() -> CStr {
         ASSERT_GE(arBytes.size(), 8U);
         EXPECT_EQ(arBytes.substr(0, 8), "!<arch>\n");
     }
+}
+#endif
+
+TEST(NativeTargetsTest, FreeBsdX64NativeSyscallAbiAndGetrandomNumber)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_freebsd_x64_sysabi");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    // 1. Verify bootstrap x86-64 FreeBSD io.println holds (cur_ptr, rem_len) in callee-saved (rbx, r12).
+    const auto bootSrc = guard.path() / "boot_print.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(bootSrc, R"(module boot_print
+
+fn main() -> i32 {
+    io.println("freebsd boot write")
+    0
+}
+)"));
+    const auto bootBin = guard.path() / "boot_print_freebsd";
+    const ProcResult rBoot = runCommand({STRIA_BOOTSTRAP_BIN_PATH, "build-native", bootSrc.string(),
+                                         "--target=x86_64-freebsd-elf", "-o", bootBin.string()});
+    ASSERT_EQ(rBoot.exitCode, 0) << rBoot.stderrText;
+    EXPECT_TRUE(rBoot.stderrText.empty()) << rBoot.stderrText;
+
+    std::string bootBytes;
+    uint64_t bootOff = 0ULL;
+    uint64_t bootEnd = 0ULL;
+    ASSERT_NO_FATAL_FAILURE(verifyFreeBsdElf64(bootBin, 62U, bootBytes, bootOff, bootEnd));
+    EXPECT_LE(bootBytes.size(), 16384U);
+    ASSERT_GT(bootEnd, bootOff);
+    ASSERT_LE(bootEnd, bootBytes.size());
+    const std::string_view bootText(bootBytes.data() + bootOff, static_cast<size_t>(bootEnd - bootOff));
+
+    // mov eax, 4; mov edi, 1; mov rsi, rbx; mov rdx, r12; syscall
+    const std::initializer_list<uint8_t> kBootReloadWrite = {
+        0xB8U, 0x04U, 0x00U, 0x00U, 0x00U, 0xBFU, 0x01U, 0x00U, 0x00U,
+        0x00U, 0x48U, 0x89U, 0xDEU, 0x4CU, 0x89U, 0xE2U, 0x0FU, 0x05U,
+    };
+    // add rbx, rax; sub r12, rax
+    const std::initializer_list<uint8_t> kBootAdvanceCalleeSaved = {
+        0x48U, 0x01U, 0xC3U, 0x49U, 0x29U, 0xC4U,
+    };
+    // Former clobbered advance: add rsi, rax; sub r8, rax
+    const std::initializer_list<uint8_t> kOldClobberedWriteAdvance = {
+        0x48U, 0x01U, 0xC6U, 0x49U, 0x29U, 0xC0U,
+    };
+    EXPECT_EQ(countByteSeq(bootText, kBootReloadWrite), 1U);
+    EXPECT_EQ(countByteSeq(bootText, kBootAdvanceCalleeSaved), 1U);
+    EXPECT_EQ(countByteSeq(bootText, kOldClobberedWriteAdvance), 0U);
+
+    // 2. Verify self-hosted x86-64 FreeBSD rt_write_all and rt_os_entropy preserve loop state and use
+    // SYS_getrandom=563.
+    const auto selfSrc = guard.path() / "self_freebsd_abi.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(selfSrc, R"(module self_freebsd_abi
+
+import std/rand as rand
+
+fn main() -> i32 needs Alloc, Rng {
+    io.println("freebsd selfhost write")
+    var buf = Vec.[u8].with_capacity(320usize)
+    Vec.resize(inout buf, 320usize, 0u8)
+    var sl = Vec.as_mut_slice(inout buf)
+    let ok = rand.fill_os_entropy(inout sl)
+    let r = Rng.next_u64()
+    if ok and (r != 0u64) {
+        io.println("entropy ok")
+    }
+    0
+}
+)"));
+    const auto selfBin = guard.path() / "self_freebsd_abi_bin";
+    const ProcResult rSelf = runCommand({STRIA_SELFHOST_BIN_PATH, "build-native", selfSrc.string(),
+                                         "--target=x86_64-freebsd-elf", "-o", selfBin.string()});
+    ASSERT_EQ(rSelf.exitCode, 0) << rSelf.stderrText;
+    EXPECT_TRUE(rSelf.stderrText.empty()) << rSelf.stderrText;
+
+    std::string selfBytes;
+    uint64_t selfOff = 0ULL;
+    uint64_t selfEnd = 0ULL;
+    ASSERT_NO_FATAL_FAILURE(verifyFreeBsdElf64(selfBin, 62U, selfBytes, selfOff, selfEnd));
+    ASSERT_GT(selfEnd, selfOff);
+    ASSERT_LE(selfEnd, selfBytes.size());
+    const std::string_view selfText(selfBytes.data() + selfOff, static_cast<size_t>(selfEnd - selfOff));
+
+    // rt_write_all reload: mov rdi, rbx; mov rsi, r12; mov rdx, r13; mov eax, 4; syscall
+    const std::initializer_list<uint8_t> kRtWriteReload = {
+        0x48U, 0x89U, 0xDFU, 0x4CU, 0x89U, 0xE6U, 0x4CU, 0x89U, 0xEAU, 0xB8U, 0x04U, 0x00U, 0x00U, 0x00U, 0x0FU, 0x05U,
+    };
+    // rt_write_all advance: add r12, rax; sub r13, rax
+    const std::initializer_list<uint8_t> kRtWriteAdvance = {
+        0x49U, 0x01U, 0xC4U, 0x49U, 0x29U, 0xC5U,
+    };
+    // rt_os_entropy reload: mov rdi, rbx; xor edx, edx; mov eax, 563 (0x233); syscall
+    const std::initializer_list<uint8_t> kRtGetrandom563 = {
+        0x48U, 0x89U, 0xDFU, 0x31U, 0xD2U, 0xB8U, 0x33U, 0x02U, 0x00U, 0x00U, 0x0FU, 0x05U,
+    };
+    // rt_os_entropy advance: add r13, rax; add rbx, rax
+    const std::initializer_list<uint8_t> kRtEntropyAdvance = {
+        0x49U, 0x01U, 0xC5U, 0x48U, 0x01U, 0xC3U,
+    };
+    // Wrong syscall number 571 (0x23b, SYS_shm_open2): mov eax, 571; syscall
+    const std::initializer_list<uint8_t> kWrongGetrandom571 = {
+        0xB8U, 0x3BU, 0x02U, 0x00U, 0x00U, 0x0FU, 0x05U,
+    };
+    // Former clobbered entropy advance: add r10, rax; add r8, rax
+    const std::initializer_list<uint8_t> kOldClobberedEntropyAdvance = {
+        0x49U, 0x01U, 0xC2U, 0x49U, 0x01U, 0xC0U,
+    };
+
+    EXPECT_EQ(countByteSeq(selfText, kRtWriteReload), 1U);
+    EXPECT_EQ(countByteSeq(selfText, kRtWriteAdvance), 1U);
+    EXPECT_EQ(countByteSeq(selfText, kOldClobberedWriteAdvance), 0U);
+    EXPECT_EQ(countByteSeq(selfText, kRtGetrandom563), 1U);
+    EXPECT_EQ(countByteSeq(selfText, kRtEntropyAdvance), 1U);
+    EXPECT_EQ(countByteSeq(selfText, kWrongGetrandom571), 0U);
+    EXPECT_EQ(countByteSeq(selfText, kOldClobberedEntropyAdvance), 0U);
+
+    // 3. Verify tiny FreeBSD ELF64 stays within the 16 KiB size budget.
+    const auto tinySrc = guard.path() / "tiny_freebsd.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(tinySrc, "module tiny_freebsd\nfn main() -> i32 { 0 }\n"));
+    const auto tinyBin = guard.path() / "tiny_freebsd_bin";
+    const ProcResult rTiny = runCommand({STRIA_SELFHOST_BIN_PATH, "build-native", tinySrc.string(),
+                                         "--target=x86_64-freebsd-elf", "-o", tinyBin.string()});
+    ASSERT_EQ(rTiny.exitCode, 0) << rTiny.stderrText;
+    std::string tinyBytes;
+    uint64_t tinyOff = 0ULL;
+    uint64_t tinyEnd = 0ULL;
+    ASSERT_NO_FATAL_FAILURE(verifyFreeBsdElf64(tinyBin, 62U, tinyBytes, tinyOff, tinyEnd));
+    EXPECT_LE(tinyBytes.size(), 16384U);
+}
+
+#if defined(__FreeBSD__) && defined(__x86_64__)
+TEST(NativeTargetsTest, FreeBsdX64NativeRuntimeExecution)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_freebsd_x64_exec");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    // 1. Bootstrap x86-64 FreeBSD ELF64 executes io.println cleanly.
+    const auto bootSrc = guard.path() / "boot_exec.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(bootSrc, R"(module boot_exec
+
+fn main() -> i32 {
+    io.println("boot-line-1")
+    io.println("boot-line-2")
+    0
+}
+)"));
+    const auto bootBin = guard.path() / "boot_exec_bin";
+    const ProcResult rBootBuild = runCommand({STRIA_BOOTSTRAP_BIN_PATH, "build-native", bootSrc.string(),
+                                              "--target=x86_64-freebsd-elf", "-o", bootBin.string()});
+    ASSERT_EQ(rBootBuild.exitCode, 0) << rBootBuild.stderrText;
+    const ProcResult rBootRun = runCommand({bootBin.string()});
+    ASSERT_EQ(rBootRun.exitCode, 0) << rBootRun.stderrText;
+    EXPECT_EQ(rBootRun.stdoutText, "boot-line-1\nboot-line-2\n");
+
+    // 2. Self-hosted x86-64 FreeBSD ELF64 exercises rt_write_all, multi-chunk rt_os_entropy, Rng, and std/os/freebsd.
+    const auto selfSrc = guard.path() / "self_exec.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(selfSrc, R"(module self_exec
+
+import std/os/freebsd as freebsd
+import std/rand as rand
+
+fn main() -> i32 needs Alloc, Rng {
+    io.println("self-line-1")
+    var msg = String.from_str("self-dyn-")
+    String.push_str(inout msg, "ok")
+    io.println(String.as_str(msg))
+
+    // Request 320 bytes so rt_os_entropy loops across two 256-byte SYS_getrandom calls.
+    var buf = Vec.[u8].with_capacity(320usize)
+    Vec.resize(inout buf, 320usize, 0u8)
+    var sl = Vec.as_mut_slice(inout buf)
+    if !rand.fill_os_entropy(inout sl) {
+        return 1
+    }
+    var head_or: u8 = 0u8
+    for i in 0usize..256usize {
+        head_or = head_or | buf[i]
+    }
+    var tail_or: u8 = 0u8
+    for i in 256usize..320usize {
+        tail_or = tail_or | buf[i]
+    }
+    if (head_or == 0u8) or (tail_or == 0u8) {
+        return 2
+    }
+
+    let r1 = Rng.next_u64()
+    let r2 = Rng.next_u64()
+    let bounded = Rng.range_u64(100u64)
+    if (r1 == r2) or (bounded >= 100u64) {
+        return 3
+    }
+
+    let pid = freebsd.getpid()
+    let mono = freebsd.clock_monotonic_ns()
+    if (pid <= 0) or (mono <= 0i64) {
+        return 4
+    }
+
+    io.println("freebsd-native-ok")
+    0
+}
+)"));
+    const auto selfBin = guard.path() / "self_exec_bin";
+    const ProcResult rSelfBuild = runCommand({STRIA_SELFHOST_BIN_PATH, "build-native", selfSrc.string(),
+                                              "--target=x86_64-freebsd-elf", "-o", selfBin.string()});
+    ASSERT_EQ(rSelfBuild.exitCode, 0) << rSelfBuild.stderrText;
+    const ProcResult rSelfRun = runCommand({selfBin.string()});
+    ASSERT_EQ(rSelfRun.exitCode, 0) << rSelfRun.stderrText;
+    EXPECT_EQ(rSelfRun.stdoutText, "self-line-1\nself-dyn-ok\nfreebsd-native-ok\n");
 }
 #endif
 
