@@ -618,6 +618,12 @@ fn emit_rorv(inout cb: A64CodeBuf, rd: u8, rn: u8, rm: u8, is64: bool) needs All
     emit32(inout cb, base | (u32.from(rm) << 16u32) | (u32.from(rn) << 5u32) | u32.from(rd))
 }
 
+fn emit_extr(inout cb: A64CodeBuf, rd: u8, rn: u8, rm: u8, lsb: u8, is64: bool) needs Alloc {
+    let base: u32 = if is64 { 0x93C00000u32 } else { 0x13800000u32 }
+    let lsb_m: u8 = if is64 { lsb & 63u8 } else { lsb & 31u8 }
+    emit32(inout cb, base | (u32.from(rm) << 16u32) | (u32.from(lsb_m) << 10u32) | (u32.from(rn) << 5u32) | u32.from(rd))
+}
+
 fn emit_cmp_reg(inout cb: A64CodeBuf, rn: u8, rm: u8, is64: bool) needs Alloc {
     let base: u32 = if is64 { 0xEB00001Fu32 } else { 0x6B00001Fu32 }
     emit32(inout cb, base | (u32.from(rm) << 16u32) | (u32.from(rn) << 5u32))
@@ -11115,19 +11121,35 @@ fn emit_lir_inst(
             let prim_ty = u32.trunc(imm)
             let bits = emit_native_model.int_bit_width(sr.types, prim_ty)
             let is_signed = types.is_signed_int(sr.types, prim_ty)
-            let br = load_gp_operand_with(inout cb, f, s1, SCR1, SCR2, saved_bytes)
             if (bits == 64u32) or (bits == 32u32) {
                 let is64 = bits == 64u32
-                if aux == lir.BITOP_ROTR {
-                    emit_rorv(inout cb, out_r, ar, br, is64)
+                let (b_is_c, sh_raw) = try_const_i_vreg(f, s1)
+                if b_is_c {
+                    let mask = u64.from(bits - 1u32)
+                    let k = sh_raw & mask
+                    let ror_k = if aux == lir.BITOP_ROTR { u8.trunc(k) } else { u8.trunc((u64.from(bits) - k) & mask) }
+                    if ror_k == 0u8 {
+                        emit_mov_reg(inout cb, out_r, ar, is64)
+                    } else {
+                        emit_extr(inout cb, out_r, ar, ar, ror_k, is64)
+                    }
+                    if (!is64) and is_signed {
+                        normalize_gp_reg(inout cb, out_r, 32u8, true)
+                    }
                 } else {
-                    emit_sub_reg(inout cb, SCR2, XZR, br, is64)
-                    emit_rorv(inout cb, out_r, ar, SCR2, is64)
-                }
-                if !is64 {
-                    normalize_gp_reg(inout cb, out_r, 32u8, is_signed)
+                    let br = load_gp_operand_with(inout cb, f, s1, SCR1, SCR2, saved_bytes)
+                    if aux == lir.BITOP_ROTR {
+                        emit_rorv(inout cb, out_r, ar, br, is64)
+                    } else {
+                        emit_sub_reg(inout cb, SCR2, XZR, br, is64)
+                        emit_rorv(inout cb, out_r, ar, SCR2, is64)
+                    }
+                    if !is64 {
+                        normalize_gp_reg(inout cb, out_r, 32u8, is_signed)
+                    }
                 }
             } else {
+                let br = load_gp_operand_with(inout cb, f, s1, SCR1, SCR2, saved_bytes)
                 // Zero-extend ar, mask the shift, and combine both shifts for an 8-bit or 16-bit rotate.
                 if bits == 8u32 {
                     emit_uxtb(inout cb, SCR0, ar)
