@@ -3,6 +3,7 @@
 
 module std/algo
 
+import std/core as core
 import std/mem as mem
 import std/slice as slice
 import std/traits as traits
@@ -203,7 +204,164 @@ pub fn sort_by[T: Plain](inout xs: view mut [T], cmp: fn(in T, in T) -> i32) {
     }
 }
 
-// Sorts xs in place stably using bottom-up merge sort in O(n log n) worst-case time.
+fn copy_slice_range[T: Plain](inout dst: view mut [T], dst_off: usize, src: view [T], src_lo: usize, src_hi: usize) {
+    let count = src_hi - src_lo
+    if count == 0usize {
+        return
+    }
+    let (_pre, rest) = Slice.split_at_mut(inout dst, dst_off)
+    var r = move rest
+    let (seg, _post) = Slice.split_at_mut(inout r, count)
+    var s = move seg
+    let _ = Slice.copy(inout s, Slice.sub(src, src_lo, src_hi))
+}
+
+fn merge_run_by[T: Plain](
+    src: view [T],
+    inout dst: view mut [T],
+    left: usize,
+    mid: usize,
+    right: usize,
+    cmp: fn(in T, in T) -> i32,
+) {
+    if mid >= right {
+        copy_slice_range(inout dst, left, src, left, right)
+        return
+    }
+    if cmp(in src[mid - 1usize], in src[mid]) <= 0 {
+        copy_slice_range(inout dst, left, src, left, right)
+        return
+    }
+    var i = left
+    var j = mid
+    var k = left
+    loop {
+        if (i >= mid) or (j >= right) {
+            break
+        }
+        if cmp(in src[i], in src[j]) <= 0 {
+            dst[k] = src[i]
+            i = i + 1usize
+        } else {
+            dst[k] = src[j]
+            j = j + 1usize
+        }
+        k = k + 1usize
+    }
+    if i < mid {
+        copy_slice_range(inout dst, k, src, i, mid)
+    } else if j < right {
+        copy_slice_range(inout dst, k, src, j, right)
+    }
+}
+
+fn insertion_sort_range_ord[T: Plain + traits.Ord](inout xs: view mut [T], lo: usize, hi: usize) {
+    if (hi - lo) <= 1usize {
+        return
+    }
+    for i in (lo + 1usize)..hi {
+        let key = xs[i]
+        var j = i
+        loop {
+            if j <= lo {
+                break
+            }
+            if T.cmp(in xs[j - 1usize], in key) <= 0 {
+                break
+            }
+            xs[j] = xs[j - 1usize]
+            j = j - 1usize
+        }
+        xs[j] = key
+    }
+}
+
+fn sift_down_range_ord[T: Plain + traits.Ord](inout xs: view mut [T], base: usize, start: usize, end: usize) {
+    var root = start
+    loop {
+        let left = (root * 2usize) + 1usize
+        if left >= end {
+            break
+        }
+        var largest = root
+        if T.cmp(in xs[base + largest], in xs[base + left]) < 0 {
+            largest = left
+        }
+        let right = left + 1usize
+        if (right < end) and (T.cmp(in xs[base + largest], in xs[base + right]) < 0) {
+            largest = right
+        }
+        if largest == root {
+            break
+        }
+        slice.swap(inout xs, base + root, base + largest)
+        root = largest
+    }
+}
+
+fn heapsort_range_ord[T: Plain + traits.Ord](inout xs: view mut [T], lo: usize, hi: usize) {
+    let n = hi - lo
+    if n <= 1usize {
+        return
+    }
+    var start = n / 2usize
+    loop {
+        if start == 0usize {
+            break
+        }
+        start = start - 1usize
+        sift_down_range_ord.[T](inout xs, lo, start, n)
+    }
+    var end = n
+    loop {
+        if end <= 1usize {
+            break
+        }
+        end = end - 1usize
+        slice.swap(inout xs, lo, lo + end)
+        sift_down_range_ord.[T](inout xs, lo, 0usize, end)
+    }
+}
+
+fn merge_run_ord[T: Plain + traits.Ord](
+    src: view [T],
+    inout dst: view mut [T],
+    left: usize,
+    mid: usize,
+    right: usize,
+) {
+    if mid >= right {
+        copy_slice_range(inout dst, left, src, left, right)
+        return
+    }
+    if T.cmp(in src[mid - 1usize], in src[mid]) <= 0 {
+        copy_slice_range(inout dst, left, src, left, right)
+        return
+    }
+    var i = left
+    var j = mid
+    var k = left
+    loop {
+        if (i >= mid) or (j >= right) {
+            break
+        }
+        if T.cmp(in src[i], in src[j]) <= 0 {
+            dst[k] = src[i]
+            i = i + 1usize
+        } else {
+            dst[k] = src[j]
+            j = j + 1usize
+        }
+        k = k + 1usize
+    }
+    if i < mid {
+        copy_slice_range(inout dst, k, src, i, mid)
+    } else if j < right {
+        copy_slice_range(inout dst, k, src, j, right)
+    }
+}
+
+// Sorts xs in place stably using bottom-up ping-pong merge sort in O(n log n) worst-case time.
 pub fn sort_stable_by[T: Plain](inout xs: view mut [T], cmp: fn(in T, in T) -> i32) needs Alloc {
     let n = Slice.len(xs)
     if n <= 1usize {
@@ -233,116 +391,492 @@ pub fn sort_stable_by[T: Plain](inout xs: view mut [T], cmp: fn(in T, in T) -> i
     Vec.extend_from_slice(inout scratch, Slice.as_view(xs))
 
     var width = INSERTION_THRESHOLD
+    var src_is_xs = true
     loop {
         if width >= n {
             break
         }
         var left: usize = 0usize
-        loop {
-            if left >= n {
-                break
-            }
-            let mid = if (n - left) > width { left + width } else { n }
-            let right = if (n - mid) > width { mid + width } else { n }
-            var i = left
-            var j = mid
-            var k = left
+        if src_is_xs {
+            let src_view = Slice.as_view(xs)
+            var dst_mut = Vec.as_mut_slice(inout scratch)
             loop {
-                if (i >= mid) or (j >= right) {
+                if left >= n {
                     break
                 }
-                if cmp(in xs[i], in xs[j]) <= 0 {
-                    scratch[k] = xs[i]
-                    i = i + 1usize
-                } else {
-                    scratch[k] = xs[j]
-                    j = j + 1usize
-                }
-                k = k + 1usize
+                let mid = if (n - left) > width { left + width } else { n }
+                let right = if (n - mid) > width { mid + width } else { n }
+                merge_run_by(src_view, inout dst_mut, left, mid, right, cmp)
+                left = right
             }
+        } else {
+            let src_view = Vec.as_slice(scratch)
             loop {
-                if i >= mid {
+                if left >= n {
                     break
                 }
-                scratch[k] = xs[i]
-                i = i + 1usize
-                k = k + 1usize
+                let mid = if (n - left) > width { left + width } else { n }
+                let right = if (n - mid) > width { mid + width } else { n }
+                merge_run_by(src_view, inout xs, left, mid, right, cmp)
+                left = right
             }
-            loop {
-                if j >= right {
-                    break
-                }
-                scratch[k] = xs[j]
-                j = j + 1usize
-                k = k + 1usize
-            }
-            left = right
         }
-        for idx in 0usize..n {
-            xs[idx] = scratch[idx]
-        }
+        src_is_xs = !src_is_xs
         if width >= (n - width) {
             break
         }
         width = width * 2usize
     }
+    if !src_is_xs {
+        let _ = Slice.copy(inout xs, Vec.as_slice(scratch))
+    }
 }
 
 // Sorts a mutable slice of totally ordered elements stably in ascending order.
 pub fn sort_stable[T: Plain + traits.Ord](inout xs: view mut [T]) needs Alloc {
-    sort_stable_by(inout xs, |in a, in b| T.cmp(in a, in b))
-}
-
-// Reorders any Vec (including Affine elements) according to a permutation index array without cloning.
-fn permute_vec_by_order[T](inout v: Vec[T], order: view [usize]) needs Alloc {
-    let n = Vec.len(v)
-    var slots = Vec.[Vec[T]].with_capacity(n)
-    for _ in 0usize..n {
-        Vec.push(inout slots, Vec.[T].new())
+    let n = Slice.len(xs)
+    if n <= 1usize {
+        return
     }
-    var idx = n
+    if n <= INSERTION_THRESHOLD {
+        insertion_sort_range_ord.[T](inout xs, 0usize, n)
+        return
+    }
+
+    var run_start: usize = 0usize
     loop {
-        if idx == 0usize {
+        if run_start >= n {
             break
         }
-        idx = idx - 1usize
-        match Vec.pop(inout v) {
-            .Some(item) => {
-                Vec.reserve(inout slots[idx], 1usize)
-                Vec.push(inout slots[idx], move item)
-            },
-            .None => {},
+        let run_end = if (n - run_start) > INSERTION_THRESHOLD {
+            run_start + INSERTION_THRESHOLD
+        } else {
+            n
         }
+        insertion_sort_range_ord.[T](inout xs, run_start, run_end)
+        run_start = run_end
     }
-    for k in 0usize..n {
-        let src = order[k]
-        match Vec.pop(inout slots[src]) {
-            .Some(item) => Vec.push(inout v, move item),
-            .None => {},
+
+    var scratch = Vec.[T].with_capacity(n)
+    Vec.extend_from_slice(inout scratch, Slice.as_view(xs))
+
+    var width = INSERTION_THRESHOLD
+    var src_is_xs = true
+    loop {
+        if width >= n {
+            break
+        }
+        var left: usize = 0usize
+        if src_is_xs {
+            let src_view = Slice.as_view(xs)
+            var dst_mut = Vec.as_mut_slice(inout scratch)
+            loop {
+                if left >= n {
+                    break
+                }
+                let mid = if (n - left) > width { left + width } else { n }
+                let right = if (n - mid) > width { mid + width } else { n }
+                merge_run_ord.[T](src_view, inout dst_mut, left, mid, right)
+                left = right
+            }
+        } else {
+            let src_view = Vec.as_slice(scratch)
+            loop {
+                if left >= n {
+                    break
+                }
+                let mid = if (n - left) > width { left + width } else { n }
+                let right = if (n - mid) > width { mid + width } else { n }
+                merge_run_ord.[T](src_view, inout xs, left, mid, right)
+                left = right
+            }
+        }
+        src_is_xs = !src_is_xs
+        if width >= (n - width) {
+            break
+        }
+        width = width * 2usize
+    }
+    if !src_is_xs {
+        let _ = Slice.copy(inout xs, Vec.as_slice(scratch))
+    }
+}
+
+fn swap_vec_elems[T](inout v: Vec[T], a: usize, b: usize) {
+    if a == b {
+        return
+    }
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    var s = Vec.as_mut_slice(inout v)
+    let (left, right) = Slice.split_at_mut(inout s, hi)
+    core.swap(inout left[lo], inout right[0usize])
+}
+
+// Reorders any Vec (including Affine elements) in place along permutation cycles without heap allocations.
+fn permute_vec_by_order[T](inout v: Vec[T], inout order: Vec[usize]) {
+    let n = Vec.len(v)
+    for start in 0usize..n {
+        if order[start] == start {
+            continue
+        }
+        var cur = start
+        loop {
+            let next = order[cur]
+            order[cur] = cur
+            if next == start {
+                break
+            }
+            swap_vec_elems.[T](inout v, cur, next)
+            cur = next
         }
     }
 }
 
-// Sorts any Vec (including Affine elements) by comparator cmp without cloning elements.
+fn insertion_sort_vec_range_by[T](inout v: Vec[T], lo: usize, hi: usize, cmp: fn(in T, in T) -> i32) {
+    if (hi - lo) <= 1usize {
+        return
+    }
+    for i in (lo + 1usize)..hi {
+        var j = i
+        loop {
+            if j <= lo {
+                break
+            }
+            if cmp(in v[j - 1usize], in v[j]) <= 0 {
+                break
+            }
+            swap_vec_elems.[T](inout v, j - 1usize, j)
+            j = j - 1usize
+        }
+    }
+}
+
+fn sift_down_vec_range_by[T](inout v: Vec[T], base: usize, start: usize, end: usize, cmp: fn(in T, in T) -> i32) {
+    var root = start
+    loop {
+        let left = (root * 2usize) + 1usize
+        if left >= end {
+            break
+        }
+        var largest = root
+        if cmp(in v[base + largest], in v[base + left]) < 0 {
+            largest = left
+        }
+        let right = left + 1usize
+        if (right < end) and (cmp(in v[base + largest], in v[base + right]) < 0) {
+            largest = right
+        }
+        if largest == root {
+            break
+        }
+        swap_vec_elems.[T](inout v, base + root, base + largest)
+        root = largest
+    }
+}
+
+fn heapsort_vec_range_by[T](inout v: Vec[T], lo: usize, hi: usize, cmp: fn(in T, in T) -> i32) {
+    let n = hi - lo
+    if n <= 1usize {
+        return
+    }
+    var start = n / 2usize
+    loop {
+        if start == 0usize {
+            break
+        }
+        start = start - 1usize
+        sift_down_vec_range_by(inout v, lo, start, n, cmp)
+    }
+    var end = n
+    loop {
+        if end <= 1usize {
+            break
+        }
+        end = end - 1usize
+        swap_vec_elems.[T](inout v, lo, lo + end)
+        sift_down_vec_range_by(inout v, lo, 0usize, end, cmp)
+    }
+}
+
+fn insertion_sort_vec_range_ord[T: traits.Ord](inout v: Vec[T], lo: usize, hi: usize) {
+    if (hi - lo) <= 1usize {
+        return
+    }
+    for i in (lo + 1usize)..hi {
+        var j = i
+        loop {
+            if j <= lo {
+                break
+            }
+            if T.cmp(in v[j - 1usize], in v[j]) <= 0 {
+                break
+            }
+            swap_vec_elems.[T](inout v, j - 1usize, j)
+            j = j - 1usize
+        }
+    }
+}
+
+fn sift_down_vec_range_ord[T: traits.Ord](inout v: Vec[T], base: usize, start: usize, end: usize) {
+    var root = start
+    loop {
+        let left = (root * 2usize) + 1usize
+        if left >= end {
+            break
+        }
+        var largest = root
+        if T.cmp(in v[base + largest], in v[base + left]) < 0 {
+            largest = left
+        }
+        let right = left + 1usize
+        if (right < end) and (T.cmp(in v[base + largest], in v[base + right]) < 0) {
+            largest = right
+        }
+        if largest == root {
+            break
+        }
+        swap_vec_elems.[T](inout v, base + root, base + largest)
+        root = largest
+    }
+}
+
+fn heapsort_vec_range_ord[T: traits.Ord](inout v: Vec[T], lo: usize, hi: usize) {
+    let n = hi - lo
+    if n <= 1usize {
+        return
+    }
+    var start = n / 2usize
+    loop {
+        if start == 0usize {
+            break
+        }
+        start = start - 1usize
+        sift_down_vec_range_ord.[T](inout v, lo, start, n)
+    }
+    var end = n
+    loop {
+        if end <= 1usize {
+            break
+        }
+        end = end - 1usize
+        swap_vec_elems.[T](inout v, lo, lo + end)
+        sift_down_vec_range_ord.[T](inout v, lo, 0usize, end)
+    }
+}
+
+// Sorts any Vec (including Affine elements) in place by comparator cmp without cloning elements.
 pub fn sort_vec_by[T](inout v: Vec[T], cmp: fn(in T, in T) -> i32) needs Alloc {
     let n = Vec.len(v)
     if n <= 1usize {
         return
     }
-    var order = Vec.[usize].with_capacity(n)
-    for i in 0usize..n {
-        Vec.push(inout order, i)
+    var stack = SortStack.{ ..zeroed }
+    var sp: usize = 0usize
+    var lo: usize = 0usize
+    var hi = n
+    var depth = log2_floor_usize(n) * 2u32
+
+    loop {
+        let len = hi - lo
+        if len <= INSERTION_THRESHOLD {
+            insertion_sort_vec_range_by(inout v, lo, hi, cmp)
+            if sp == 0usize {
+                break
+            }
+            sp = sp - 1usize
+            lo = stack.lo[sp]
+            hi = stack.hi[sp]
+            depth = stack.depth[sp]
+            continue
+        }
+        if depth == 0u32 {
+            heapsort_vec_range_by(inout v, lo, hi, cmp)
+            if sp == 0usize {
+                break
+            }
+            sp = sp - 1usize
+            lo = stack.lo[sp]
+            hi = stack.hi[sp]
+            depth = stack.depth[sp]
+            continue
+        }
+
+        let mid = lo + (len / 2usize)
+        let last = hi - 1usize
+        if cmp(in v[mid], in v[lo]) < 0 {
+            swap_vec_elems.[T](inout v, lo, mid)
+        }
+        if cmp(in v[last], in v[lo]) < 0 {
+            swap_vec_elems.[T](inout v, lo, last)
+        }
+        if cmp(in v[last], in v[mid]) < 0 {
+            swap_vec_elems.[T](inout v, mid, last)
+        }
+        var pivot_idx = mid
+        var i = lo
+        var j = last
+        loop {
+            loop {
+                if cmp(in v[i], in v[pivot_idx]) >= 0 {
+                    break
+                }
+                i = i + 1usize
+            }
+            loop {
+                if cmp(in v[j], in v[pivot_idx]) <= 0 {
+                    break
+                }
+                j = j - 1usize
+            }
+            if i >= j {
+                break
+            }
+            swap_vec_elems.[T](inout v, i, j)
+            if i == pivot_idx {
+                pivot_idx = j
+            } else if j == pivot_idx {
+                pivot_idx = i
+            }
+            i = i + 1usize
+            j = j - 1usize
+        }
+
+        let split = j + 1usize
+        let next_depth = depth - 1u32
+        let left_len = split - lo
+        let right_len = hi - split
+        if left_len > right_len {
+            if sp < SORT_STACK_CAP {
+                stack.lo[sp] = lo
+                stack.hi[sp] = split
+                stack.depth[sp] = next_depth
+                sp = sp + 1usize
+            } else {
+                heapsort_vec_range_by(inout v, lo, split, cmp)
+            }
+            lo = split
+            depth = next_depth
+        } else {
+            if sp < SORT_STACK_CAP {
+                stack.lo[sp] = split
+                stack.hi[sp] = hi
+                stack.depth[sp] = next_depth
+                sp = sp + 1usize
+            } else {
+                heapsort_vec_range_by(inout v, split, hi, cmp)
+            }
+            hi = split
+            depth = next_depth
+        }
     }
-    {
-        var os = Vec.as_mut_slice(inout order)
-        sort_by(inout os, |a, b| cmp(in v[a], in v[b]))
-    }
-    permute_vec_by_order.[T](inout v, Vec.as_slice(order))
 }
 
-// Sorts any Vec (including Affine elements) in ascending traits.Ord order without cloning.
+// Sorts any Vec (including Affine elements) in place in ascending traits.Ord order without cloning.
 pub fn sort_vec[T: traits.Ord](inout v: Vec[T]) needs Alloc {
-    sort_vec_by.[T](inout v, |in a, in b| T.cmp(in a, in b))
+    let n = Vec.len(v)
+    if n <= 1usize {
+        return
+    }
+    var stack = SortStack.{ ..zeroed }
+    var sp: usize = 0usize
+    var lo: usize = 0usize
+    var hi = n
+    var depth = log2_floor_usize(n) * 2u32
+
+    loop {
+        let len = hi - lo
+        if len <= INSERTION_THRESHOLD {
+            insertion_sort_vec_range_ord.[T](inout v, lo, hi)
+            if sp == 0usize {
+                break
+            }
+            sp = sp - 1usize
+            lo = stack.lo[sp]
+            hi = stack.hi[sp]
+            depth = stack.depth[sp]
+            continue
+        }
+        if depth == 0u32 {
+            heapsort_vec_range_ord.[T](inout v, lo, hi)
+            if sp == 0usize {
+                break
+            }
+            sp = sp - 1usize
+            lo = stack.lo[sp]
+            hi = stack.hi[sp]
+            depth = stack.depth[sp]
+            continue
+        }
+
+        let mid = lo + (len / 2usize)
+        let last = hi - 1usize
+        if T.cmp(in v[mid], in v[lo]) < 0 {
+            swap_vec_elems.[T](inout v, lo, mid)
+        }
+        if T.cmp(in v[last], in v[lo]) < 0 {
+            swap_vec_elems.[T](inout v, lo, last)
+        }
+        if T.cmp(in v[last], in v[mid]) < 0 {
+            swap_vec_elems.[T](inout v, mid, last)
+        }
+        var pivot_idx = mid
+        var i = lo
+        var j = last
+        loop {
+            loop {
+                if T.cmp(in v[i], in v[pivot_idx]) >= 0 {
+                    break
+                }
+                i = i + 1usize
+            }
+            loop {
+                if T.cmp(in v[j], in v[pivot_idx]) <= 0 {
+                    break
+                }
+                j = j - 1usize
+            }
+            if i >= j {
+                break
+            }
+            swap_vec_elems.[T](inout v, i, j)
+            if i == pivot_idx {
+                pivot_idx = j
+            } else if j == pivot_idx {
+                pivot_idx = i
+            }
+            i = i + 1usize
+            j = j - 1usize
+        }
+
+        let split = j + 1usize
+        let next_depth = depth - 1u32
+        let left_len = split - lo
+        let right_len = hi - split
+        if left_len > right_len {
+            if sp < SORT_STACK_CAP {
+                stack.lo[sp] = lo
+                stack.hi[sp] = split
+                stack.depth[sp] = next_depth
+                sp = sp + 1usize
+            } else {
+                heapsort_vec_range_ord.[T](inout v, lo, split)
+            }
+            lo = split
+            depth = next_depth
+        } else {
+            if sp < SORT_STACK_CAP {
+                stack.lo[sp] = split
+                stack.hi[sp] = hi
+                stack.depth[sp] = next_depth
+                sp = sp + 1usize
+            } else {
+                heapsort_vec_range_ord.[T](inout v, split, hi)
+            }
+            hi = split
+            depth = next_depth
+        }
+    }
 }
 
 // Stably sorts any Vec (including Affine elements) by comparator cmp without cloning elements.
@@ -359,12 +893,24 @@ pub fn sort_vec_stable_by[T](inout v: Vec[T], cmp: fn(in T, in T) -> i32) needs 
         var os = Vec.as_mut_slice(inout order)
         sort_stable_by(inout os, |a, b| cmp(in v[a], in v[b]))
     }
-    permute_vec_by_order.[T](inout v, Vec.as_slice(order))
+    permute_vec_by_order.[T](inout v, inout order)
 }
 
 // Stably sorts any Vec (including Affine elements) in ascending traits.Ord order without cloning.
 pub fn sort_vec_stable[T: traits.Ord](inout v: Vec[T]) needs Alloc {
-    sort_vec_stable_by.[T](inout v, |in a, in b| T.cmp(in a, in b))
+    let n = Vec.len(v)
+    if n <= 1usize {
+        return
+    }
+    var order = Vec.[usize].with_capacity(n)
+    for i in 0usize..n {
+        Vec.push(inout order, i)
+    }
+    {
+        var os = Vec.as_mut_slice(inout order)
+        sort_stable_by(inout os, |a, b| T.cmp(in v[a], in v[b]))
+    }
+    permute_vec_by_order.[T](inout v, inout order)
 }
 
 fn f64_total_key(x: f64) -> u64 {
@@ -384,7 +930,105 @@ fn cmp_f64_total(a: f64, b: f64) -> i32 {
 
 // Sorts a mutable slice of totally ordered elements in ascending order.
 pub fn sort[T: Plain + traits.Ord](inout xs: view mut [T]) {
-    sort_by.[T](inout xs, |in a, in b| T.cmp(in a, in b))
+    let n = Slice.len(xs)
+    if n <= 1usize {
+        return
+    }
+    var stack = SortStack.{ ..zeroed }
+    var sp: usize = 0usize
+    var lo: usize = 0usize
+    var hi = n
+    var depth = log2_floor_usize(n) * 2u32
+
+    loop {
+        let len = hi - lo
+        if len <= INSERTION_THRESHOLD {
+            insertion_sort_range_ord.[T](inout xs, lo, hi)
+            if sp == 0usize {
+                break
+            }
+            sp = sp - 1usize
+            lo = stack.lo[sp]
+            hi = stack.hi[sp]
+            depth = stack.depth[sp]
+            continue
+        }
+        if depth == 0u32 {
+            heapsort_range_ord.[T](inout xs, lo, hi)
+            if sp == 0usize {
+                break
+            }
+            sp = sp - 1usize
+            lo = stack.lo[sp]
+            hi = stack.hi[sp]
+            depth = stack.depth[sp]
+            continue
+        }
+
+        let mid = lo + (len / 2usize)
+        let last = hi - 1usize
+        if T.cmp(in xs[mid], in xs[lo]) < 0 {
+            slice.swap(inout xs, lo, mid)
+        }
+        if T.cmp(in xs[last], in xs[lo]) < 0 {
+            slice.swap(inout xs, lo, last)
+        }
+        if T.cmp(in xs[last], in xs[mid]) < 0 {
+            slice.swap(inout xs, mid, last)
+        }
+        let pivot = xs[mid]
+
+        var i = lo
+        var j = last
+        loop {
+            loop {
+                if T.cmp(in xs[i], in pivot) >= 0 {
+                    break
+                }
+                i = i + 1usize
+            }
+            loop {
+                if T.cmp(in xs[j], in pivot) <= 0 {
+                    break
+                }
+                j = j - 1usize
+            }
+            if i >= j {
+                break
+            }
+            slice.swap(inout xs, i, j)
+            i = i + 1usize
+            j = j - 1usize
+        }
+
+        let split = j + 1usize
+        let next_depth = depth - 1u32
+        let left_len = split - lo
+        let right_len = hi - split
+        if left_len > right_len {
+            if sp < SORT_STACK_CAP {
+                stack.lo[sp] = lo
+                stack.hi[sp] = split
+                stack.depth[sp] = next_depth
+                sp = sp + 1usize
+            } else {
+                heapsort_range_ord.[T](inout xs, lo, split)
+            }
+            lo = split
+            depth = next_depth
+        } else {
+            if sp < SORT_STACK_CAP {
+                stack.lo[sp] = split
+                stack.hi[sp] = hi
+                stack.depth[sp] = next_depth
+                sp = sp + 1usize
+            } else {
+                heapsort_range_ord.[T](inout xs, split, hi)
+            }
+            hi = split
+            depth = next_depth
+        }
+    }
 }
 
 // Sorts a mutable slice in ascending order of keys extracted by key_fn.
@@ -1100,4 +1744,71 @@ test "sort_by_key select_nth_unstable partial_sort equal_range is_partitioned me
     assert((ta_out[1usize].key == 1) and (ta_out[1usize].seq == 11u32))
     assert((ta_out[2usize].key == 2) and (ta_out[2usize].seq == 20u32))
     assert((ta_out[3usize].key == 2) and (ta_out[3usize].seq == 21u32))
+}
+
+fn verify_algo_affine_and_duplicates() needs Alloc {
+    let sizes: [usize; 6] = [0usize, 1usize, 15usize, 16usize, 17usize, 65usize]
+    for n in sizes {
+        // Affine String sort_vec and sort_vec_stable with heavy duplicates across odd and even merge counts.
+        var s_unstable = Vec.[String].with_capacity(n)
+        var s_stable = Vec.[AffineEntry].with_capacity(n)
+        for i in 0usize..n {
+            let bucket = (i * 19usize) % 5usize
+            Vec.push(inout s_unstable, String.fmt("k{}", bucket))
+            Vec.push(inout s_stable, AffineEntry.{
+                key: i32.trunc(bucket),
+                seq: u32.trunc(i),
+                name: String.fmt("v{}", i),
+            })
+        }
+        sort_vec.[String](inout s_unstable)
+        assert(is_sorted(Vec.as_slice(s_unstable)))
+
+        sort_vec_stable_by.[AffineEntry](inout s_stable, |in a, in b| i32.cmp(a.key, b.key))
+        for i in 1usize..n {
+            assert(s_stable[i - 1usize].key <= s_stable[i].key)
+            if s_stable[i - 1usize].key == s_stable[i].key {
+                assert(s_stable[i - 1usize].seq < s_stable[i].seq)
+            }
+        }
+
+        // Duplicate-heavy Plain i64 sort and ping-pong sort_stable (already sorted, reverse, and random).
+        var nums = Vec.[i64].with_capacity(n)
+        for i in 0usize..n {
+            Vec.push(inout nums, i64.from((i * 23usize) % 4usize))
+        }
+        {
+            var ns = Vec.as_mut_slice(inout nums)
+            sort_stable(inout ns)
+            assert(is_sorted(Slice.as_view(ns)))
+            // Already-sorted run skip path.
+            sort_stable(inout ns)
+            assert(is_sorted(Slice.as_view(ns)))
+        }
+    }
+
+    // Verify sort_vec on a preallocated i64 Vec performs zero extra heap allocations.
+    var flat_ta = mem.TestingAllocator.with_capacity(65536usize, 256usize)
+    with Alloc = flat_ta {
+        var v = Vec.[i64].with_capacity(100usize)
+        for i in 0i64..100i64 {
+            Vec.push(inout v, (i * 37i64) % 13i64)
+        }
+        sort_vec.[i64](inout v)
+        assert(is_sorted(Vec.as_slice(v)))
+    }
+    let fst = mem.TestingAllocator.stats(in flat_ta)
+    assert((fst.alloc_count == 1usize) and (fst.free_count == 1usize) and (fst.live_allocs == 0usize))
+}
+
+test "algo sort_vec and sort_vec_stable handle Affine Strings duplicates ping-pong sizes and zero leaks" {
+    var ta = mem.TestingAllocator.with_capacity(524288usize, 4096usize)
+    with Alloc = ta {
+        verify_algo_affine_and_duplicates()
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
 }

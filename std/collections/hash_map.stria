@@ -4,13 +4,14 @@
 module std/collections/hash_map
 
 import std/collections/hash_seed as hash_seed
+import std/core as core
 import std/hash/wyhash as wyhash
 import std/mem as mem
 import std/traits as traits
 
-const STATE_EMPTY: u8 = 0u8
-const STATE_OCCUPIED: u8 = 1u8
-const STATE_TOMBSTONE: u8 = 2u8
+const CTRL_EMPTY: u8 = 0x80u8
+const CTRL_DELETED: u8 = 0xFEu8
+const GROUP_WIDTH: usize = 16usize
 const MIN_MAP_CAP: usize = 16usize
 const MAX_POW2_CAP: usize = (usize.MAX >> 1usize) + 1usize
 
@@ -23,7 +24,7 @@ fn next_pow2_min(n: usize, min_cap: usize) -> usize {
 }
 
 fn max_load_for_cap(capacity: usize) -> usize {
-    ((capacity / 10usize) * 7usize) + (((capacity % 10usize) * 7usize) / 10usize)
+    capacity - (capacity >> 3usize)
 }
 
 fn map_cap_for_items(n: usize) -> usize {
@@ -32,167 +33,224 @@ fn map_cap_for_items(n: usize) -> usize {
     }
     let q = n / 7usize
     let r = n % 7usize
-    let rem_slots = (r * 10usize) / 7usize
-    assert(q <= ((usize.MAX - 1usize - rem_slots) / 10usize))
-    let min_slots = (q * 10usize) + rem_slots + 1usize
+    let rem_slots = ((r * 8usize) + 6usize) / 7usize
+    assert(q <= ((usize.MAX - rem_slots) / 8usize))
+    let min_slots = (q * 8usize) + rem_slots
     next_pow2_min(min_slots, MIN_MAP_CAP)
-}
-
-fn needs_rehash(len: usize, tombstones: usize, capacity: usize) -> bool {
-    if capacity == 0usize {
-        return true
-    }
-    let max_load = max_load_for_cap(capacity)
-    (len + tombstones) >= max_load
 }
 
 fn next_rehash_cap(len: usize, capacity: usize) -> usize {
     if capacity == 0usize {
         return MIN_MAP_CAP
     }
-    let low_load = ((capacity / 10usize) * 3usize) + (((capacity % 10usize) * 3usize) / 10usize)
-    if len <= low_load {
+    if len <= (capacity >> 1usize) {
         return capacity
     }
     assert(capacity <= (usize.MAX / 2usize))
     capacity * 2usize
 }
 
-fn alloc_empty_slots[T](slot_count: usize) -> Vec[Vec[T]] needs Alloc {
-    var slots = Vec.[Vec[T]].with_capacity(slot_count)
-    for _ in 0usize..slot_count {
-        Vec.push(inout slots, Vec.[T].new())
-    }
-    move slots
+fn h2_tag(h: u64) -> u8 {
+    u8.trunc((h >> 57u64) & 0x7Fu64)
 }
 
-fn put_slot[T](inout slot: Vec[T], move val: T) needs Alloc {
-    if Vec.capacity(slot) == 0usize {
-        Vec.reserve(inout slot, 1usize)
+fn match_ctrl_byte(g: u8x16, byte: u8) -> u32 {
+    let diff = g ^ u8x16.splat(byte)
+    let hi = diff +| u8x16.splat(0x7Fu8)
+    (~vec.bitmask(hi)) & 0xFFFFu32
+}
+
+fn match_ctrl_empty(g: u8x16) -> u32 {
+    match_ctrl_byte(g, CTRL_EMPTY)
+}
+
+fn match_ctrl_empty_or_deleted(g: u8x16) -> u32 {
+    vec.bitmask(g) & 0xFFFFu32
+}
+
+fn set_ctrl(inout ctrl: Vec[u8], slot_cap: usize, idx: usize, byte: u8) {
+    ctrl[idx] = byte
+    if idx < GROUP_WIDTH {
+        ctrl[slot_cap + idx] = byte
     }
-    Vec.push(inout slot, move val)
+}
+
+fn find_insert_slot(in ctrl: Vec[u8], slot_cap: usize, h: u64) -> usize {
+    let mask = slot_cap - 1usize
+    var pos = usize.trunc(h) & mask
+    var stride: usize = 0usize
+    loop {
+        let g = u8x16.load(Vec.as_slice(ctrl), pos)
+        let free_mask = match_ctrl_empty_or_deleted(g)
+        if free_mask != 0u32 {
+            let bit = usize.from(u32.ctz(free_mask))
+            return (pos +% bit) & mask
+        }
+        stride = stride +% GROUP_WIDTH
+        pos = (pos +% stride) & mask
+    }
+}
+
+fn find_bucket_for_entry(in ctrl: Vec[u8], in slots: Vec[u32], slot_cap: usize, entry_idx: usize, h: u64) -> usize {
+    let target = u32.trunc(entry_idx)
+    let tag = h2_tag(h)
+    let mask = slot_cap - 1usize
+    var pos = usize.trunc(h) & mask
+    var stride: usize = 0usize
+    loop {
+        let g = u8x16.load(Vec.as_slice(ctrl), pos)
+        var m_h2 = match_ctrl_byte(g, tag)
+        loop {
+            if m_h2 == 0u32 {
+                break
+            }
+            let bit = usize.from(u32.ctz(m_h2))
+            let b = (pos +% bit) & mask
+            if slots[b] == target {
+                return b
+            }
+            m_h2 = m_h2 & (m_h2 - 1u32)
+        }
+        assert(match_ctrl_empty(g) == 0u32)
+        stride = stride +% GROUP_WIDTH
+        pos = (pos +% stride) & mask
+    }
 }
 
 pub struct HashMap[K, V] {
-    states: Vec[u8],
-    hashes: Vec[u64],
-    keys: Vec[Vec[K]],
-    vals: Vec[Vec[V]],
-    len: usize,
-    tombstones: usize,
+    ctrl: Vec[u8],
+    slots: Vec[u32],
+    keys: Vec[K],
+    vals: Vec[V],
+    entry_hashes: Vec[u64],
+    growth_left: usize,
     capacity: usize,
     seed: u64,
 }
 
-fn find_slot_by[K, V](
+fn find_bucket_by[K, V](
     in m: HashMap[K, V],
     in key: K,
     hash_fn: fn(in K) -> u64,
     eq_fn: fn(in K, in K) -> bool,
 ) -> Option[usize] {
-    if (m.capacity == 0usize) or (m.len == 0usize) {
+    if (m.capacity == 0usize) or Vec.is_empty(m.keys) {
         return Option.[usize].None
     }
     let h = wyhash.hash_u64(hash_fn(in key), m.seed)
+    let tag = h2_tag(h)
     let mask = m.capacity - 1usize
-    var idx = usize.trunc(h) & mask
+    var pos = usize.trunc(h) & mask
+    var stride: usize = 0usize
     loop {
-        let st = m.states[idx]
-        if st == STATE_EMPTY {
+        let g = u8x16.load(Vec.as_slice(m.ctrl), pos)
+        var m_h2 = match_ctrl_byte(g, tag)
+        loop {
+            if m_h2 == 0u32 {
+                break
+            }
+            let bit = usize.from(u32.ctz(m_h2))
+            let b = (pos +% bit) & mask
+            let ei = usize.from(m.slots[b])
+            if (m.entry_hashes[ei] == h) and eq_fn(in m.keys[ei], in key) {
+                return Option.[usize].Some(b)
+            }
+            m_h2 = m_h2 & (m_h2 - 1u32)
+        }
+        if match_ctrl_empty(g) != 0u32 {
             return Option.[usize].None
         }
-        if (st == STATE_OCCUPIED) and (m.hashes[idx] == h) {
-            if eq_fn(in m.keys[idx][0usize], in key) {
-                return Option.[usize].Some(idx)
+        stride = stride +% GROUP_WIDTH
+        pos = (pos +% stride) & mask
+    }
+}
+
+fn find_bucket_trait[K: traits.Hash + traits.Eq, V](in m: HashMap[K, V], in key: K) -> Option[usize] {
+    if (m.capacity == 0usize) or Vec.is_empty(m.keys) {
+        return Option.[usize].None
+    }
+    let h = wyhash.hash_u64(K.hash(in key), m.seed)
+    let tag = h2_tag(h)
+    let mask = m.capacity - 1usize
+    var pos = usize.trunc(h) & mask
+    var stride: usize = 0usize
+    loop {
+        let g = u8x16.load(Vec.as_slice(m.ctrl), pos)
+        var m_h2 = match_ctrl_byte(g, tag)
+        loop {
+            if m_h2 == 0u32 {
+                break
             }
+            let bit = usize.from(u32.ctz(m_h2))
+            let b = (pos +% bit) & mask
+            let ei = usize.from(m.slots[b])
+            if (m.entry_hashes[ei] == h) and K.eq(in m.keys[ei], in key) {
+                return Option.[usize].Some(b)
+            }
+            m_h2 = m_h2 & (m_h2 - 1u32)
         }
-        idx = (idx + 1usize) & mask
+        if match_ctrl_empty(g) != 0u32 {
+            return Option.[usize].None
+        }
+        stride = stride +% GROUP_WIDTH
+        pos = (pos +% stride) & mask
     }
 }
 
 fn rehash[K, V](inout m: HashMap[K, V], new_cap: usize) needs Alloc {
-    var new_states = Vec.[u8].with_capacity(new_cap)
-    var new_hashes = Vec.[u64].with_capacity(new_cap)
-    var new_keys = alloc_empty_slots.[K](new_cap)
-    var new_vals = alloc_empty_slots.[V](new_cap)
-    Vec.resize(inout new_states, new_cap, STATE_EMPTY)
-    Vec.resize(inout new_hashes, new_cap, 0u64)
+    assert(new_cap >= MIN_MAP_CAP)
+    var new_ctrl = Vec.[u8].with_capacity(new_cap + GROUP_WIDTH)
+    var new_slots = Vec.[u32].with_capacity(new_cap)
+    Vec.resize(inout new_ctrl, new_cap + GROUP_WIDTH, CTRL_EMPTY)
+    Vec.resize(inout new_slots, new_cap, 0u32)
 
-    let mask = new_cap - 1usize
-    var i = m.capacity
-    loop {
-        if i == 0usize {
-            break
-        }
-        i = i - 1usize
-        let popped_k = Vec.pop(inout m.keys)
-        let popped_v = Vec.pop(inout m.vals)
-        if m.states[i] == STATE_OCCUPIED {
-            let h = m.hashes[i]
-            var idx = usize.trunc(h) & mask
-            loop {
-                if new_states[idx] == STATE_EMPTY {
-                    new_states[idx] = STATE_OCCUPIED
-                    new_hashes[idx] = h
-                    match move popped_k {
-                        .Some(ks) => {
-                            new_keys[idx] = move ks
-                        },
-                        .None => {},
-                    }
-                    match move popped_v {
-                        .Some(vs) => {
-                            new_vals[idx] = move vs
-                        },
-                        .None => {},
-                    }
-                    break
-                }
-                idx = (idx + 1usize) & mask
-            }
-        }
+    let n = Vec.len(m.entry_hashes)
+    for ei in 0usize..n {
+        let h = m.entry_hashes[ei]
+        let dst = find_insert_slot(in new_ctrl, new_cap, h)
+        set_ctrl(inout new_ctrl, new_cap, dst, h2_tag(h))
+        new_slots[dst] = u32.trunc(ei)
     }
-    m.states = move new_states
-    m.hashes = move new_hashes
-    m.keys = move new_keys
-    m.vals = move new_vals
-    m.tombstones = 0usize
+    m.ctrl = move new_ctrl
+    m.slots = move new_slots
     m.capacity = new_cap
+    m.growth_left = max_load_for_cap(new_cap) - n
 }
 
-fn insert_absent_slot_by[K, V](
-    inout m: HashMap[K, V],
-    move key: K,
-    move val: V,
-    hash_fn: fn(in K) -> u64,
-) -> usize needs Alloc {
-    if needs_rehash(m.len, m.tombstones, m.capacity) {
-        let new_cap = next_rehash_cap(m.len, m.capacity)
+fn insert_absent_entry[K, V](inout m: HashMap[K, V], move key: K, move val: V, h: u64) -> usize needs Alloc {
+    if (m.capacity == 0usize) or (m.growth_left == 0usize) {
+        let new_cap = next_rehash_cap(Vec.len(m.keys), m.capacity)
         rehash(inout m, new_cap)
     }
-    let h = wyhash.hash_u64(hash_fn(in key), m.seed)
-    let mask = m.capacity - 1usize
-    var idx = usize.trunc(h) & mask
-    var first_tomb = m.capacity
-    loop {
-        let st = m.states[idx]
-        if st == STATE_EMPTY {
-            let dst = if first_tomb < m.capacity { first_tomb } else { idx }
-            if first_tomb < m.capacity {
-                m.tombstones = m.tombstones - 1usize
-            }
-            m.states[dst] = STATE_OCCUPIED
-            m.hashes[dst] = h
-            put_slot(inout m.keys[dst], move key)
-            put_slot(inout m.vals[dst], move val)
-            m.len = m.len + 1usize
-            return dst
-        }
-        if (st == STATE_TOMBSTONE) and (first_tomb == m.capacity) {
-            first_tomb = idx
-        }
-        idx = (idx + 1usize) & mask
+    let dst = find_insert_slot(in m.ctrl, m.capacity, h)
+    let ei = Vec.len(m.keys)
+    assert(ei < 0xFFFF_FFFFusize)
+    if m.ctrl[dst] == CTRL_EMPTY {
+        m.growth_left = m.growth_left - 1usize
     }
+    let slot_cap = m.capacity
+    set_ctrl(inout m.ctrl, slot_cap, dst, h2_tag(h))
+    m.slots[dst] = u32.trunc(ei)
+    Vec.push(inout m.keys, move key)
+    Vec.push(inout m.vals, move val)
+    Vec.push(inout m.entry_hashes, h)
+    ei
+}
+
+fn remove_at_bucket[K, V](inout m: HashMap[K, V], b: usize) -> (K, V) {
+    let ei = usize.from(m.slots[b])
+    let slot_cap = m.capacity
+    set_ctrl(inout m.ctrl, slot_cap, b, CTRL_DELETED)
+    let last = Vec.len(m.keys) - 1usize
+    let removed_k = Vec.swap_remove(inout m.keys, ei)
+    let removed_v = Vec.swap_remove(inout m.vals, ei)
+    let _ = Vec.swap_remove(inout m.entry_hashes, ei)
+    if ei < last {
+        let moved_h = m.entry_hashes[ei]
+        let moved_b = find_bucket_for_entry(in m.ctrl, in m.slots, m.capacity, last, moved_h)
+        m.slots[moved_b] = u32.trunc(ei)
+    }
+    (move removed_k, move removed_v)
 }
 
 impl[K, V] HashMap[K, V] {
@@ -204,12 +262,12 @@ impl[K, V] HashMap[K, V] {
     // Creates an empty generic HashMap with an explicit hash seed and no allocated storage.
     pub fn with_seed(seed: u64) -> Self {
         Self.{
-            states: Vec.[u8].new(),
-            hashes: Vec.[u64].new(),
-            keys: Vec.[Vec[K]].new(),
-            vals: Vec.[Vec[V]].new(),
-            len: 0usize,
-            tombstones: 0usize,
+            ctrl: Vec.[u8].new(),
+            slots: Vec.[u32].new(),
+            keys: Vec.[K].new(),
+            vals: Vec.[V].new(),
+            entry_hashes: Vec.[u64].new(),
+            growth_left: 0usize,
             capacity: 0usize,
             seed: seed,
         }
@@ -225,11 +283,13 @@ impl[K, V] HashMap[K, V] {
         let capacity = map_cap_for_items(items)
         var m = Self.with_seed(seed)
         if capacity > 0usize {
-            Vec.resize(inout m.states, capacity, STATE_EMPTY)
-            Vec.resize(inout m.hashes, capacity, 0u64)
-            m.keys = alloc_empty_slots.[K](capacity)
-            m.vals = alloc_empty_slots.[V](capacity)
+            Vec.resize(inout m.ctrl, capacity + GROUP_WIDTH, CTRL_EMPTY)
+            Vec.resize(inout m.slots, capacity, 0u32)
+            Vec.reserve(inout m.keys, items)
+            Vec.reserve(inout m.vals, items)
+            Vec.reserve(inout m.entry_hashes, items)
             m.capacity = capacity
+            m.growth_left = max_load_for_cap(capacity)
         }
         move m
     }
@@ -241,12 +301,12 @@ impl[K, V] HashMap[K, V] {
 
     // Returns the number of live entries in m.
     pub fn len(in m: Self) -> usize {
-        m.len
+        Vec.len(m.keys)
     }
 
     // Returns true when m contains no live entries.
     pub fn is_empty(in m: Self) -> bool {
-        m.len == 0usize
+        Vec.is_empty(m.keys)
     }
 
     // Returns the current slot capacity of m.
@@ -259,46 +319,56 @@ impl[K, V] HashMap[K, V] {
         if additional == 0usize {
             return
         }
-        assert(additional <= (usize.MAX - m.len))
-        let target_items = m.len + additional
+        let n = Vec.len(m.keys)
+        assert(additional <= (usize.MAX - n))
+        let target_items = n + additional
         let target_cap = map_cap_for_items(target_items)
         if target_cap > m.capacity {
             rehash(inout m, target_cap)
-        } else if m.capacity > 0usize {
-            let max_load = max_load_for_cap(m.capacity)
-            if (target_items > max_load) or (m.tombstones > (max_load - target_items)) {
-                let cur_cap = m.capacity
-                rehash(inout m, cur_cap)
-            }
+        } else if (m.capacity > 0usize) and (additional > m.growth_left) {
+            let cur_cap = m.capacity
+            rehash(inout m, cur_cap)
         }
+        Vec.reserve(inout m.keys, additional)
+        Vec.reserve(inout m.vals, additional)
+        Vec.reserve(inout m.entry_hashes, additional)
     }
 
     // Rebuilds m to the minimum slot capacity required for its live entries, freeing storage when empty.
     pub fn shrink_to_fit(inout m: Self) needs Alloc {
-        if m.len == 0usize {
-            m.states = Vec.[u8].new()
-            m.hashes = Vec.[u64].new()
-            m.keys = Vec.[Vec[K]].new()
-            m.vals = Vec.[Vec[V]].new()
-            m.tombstones = 0usize
+        let n = Vec.len(m.keys)
+        if n == 0usize {
+            m.ctrl = Vec.[u8].new()
+            m.slots = Vec.[u32].new()
+            m.keys = Vec.[K].new()
+            m.vals = Vec.[V].new()
+            m.entry_hashes = Vec.[u64].new()
+            m.growth_left = 0usize
             m.capacity = 0usize
             return
         }
-        let target_cap = map_cap_for_items(m.len)
-        if (target_cap < m.capacity) or (m.tombstones > 0usize) {
+        let target_cap = map_cap_for_items(n)
+        let has_tombstones = (max_load_for_cap(m.capacity) - n) > m.growth_left
+        if (target_cap < m.capacity) or has_tombstones {
             rehash(inout m, target_cap)
         }
+        Vec.shrink_to_fit(inout m.keys)
+        Vec.shrink_to_fit(inout m.vals)
+        Vec.shrink_to_fit(inout m.entry_hashes)
     }
 
     // Removes all entries from m while retaining allocated capacity.
     pub fn clear(inout m: Self) {
-        for i in 0usize..m.capacity {
-            m.states[i] = STATE_EMPTY
-            Vec.clear(inout m.keys[i])
-            Vec.clear(inout m.vals[i])
+        Vec.clear(inout m.keys)
+        Vec.clear(inout m.vals)
+        Vec.clear(inout m.entry_hashes)
+        if m.capacity > 0usize {
+            var cs = Vec.as_mut_slice(inout m.ctrl)
+            Slice.fill(inout cs, CTRL_EMPTY)
+            m.growth_left = max_load_for_cap(m.capacity)
+        } else {
+            m.growth_left = 0usize
         }
-        m.len = 0usize
-        m.tombstones = 0usize
     }
 
     // Inserts key and val into m using hash_fn and eq_fn, returning any previous value.
@@ -309,39 +379,69 @@ impl[K, V] HashMap[K, V] {
         hash_fn: fn(in K) -> u64,
         eq_fn: fn(in K, in K) -> bool,
     ) -> Option[V] needs Alloc {
-        if needs_rehash(m.len, m.tombstones, m.capacity) {
-            let new_cap = next_rehash_cap(m.len, m.capacity)
-            rehash(inout m, new_cap)
-        }
         let h = wyhash.hash_u64(hash_fn(in key), m.seed)
-        let mask = m.capacity - 1usize
-        var idx = usize.trunc(h) & mask
-        var first_tomb = m.capacity
-        loop {
-            let st = m.states[idx]
-            if st == STATE_EMPTY {
-                let dst = if first_tomb < m.capacity { first_tomb } else { idx }
-                if first_tomb < m.capacity {
-                    m.tombstones = m.tombstones - 1usize
+        let tag = h2_tag(h)
+        if m.capacity > 0usize {
+            let mask = m.capacity - 1usize
+            var pos = usize.trunc(h) & mask
+            var stride: usize = 0usize
+            var first_free = m.capacity
+            loop {
+                let g = u8x16.load(Vec.as_slice(m.ctrl), pos)
+                var m_h2 = match_ctrl_byte(g, tag)
+                loop {
+                    if m_h2 == 0u32 {
+                        break
+                    }
+                    let bit = usize.from(u32.ctz(m_h2))
+                    let b = (pos + bit) & mask
+                    let ei = usize.from(m.slots[b])
+                    if (m.entry_hashes[ei] == h) and eq_fn(in m.keys[ei], in key) {
+                        let prev = core.replace(inout m.vals[ei], move val)
+                        return Option.[V].Some(move prev)
+                    }
+                    m_h2 = m_h2 & (m_h2 - 1u32)
                 }
-                m.states[dst] = STATE_OCCUPIED
-                m.hashes[dst] = h
-                put_slot(inout m.keys[dst], move key)
-                put_slot(inout m.vals[dst], move val)
-                m.len = m.len + 1usize
+                if first_free == m.capacity {
+                    let free_mask = match_ctrl_empty_or_deleted(g)
+                    if free_mask != 0u32 {
+                        first_free = (pos + usize.from(u32.ctz(free_mask))) & mask
+                    }
+                }
+                if match_ctrl_empty(g) != 0u32 {
+                    break
+                }
+                stride = stride + GROUP_WIDTH
+                pos = (pos + stride) & mask
+            }
+            if (m.growth_left > 0usize) or (m.ctrl[first_free] == CTRL_DELETED) {
+                let ei = Vec.len(m.keys)
+                assert(ei < 0xFFFF_FFFFusize)
+                if m.ctrl[first_free] == CTRL_EMPTY {
+                    m.growth_left = m.growth_left - 1usize
+                }
+                let slot_cap = m.capacity
+                set_ctrl(inout m.ctrl, slot_cap, first_free, tag)
+                m.slots[first_free] = u32.trunc(ei)
+                Vec.push(inout m.keys, move key)
+                Vec.push(inout m.vals, move val)
+                Vec.push(inout m.entry_hashes, h)
                 return Option.[V].None
             }
-            if st == STATE_TOMBSTONE {
-                if first_tomb == m.capacity {
-                    first_tomb = idx
-                }
-            } else if (m.hashes[idx] == h) and eq_fn(in m.keys[idx][0usize], in key) {
-                let prev = Vec.pop(inout m.vals[idx])
-                put_slot(inout m.vals[idx], move val)
-                return move prev
-            }
-            idx = (idx + 1usize) & mask
         }
+        let new_cap = next_rehash_cap(Vec.len(m.keys), m.capacity)
+        rehash(inout m, new_cap)
+        let dst = find_insert_slot(in m.ctrl, m.capacity, h)
+        let ei = Vec.len(m.keys)
+        assert(ei < 0xFFFF_FFFFusize)
+        m.growth_left = m.growth_left - 1usize
+        let slot_cap = m.capacity
+        set_ctrl(inout m.ctrl, slot_cap, dst, tag)
+        m.slots[dst] = u32.trunc(ei)
+        Vec.push(inout m.keys, move key)
+        Vec.push(inout m.vals, move val)
+        Vec.push(inout m.entry_hashes, h)
+        Option.[V].None
     }
 
     // Returns true when key is present in m using hash_fn and eq_fn.
@@ -351,7 +451,7 @@ impl[K, V] HashMap[K, V] {
         hash_fn: fn(in K) -> u64,
         eq_fn: fn(in K, in K) -> bool,
     ) -> bool {
-        match find_slot_by(in m, in key, hash_fn, eq_fn) {
+        match find_bucket_by(in m, in key, hash_fn, eq_fn) {
             .Some(_) => true,
             .None => false,
         }
@@ -365,8 +465,8 @@ impl[K, V] HashMap[K, V] {
         eq_fn: fn(in K, in K) -> bool,
         move f: fn mut(in V) -> R needs ..
     ) -> Option[R] needs .. {
-        match find_slot_by(in m, in key, hash_fn, eq_fn) {
-            .Some(idx) => Option.[R].Some(f(in m.vals[idx][0usize])),
+        match find_bucket_by(in m, in key, hash_fn, eq_fn) {
+            .Some(b) => Option.[R].Some(f(in m.vals[usize.from(m.slots[b])])),
             .None => Option.[R].None,
         }
     }
@@ -379,8 +479,8 @@ impl[K, V] HashMap[K, V] {
         eq_fn: fn(in K, in K) -> bool,
         move f: fn mut(inout V) -> R needs ..
     ) -> Option[R] needs .. {
-        match find_slot_by(in m, in key, hash_fn, eq_fn) {
-            .Some(idx) => Option.[R].Some(f(inout m.vals[idx][0usize])),
+        match find_bucket_by(in m, in key, hash_fn, eq_fn) {
+            .Some(b) => Option.[R].Some(f(inout m.vals[usize.from(m.slots[b])])),
             .None => Option.[R].None,
         }
     }
@@ -394,11 +494,12 @@ impl[K, V] HashMap[K, V] {
         eq_fn: fn(in K, in K) -> bool,
         move f: fn mut(inout V) -> R needs ..
     ) -> R needs Alloc, .. {
-        match find_slot_by(in m, in key, hash_fn, eq_fn) {
-            .Some(idx) => f(inout m.vals[idx][0usize]),
+        match find_bucket_by(in m, in key, hash_fn, eq_fn) {
+            .Some(b) => f(inout m.vals[usize.from(m.slots[b])]),
             .None => {
-                let dst = insert_absent_slot_by(inout m, move key, move default_val, hash_fn)
-                f(inout m.vals[dst][0usize])
+                let h = wyhash.hash_u64(hash_fn(in key), m.seed)
+                let ei = insert_absent_entry(inout m, move key, move default_val, h)
+                f(inout m.vals[ei])
             },
         }
     }
@@ -412,12 +513,13 @@ impl[K, V] HashMap[K, V] {
         move make_val: (fn mut() -> V needs Alloc),
         move f: fn mut(inout V) -> R needs ..
     ) -> R needs Alloc, .. {
-        match find_slot_by(in m, in key, hash_fn, eq_fn) {
-            .Some(idx) => f(inout m.vals[idx][0usize]),
+        match find_bucket_by(in m, in key, hash_fn, eq_fn) {
+            .Some(b) => f(inout m.vals[usize.from(m.slots[b])]),
             .None => {
                 let v = make_val()
-                let dst = insert_absent_slot_by(inout m, move key, move v, hash_fn)
-                f(inout m.vals[dst][0usize])
+                let h = wyhash.hash_u64(hash_fn(in key), m.seed)
+                let ei = insert_absent_entry(inout m, move key, move v, h)
+                f(inout m.vals[ei])
             },
         }
     }
@@ -429,14 +531,10 @@ impl[K, V] HashMap[K, V] {
         hash_fn: fn(in K) -> u64,
         eq_fn: fn(in K, in K) -> bool,
     ) -> Option[V] {
-        match find_slot_by(in m, in key, hash_fn, eq_fn) {
-            .Some(idx) => {
-                Vec.clear(inout m.keys[idx])
-                let prev = Vec.pop(inout m.vals[idx])
-                m.states[idx] = STATE_TOMBSTONE
-                m.len = m.len - 1usize
-                m.tombstones = m.tombstones + 1usize
-                move prev
+        match find_bucket_by(in m, in key, hash_fn, eq_fn) {
+            .Some(b) => {
+                let (_k, v) = remove_at_bucket(inout m, b)
+                Option.[V].Some(move v)
             },
             .None => Option.[V].None,
         }
@@ -449,20 +547,10 @@ impl[K, V] HashMap[K, V] {
         hash_fn: fn(in K) -> u64,
         eq_fn: fn(in K, in K) -> bool,
     ) -> Option[(K, V)] {
-        match find_slot_by(in m, in key, hash_fn, eq_fn) {
-            .Some(idx) => {
-                let ok = Vec.pop(inout m.keys[idx])
-                let ov = Vec.pop(inout m.vals[idx])
-                m.states[idx] = STATE_TOMBSTONE
-                m.len = m.len - 1usize
-                m.tombstones = m.tombstones + 1usize
-                match move ok {
-                    .Some(k) => match move ov {
-                        .Some(v) => Option.[(K, V)].Some((move k, move v)),
-                        .None => Option.[(K, V)].None,
-                    },
-                    .None => Option.[(K, V)].None,
-                }
+        match find_bucket_by(in m, in key, hash_fn, eq_fn) {
+            .Some(b) => {
+                let (k, v) = remove_at_bucket(inout m, b)
+                Option.[(K, V)].Some((move k, move v))
             },
             .None => Option.[(K, V)].None,
         }
@@ -470,50 +558,49 @@ impl[K, V] HashMap[K, V] {
 
     // Visits every live entry in m with shared borrows of key and value.
     pub fn each(in m: Self, move f: fn mut(in K, in V) needs ..) needs .. {
-        for i in 0usize..m.capacity {
-            if m.states[i] == STATE_OCCUPIED {
-                f(in m.keys[i][0usize], in m.vals[i][0usize])
-            }
+        let n = Vec.len(m.keys)
+        for i in 0usize..n {
+            f(in m.keys[i], in m.vals[i])
         }
     }
 
     // Visits every live entry in m with a shared borrow of key and mutable access to value.
-    pub fn each_mut(inout m: Self, move f: fn mut(in K, inout V) needs ..) needs Alloc, .. {
-        for i in 0usize..m.capacity {
-            if m.states[i] == STATE_OCCUPIED {
-                match Vec.pop(inout m.vals[i]) {
-                    .Some(val) => {
-                        var v = move val
-                        f(in m.keys[i][0usize], inout v)
-                        Vec.push(inout m.vals[i], move v)
-                    },
-                    .None => {},
-                }
-            }
+    pub fn each_mut(inout m: Self, move f: fn mut(in K, inout V) needs ..) needs .. {
+        var vals = core.replace(inout m.vals, Vec.[V].new())
+        let n = Vec.len(vals)
+        for i in 0usize..n {
+            f(in m.keys[i], inout vals[i])
         }
+        m.vals = move vals
     }
 
     // Keeps only entries for which pred returns true, dropping removed entries in place.
-    pub fn retain(inout m: Self, move pred: fn mut(in K, inout V) -> bool needs ..) needs Alloc, .. {
-        for i in 0usize..m.capacity {
-            if m.states[i] == STATE_OCCUPIED {
-                match Vec.pop(inout m.vals[i]) {
-                    .Some(val) => {
-                        var v = move val
-                        let keep = pred(in m.keys[i][0usize], inout v)
-                        if keep {
-                            Vec.push(inout m.vals[i], move v)
-                        } else {
-                            Vec.clear(inout m.keys[i])
-                            m.states[i] = STATE_TOMBSTONE
-                            m.len = m.len - 1usize
-                            m.tombstones = m.tombstones + 1usize
-                        }
-                    },
-                    .None => {},
+    pub fn retain(inout m: Self, move pred: fn mut(in K, inout V) -> bool needs ..) needs .. {
+        var vals = core.replace(inout m.vals, Vec.[V].new())
+        var i: usize = 0usize
+        loop {
+            if i >= Vec.len(m.keys) {
+                break
+            }
+            if pred(in m.keys[i], inout vals[i]) {
+                i = i + 1usize
+            } else {
+                let h = m.entry_hashes[i]
+                let b = find_bucket_for_entry(in m.ctrl, in m.slots, m.capacity, i, h)
+                let slot_cap = m.capacity
+                set_ctrl(inout m.ctrl, slot_cap, b, CTRL_DELETED)
+                let last = Vec.len(m.keys) - 1usize
+                let _ = Vec.swap_remove(inout m.keys, i)
+                let _ = Vec.swap_remove(inout vals, i)
+                let _ = Vec.swap_remove(inout m.entry_hashes, i)
+                if i < last {
+                    let moved_h = m.entry_hashes[i]
+                    let moved_b = find_bucket_for_entry(in m.ctrl, in m.slots, m.capacity, last, moved_h)
+                    m.slots[moved_b] = u32.trunc(i)
                 }
             }
         }
+        m.vals = move vals
     }
 
     // Moves all entries from other into m using hash_fn and eq_fn.
@@ -524,40 +611,20 @@ impl[K, V] HashMap[K, V] {
         eq_fn: fn(in K, in K) -> bool,
     ) needs Alloc {
         var src = move other
-        if src.len == 0usize {
+        let sn = Vec.len(src.keys)
+        if sn == 0usize {
             return
         }
-        Self.reserve(inout m, src.len)
-        var i = src.capacity
+        Self.reserve(inout m, sn)
         loop {
-            if i == 0usize {
-                break
-            }
-            i = i - 1usize
-            let pk = Vec.pop(inout src.keys)
-            let pv = Vec.pop(inout src.vals)
-            if src.states[i] == STATE_OCCUPIED {
-                match move pk {
-                    .Some(ks_val) => {
-                        var ks = move ks_val
-                        match move pv {
-                            .Some(vs_val) => {
-                                var vs = move vs_val
-                                match Vec.pop(inout ks) {
-                                    .Some(k) => match Vec.pop(inout vs) {
-                                        .Some(v) => {
-                                            let _ = Self.insert_by(inout m, move k, move v, hash_fn, eq_fn)
-                                        },
-                                        .None => {},
-                                    },
-                                    .None => {},
-                                }
-                            },
-                            .None => {},
-                        }
+            match Vec.pop(inout src.keys) {
+                .Some(k) => match Vec.pop(inout src.vals) {
+                    .Some(v) => {
+                        let _ = Self.insert_by(inout m, move k, move v, hash_fn, eq_fn)
                     },
                     .None => {},
-                }
+                },
+                .None => { break },
             }
         }
     }
@@ -566,12 +633,9 @@ impl[K, V] HashMap[K, V] {
 impl[K: Plain, V] HashMap[K, V] {
     // Collects copies of all live keys in m.
     pub fn keys(in m: Self) -> Vec[K] needs Alloc {
-        var out = Vec.[K].with_capacity(m.len)
-        for i in 0usize..m.capacity {
-            if m.states[i] == STATE_OCCUPIED {
-                Vec.push(inout out, m.keys[i][0usize])
-            }
-        }
+        let n = Vec.len(m.keys)
+        var out = Vec.[K].with_capacity(n)
+        Vec.extend_from_slice(inout out, Vec.as_slice(m.keys))
         move out
     }
 }
@@ -584,20 +648,17 @@ impl[K, V: Plain] HashMap[K, V] {
         hash_fn: fn(in K) -> u64,
         eq_fn: fn(in K, in K) -> bool,
     ) -> Option[V] {
-        match find_slot_by(in m, in key, hash_fn, eq_fn) {
-            .Some(idx) => Option.[V].Some(m.vals[idx][0usize]),
+        match find_bucket_by(in m, in key, hash_fn, eq_fn) {
+            .Some(b) => Option.[V].Some(m.vals[usize.from(m.slots[b])]),
             .None => Option.[V].None,
         }
     }
 
     // Collects copies of all live values in m.
     pub fn values(in m: Self) -> Vec[V] needs Alloc {
-        var out = Vec.[V].with_capacity(m.len)
-        for i in 0usize..m.capacity {
-            if m.states[i] == STATE_OCCUPIED {
-                Vec.push(inout out, m.vals[i][0usize])
-            }
-        }
+        let n = Vec.len(m.vals)
+        var out = Vec.[V].with_capacity(n)
+        Vec.extend_from_slice(inout out, Vec.as_slice(m.vals))
         move out
     }
 
@@ -626,38 +687,115 @@ impl[K, V: Plain] HashMap[K, V] {
 
 impl[K: traits.Hash + traits.Eq, V] HashMap[K, V] {
     pub fn insert(inout m: Self, move key: K, move val: V) -> Option[V] needs Alloc {
-        Self.insert_by(inout m, move key, move val, |in k| K.hash(in k), |in a, in b| K.eq(in a, in b))
+        let h = wyhash.hash_u64(K.hash(in key), m.seed)
+        let tag = h2_tag(h)
+        if m.capacity > 0usize {
+            let mask = m.capacity - 1usize
+            var pos = usize.trunc(h) & mask
+            var stride: usize = 0usize
+            var first_free = m.capacity
+            loop {
+                let g = u8x16.load(Vec.as_slice(m.ctrl), pos)
+                var m_h2 = match_ctrl_byte(g, tag)
+                loop {
+                    if m_h2 == 0u32 {
+                        break
+                    }
+                    let bit = usize.from(u32.ctz(m_h2))
+                    let b = (pos + bit) & mask
+                    let ei = usize.from(m.slots[b])
+                    if (m.entry_hashes[ei] == h) and K.eq(in m.keys[ei], in key) {
+                        let prev = core.replace(inout m.vals[ei], move val)
+                        return Option.[V].Some(move prev)
+                    }
+                    m_h2 = m_h2 & (m_h2 - 1u32)
+                }
+                if first_free == m.capacity {
+                    let free_mask = match_ctrl_empty_or_deleted(g)
+                    if free_mask != 0u32 {
+                        first_free = (pos + usize.from(u32.ctz(free_mask))) & mask
+                    }
+                }
+                if match_ctrl_empty(g) != 0u32 {
+                    break
+                }
+                stride = stride + GROUP_WIDTH
+                pos = (pos + stride) & mask
+            }
+            if (m.growth_left > 0usize) or (m.ctrl[first_free] == CTRL_DELETED) {
+                let ei = Vec.len(m.keys)
+                assert(ei < 0xFFFF_FFFFusize)
+                if m.ctrl[first_free] == CTRL_EMPTY {
+                    m.growth_left = m.growth_left - 1usize
+                }
+                let slot_cap = m.capacity
+                set_ctrl(inout m.ctrl, slot_cap, first_free, tag)
+                m.slots[first_free] = u32.trunc(ei)
+                Vec.push(inout m.keys, move key)
+                Vec.push(inout m.vals, move val)
+                Vec.push(inout m.entry_hashes, h)
+                return Option.[V].None
+            }
+        }
+        let new_cap = next_rehash_cap(Vec.len(m.keys), m.capacity)
+        rehash(inout m, new_cap)
+        let dst = find_insert_slot(in m.ctrl, m.capacity, h)
+        let ei = Vec.len(m.keys)
+        assert(ei < 0xFFFF_FFFFusize)
+        m.growth_left = m.growth_left - 1usize
+        let slot_cap = m.capacity
+        set_ctrl(inout m.ctrl, slot_cap, dst, tag)
+        m.slots[dst] = u32.trunc(ei)
+        Vec.push(inout m.keys, move key)
+        Vec.push(inout m.vals, move val)
+        Vec.push(inout m.entry_hashes, h)
+        Option.[V].None
     }
 
     pub fn contains(in m: Self, in key: K) -> bool {
-        Self.contains_by(in m, in key, |in k| K.hash(in k), |in a, in b| K.eq(in a, in b))
+        match find_bucket_trait.[K, V](in m, in key) {
+            .Some(_) => true,
+            .None => false,
+        }
     }
 
     pub fn remove(inout m: Self, in key: K) -> Option[V] {
-        Self.remove_by(inout m, in key, |in k| K.hash(in k), |in a, in b| K.eq(in a, in b))
+        match find_bucket_trait.[K, V](in m, in key) {
+            .Some(b) => {
+                let (_k, v) = remove_at_bucket(inout m, b)
+                Option.[V].Some(move v)
+            },
+            .None => Option.[V].None,
+        }
     }
 
     pub fn remove_entry(inout m: Self, in key: K) -> Option[(K, V)] {
-        Self.remove_entry_by(inout m, in key, |in k| K.hash(in k), |in a, in b| K.eq(in a, in b))
+        match find_bucket_trait.[K, V](in m, in key) {
+            .Some(b) => {
+                let (k, v) = remove_at_bucket(inout m, b)
+                Option.[(K, V)].Some((move k, move v))
+            },
+            .None => Option.[(K, V)].None,
+        }
     }
 
     pub fn with_ref[R](in m: Self, in key: K, move f: fn mut(in V) -> R) -> Option[R] {
-        match find_slot_by(in m, in key, |in k| K.hash(in k), |in a, in b| K.eq(in a, in b)) {
-            .Some(idx) => Option.[R].Some(f(in m.vals[idx][0usize])),
+        match find_bucket_trait.[K, V](in m, in key) {
+            .Some(b) => Option.[R].Some(f(in m.vals[usize.from(m.slots[b])])),
             .None => Option.[R].None,
         }
     }
 
     pub fn with_mut[R](inout m: Self, in key: K, move f: fn mut(inout V) -> R) -> Option[R] {
-        match find_slot_by(in m, in key, |in k| K.hash(in k), |in a, in b| K.eq(in a, in b)) {
-            .Some(idx) => Option.[R].Some(f(inout m.vals[idx][0usize])),
+        match find_bucket_trait.[K, V](in m, in key) {
+            .Some(b) => Option.[R].Some(f(inout m.vals[usize.from(m.slots[b])])),
             .None => Option.[R].None,
         }
     }
 
     pub fn with_mut_alloc[R](inout m: Self, in key: K, move f: fn mut(inout V) -> R needs Alloc) -> Option[R] needs Alloc {
-        match find_slot_by(in m, in key, |in k| K.hash(in k), |in a, in b| K.eq(in a, in b)) {
-            .Some(idx) => Option.[R].Some(f(inout m.vals[idx][0usize])),
+        match find_bucket_trait.[K, V](in m, in key) {
+            .Some(b) => Option.[R].Some(f(inout m.vals[usize.from(m.slots[b])])),
             .None => Option.[R].None,
         }
     }
@@ -668,11 +806,12 @@ impl[K: traits.Hash + traits.Eq, V] HashMap[K, V] {
         move default_val: V,
         move f: fn mut(inout V) -> R needs Alloc
     ) -> R needs Alloc {
-        match find_slot_by(in m, in key, |in k| K.hash(in k), |in a, in b| K.eq(in a, in b)) {
-            .Some(idx) => f(inout m.vals[idx][0usize]),
+        match find_bucket_trait.[K, V](in m, in key) {
+            .Some(b) => f(inout m.vals[usize.from(m.slots[b])]),
             .None => {
-                let dst = insert_absent_slot_by(inout m, move key, move default_val, |in k| K.hash(in k))
-                f(inout m.vals[dst][0usize])
+                let h = wyhash.hash_u64(K.hash(in key), m.seed)
+                let ei = insert_absent_entry(inout m, move key, move default_val, h)
+                f(inout m.vals[ei])
             },
         }
     }
@@ -683,32 +822,67 @@ impl[K: traits.Hash + traits.Eq, V] HashMap[K, V] {
         move make_val: (fn mut() -> V needs Alloc),
         move f: fn mut(inout V) -> R needs Alloc
     ) -> R needs Alloc {
-        match find_slot_by(in m, in key, |in k| K.hash(in k), |in a, in b| K.eq(in a, in b)) {
-            .Some(idx) => f(inout m.vals[idx][0usize]),
+        match find_bucket_trait.[K, V](in m, in key) {
+            .Some(b) => f(inout m.vals[usize.from(m.slots[b])]),
             .None => {
                 let v = make_val()
-                let dst = insert_absent_slot_by(inout m, move key, move v, |in k| K.hash(in k))
-                f(inout m.vals[dst][0usize])
+                let h = wyhash.hash_u64(K.hash(in key), m.seed)
+                let ei = insert_absent_entry(inout m, move key, move v, h)
+                f(inout m.vals[ei])
             },
         }
     }
 
     pub fn extend(inout m: Self, move other: Self) needs Alloc {
-        Self.extend_by(inout m, move other, |in k| K.hash(in k), |in a, in b| K.eq(in a, in b))
+        var src = move other
+        let sn = Vec.len(src.keys)
+        if sn == 0usize {
+            return
+        }
+        Self.reserve(inout m, sn)
+        loop {
+            match Vec.pop(inout src.keys) {
+                .Some(k) => match Vec.pop(inout src.vals) {
+                    .Some(v) => {
+                        let _ = Self.insert(inout m, move k, move v)
+                    },
+                    .None => {},
+                },
+                .None => { break },
+            }
+        }
     }
 }
 
 impl[K: traits.Hash + traits.Eq, V: Plain] HashMap[K, V] {
     pub fn get(in m: Self, in key: K) -> Option[V] {
-        Self.get_by(in m, in key, |in k| K.hash(in k), |in a, in b| K.eq(in a, in b))
+        match find_bucket_trait.[K, V](in m, in key) {
+            .Some(b) => Option.[V].Some(m.vals[usize.from(m.slots[b])]),
+            .None => Option.[V].None,
+        }
     }
 
     pub fn get_or_insert(inout m: Self, move key: K, default_val: V) -> V needs Alloc {
-        Self.get_or_insert_by(inout m, move key, default_val, |in k| K.hash(in k), |in a, in b| K.eq(in a, in b))
+        match find_bucket_trait.[K, V](in m, in key) {
+            .Some(b) => m.vals[usize.from(m.slots[b])],
+            .None => {
+                let h = wyhash.hash_u64(K.hash(in key), m.seed)
+                let ei = insert_absent_entry(inout m, move key, default_val, h)
+                m.vals[ei]
+            },
+        }
     }
 
     pub fn get_or_insert_with(inout m: Self, move key: K, move f: fn mut() -> V needs Alloc) -> V needs Alloc {
-        Self.get_or_insert_with_by(inout m, move key, |in k| K.hash(in k), |in a, in b| K.eq(in a, in b), move f)
+        match find_bucket_trait.[K, V](in m, in key) {
+            .Some(b) => m.vals[usize.from(m.slots[b])],
+            .None => {
+                let v = f()
+                let h = wyhash.hash_u64(K.hash(in key), m.seed)
+                let ei = insert_absent_entry(inout m, move key, v, h)
+                m.vals[ei]
+            },
+        }
     }
 }
 
@@ -794,12 +968,12 @@ test "HashMap seeds from OS entropy by default and keeps deterministic with_seed
     assert(d1.capacity == d2.capacity)
     assert(d1.capacity == d3.capacity)
     for i in 0usize..d1.capacity {
-        assert(d1.states[i] == d2.states[i])
-        assert(d1.hashes[i] == d2.hashes[i])
+        assert(d1.ctrl[i] == d2.ctrl[i])
+        assert(d1.slots[i] == d2.slots[i])
     }
     var diff_layout = false
     for i in 0usize..d1.capacity {
-        if (d1.states[i] != d3.states[i]) or (d1.hashes[i] != d3.hashes[i]) {
+        if (d1.ctrl[i] != d3.ctrl[i]) or (d1.slots[i] != d3.slots[i]) {
             diff_layout = true
         }
     }
@@ -931,4 +1105,79 @@ test "HashMap supports Affine String keys and Vec values with zero leaks" {
     let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
         assert(false)
     })
+}
+
+fn verify_hash_map_edge_caps_and_churn() needs Alloc {
+    let caps: [usize; 7] = [0usize, 1usize, 15usize, 16usize, 17usize, 32usize, 1000usize]
+    for cap_n in caps {
+        var m = HashMap.[i64, i64].with_capacity_and_seed(cap_n, 0xCAFEu64)
+        for i in 0usize..cap_n {
+            let k = i64.from(i)
+            match HashMap.insert(inout m, k, k * 11i64) {
+                .Some(_) => assert(false),
+                .None => {},
+            }
+        }
+        assert(HashMap.len(in m) == cap_n)
+        var sum_k: i64 = 0i64
+        var count_seen: usize = 0usize
+        HashMap.each(in m, |in k, in v| {
+            assert(v == (k * 11i64))
+            sum_k = sum_k + k
+            count_seen = count_seen + 1usize
+        })
+        assert(count_seen == cap_n)
+        if cap_n > 0usize {
+            let n64 = i64.from(cap_n)
+            assert(sum_k == ((n64 * (n64 - 1i64)) / 2i64))
+        }
+    }
+
+    // Heavy tombstone churn across multiple resizes with Affine String keys and Vec[i32] values.
+    var churn = HashMap.[String, Vec[i32]].with_seed(0xBEEFu64)
+    for round in 0u32..5u32 {
+        let base = round * 64u32
+        for i in 0u32..64u32 {
+            var v = Vec.[i32].new()
+            Vec.push(inout v, i32.trunc(base + i))
+            let _ = HashMap.insert(inout churn, String.fmt("c_{}", base + i), move v)
+        }
+        // Delete 48 of the 64 newly inserted entries to exercise tombstones and in-place rehashes.
+        for i in 0u32..48u32 {
+            let probe = String.fmt("c_{}", base + i)
+            match HashMap.remove(inout churn, in probe) {
+                .Some(v) => assert((Vec.len(v) == 1usize) and (v[0usize] == i32.trunc(base + i))),
+                .None => assert(false),
+            }
+        }
+    }
+    assert(HashMap.len(in churn) == 80usize)
+    for round in 0u32..5u32 {
+        let base = round * 64u32
+        for i in 48u32..64u32 {
+            let probe = String.fmt("c_{}", base + i)
+            match HashMap.with_ref.[i32](in churn, in probe, |in v| v[0usize]) {
+                .Some(x) => assert(x == i32.trunc(base + i)),
+                .None => assert(false),
+            }
+        }
+    }
+    HashMap.clear(inout churn)
+    assert(HashMap.is_empty(in churn))
+    var after = Vec.[i32].new()
+    Vec.push(inout after, 99)
+    let _ = HashMap.insert(inout churn, String.from_str("reused"), move after)
+    assert(HashMap.len(in churn) == 1usize)
+}
+
+test "HashMap edge capacities 0 through 1000 and Affine tombstone churn with zero leaks" {
+    var ta = mem.TestingAllocator.with_capacity(1048576usize, 8192usize)
+    with Alloc = ta {
+        verify_hash_map_edge_caps_and_churn()
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
 }

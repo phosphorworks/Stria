@@ -16,52 +16,29 @@ fn next_pow2_min(n: usize, min_cap: usize) -> usize {
     usize.next_power_of_two(n)
 }
 
-fn alloc_empty_slots[T](slot_count: usize) -> Vec[Vec[T]] needs Alloc {
-    var slots = Vec.[Vec[T]].with_capacity(slot_count)
-    for _ in 0usize..slot_count {
-        Vec.push(inout slots, Vec.[T].new())
-    }
-    move slots
-}
-
-fn put_slot[T](inout slot: Vec[T], move val: T) needs Alloc {
-    if Vec.capacity(slot) == 0usize {
-        Vec.reserve(inout slot, 1usize)
-    }
-    Vec.push(inout slot, move val)
-}
-
 pub struct RingBuf[T] {
-    buf: Vec[Vec[T]],
+    slots: Vec[u32],
+    data: Vec[T],
+    dense_to_ring: Vec[u32],
     head: usize,
-    len: usize,
     capacity: usize,
 }
 
 fn reallocate[T](inout r: RingBuf[T], new_cap: usize) needs Alloc {
-    var new_buf = alloc_empty_slots.[T](new_cap)
-    if r.capacity > 0usize {
-        let old_cap = r.capacity
-        let mask = old_cap - 1usize
-        var phys = old_cap
-        loop {
-            if phys == 0usize {
-                break
-            }
-            phys = phys - 1usize
-            let popped = Vec.pop(inout r.buf)
-            let logical = (phys + old_cap - r.head) & mask
-            if logical < r.len {
-                match move popped {
-                    .Some(slot) => {
-                        new_buf[logical] = move slot
-                    },
-                    .None => {},
-                }
-            }
+    assert((new_cap > 0usize) and ((new_cap - 1usize) <= usize.from(0xFFFF_FFFFu32)))
+    var new_slots = Vec.[u32].with_capacity(new_cap)
+    Vec.resize(inout new_slots, new_cap, 0u32)
+    let n = Vec.len(r.data)
+    if (n > 0usize) and (r.capacity > 0usize) {
+        let old_mask = r.capacity - 1usize
+        for logical in 0usize..n {
+            let old_phys = (r.head + logical) & old_mask
+            let d = r.slots[old_phys]
+            new_slots[logical] = d
+            r.dense_to_ring[usize.from(d)] = u32.trunc(logical)
         }
     }
-    r.buf = move new_buf
+    r.slots = move new_slots
     r.head = 0usize
     r.capacity = new_cap
 }
@@ -76,13 +53,25 @@ fn grow[T](inout r: RingBuf[T]) needs Alloc {
     reallocate(inout r, new_cap)
 }
 
+fn remove_at_phys[T](inout r: RingBuf[T], phys: usize) -> T {
+    let d = usize.from(r.slots[phys])
+    let val = Vec.swap_remove(inout r.data, d)
+    let _ = Vec.swap_remove(inout r.dense_to_ring, d)
+    if d < Vec.len(r.data) {
+        let moved_phys = usize.from(r.dense_to_ring[d])
+        r.slots[moved_phys] = u32.trunc(d)
+    }
+    move val
+}
+
 impl[T] RingBuf[T] {
     // Creates an empty RingBuf without allocating storage.
     pub fn new() -> Self {
         Self.{
-            buf: Vec.[Vec[T]].new(),
+            slots: Vec.[u32].new(),
+            data: Vec.[T].new(),
+            dense_to_ring: Vec.[u32].new(),
             head: 0usize,
-            len: 0usize,
             capacity: 0usize,
         }
     }
@@ -92,7 +81,10 @@ impl[T] RingBuf[T] {
         var r = Self.new()
         if capacity > 0usize {
             let actual = next_pow2_min(capacity, MIN_RING_CAP)
-            r.buf = alloc_empty_slots.[T](actual)
+            assert((actual - 1usize) <= usize.from(0xFFFF_FFFFu32))
+            Vec.resize(inout r.slots, actual, 0u32)
+            Vec.reserve(inout r.data, actual)
+            Vec.reserve(inout r.dense_to_ring, actual)
             r.capacity = actual
         }
         move r
@@ -100,7 +92,7 @@ impl[T] RingBuf[T] {
 
     // Returns the number of elements stored in r.
     pub fn len(in r: Self) -> usize {
-        r.len
+        Vec.len(r.data)
     }
 
     // Returns the allocated slot capacity of r.
@@ -110,7 +102,7 @@ impl[T] RingBuf[T] {
 
     // Returns true when r contains no elements.
     pub fn is_empty(in r: Self) -> bool {
-        r.len == 0usize
+        Vec.is_empty(r.data)
     }
 
     // Reserves capacity for at least additional more elements without reallocating.
@@ -118,195 +110,257 @@ impl[T] RingBuf[T] {
         if additional == 0usize {
             return
         }
-        assert(additional <= (usize.MAX - r.len))
-        let needed = r.len + additional
+        let n = Vec.len(r.data)
+        assert(additional <= (usize.MAX - n))
+        let needed = n + additional
         if needed > r.capacity {
             let new_cap = next_pow2_min(needed, MIN_RING_CAP)
             reallocate(inout r, new_cap)
         }
+        Vec.reserve(inout r.data, additional)
+        Vec.reserve(inout r.dense_to_ring, additional)
     }
 
     // Shrinks allocated capacity to fit the current elements, freeing storage when empty.
     pub fn shrink_to_fit(inout r: Self) needs Alloc {
-        if r.len == 0usize {
-            r.buf = Vec.[Vec[T]].new()
+        let n = Vec.len(r.data)
+        if n == 0usize {
+            r.slots = Vec.[u32].new()
+            r.data = Vec.[T].new()
+            r.dense_to_ring = Vec.[u32].new()
             r.head = 0usize
             r.capacity = 0usize
             return
         }
-        let target_cap = next_pow2_min(r.len, MIN_RING_CAP)
+        let target_cap = next_pow2_min(n, MIN_RING_CAP)
         if target_cap < r.capacity {
             reallocate(inout r, target_cap)
         }
+        Vec.shrink_to_fit(inout r.data)
+        Vec.shrink_to_fit(inout r.dense_to_ring)
     }
 
     // Appends val to the back of r, growing storage when full.
     pub fn push_back(inout r: Self, move val: T) needs Alloc {
-        if r.len == r.capacity {
+        let n = Vec.len(r.data)
+        if n == r.capacity {
             grow(inout r)
         }
+        assert(n < 0xFFFF_FFFFusize)
         let mask = r.capacity - 1usize
-        let tail = (r.head + r.len) & mask
-        put_slot(inout r.buf[tail], move val)
-        r.len = r.len + 1usize
+        let tail = (r.head +% n) & mask
+        r.slots[tail] = u32.trunc(n)
+        Vec.push(inout r.data, move val)
+        Vec.push(inout r.dense_to_ring, u32.trunc(tail))
     }
 
     // Prepends val to the front of r, growing storage when full.
     pub fn push_front(inout r: Self, move val: T) needs Alloc {
-        if r.len == r.capacity {
+        let n = Vec.len(r.data)
+        if n == r.capacity {
             grow(inout r)
         }
+        assert(n < 0xFFFF_FFFFusize)
         let mask = r.capacity - 1usize
-        r.head = (r.head +% mask) & mask
-        put_slot(inout r.buf[r.head], move val)
-        r.len = r.len + 1usize
+        let new_head = (r.head +% mask) & mask
+        r.head = new_head
+        r.slots[new_head] = u32.trunc(n)
+        Vec.push(inout r.data, move val)
+        Vec.push(inout r.dense_to_ring, u32.trunc(new_head))
     }
 
     // Removes and returns the front element of r, or None when empty.
     pub fn pop_front(inout r: Self) -> Option[T] {
-        if r.len == 0usize {
+        let n = Vec.len(r.data)
+        if n == 0usize {
             return Option.[T].None
         }
-        let val = Vec.pop(inout r.buf[r.head])
-        r.head = (r.head + 1usize) & (r.capacity - 1usize)
-        r.len = r.len - 1usize
-        move val
+        let phys = r.head
+        r.head = (r.head +% 1usize) & (r.capacity - 1usize)
+        let d = usize.from(r.slots[phys])
+        let val = Vec.swap_remove(inout r.data, d)
+        let last_idx = n - 1usize
+        if d < last_idx {
+            let moved_phys = r.dense_to_ring[last_idx]
+            r.dense_to_ring[d] = moved_phys
+            r.slots[usize.from(moved_phys)] = u32.trunc(d)
+        }
+        let _ = Vec.pop(inout r.dense_to_ring)
+        Option.[T].Some(move val)
     }
 
     // Removes and returns the back element of r, or None when empty.
     pub fn pop_back(inout r: Self) -> Option[T] {
-        if r.len == 0usize {
+        let n = Vec.len(r.data)
+        if n == 0usize {
             return Option.[T].None
         }
         let mask = r.capacity - 1usize
-        let idx = (r.head + r.len - 1usize) & mask
-        let val = Vec.pop(inout r.buf[idx])
-        r.len = r.len - 1usize
-        move val
+        let phys = (r.head +% (n - 1usize)) & mask
+        let d = usize.from(r.slots[phys])
+        let val = Vec.swap_remove(inout r.data, d)
+        let last_idx = n - 1usize
+        if d < last_idx {
+            let moved_phys = r.dense_to_ring[last_idx]
+            r.dense_to_ring[d] = moved_phys
+            r.slots[usize.from(moved_phys)] = u32.trunc(d)
+        }
+        let _ = Vec.pop(inout r.dense_to_ring)
+        Option.[T].Some(move val)
     }
 
     // Replaces the element at logical index idx with val, returning false when out of bounds.
     pub fn set(inout r: Self, idx: usize, move val: T) -> bool {
-        if idx >= r.len {
+        if idx >= Vec.len(r.data) {
             return false
         }
         let mask = r.capacity - 1usize
         let phys = (r.head + idx) & mask
-        r.buf[phys][0usize] = move val
+        let d = usize.from(r.slots[phys])
+        r.data[d] = move val
         true
     }
 
     // Runs f with a shared borrow of element idx, or returns None when out of bounds.
     pub fn with_ref[R](in r: Self, idx: usize, move f: fn mut(in T) -> R needs ..) -> Option[R] needs .. {
-        if idx >= r.len {
+        if idx >= Vec.len(r.data) {
             return Option.[R].None
         }
         let mask = r.capacity - 1usize
         let phys = (r.head + idx) & mask
-        Option.[R].Some(f(in r.buf[phys][0usize]))
+        let d = usize.from(r.slots[phys])
+        Option.[R].Some(f(in r.data[d]))
     }
 
     // Runs f with exclusive mutable access to element idx, or returns None when out of bounds.
     pub fn with_mut[R](inout r: Self, idx: usize, move f: fn mut(inout T) -> R needs ..) -> Option[R] needs .. {
-        if idx >= r.len {
+        if idx >= Vec.len(r.data) {
             return Option.[R].None
         }
         let mask = r.capacity - 1usize
         let phys = (r.head + idx) & mask
-        Option.[R].Some(f(inout r.buf[phys][0usize]))
+        let d = usize.from(r.slots[phys])
+        Option.[R].Some(f(inout r.data[d]))
     }
 
     // Runs f with a shared borrow of the front element, or returns None when empty.
     pub fn front_with[R](in r: Self, move f: fn mut(in T) -> R needs ..) -> Option[R] needs .. {
-        if r.len == 0usize {
+        if Vec.is_empty(r.data) {
             return Option.[R].None
         }
-        Option.[R].Some(f(in r.buf[r.head][0usize]))
+        let d = usize.from(r.slots[r.head])
+        Option.[R].Some(f(in r.data[d]))
     }
 
     // Runs f with a shared borrow of the back element, or returns None when empty.
     pub fn back_with[R](in r: Self, move f: fn mut(in T) -> R needs ..) -> Option[R] needs .. {
-        if r.len == 0usize {
+        let n = Vec.len(r.data)
+        if n == 0usize {
             return Option.[R].None
         }
-        let phys = (r.head + r.len - 1usize) & (r.capacity - 1usize)
-        Option.[R].Some(f(in r.buf[phys][0usize]))
+        let phys = (r.head + n - 1usize) & (r.capacity - 1usize)
+        let d = usize.from(r.slots[phys])
+        Option.[R].Some(f(in r.data[d]))
     }
 
     // Runs f with exclusive mutable access to the front element, or returns None when empty.
     pub fn front_mut[R](inout r: Self, move f: fn mut(inout T) -> R needs ..) -> Option[R] needs .. {
-        if r.len == 0usize {
+        if Vec.is_empty(r.data) {
             return Option.[R].None
         }
-        Option.[R].Some(f(inout r.buf[r.head][0usize]))
+        let d = usize.from(r.slots[r.head])
+        Option.[R].Some(f(inout r.data[d]))
     }
 
     // Runs f with exclusive mutable access to the back element, or returns None when empty.
     pub fn back_mut[R](inout r: Self, move f: fn mut(inout T) -> R needs ..) -> Option[R] needs .. {
-        if r.len == 0usize {
+        let n = Vec.len(r.data)
+        if n == 0usize {
             return Option.[R].None
         }
-        let phys = (r.head + r.len - 1usize) & (r.capacity - 1usize)
-        Option.[R].Some(f(inout r.buf[phys][0usize]))
+        let phys = (r.head + n - 1usize) & (r.capacity - 1usize)
+        let d = usize.from(r.slots[phys])
+        Option.[R].Some(f(inout r.data[d]))
     }
 
     // Visits every element from front to back with a shared borrow.
     pub fn each(in r: Self, move f: fn mut(in T) needs ..) needs .. {
-        if r.len == 0usize {
+        let n = Vec.len(r.data)
+        if n == 0usize {
             return
         }
         let mask = r.capacity - 1usize
-        for i in 0usize..r.len {
+        for i in 0usize..n {
             let phys = (r.head + i) & mask
-            f(in r.buf[phys][0usize])
+            let d = usize.from(r.slots[phys])
+            f(in r.data[d])
         }
     }
 
     // Visits every element from front to back with exclusive mutable access.
     pub fn each_mut(inout r: Self, move f: fn mut(inout T) needs ..) needs .. {
-        if r.len == 0usize {
+        let n = Vec.len(r.data)
+        if n == 0usize {
             return
         }
         let mask = r.capacity - 1usize
-        for i in 0usize..r.len {
+        for i in 0usize..n {
             let phys = (r.head + i) & mask
-            f(inout r.buf[phys][0usize])
+            let d = usize.from(r.slots[phys])
+            f(inout r.data[d])
         }
     }
 
     // Keeps only elements for which pred returns true, preserving order.
     pub fn retain(inout r: Self, move pred: fn mut(inout T) -> bool needs ..) needs Alloc, .. {
-        let orig_len = r.len
-        for _ in 0usize..orig_len {
-            match Self.pop_front(inout r) {
-                .Some(item) => {
-                    var elem = move item
-                    if pred(inout elem) {
-                        Self.push_back(inout r, move elem)
-                    }
-                },
-                .None => {},
+        let orig_len = Vec.len(r.data)
+        if orig_len == 0usize {
+            return
+        }
+        let mask = r.capacity - 1usize
+        var kept: usize = 0usize
+        for i in 0usize..orig_len {
+            let phys = (r.head + i) & mask
+            let d = usize.from(r.slots[phys])
+            if pred(inout r.data[d]) {
+                let write_phys = (r.head + kept) & mask
+                if write_phys != phys {
+                    r.slots[write_phys] = u32.trunc(d)
+                    r.dense_to_ring[d] = u32.trunc(write_phys)
+                }
+                kept = kept + 1usize
+            } else {
+                let _ = remove_at_phys(inout r, phys)
             }
         }
-        if r.len == 0usize {
+        if kept == 0usize {
             r.head = 0usize
         }
     }
 
     // Keeps only elements for which shared-borrow pred returns true, preserving order.
     pub fn retain_ref(inout r: Self, move pred: fn mut(in T) -> bool needs ..) needs Alloc, .. {
-        let orig_len = r.len
-        for _ in 0usize..orig_len {
-            match Self.pop_front(inout r) {
-                .Some(item) => {
-                    if pred(in item) {
-                        Self.push_back(inout r, move item)
-                    }
-                },
-                .None => {},
+        let orig_len = Vec.len(r.data)
+        if orig_len == 0usize {
+            return
+        }
+        let mask = r.capacity - 1usize
+        var kept: usize = 0usize
+        for i in 0usize..orig_len {
+            let phys = (r.head + i) & mask
+            let d = usize.from(r.slots[phys])
+            if pred(in r.data[d]) {
+                let write_phys = (r.head + kept) & mask
+                if write_phys != phys {
+                    r.slots[write_phys] = u32.trunc(d)
+                    r.dense_to_ring[d] = u32.trunc(write_phys)
+                }
+                kept = kept + 1usize
+            } else {
+                let _ = remove_at_phys(inout r, phys)
             }
         }
-        if r.len == 0usize {
+        if kept == 0usize {
             r.head = 0usize
         }
     }
@@ -314,7 +368,7 @@ impl[T] RingBuf[T] {
     // Shortens r to at most new_len elements by dropping elements from the back.
     pub fn truncate(inout r: Self, new_len: usize) {
         loop {
-            if r.len <= new_len {
+            if Vec.len(r.data) <= new_len {
                 break
             }
             let _ = Self.pop_back(inout r)
@@ -323,70 +377,77 @@ impl[T] RingBuf[T] {
 
     // Rotates elements left by k positions.
     pub fn rotate_left(inout r: Self, k: usize) needs Alloc {
-        if r.len <= 1usize {
+        let n = Vec.len(r.data)
+        if n <= 1usize {
             return
         }
-        let shift = k % r.len
+        let shift = k % n
         if shift == 0usize {
             return
         }
-        if r.len == r.capacity {
-            r.head = (r.head + shift) & (r.capacity - 1usize)
+        let mask = r.capacity - 1usize
+        if n == r.capacity {
+            r.head = (r.head + shift) & mask
             return
         }
-        if shift > (r.len / 2usize) {
-            let back_steps = r.len - shift
+        if shift > (n / 2usize) {
+            let back_steps = n - shift
             for _ in 0usize..back_steps {
-                match Self.pop_back(inout r) {
-                    .Some(item) => Self.push_front(inout r, move item),
-                    .None => {},
-                }
+                let back_phys = (r.head + n - 1usize) & mask
+                let d = r.slots[back_phys]
+                r.head = (r.head +% mask) & mask
+                r.slots[r.head] = d
+                r.dense_to_ring[usize.from(d)] = u32.trunc(r.head)
             }
             return
         }
         for _ in 0usize..shift {
-            match Self.pop_front(inout r) {
-                .Some(item) => Self.push_back(inout r, move item),
-                .None => {},
-            }
+            let d = r.slots[r.head]
+            let tail = (r.head + n) & mask
+            r.slots[tail] = d
+            r.dense_to_ring[usize.from(d)] = u32.trunc(tail)
+            r.head = (r.head + 1usize) & mask
         }
     }
 
     // Rotates elements right by k positions.
     pub fn rotate_right(inout r: Self, k: usize) needs Alloc {
-        if r.len <= 1usize {
+        let n = Vec.len(r.data)
+        if n <= 1usize {
             return
         }
-        let shift = k % r.len
+        let shift = k % n
         if shift == 0usize {
             return
         }
-        if r.len == r.capacity {
-            let mask = r.capacity - 1usize
+        let mask = r.capacity - 1usize
+        if n == r.capacity {
             r.head = (r.head + r.capacity - shift) & mask
             return
         }
-        if shift > (r.len / 2usize) {
-            let fwd_steps = r.len - shift
+        if shift > (n / 2usize) {
+            let fwd_steps = n - shift
             for _ in 0usize..fwd_steps {
-                match Self.pop_front(inout r) {
-                    .Some(item) => Self.push_back(inout r, move item),
-                    .None => {},
-                }
+                let d = r.slots[r.head]
+                let tail = (r.head + n) & mask
+                r.slots[tail] = d
+                r.dense_to_ring[usize.from(d)] = u32.trunc(tail)
+                r.head = (r.head + 1usize) & mask
             }
             return
         }
         for _ in 0usize..shift {
-            match Self.pop_back(inout r) {
-                .Some(item) => Self.push_front(inout r, move item),
-                .None => {},
-            }
+            let back_phys = (r.head + n - 1usize) & mask
+            let d = r.slots[back_phys]
+            r.head = (r.head +% mask) & mask
+            r.slots[r.head] = d
+            r.dense_to_ring[usize.from(d)] = u32.trunc(r.head)
         }
     }
 
     // Moves all elements out of r in front-to-back order into a new Vec.
     pub fn drain(inout r: Self) -> Vec[T] needs Alloc {
-        var out = Vec.[T].with_capacity(r.len)
+        var out = Vec.[T].with_capacity(Vec.len(r.data))
         loop {
             match Self.pop_front(inout r) {
                 .Some(item) => Vec.push(inout out, move item),
@@ -405,10 +466,11 @@ impl[T] RingBuf[T] {
     // Moves all elements from other onto the back of r in front-to-back order.
     pub fn extend(inout r: Self, move other: Self) needs Alloc {
         var src = move other
-        if src.len == 0usize {
+        let sn = Vec.len(src.data)
+        if sn == 0usize {
             return
         }
-        Self.reserve(inout r, src.len)
+        Self.reserve(inout r, sn)
         loop {
             match Self.pop_front(inout src) {
                 .Some(item) => Self.push_back(inout r, move item),
@@ -419,24 +481,20 @@ impl[T] RingBuf[T] {
 
     // Removes all elements from r while retaining allocated capacity.
     pub fn clear(inout r: Self) {
-        if r.capacity > 0usize {
-            let mask = r.capacity - 1usize
-            for i in 0usize..r.len {
-                Vec.clear(inout r.buf[(r.head + i) & mask])
-            }
-        }
+        Vec.clear(inout r.data)
+        Vec.clear(inout r.dense_to_ring)
         r.head = 0usize
-        r.len = 0usize
     }
 }
 
 impl[T: Plain] RingBuf[T] {
     // Returns the front element of r without removing it, or None when empty.
     pub fn peek_front(in r: Self) -> Option[T] {
-        if r.len == 0usize {
+        if Vec.is_empty(r.data) {
             return Option.[T].None
         }
-        Option.[T].Some(r.buf[r.head][0usize])
+        let d = usize.from(r.slots[r.head])
+        Option.[T].Some(r.data[d])
     }
 
     // Returns the front element of r without removing it, or None when empty.
@@ -446,11 +504,13 @@ impl[T: Plain] RingBuf[T] {
 
     // Returns the back element of r without removing it, or None when empty.
     pub fn peek_back(in r: Self) -> Option[T] {
-        if r.len == 0usize {
+        let n = Vec.len(r.data)
+        if n == 0usize {
             return Option.[T].None
         }
         let mask = r.capacity - 1usize
-        Option.[T].Some(r.buf[(r.head + r.len - 1usize) & mask][0usize])
+        let d = usize.from(r.slots[(r.head + n - 1usize) & mask])
+        Option.[T].Some(r.data[d])
     }
 
     // Returns the back element of r without removing it, or None when empty.
@@ -460,11 +520,12 @@ impl[T: Plain] RingBuf[T] {
 
     // Returns the element at logical index idx in r, or None when out of bounds.
     pub fn get(in r: Self, idx: usize) -> Option[T] {
-        if idx >= r.len {
+        if idx >= Vec.len(r.data) {
             return Option.[T].None
         }
         let mask = r.capacity - 1usize
-        Option.[T].Some(r.buf[(r.head + idx) & mask][0usize])
+        let d = usize.from(r.slots[(r.head + idx) & mask])
+        Option.[T].Some(r.data[d])
     }
 
     // Appends copies of all elements from src onto the back of r.
@@ -643,4 +704,51 @@ test "RingBuf Affine String wrap-around rotate retain drain and zero leaks" {
     let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
         assert(false)
     })
+}
+
+fn verify_ring_buf_edge_caps_and_flat() needs Alloc {
+    let caps: [usize; 7] = [0usize, 1usize, 15usize, 16usize, 17usize, 32usize, 1000usize]
+    for cap_n in caps {
+        var r = RingBuf.[i64].with_capacity(cap_n)
+        for i in 0usize..cap_n {
+            RingBuf.push_back(inout r, i64.from(i))
+        }
+        assert(RingBuf.len(in r) == cap_n)
+        for i in 0usize..cap_n {
+            match RingBuf.pop_front(inout r) {
+                .Some(v) => assert(v == i64.from(i)),
+                .None => assert(false),
+            }
+        }
+        assert(RingBuf.is_empty(in r))
+    }
+
+    // Preallocated flat RingBuf uses only 3 backing buffers for 128 elements (zero per-element allocs).
+    var flat_ta = mem.TestingAllocator.with_capacity(65536usize, 256usize)
+    with Alloc = flat_ta {
+        var rb = RingBuf.[i64].with_capacity(128usize)
+        for i in 0i64..128i64 {
+            RingBuf.push_back(inout rb, i)
+        }
+        for i in 0i64..128i64 {
+            match RingBuf.pop_front(inout rb) {
+                .Some(v) => assert(v == i),
+                .None => assert(false),
+            }
+        }
+    }
+    let fst = mem.TestingAllocator.stats(in flat_ta)
+    assert((fst.alloc_count == 3usize) and (fst.free_count == 3usize) and (fst.live_allocs == 0usize))
+}
+
+test "RingBuf flat allocation and edge capacities 0 through 1000" {
+    var ta = mem.TestingAllocator.with_capacity(524288usize, 4096usize)
+    with Alloc = ta {
+        verify_ring_buf_edge_caps_and_flat()
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
 }

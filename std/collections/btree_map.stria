@@ -3,6 +3,7 @@
 
 module std/collections/btree_map
 
+import std/core as core
 import std/mem as mem
 import std/traits as traits
 
@@ -29,13 +30,14 @@ struct WalkStack {
     top: usize,
 }
 
-// Ordered map backed by a flat node pool and handle-indexed entry slots.
-// Supports both Plain and Affine keys and values without copying during rebalancing.
+// Ordered map backed by a flat node pool and dense key/value storage indexed by stable entry handles.
+// Supports both Plain and Affine keys and values with zero per-entry heap allocations.
 pub struct BTreeMap[K, V] {
     nodes: Vec[BTreeNode],
-    key_slots: Vec[Vec[K]],
-    val_slots: Vec[Vec[V]],
-    entry_next_free: Vec[u32],
+    keys: Vec[K],
+    vals: Vec[V],
+    dense_to_handle: Vec[u32],
+    handle_to_dense: Vec[u32],
     entry_free_head: u32,
     root: u32,
     free_head: u32,
@@ -50,60 +52,51 @@ fn node_index(h: u32) -> usize {
     usize.from(h - 1u32)
 }
 
-fn entry_index(eh: u32) -> usize {
+fn entry_index[K, V](in m: BTreeMap[K, V], eh: u32) -> usize {
     assert(eh != NO_ENTRY)
-    usize.from(eh - 1u32)
-}
-
-fn put_slot[T](inout slot: Vec[T], move val: T) needs Alloc {
-    if Vec.capacity(slot) == 0usize {
-        Vec.reserve(inout slot, 1usize)
-    }
-    Vec.push(inout slot, move val)
+    usize.from(m.handle_to_dense[usize.from(eh - 1u32)])
 }
 
 fn alloc_entry[K, V](inout m: BTreeMap[K, V], move key: K, move val: V) -> u32 needs Alloc {
+    let d_idx = Vec.len(m.keys)
+    assert(d_idx < 0xFFFF_FFFFusize)
+    Vec.push(inout m.keys, move key)
+    Vec.push(inout m.vals, move val)
+    var eh: u32 = NO_ENTRY
     if m.entry_free_head != NO_ENTRY {
-        let eh = m.entry_free_head
-        let idx = entry_index(eh)
-        m.entry_free_head = m.entry_next_free[idx]
-        m.entry_next_free[idx] = NO_ENTRY
-        put_slot(inout m.key_slots[idx], move key)
-        put_slot(inout m.val_slots[idx], move val)
-        return eh
+        eh = m.entry_free_head
+        let h_idx = usize.from(eh - 1u32)
+        m.entry_free_head = m.handle_to_dense[h_idx]
+        m.handle_to_dense[h_idx] = u32.trunc(d_idx)
+    } else {
+        assert(Vec.len(m.handle_to_dense) < 0xFFFF_FFFFusize)
+        Vec.push(inout m.handle_to_dense, u32.trunc(d_idx))
+        eh = u32.trunc(Vec.len(m.handle_to_dense))
     }
-    assert(Vec.len(m.key_slots) < 0xFFFF_FFFFusize)
-    var ks = Vec.[K].with_capacity(1usize)
-    var vs = Vec.[V].with_capacity(1usize)
-    Vec.push(inout ks, move key)
-    Vec.push(inout vs, move val)
-    Vec.push(inout m.key_slots, move ks)
-    Vec.push(inout m.val_slots, move vs)
-    Vec.push(inout m.entry_next_free, NO_ENTRY)
-    u32.trunc(Vec.len(m.key_slots))
-}
-
-fn release_entry_val[K, V](inout m: BTreeMap[K, V], eh: u32) -> Option[V] {
-    let idx = entry_index(eh)
-    Vec.clear(inout m.key_slots[idx])
-    let val = Vec.pop(inout m.val_slots[idx])
-    m.entry_next_free[idx] = m.entry_free_head
-    m.entry_free_head = eh
-    move val
+    Vec.push(inout m.dense_to_handle, eh)
+    eh
 }
 
 fn release_entry_pair[K, V](inout m: BTreeMap[K, V], eh: u32) -> Option[(K, V)] {
-    let idx = entry_index(eh)
-    let ok = Vec.pop(inout m.key_slots[idx])
-    let ov = Vec.pop(inout m.val_slots[idx])
-    m.entry_next_free[idx] = m.entry_free_head
+    assert(eh != NO_ENTRY)
+    let h_idx = usize.from(eh - 1u32)
+    let d_idx = usize.from(m.handle_to_dense[h_idx])
+    let k = Vec.swap_remove(inout m.keys, d_idx)
+    let v = Vec.swap_remove(inout m.vals, d_idx)
+    let _ = Vec.swap_remove(inout m.dense_to_handle, d_idx)
+    if d_idx < Vec.len(m.dense_to_handle) {
+        let moved_eh = m.dense_to_handle[d_idx]
+        m.handle_to_dense[usize.from(moved_eh - 1u32)] = u32.trunc(d_idx)
+    }
+    m.handle_to_dense[h_idx] = m.entry_free_head
     m.entry_free_head = eh
-    match move ok {
-        .Some(k) => match move ov {
-            .Some(v) => Option.[(K, V)].Some((move k, move v)),
-            .None => Option.[(K, V)].None,
-        },
-        .None => Option.[(K, V)].None,
+    Option.[(K, V)].Some((move k, move v))
+}
+
+fn release_entry_val[K, V](inout m: BTreeMap[K, V], eh: u32) -> Option[V] {
+    match release_entry_pair(inout m, eh) {
+        .Some((_k, v)) => Option.[V].Some(move v),
+        .None => Option.[V].None,
     }
 }
 
@@ -383,7 +376,37 @@ fn find_entry_by[K, V](in m: BTreeMap[K, V], in key: K, cmp: fn(in K, in K) -> i
                 break
             }
             let eh = m.nodes[idx].entries[i]
-            let c = cmp(in key, in m.key_slots[entry_index(eh)][0usize])
+            let c = cmp(in key, in m.keys[entry_index(in m, eh)])
+            if c == 0 {
+                return eh
+            }
+            if c < 0 {
+                break
+            }
+            i = i + 1usize
+        }
+        if m.nodes[idx].is_leaf {
+            return NO_ENTRY
+        }
+        cur = m.nodes[idx].children[i]
+    }
+}
+
+fn find_entry_ord[K: traits.Ord, V](in m: BTreeMap[K, V], in key: K) -> u32 {
+    var cur = m.root
+    loop {
+        if cur == NO_NODE {
+            return NO_ENTRY
+        }
+        let idx = node_index(cur)
+        let n_len = usize.from(m.nodes[idx].len)
+        var i: usize = 0usize
+        loop {
+            if i >= n_len {
+                break
+            }
+            let eh = m.nodes[idx].entries[i]
+            let c = K.cmp(in key, in m.keys[entry_index(in m, eh)])
             if c == 0 {
                 return eh
             }
@@ -415,7 +438,7 @@ fn find_lower_bound_entry_by[K, V](in m: BTreeMap[K, V], in key: K, cmp: fn(in K
                 break
             }
             let eh = m.nodes[idx].entries[i]
-            let c = cmp(in m.key_slots[entry_index(eh)][0usize], in key)
+            let c = cmp(in m.keys[entry_index(in m, eh)], in key)
             if c >= 0 {
                 candidate = eh
                 if c == 0 {
@@ -448,7 +471,7 @@ fn find_upper_bound_entry_by[K, V](in m: BTreeMap[K, V], in key: K, cmp: fn(in K
                 break
             }
             let eh = m.nodes[idx].entries[i]
-            if cmp(in m.key_slots[entry_index(eh)][0usize], in key) > 0 {
+            if cmp(in m.keys[entry_index(in m, eh)], in key) > 0 {
                 candidate = eh
                 break
             }
@@ -463,7 +486,7 @@ fn find_upper_bound_entry_by[K, V](in m: BTreeMap[K, V], in key: K, cmp: fn(in K
 
 // Inserts a freshly allocated entry handle into m, assuming its key is not already present.
 fn insert_new_entry_handle[K, V](inout m: BTreeMap[K, V], eh: u32, cmp: fn(in K, in K) -> i32) needs Alloc {
-    let e_idx = entry_index(eh)
+    let e_idx = entry_index(in m, eh)
     m.count = m.count + 1usize
     if m.root == NO_NODE {
         let r_h = alloc_node(inout m, true)
@@ -491,7 +514,7 @@ fn insert_new_entry_handle[K, V](inout m: BTreeMap[K, V], eh: u32, cmp: fn(in K,
                 break
             }
             let peh = m.nodes[c_idx].entries[pos]
-            if cmp(in m.key_slots[e_idx][0usize], in m.key_slots[entry_index(peh)][0usize]) < 0 {
+            if cmp(in m.keys[e_idx], in m.keys[entry_index(in m, peh)]) < 0 {
                 break
             }
             pos = pos + 1usize
@@ -513,7 +536,66 @@ fn insert_new_entry_handle[K, V](inout m: BTreeMap[K, V], eh: u32, cmp: fn(in K,
         if usize.from(m.nodes[node_index(child_h)].len) == MAX_KEYS {
             split_child(inout m, cur, pos)
             let med_eh = m.nodes[c_idx].entries[pos]
-            if cmp(in m.key_slots[e_idx][0usize], in m.key_slots[entry_index(med_eh)][0usize]) > 0 {
+            if cmp(in m.keys[e_idx], in m.keys[entry_index(in m, med_eh)]) > 0 {
+                pos = pos + 1usize
+            }
+        }
+        cur = m.nodes[c_idx].children[pos]
+    }
+}
+
+fn insert_new_entry_handle_ord[K: traits.Ord, V](inout m: BTreeMap[K, V], eh: u32) needs Alloc {
+    let e_idx = entry_index(in m, eh)
+    m.count = m.count + 1usize
+    if m.root == NO_NODE {
+        let r_h = alloc_node(inout m, true)
+        let r_idx = node_index(r_h)
+        m.nodes[r_idx].entries[0usize] = eh
+        m.nodes[r_idx].len = 1u8
+        m.root = r_h
+        return
+    }
+    if usize.from(m.nodes[node_index(m.root)].len) == MAX_KEYS {
+        let old_root = m.root
+        let new_root = alloc_node(inout m, false)
+        m.nodes[node_index(new_root)].children[0usize] = old_root
+        m.root = new_root
+        split_child(inout m, new_root, 0usize)
+    }
+
+    var cur = m.root
+    loop {
+        let c_idx = node_index(cur)
+        let n_len = usize.from(m.nodes[c_idx].len)
+        var pos: usize = 0usize
+        loop {
+            if pos >= n_len {
+                break
+            }
+            let peh = m.nodes[c_idx].entries[pos]
+            if K.cmp(in m.keys[e_idx], in m.keys[entry_index(in m, peh)]) < 0 {
+                break
+            }
+            pos = pos + 1usize
+        }
+        if m.nodes[c_idx].is_leaf {
+            var j = n_len
+            loop {
+                if j <= pos {
+                    break
+                }
+                m.nodes[c_idx].entries[j] = m.nodes[c_idx].entries[j - 1usize]
+                j = j - 1usize
+            }
+            m.nodes[c_idx].entries[pos] = eh
+            m.nodes[c_idx].len = u8.trunc(n_len + 1usize)
+            return
+        }
+        let child_h = m.nodes[c_idx].children[pos]
+        if usize.from(m.nodes[node_index(child_h)].len) == MAX_KEYS {
+            split_child(inout m, cur, pos)
+            let med_eh = m.nodes[c_idx].entries[pos]
+            if K.cmp(in m.keys[e_idx], in m.keys[entry_index(in m, med_eh)]) > 0 {
                 pos = pos + 1usize
             }
         }
@@ -529,13 +611,28 @@ fn btree_insert_by[K, V](
 ) -> Option[V] needs Alloc {
     let existing = find_entry_by(in m, in key, cmp)
     if existing != NO_ENTRY {
-        let idx = entry_index(existing)
-        let prev = Vec.pop(inout m.val_slots[idx])
-        put_slot(inout m.val_slots[idx], move val)
-        return move prev
+        let idx = entry_index(in m, existing)
+        let prev = core.replace(inout m.vals[idx], move val)
+        return Option.[V].Some(move prev)
     }
     let eh = alloc_entry(inout m, move key, move val)
     insert_new_entry_handle(inout m, eh, cmp)
+    Option.[V].None
+}
+
+fn btree_insert_ord[K: traits.Ord, V](
+    inout m: BTreeMap[K, V],
+    move key: K,
+    move val: V,
+) -> Option[V] needs Alloc {
+    let existing = find_entry_ord.[K, V](in m, in key)
+    if existing != NO_ENTRY {
+        let idx = entry_index(in m, existing)
+        let prev = core.replace(inout m.vals[idx], move val)
+        return Option.[V].Some(move prev)
+    }
+    let eh = alloc_entry(inout m, move key, move val)
+    insert_new_entry_handle_ord.[K, V](inout m, eh)
     Option.[V].None
 }
 
@@ -592,12 +689,12 @@ fn remove_iter[K, V](
                 break
             }
             let eh = m.nodes[ni].entries[i]
-            if cmp(in m.key_slots[entry_index(eh)][0usize], in key) >= 0 {
+            if cmp(in m.keys[entry_index(in m, eh)], in key) >= 0 {
                 break
             }
             i = i + 1usize
         }
-        if (i < n_len) and (cmp(in m.key_slots[entry_index(m.nodes[ni].entries[i])][0usize], in key) == 0) {
+        if (i < n_len) and (cmp(in m.keys[entry_index(in m, m.nodes[ni].entries[i])], in key) == 0) {
             let removed_eh = m.nodes[ni].entries[i]
             if m.nodes[ni].is_leaf {
                 shift_left_leaf(inout m, ni, i)
@@ -667,6 +764,75 @@ fn btree_remove_by[K, V](
     release_entry_val(inout m, eh)
 }
 
+fn remove_iter_ord[K: traits.Ord, V](inout m: BTreeMap[K, V], start: u32, in key: K) -> u32 {
+    var cur = start
+    loop {
+        let ni = node_index(cur)
+        let n_len = usize.from(m.nodes[ni].len)
+        var i: usize = 0usize
+        loop {
+            if i >= n_len {
+                break
+            }
+            let eh = m.nodes[ni].entries[i]
+            if K.cmp(in m.keys[entry_index(in m, eh)], in key) >= 0 {
+                break
+            }
+            i = i + 1usize
+        }
+        if (i < n_len) and (K.cmp(in m.keys[entry_index(in m, m.nodes[ni].entries[i])], in key) == 0) {
+            let removed_eh = m.nodes[ni].entries[i]
+            if m.nodes[ni].is_leaf {
+                shift_left_leaf(inout m, ni, i)
+                return removed_eh
+            }
+            let left_h = m.nodes[ni].children[i]
+            let right_h = m.nodes[ni].children[i + 1usize]
+            if usize.from(m.nodes[node_index(left_h)].len) >= MIN_DEGREE {
+                let pred_eh = remove_max_iter(inout m, left_h)
+                m.nodes[ni].entries[i] = pred_eh
+                return removed_eh
+            }
+            if usize.from(m.nodes[node_index(right_h)].len) >= MIN_DEGREE {
+                let succ_eh = remove_min_iter(inout m, right_h)
+                m.nodes[ni].entries[i] = succ_eh
+                return removed_eh
+            }
+            merge_children(inout m, cur, i)
+            cur = left_h
+            continue
+        }
+        if m.nodes[ni].is_leaf {
+            return NO_ENTRY
+        }
+        let is_last = i == n_len
+        let child_h = m.nodes[ni].children[i]
+        if usize.from(m.nodes[node_index(child_h)].len) < MIN_DEGREE {
+            fill_child(inout m, cur, i)
+        }
+        let updated_len = usize.from(m.nodes[ni].len)
+        if is_last and (i > updated_len) {
+            cur = m.nodes[ni].children[i - 1usize]
+        } else {
+            cur = m.nodes[ni].children[i]
+        }
+    }
+}
+
+fn btree_remove_ord[K: traits.Ord, V](inout m: BTreeMap[K, V], in key: K) -> Option[V] {
+    let root_h = m.root
+    if root_h == NO_NODE {
+        return Option.[V].None
+    }
+    let eh = remove_iter_ord.[K, V](inout m, root_h, in key)
+    collapse_empty_root(inout m)
+    if eh == NO_ENTRY {
+        return Option.[V].None
+    }
+    m.count = m.count - 1usize
+    release_entry_val(inout m, eh)
+}
+
 fn btree_each[K, V](in m: BTreeMap[K, V], move f: fn mut(in K, in V) needs ..) needs .. {
     if m.root == NO_NODE {
         return
@@ -688,8 +854,8 @@ fn btree_each[K, V](in m: BTreeMap[K, V], move f: fn mut(in K, in V) needs ..) n
             let s_idx = usize.from(slot)
             if s_idx < n_len {
                 st.slots[sp] = slot + 1u8
-                let e_idx = entry_index(m.nodes[idx].entries[s_idx])
-                f(in m.key_slots[e_idx][0usize], in m.val_slots[e_idx][0usize])
+                let e_idx = entry_index(in m, m.nodes[idx].entries[s_idx])
+                f(in m.keys[e_idx], in m.vals[e_idx])
             } else {
                 st.top = sp
             }
@@ -707,8 +873,8 @@ fn btree_each[K, V](in m: BTreeMap[K, V], move f: fn mut(in K, in V) needs ..) n
             } else {
                 if k_idx < n_len {
                     st.slots[sp] = slot + 1u8
-                    let e_idx = entry_index(m.nodes[idx].entries[k_idx])
-                    f(in m.key_slots[e_idx][0usize], in m.val_slots[e_idx][0usize])
+                    let e_idx = entry_index(in m, m.nodes[idx].entries[k_idx])
+                    f(in m.keys[e_idx], in m.vals[e_idx])
                 } else {
                     st.top = sp
                 }
@@ -721,6 +887,7 @@ fn btree_each_mut[K, V](inout m: BTreeMap[K, V], move f: fn mut(in K, inout V) n
     if m.root == NO_NODE {
         return
     }
+    var vals = core.replace(inout m.vals, Vec.[V].new())
     var st = WalkStack.{ ..zeroed }
     st.nodes[0usize] = m.root
     st.slots[0usize] = 0u8
@@ -738,15 +905,8 @@ fn btree_each_mut[K, V](inout m: BTreeMap[K, V], move f: fn mut(in K, inout V) n
             let s_idx = usize.from(slot)
             if s_idx < n_len {
                 st.slots[sp] = slot + 1u8
-                let e_idx = entry_index(m.nodes[idx].entries[s_idx])
-                match Vec.pop(inout m.val_slots[e_idx]) {
-                    .Some(val) => {
-                        var v = move val
-                        f(in m.key_slots[e_idx][0usize], inout v)
-                        Vec.push(inout m.val_slots[e_idx], move v)
-                    },
-                    .None => {},
-                }
+                let e_idx = entry_index(in m, m.nodes[idx].entries[s_idx])
+                f(in m.keys[e_idx], inout vals[e_idx])
             } else {
                 st.top = sp
             }
@@ -764,21 +924,15 @@ fn btree_each_mut[K, V](inout m: BTreeMap[K, V], move f: fn mut(in K, inout V) n
             } else {
                 if k_idx < n_len {
                     st.slots[sp] = slot + 1u8
-                    let e_idx = entry_index(m.nodes[idx].entries[k_idx])
-                    match Vec.pop(inout m.val_slots[e_idx]) {
-                        .Some(val) => {
-                            var v = move val
-                            f(in m.key_slots[e_idx][0usize], inout v)
-                            Vec.push(inout m.val_slots[e_idx], move v)
-                        },
-                        .None => {},
-                    }
+                    let e_idx = entry_index(in m, m.nodes[idx].entries[k_idx])
+                    f(in m.keys[e_idx], inout vals[e_idx])
                 } else {
                     st.top = sp
                 }
             }
         }
     }
+    m.vals = move vals
 }
 
 fn btree_each_key[K, V](in m: BTreeMap[K, V], move f: fn mut(in K) needs ..) needs .. {
@@ -802,8 +956,8 @@ fn btree_each_key[K, V](in m: BTreeMap[K, V], move f: fn mut(in K) needs ..) nee
             let s_idx = usize.from(slot)
             if s_idx < n_len {
                 st.slots[sp] = slot + 1u8
-                let e_idx = entry_index(m.nodes[idx].entries[s_idx])
-                f(in m.key_slots[e_idx][0usize])
+                let e_idx = entry_index(in m, m.nodes[idx].entries[s_idx])
+                f(in m.keys[e_idx])
             } else {
                 st.top = sp
             }
@@ -821,8 +975,8 @@ fn btree_each_key[K, V](in m: BTreeMap[K, V], move f: fn mut(in K) needs ..) nee
             } else {
                 if k_idx < n_len {
                     st.slots[sp] = slot + 1u8
-                    let e_idx = entry_index(m.nodes[idx].entries[k_idx])
-                    f(in m.key_slots[e_idx][0usize])
+                    let e_idx = entry_index(in m, m.nodes[idx].entries[k_idx])
+                    f(in m.keys[e_idx])
                 } else {
                     st.top = sp
                 }
@@ -853,8 +1007,8 @@ fn btree_rev_each_key[K, V](in m: BTreeMap[K, V], move f: fn mut(in K) needs ..)
             if s_idx < n_len {
                 st.slots[sp] = slot + 1u8
                 let rev_i = (n_len - 1usize) - s_idx
-                let e_idx = entry_index(m.nodes[idx].entries[rev_i])
-                f(in m.key_slots[e_idx][0usize])
+                let e_idx = entry_index(in m, m.nodes[idx].entries[rev_i])
+                f(in m.keys[e_idx])
             } else {
                 st.top = sp
             }
@@ -877,8 +1031,8 @@ fn btree_rev_each_key[K, V](in m: BTreeMap[K, V], move f: fn mut(in K) needs ..)
                 if step < n_len {
                     st.slots[sp] = slot + 1u8
                     let rev_i = (n_len - 1usize) - step
-                    let e_idx = entry_index(m.nodes[idx].entries[rev_i])
-                    f(in m.key_slots[e_idx][0usize])
+                    let e_idx = entry_index(in m, m.nodes[idx].entries[rev_i])
+                    f(in m.keys[e_idx])
                 } else {
                     st.top = sp
                 }
@@ -909,8 +1063,8 @@ fn btree_rev_each[K, V](in m: BTreeMap[K, V], move f: fn mut(in K, in V) needs .
             if s_idx < n_len {
                 st.slots[sp] = slot + 1u8
                 let rev_i = (n_len - 1usize) - s_idx
-                let e_idx = entry_index(m.nodes[idx].entries[rev_i])
-                f(in m.key_slots[e_idx][0usize], in m.val_slots[e_idx][0usize])
+                let e_idx = entry_index(in m, m.nodes[idx].entries[rev_i])
+                f(in m.keys[e_idx], in m.vals[e_idx])
             } else {
                 st.top = sp
             }
@@ -933,8 +1087,8 @@ fn btree_rev_each[K, V](in m: BTreeMap[K, V], move f: fn mut(in K, in V) needs .
                 if step < n_len {
                     st.slots[sp] = slot + 1u8
                     let rev_i = (n_len - 1usize) - step
-                    let e_idx = entry_index(m.nodes[idx].entries[rev_i])
-                    f(in m.key_slots[e_idx][0usize], in m.val_slots[e_idx][0usize])
+                    let e_idx = entry_index(in m, m.nodes[idx].entries[rev_i])
+                    f(in m.keys[e_idx], in m.vals[e_idx])
                 } else {
                     st.top = sp
                 }
@@ -971,13 +1125,13 @@ fn btree_range_each_by[K, V](
             if s_idx >= n_len {
                 st.top = sp
             } else {
-                let e_idx = entry_index(m.nodes[idx].entries[s_idx])
-                if cmp(in m.key_slots[e_idx][0usize], in hi) > 0 {
+                let e_idx = entry_index(in m, m.nodes[idx].entries[s_idx])
+                if cmp(in m.keys[e_idx], in hi) > 0 {
                     st.top = sp
                 } else {
                     st.slots[sp] = slot + 1u8
-                    if cmp(in m.key_slots[e_idx][0usize], in lo) >= 0 {
-                        f(in m.key_slots[e_idx][0usize], in m.val_slots[e_idx][0usize])
+                    if cmp(in m.keys[e_idx], in lo) >= 0 {
+                        f(in m.keys[e_idx], in m.vals[e_idx])
                     }
                 }
             }
@@ -985,8 +1139,8 @@ fn btree_range_each_by[K, V](
             let k_idx = usize.from(slot >> 1u8)
             if (slot & 1u8) == 0u8 {
                 let prev_hi_exceeded = if k_idx > 0usize {
-                    let prev_e = entry_index(m.nodes[idx].entries[k_idx - 1usize])
-                    cmp(in hi, in m.key_slots[prev_e][0usize]) <= 0
+                    let prev_e = entry_index(in m, m.nodes[idx].entries[k_idx - 1usize])
+                    cmp(in hi, in m.keys[prev_e]) <= 0
                 } else {
                     false
                 }
@@ -997,8 +1151,8 @@ fn btree_range_each_by[K, V](
                     let can_overlap_lo = if k_idx == n_len {
                         true
                     } else {
-                        let cur_e = entry_index(m.nodes[idx].entries[k_idx])
-                        cmp(in lo, in m.key_slots[cur_e][0usize]) < 0
+                        let cur_e = entry_index(in m, m.nodes[idx].entries[k_idx])
+                        cmp(in lo, in m.keys[cur_e]) < 0
                     }
                     if can_overlap_lo {
                         let child = m.nodes[idx].children[k_idx]
@@ -1014,13 +1168,13 @@ fn btree_range_each_by[K, V](
                 if k_idx >= n_len {
                     st.top = sp
                 } else {
-                    let e_idx = entry_index(m.nodes[idx].entries[k_idx])
-                    if cmp(in m.key_slots[e_idx][0usize], in hi) > 0 {
+                    let e_idx = entry_index(in m, m.nodes[idx].entries[k_idx])
+                    if cmp(in m.keys[e_idx], in hi) > 0 {
                         st.top = sp
                     } else {
                         st.slots[sp] = slot + 1u8
-                        if cmp(in m.key_slots[e_idx][0usize], in lo) >= 0 {
-                            f(in m.key_slots[e_idx][0usize], in m.val_slots[e_idx][0usize])
+                        if cmp(in m.keys[e_idx], in lo) >= 0 {
+                            f(in m.keys[e_idx], in m.vals[e_idx])
                         }
                     }
                 }
@@ -1057,13 +1211,13 @@ fn btree_range_each_alloc_by[K, V](
             if s_idx >= n_len {
                 st.top = sp
             } else {
-                let e_idx = entry_index(m.nodes[idx].entries[s_idx])
-                if cmp(in m.key_slots[e_idx][0usize], in hi) > 0 {
+                let e_idx = entry_index(in m, m.nodes[idx].entries[s_idx])
+                if cmp(in m.keys[e_idx], in hi) > 0 {
                     st.top = sp
                 } else {
                     st.slots[sp] = slot + 1u8
-                    if cmp(in m.key_slots[e_idx][0usize], in lo) >= 0 {
-                        f(in m.key_slots[e_idx][0usize], in m.val_slots[e_idx][0usize])
+                    if cmp(in m.keys[e_idx], in lo) >= 0 {
+                        f(in m.keys[e_idx], in m.vals[e_idx])
                     }
                 }
             }
@@ -1071,8 +1225,8 @@ fn btree_range_each_alloc_by[K, V](
             let k_idx = usize.from(slot >> 1u8)
             if (slot & 1u8) == 0u8 {
                 let prev_hi_exceeded = if k_idx > 0usize {
-                    let prev_e = entry_index(m.nodes[idx].entries[k_idx - 1usize])
-                    cmp(in hi, in m.key_slots[prev_e][0usize]) <= 0
+                    let prev_e = entry_index(in m, m.nodes[idx].entries[k_idx - 1usize])
+                    cmp(in hi, in m.keys[prev_e]) <= 0
                 } else {
                     false
                 }
@@ -1083,8 +1237,8 @@ fn btree_range_each_alloc_by[K, V](
                     let can_overlap_lo = if k_idx == n_len {
                         true
                     } else {
-                        let cur_e = entry_index(m.nodes[idx].entries[k_idx])
-                        cmp(in lo, in m.key_slots[cur_e][0usize]) < 0
+                        let cur_e = entry_index(in m, m.nodes[idx].entries[k_idx])
+                        cmp(in lo, in m.keys[cur_e]) < 0
                     }
                     if can_overlap_lo {
                         let child = m.nodes[idx].children[k_idx]
@@ -1100,13 +1254,13 @@ fn btree_range_each_alloc_by[K, V](
                 if k_idx >= n_len {
                     st.top = sp
                 } else {
-                    let e_idx = entry_index(m.nodes[idx].entries[k_idx])
-                    if cmp(in m.key_slots[e_idx][0usize], in hi) > 0 {
+                    let e_idx = entry_index(in m, m.nodes[idx].entries[k_idx])
+                    if cmp(in m.keys[e_idx], in hi) > 0 {
                         st.top = sp
                     } else {
                         st.slots[sp] = slot + 1u8
-                        if cmp(in m.key_slots[e_idx][0usize], in lo) >= 0 {
-                            f(in m.key_slots[e_idx][0usize], in m.val_slots[e_idx][0usize])
+                        if cmp(in m.keys[e_idx], in lo) >= 0 {
+                            f(in m.keys[e_idx], in m.vals[e_idx])
                         }
                     }
                 }
@@ -1143,13 +1297,13 @@ fn btree_range_each_key_by[K, V](
             if s_idx >= n_len {
                 st.top = sp
             } else {
-                let e_idx = entry_index(m.nodes[idx].entries[s_idx])
-                if cmp(in m.key_slots[e_idx][0usize], in hi) > 0 {
+                let e_idx = entry_index(in m, m.nodes[idx].entries[s_idx])
+                if cmp(in m.keys[e_idx], in hi) > 0 {
                     st.top = sp
                 } else {
                     st.slots[sp] = slot + 1u8
-                    if cmp(in m.key_slots[e_idx][0usize], in lo) >= 0 {
-                        f(in m.key_slots[e_idx][0usize])
+                    if cmp(in m.keys[e_idx], in lo) >= 0 {
+                        f(in m.keys[e_idx])
                     }
                 }
             }
@@ -1157,8 +1311,8 @@ fn btree_range_each_key_by[K, V](
             let k_idx = usize.from(slot >> 1u8)
             if (slot & 1u8) == 0u8 {
                 let prev_hi_exceeded = if k_idx > 0usize {
-                    let prev_e = entry_index(m.nodes[idx].entries[k_idx - 1usize])
-                    cmp(in hi, in m.key_slots[prev_e][0usize]) <= 0
+                    let prev_e = entry_index(in m, m.nodes[idx].entries[k_idx - 1usize])
+                    cmp(in hi, in m.keys[prev_e]) <= 0
                 } else {
                     false
                 }
@@ -1169,8 +1323,8 @@ fn btree_range_each_key_by[K, V](
                     let can_overlap_lo = if k_idx == n_len {
                         true
                     } else {
-                        let cur_e = entry_index(m.nodes[idx].entries[k_idx])
-                        cmp(in lo, in m.key_slots[cur_e][0usize]) < 0
+                        let cur_e = entry_index(in m, m.nodes[idx].entries[k_idx])
+                        cmp(in lo, in m.keys[cur_e]) < 0
                     }
                     if can_overlap_lo {
                         let child = m.nodes[idx].children[k_idx]
@@ -1186,13 +1340,13 @@ fn btree_range_each_key_by[K, V](
                 if k_idx >= n_len {
                     st.top = sp
                 } else {
-                    let e_idx = entry_index(m.nodes[idx].entries[k_idx])
-                    if cmp(in m.key_slots[e_idx][0usize], in hi) > 0 {
+                    let e_idx = entry_index(in m, m.nodes[idx].entries[k_idx])
+                    if cmp(in m.keys[e_idx], in hi) > 0 {
                         st.top = sp
                     } else {
                         st.slots[sp] = slot + 1u8
-                        if cmp(in m.key_slots[e_idx][0usize], in lo) >= 0 {
-                            f(in m.key_slots[e_idx][0usize])
+                        if cmp(in m.keys[e_idx], in lo) >= 0 {
+                            f(in m.keys[e_idx])
                         }
                     }
                 }
@@ -1229,13 +1383,13 @@ fn btree_range_each_key_alloc_by[K, V](
             if s_idx >= n_len {
                 st.top = sp
             } else {
-                let e_idx = entry_index(m.nodes[idx].entries[s_idx])
-                if cmp(in m.key_slots[e_idx][0usize], in hi) > 0 {
+                let e_idx = entry_index(in m, m.nodes[idx].entries[s_idx])
+                if cmp(in m.keys[e_idx], in hi) > 0 {
                     st.top = sp
                 } else {
                     st.slots[sp] = slot + 1u8
-                    if cmp(in m.key_slots[e_idx][0usize], in lo) >= 0 {
-                        f(in m.key_slots[e_idx][0usize])
+                    if cmp(in m.keys[e_idx], in lo) >= 0 {
+                        f(in m.keys[e_idx])
                     }
                 }
             }
@@ -1243,8 +1397,8 @@ fn btree_range_each_key_alloc_by[K, V](
             let k_idx = usize.from(slot >> 1u8)
             if (slot & 1u8) == 0u8 {
                 let prev_hi_exceeded = if k_idx > 0usize {
-                    let prev_e = entry_index(m.nodes[idx].entries[k_idx - 1usize])
-                    cmp(in hi, in m.key_slots[prev_e][0usize]) <= 0
+                    let prev_e = entry_index(in m, m.nodes[idx].entries[k_idx - 1usize])
+                    cmp(in hi, in m.keys[prev_e]) <= 0
                 } else {
                     false
                 }
@@ -1255,8 +1409,8 @@ fn btree_range_each_key_alloc_by[K, V](
                     let can_overlap_lo = if k_idx == n_len {
                         true
                     } else {
-                        let cur_e = entry_index(m.nodes[idx].entries[k_idx])
-                        cmp(in lo, in m.key_slots[cur_e][0usize]) < 0
+                        let cur_e = entry_index(in m, m.nodes[idx].entries[k_idx])
+                        cmp(in lo, in m.keys[cur_e]) < 0
                     }
                     if can_overlap_lo {
                         let child = m.nodes[idx].children[k_idx]
@@ -1272,13 +1426,13 @@ fn btree_range_each_key_alloc_by[K, V](
                 if k_idx >= n_len {
                     st.top = sp
                 } else {
-                    let e_idx = entry_index(m.nodes[idx].entries[k_idx])
-                    if cmp(in m.key_slots[e_idx][0usize], in hi) > 0 {
+                    let e_idx = entry_index(in m, m.nodes[idx].entries[k_idx])
+                    if cmp(in m.keys[e_idx], in hi) > 0 {
                         st.top = sp
                     } else {
                         st.slots[sp] = slot + 1u8
-                        if cmp(in m.key_slots[e_idx][0usize], in lo) >= 0 {
-                            f(in m.key_slots[e_idx][0usize])
+                        if cmp(in m.keys[e_idx], in lo) >= 0 {
+                            f(in m.keys[e_idx])
                         }
                     }
                 }
@@ -1315,9 +1469,9 @@ fn verify_tree_invariants[K, V](in m: BTreeMap[K, V], cmp: fn(in K, in K) -> i32
             assert((n_len >= MIN_KEYS) and (n_len <= MAX_KEYS))
         }
         for i in 1usize..n_len {
-            let e0 = entry_index(m.nodes[idx].entries[i - 1usize])
-            let e1 = entry_index(m.nodes[idx].entries[i])
-            assert(cmp(in m.key_slots[e0][0usize], in m.key_slots[e1][0usize]) < 0)
+            let e0 = entry_index(in m, m.nodes[idx].entries[i - 1usize])
+            let e1 = entry_index(in m, m.nodes[idx].entries[i])
+            assert(cmp(in m.keys[e0], in m.keys[e1]) < 0)
         }
         total_keys = total_keys + n_len
         if m.nodes[idx].is_leaf {
@@ -1346,9 +1500,10 @@ impl[K, V] BTreeMap[K, V] {
     pub fn new() -> Self {
         Self.{
             nodes: Vec.[BTreeNode].new(),
-            key_slots: Vec.[Vec[K]].new(),
-            val_slots: Vec.[Vec[V]].new(),
-            entry_next_free: Vec.[u32].new(),
+            keys: Vec.[K].new(),
+            vals: Vec.[V].new(),
+            dense_to_handle: Vec.[u32].new(),
+            handle_to_dense: Vec.[u32].new(),
             entry_free_head: NO_ENTRY,
             root: NO_NODE,
             free_head: NO_NODE,
@@ -1369,9 +1524,10 @@ impl[K, V] BTreeMap[K, V] {
     // Removes all entries and resets the node and entry pools while keeping vector capacity.
     pub fn clear(inout m: Self) {
         Vec.clear(inout m.nodes)
-        Vec.clear(inout m.key_slots)
-        Vec.clear(inout m.val_slots)
-        Vec.clear(inout m.entry_next_free)
+        Vec.clear(inout m.keys)
+        Vec.clear(inout m.vals)
+        Vec.clear(inout m.dense_to_handle)
+        Vec.clear(inout m.handle_to_dense)
         m.entry_free_head = NO_ENTRY
         m.root = NO_NODE
         m.free_head = NO_NODE
@@ -1383,8 +1539,8 @@ impl[K, V] BTreeMap[K, V] {
         if m.root == NO_NODE {
             return Option.[R].None
         }
-        let e_idx = entry_index(subtree_min_entry(in m, m.root))
-        Option.[R].Some(f(in m.key_slots[e_idx][0usize], in m.val_slots[e_idx][0usize]))
+        let e_idx = entry_index(in m, subtree_min_entry(in m, m.root))
+        Option.[R].Some(f(in m.keys[e_idx], in m.vals[e_idx]))
     }
 
     // Runs f with shared borrows of the largest key and its value, or returns None when empty.
@@ -1392,8 +1548,8 @@ impl[K, V] BTreeMap[K, V] {
         if m.root == NO_NODE {
             return Option.[R].None
         }
-        let e_idx = entry_index(subtree_max_entry(in m, m.root))
-        Option.[R].Some(f(in m.key_slots[e_idx][0usize], in m.val_slots[e_idx][0usize]))
+        let e_idx = entry_index(in m, subtree_max_entry(in m, m.root))
+        Option.[R].Some(f(in m.keys[e_idx], in m.vals[e_idx]))
     }
 
     // Removes and returns the entry with the smallest key, or None when empty.
@@ -1425,8 +1581,8 @@ impl[K, V] BTreeMap[K, V] {
         if m.root == NO_NODE {
             return Option.[R].None
         }
-        let e_idx = entry_index(subtree_min_entry(in m, m.root))
-        Option.[R].Some(f(in m.key_slots[e_idx][0usize]))
+        let e_idx = entry_index(in m, subtree_min_entry(in m, m.root))
+        Option.[R].Some(f(in m.keys[e_idx]))
     }
 
     // Runs f with a shared borrow of the largest key, or returns None when empty.
@@ -1434,8 +1590,8 @@ impl[K, V] BTreeMap[K, V] {
         if m.root == NO_NODE {
             return Option.[R].None
         }
-        let e_idx = entry_index(subtree_max_entry(in m, m.root))
-        Option.[R].Some(f(in m.key_slots[e_idx][0usize]))
+        let e_idx = entry_index(in m, subtree_max_entry(in m, m.root))
+        Option.[R].Some(f(in m.keys[e_idx]))
     }
 
     // Visits every entry in ascending key order.
@@ -1479,7 +1635,7 @@ impl[K, V] BTreeMap[K, V] {
         if eh == NO_ENTRY {
             return Option.[R].None
         }
-        Option.[R].Some(f(in m.val_slots[entry_index(eh)][0usize]))
+        Option.[R].Some(f(in m.vals[entry_index(in m, eh)]))
     }
 
     // Runs f with exclusive mutable access to the value for key, or returns None when absent.
@@ -1493,7 +1649,8 @@ impl[K, V] BTreeMap[K, V] {
         if eh == NO_ENTRY {
             return Option.[R].None
         }
-        Option.[R].Some(f(inout m.val_slots[entry_index(eh)][0usize]))
+        let idx = entry_index(in m, eh)
+        Option.[R].Some(f(inout m.vals[idx]))
     }
 
     // Ensures key is present (inserting default_val if absent), then invokes f with exclusive mutable access.
@@ -1506,11 +1663,13 @@ impl[K, V] BTreeMap[K, V] {
     ) -> R needs Alloc, .. {
         let existing = find_entry_by(in m, in key, cmp)
         if existing != NO_ENTRY {
-            return f(inout m.val_slots[entry_index(existing)][0usize])
+            let idx = entry_index(in m, existing)
+            return f(inout m.vals[idx])
         }
         let eh = alloc_entry(inout m, move key, move default_val)
         insert_new_entry_handle(inout m, eh, cmp)
-        f(inout m.val_slots[entry_index(eh)][0usize])
+        let idx = entry_index(in m, eh)
+        f(inout m.vals[idx])
     }
 
     // Ensures key is present (computing a value with make_val only if absent), then invokes f with exclusive access.
@@ -1523,12 +1682,14 @@ impl[K, V] BTreeMap[K, V] {
     ) -> R needs Alloc, .. {
         let existing = find_entry_by(in m, in key, cmp)
         if existing != NO_ENTRY {
-            return f(inout m.val_slots[entry_index(existing)][0usize])
+            let idx = entry_index(in m, existing)
+            return f(inout m.vals[idx])
         }
         let v = make_val()
         let eh = alloc_entry(inout m, move key, move v)
         insert_new_entry_handle(inout m, eh, cmp)
-        f(inout m.val_slots[entry_index(eh)][0usize])
+        let idx = entry_index(in m, eh)
+        f(inout m.vals[idx])
     }
 
     // Inserts key and val into m using comparator cmp, returning any previous value.
@@ -1574,8 +1735,8 @@ impl[K, V] BTreeMap[K, V] {
         if eh == NO_ENTRY {
             return Option.[R].None
         }
-        let e_idx = entry_index(eh)
-        Option.[R].Some(f(in m.key_slots[e_idx][0usize], in m.val_slots[e_idx][0usize]))
+        let e_idx = entry_index(in m, eh)
+        Option.[R].Some(f(in m.keys[e_idx], in m.vals[e_idx]))
     }
 
     // Runs f with the first entry whose key is > target under cmp, or returns None.
@@ -1589,8 +1750,8 @@ impl[K, V] BTreeMap[K, V] {
         if eh == NO_ENTRY {
             return Option.[R].None
         }
-        let e_idx = entry_index(eh)
-        Option.[R].Some(f(in m.key_slots[e_idx][0usize], in m.val_slots[e_idx][0usize]))
+        let e_idx = entry_index(in m, eh)
+        Option.[R].Some(f(in m.keys[e_idx], in m.vals[e_idx]))
     }
 
     // Keeps only entries for which pred returns true, rebuilding the tree cleanly.
@@ -1637,8 +1798,8 @@ impl[K: Plain, V] BTreeMap[K, V] {
         if m.root == NO_NODE {
             return Option.[K].None
         }
-        let e_idx = entry_index(subtree_min_entry(in m, m.root))
-        Option.[K].Some(m.key_slots[e_idx][0usize])
+        let e_idx = entry_index(in m, subtree_min_entry(in m, m.root))
+        Option.[K].Some(m.keys[e_idx])
     }
 
     // Returns a copy of the largest key in m, or None if empty.
@@ -1646,8 +1807,8 @@ impl[K: Plain, V] BTreeMap[K, V] {
         if m.root == NO_NODE {
             return Option.[K].None
         }
-        let e_idx = entry_index(subtree_max_entry(in m, m.root))
-        Option.[K].Some(m.key_slots[e_idx][0usize])
+        let e_idx = entry_index(in m, subtree_max_entry(in m, m.root))
+        Option.[K].Some(m.keys[e_idx])
     }
 
     // Collects copies of all keys in ascending order.
@@ -1667,7 +1828,7 @@ impl[K, V: Plain] BTreeMap[K, V] {
         if eh == NO_ENTRY {
             return Option.[V].None
         }
-        Option.[V].Some(m.val_slots[entry_index(eh)][0usize])
+        Option.[V].Some(m.vals[entry_index(in m, eh)])
     }
 
     // Collects copies of all values in ascending key order.
@@ -1706,8 +1867,8 @@ impl[K: Plain, V: Plain] BTreeMap[K, V] {
         if m.root == NO_NODE {
             return Option.[(K, V)].None
         }
-        let e_idx = entry_index(subtree_min_entry(in m, m.root))
-        Option.[(K, V)].Some((m.key_slots[e_idx][0usize], m.val_slots[e_idx][0usize]))
+        let e_idx = entry_index(in m, subtree_min_entry(in m, m.root))
+        Option.[(K, V)].Some((m.keys[e_idx], m.vals[e_idx]))
     }
 
     // Returns a copy of the largest (key, value) pair, or None when empty.
@@ -1715,8 +1876,8 @@ impl[K: Plain, V: Plain] BTreeMap[K, V] {
         if m.root == NO_NODE {
             return Option.[(K, V)].None
         }
-        let e_idx = entry_index(subtree_max_entry(in m, m.root))
-        Option.[(K, V)].Some((m.key_slots[e_idx][0usize], m.val_slots[e_idx][0usize]))
+        let e_idx = entry_index(in m, subtree_max_entry(in m, m.root))
+        Option.[(K, V)].Some((m.keys[e_idx], m.vals[e_idx]))
     }
 
     // Returns a copy of the smallest (key, value) pair, or None when empty.
@@ -1735,8 +1896,8 @@ impl[K: Plain, V: Plain] BTreeMap[K, V] {
         if eh == NO_ENTRY {
             return Option.[(K, V)].None
         }
-        let e_idx = entry_index(eh)
-        Option.[(K, V)].Some((m.key_slots[e_idx][0usize], m.val_slots[e_idx][0usize]))
+        let e_idx = entry_index(in m, eh)
+        Option.[(K, V)].Some((m.keys[e_idx], m.vals[e_idx]))
     }
 
     // Returns the first (key, value) pair with key > target under cmp, or None.
@@ -1745,8 +1906,8 @@ impl[K: Plain, V: Plain] BTreeMap[K, V] {
         if eh == NO_ENTRY {
             return Option.[(K, V)].None
         }
-        let e_idx = entry_index(eh)
-        Option.[(K, V)].Some((m.key_slots[e_idx][0usize], m.val_slots[e_idx][0usize]))
+        let e_idx = entry_index(in m, eh)
+        Option.[(K, V)].Some((m.keys[e_idx], m.vals[e_idx]))
     }
 
     // Collects all (key, value) pairs with lo <= key <= hi in sorted order under cmp.
@@ -1761,39 +1922,41 @@ impl[K: Plain, V: Plain] BTreeMap[K, V] {
 
 impl[K: traits.Ord, V] BTreeMap[K, V] {
     pub fn insert(inout m: Self, move key: K, move val: V) -> Option[V] needs Alloc {
-        btree_insert_by(inout m, move key, move val, |in a, in b| K.cmp(in a, in b))
+        btree_insert_ord.[K, V](inout m, move key, move val)
     }
 
     pub fn contains(in m: Self, in key: K) -> bool {
-        find_entry_by(in m, in key, |in a, in b| K.cmp(in a, in b)) != NO_ENTRY
+        find_entry_ord.[K, V](in m, in key) != NO_ENTRY
     }
 
     pub fn remove(inout m: Self, in key: K) -> Option[V] {
-        btree_remove_by(inout m, in key, |in a, in b| K.cmp(in a, in b))
+        btree_remove_ord.[K, V](inout m, in key)
     }
 
     pub fn with_ref[R](in m: Self, in key: K, move f: fn mut(in V) -> R) -> Option[R] {
-        let eh = find_entry_by(in m, in key, |in a, in b| K.cmp(in a, in b))
+        let eh = find_entry_ord.[K, V](in m, in key)
         if eh == NO_ENTRY {
             return Option.[R].None
         }
-        Option.[R].Some(f(in m.val_slots[entry_index(eh)][0usize]))
+        Option.[R].Some(f(in m.vals[entry_index(in m, eh)]))
     }
 
     pub fn with_mut[R](inout m: Self, in key: K, move f: fn mut(inout V) -> R) -> Option[R] {
-        let eh = find_entry_by(in m, in key, |in a, in b| K.cmp(in a, in b))
+        let eh = find_entry_ord.[K, V](in m, in key)
         if eh == NO_ENTRY {
             return Option.[R].None
         }
-        Option.[R].Some(f(inout m.val_slots[entry_index(eh)][0usize]))
+        let idx = entry_index(in m, eh)
+        Option.[R].Some(f(inout m.vals[idx]))
     }
 
     pub fn with_mut_alloc[R](inout m: Self, in key: K, move f: fn mut(inout V) -> R needs Alloc) -> Option[R] needs Alloc {
-        let eh = find_entry_by(in m, in key, |in a, in b| K.cmp(in a, in b))
+        let eh = find_entry_ord.[K, V](in m, in key)
         if eh == NO_ENTRY {
             return Option.[R].None
         }
-        Option.[R].Some(f(inout m.val_slots[entry_index(eh)][0usize]))
+        let idx = entry_index(in m, eh)
+        Option.[R].Some(f(inout m.vals[idx]))
     }
 
     pub fn with_or_insert[R](
@@ -1802,13 +1965,15 @@ impl[K: traits.Ord, V] BTreeMap[K, V] {
         move default_val: V,
         move f: fn mut(inout V) -> R needs Alloc
     ) -> R needs Alloc {
-        let existing = find_entry_by(in m, in key, |in a, in b| K.cmp(in a, in b))
+        let existing = find_entry_ord.[K, V](in m, in key)
         if existing != NO_ENTRY {
-            return f(inout m.val_slots[entry_index(existing)][0usize])
+            let idx = entry_index(in m, existing)
+            return f(inout m.vals[idx])
         }
         let eh = alloc_entry(inout m, move key, move default_val)
-        insert_new_entry_handle(inout m, eh, |in a, in b| K.cmp(in a, in b))
-        f(inout m.val_slots[entry_index(eh)][0usize])
+        insert_new_entry_handle_ord.[K, V](inout m, eh)
+        let idx = entry_index(in m, eh)
+        f(inout m.vals[idx])
     }
 
     pub fn with_or_insert_with[R](
@@ -1817,14 +1982,16 @@ impl[K: traits.Ord, V] BTreeMap[K, V] {
         move make_val: (fn mut() -> V needs Alloc),
         move f: fn mut(inout V) -> R needs Alloc
     ) -> R needs Alloc {
-        let existing = find_entry_by(in m, in key, |in a, in b| K.cmp(in a, in b))
+        let existing = find_entry_ord.[K, V](in m, in key)
         if existing != NO_ENTRY {
-            return f(inout m.val_slots[entry_index(existing)][0usize])
+            let idx = entry_index(in m, existing)
+            return f(inout m.vals[idx])
         }
         let v = make_val()
         let eh = alloc_entry(inout m, move key, move v)
-        insert_new_entry_handle(inout m, eh, |in a, in b| K.cmp(in a, in b))
-        f(inout m.val_slots[entry_index(eh)][0usize])
+        insert_new_entry_handle_ord.[K, V](inout m, eh)
+        let idx = entry_index(in m, eh)
+        f(inout m.vals[idx])
     }
 
     pub fn range_each(in m: Self, in lo: K, in hi: K, move f: fn mut(in K, in V) needs Alloc) needs Alloc {
@@ -1841,8 +2008,8 @@ impl[K: traits.Ord, V] BTreeMap[K, V] {
         if eh == NO_ENTRY {
             return Option.[R].None
         }
-        let e_idx = entry_index(eh)
-        Option.[R].Some(f(in m.key_slots[e_idx][0usize], in m.val_slots[e_idx][0usize]))
+        let e_idx = entry_index(in m, eh)
+        Option.[R].Some(f(in m.keys[e_idx], in m.vals[e_idx]))
     }
 
     // Runs f with the first entry whose key is > target under traits.Ord, or returns None.
@@ -1851,8 +2018,8 @@ impl[K: traits.Ord, V] BTreeMap[K, V] {
         if eh == NO_ENTRY {
             return Option.[R].None
         }
-        let e_idx = entry_index(eh)
-        Option.[R].Some(f(in m.key_slots[e_idx][0usize], in m.val_slots[e_idx][0usize]))
+        let e_idx = entry_index(in m, eh)
+        Option.[R].Some(f(in m.keys[e_idx], in m.vals[e_idx]))
     }
 
     pub fn retain(inout m: Self, move pred: fn mut(in K, inout V) -> bool needs Alloc) needs Alloc {
@@ -1865,7 +2032,7 @@ impl[K: traits.Ord, V] BTreeMap[K, V] {
                 .Some((k, v)) => {
                     var mv = move v
                     if pred(in k, inout mv) {
-                        let _ = btree_insert_by(inout kept, move k, move mv, |in a, in b| K.cmp(in a, in b))
+                        let _ = btree_insert_ord.[K, V](inout kept, move k, move mv)
                     }
                 },
                 .None => { break },
@@ -1875,21 +2042,46 @@ impl[K: traits.Ord, V] BTreeMap[K, V] {
     }
 
     pub fn extend(inout m: Self, move other: Self) needs Alloc {
-        Self.extend_by(inout m, move other, |in a, in b| K.cmp(in a, in b))
+        var src = move other
+        loop {
+            match Self.pop_first(inout src) {
+                .Some((k, v)) => {
+                    let _ = btree_insert_ord.[K, V](inout m, move k, move v)
+                },
+                .None => { break },
+            }
+        }
     }
 }
 
 impl[K: traits.Ord, V: Plain] BTreeMap[K, V] {
     pub fn get(in m: Self, in key: K) -> Option[V] {
-        Self.get_by(in m, in key, |in a, in b| K.cmp(in a, in b))
+        let eh = find_entry_ord.[K, V](in m, in key)
+        if eh == NO_ENTRY {
+            return Option.[V].None
+        }
+        Option.[V].Some(m.vals[entry_index(in m, eh)])
     }
 
     pub fn get_or_insert(inout m: Self, move key: K, default_val: V) -> V needs Alloc {
-        Self.get_or_insert_by(inout m, move key, default_val, |in a, in b| K.cmp(in a, in b))
+        let existing = find_entry_ord.[K, V](in m, in key)
+        if existing != NO_ENTRY {
+            return m.vals[entry_index(in m, existing)]
+        }
+        let eh = alloc_entry(inout m, move key, default_val)
+        insert_new_entry_handle_ord.[K, V](inout m, eh)
+        m.vals[entry_index(in m, eh)]
     }
 
     pub fn get_or_insert_with(inout m: Self, move key: K, move f: fn mut() -> V needs Alloc) -> V needs Alloc {
-        Self.get_or_insert_with_by(inout m, move key, |in a, in b| K.cmp(in a, in b), move f)
+        let existing = find_entry_ord.[K, V](in m, in key)
+        if existing != NO_ENTRY {
+            return m.vals[entry_index(in m, existing)]
+        }
+        let v = f()
+        let eh = alloc_entry(inout m, move key, v)
+        insert_new_entry_handle_ord.[K, V](inout m, eh)
+        m.vals[entry_index(in m, eh)]
     }
 }
 
@@ -2332,4 +2524,59 @@ test "BTreeMap Affine String keys and values pop_first pop_last rev_each retain 
     let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
         assert(false)
     })
+}
+
+fn verify_btree_map_edge_sizes_and_churn() needs Alloc {
+    let sizes: [usize; 7] = [0usize, 1usize, 15usize, 16usize, 17usize, 32usize, 1000usize]
+    for n in sizes {
+        var m = BTreeMap.[i64, i64].new()
+        for i in 0usize..n {
+            let k = i64.from((i * 73usize) % n)
+            let _ = BTreeMap.insert(inout m, k, k * 5i64)
+        }
+        verify_tree_invariants(in m, |a, b| i64.cmp(a, b))
+        var prev: i64 = -1i64
+        var seen: usize = 0usize
+        BTreeMap.each(in m, |in k, in v| {
+            assert((k > prev) and (v == (k * 5i64)))
+            prev = k
+            seen = seen + 1usize
+        })
+        assert(seen == BTreeMap.len(in m))
+    }
+
+    // Heavy Affine String -> Vec[i32] delete and re-insert churn exercising handle reuse.
+    var churn = BTreeMap.[String, Vec[i32]].new()
+    for round in 0u32..4u32 {
+        let base = round * 40u32
+        for i in 0u32..40u32 {
+            var v = Vec.[i32].new()
+            Vec.push(inout v, i32.trunc(base + i))
+            let _ = BTreeMap.insert(inout churn, String.fmt("bt_{}", base + i), move v)
+        }
+        verify_tree_invariants(in churn, |in a, in b| String.cmp(in a, in b))
+        for i in 0u32..30u32 {
+            let probe = String.fmt("bt_{}", base + i)
+            match BTreeMap.remove(inout churn, in probe) {
+                .Some(v) => assert((Vec.len(v) == 1usize) and (v[0usize] == i32.trunc(base + i))),
+                .None => assert(false),
+            }
+        }
+        verify_tree_invariants(in churn, |in a, in b| String.cmp(in a, in b))
+    }
+    assert(BTreeMap.len(in churn) == 40usize)
+    BTreeMap.clear(inout churn)
+    assert(BTreeMap.is_empty(in churn))
+}
+
+test "BTreeMap edge sizes 0 through 1000 and Affine churn with zero leaks" {
+    var ta = mem.TestingAllocator.with_capacity(1048576usize, 8192usize)
+    with Alloc = ta {
+        verify_btree_map_edge_sizes_and_churn()
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
 }

@@ -3,69 +3,342 @@
 
 module std/collections/hash_set
 
-import std/collections/hash_map as hash_map
+import std/collections/hash_seed as hash_seed
 import std/hash/wyhash as wyhash
 import std/mem as mem
 import std/traits as traits
 
+const CTRL_EMPTY: u8 = 0x80u8
+const CTRL_DELETED: u8 = 0xFEu8
+const GROUP_WIDTH: usize = 16usize
+const MIN_SET_CAP: usize = 16usize
+const MAX_POW2_CAP: usize = (usize.MAX >> 1usize) + 1usize
+
+fn next_pow2_min(n: usize, min_cap: usize) -> usize {
+    assert(n <= MAX_POW2_CAP)
+    if n <= min_cap {
+        return min_cap
+    }
+    usize.next_power_of_two(n)
+}
+
+fn max_load_for_cap(capacity: usize) -> usize {
+    capacity - (capacity >> 3usize)
+}
+
+fn set_cap_for_items(n: usize) -> usize {
+    if n == 0usize {
+        return 0usize
+    }
+    let q = n / 7usize
+    let r = n % 7usize
+    let rem_slots = ((r * 8usize) + 6usize) / 7usize
+    assert(q <= ((usize.MAX - rem_slots) / 8usize))
+    let min_slots = (q * 8usize) + rem_slots
+    next_pow2_min(min_slots, MIN_SET_CAP)
+}
+
+fn next_rehash_cap(len: usize, capacity: usize) -> usize {
+    if capacity == 0usize {
+        return MIN_SET_CAP
+    }
+    if len <= (capacity >> 1usize) {
+        return capacity
+    }
+    assert(capacity <= (usize.MAX / 2usize))
+    capacity * 2usize
+}
+
+fn h2_tag(h: u64) -> u8 {
+    u8.trunc((h >> 57u64) & 0x7Fu64)
+}
+
+fn match_ctrl_byte(g: u8x16, byte: u8) -> u32 {
+    let diff = g ^ u8x16.splat(byte)
+    let hi = diff +| u8x16.splat(0x7Fu8)
+    (~vec.bitmask(hi)) & 0xFFFFu32
+}
+
+fn match_ctrl_empty(g: u8x16) -> u32 {
+    match_ctrl_byte(g, CTRL_EMPTY)
+}
+
+fn match_ctrl_empty_or_deleted(g: u8x16) -> u32 {
+    vec.bitmask(g) & 0xFFFFu32
+}
+
+fn set_ctrl(inout ctrl: Vec[u8], slot_cap: usize, idx: usize, byte: u8) {
+    ctrl[idx] = byte
+    if idx < GROUP_WIDTH {
+        ctrl[slot_cap + idx] = byte
+    }
+}
+
+fn find_insert_slot(in ctrl: Vec[u8], slot_cap: usize, h: u64) -> usize {
+    let mask = slot_cap - 1usize
+    var pos = usize.trunc(h) & mask
+    var stride: usize = 0usize
+    loop {
+        let g = u8x16.load(Vec.as_slice(ctrl), pos)
+        let free_mask = match_ctrl_empty_or_deleted(g)
+        if free_mask != 0u32 {
+            let bit = usize.from(u32.ctz(free_mask))
+            return (pos +% bit) & mask
+        }
+        stride = stride +% GROUP_WIDTH
+        pos = (pos +% stride) & mask
+    }
+}
+
+fn find_bucket_for_entry(in ctrl: Vec[u8], in slots: Vec[u32], slot_cap: usize, entry_idx: usize, h: u64) -> usize {
+    let target = u32.trunc(entry_idx)
+    let tag = h2_tag(h)
+    let mask = slot_cap - 1usize
+    var pos = usize.trunc(h) & mask
+    var stride: usize = 0usize
+    loop {
+        let g = u8x16.load(Vec.as_slice(ctrl), pos)
+        var m_h2 = match_ctrl_byte(g, tag)
+        loop {
+            if m_h2 == 0u32 {
+                break
+            }
+            let bit = usize.from(u32.ctz(m_h2))
+            let b = (pos +% bit) & mask
+            if slots[b] == target {
+                return b
+            }
+            m_h2 = m_h2 & (m_h2 - 1u32)
+        }
+        assert(match_ctrl_empty(g) == 0u32)
+        stride = stride +% GROUP_WIDTH
+        pos = (pos +% stride) & mask
+    }
+}
+
 pub struct HashSet[K] {
-    inner: hash_map.HashMap[K, u8],
+    ctrl: Vec[u8],
+    slots: Vec[u32],
+    keys: Vec[K],
+    entry_hashes: Vec[u64],
+    growth_left: usize,
+    capacity: usize,
+    seed: u64,
+}
+
+fn find_bucket_by[K](
+    in s: HashSet[K],
+    in key: K,
+    hash_fn: fn(in K) -> u64,
+    eq_fn: fn(in K, in K) -> bool,
+) -> Option[usize] {
+    if (s.capacity == 0usize) or Vec.is_empty(s.keys) {
+        return Option.[usize].None
+    }
+    let h = wyhash.hash_u64(hash_fn(in key), s.seed)
+    let tag = h2_tag(h)
+    let mask = s.capacity - 1usize
+    var pos = usize.trunc(h) & mask
+    var stride: usize = 0usize
+    loop {
+        let g = u8x16.load(Vec.as_slice(s.ctrl), pos)
+        var m_h2 = match_ctrl_byte(g, tag)
+        loop {
+            if m_h2 == 0u32 {
+                break
+            }
+            let bit = usize.from(u32.ctz(m_h2))
+            let b = (pos +% bit) & mask
+            let ei = usize.from(s.slots[b])
+            if (s.entry_hashes[ei] == h) and eq_fn(in s.keys[ei], in key) {
+                return Option.[usize].Some(b)
+            }
+            m_h2 = m_h2 & (m_h2 - 1u32)
+        }
+        if match_ctrl_empty(g) != 0u32 {
+            return Option.[usize].None
+        }
+        stride = stride +% GROUP_WIDTH
+        pos = (pos +% stride) & mask
+    }
+}
+
+fn find_bucket_trait[K: traits.Hash + traits.Eq](in s: HashSet[K], in key: K) -> Option[usize] {
+    if (s.capacity == 0usize) or Vec.is_empty(s.keys) {
+        return Option.[usize].None
+    }
+    let h = wyhash.hash_u64(K.hash(in key), s.seed)
+    let tag = h2_tag(h)
+    let mask = s.capacity - 1usize
+    var pos = usize.trunc(h) & mask
+    var stride: usize = 0usize
+    loop {
+        let g = u8x16.load(Vec.as_slice(s.ctrl), pos)
+        var m_h2 = match_ctrl_byte(g, tag)
+        loop {
+            if m_h2 == 0u32 {
+                break
+            }
+            let bit = usize.from(u32.ctz(m_h2))
+            let b = (pos +% bit) & mask
+            let ei = usize.from(s.slots[b])
+            if (s.entry_hashes[ei] == h) and K.eq(in s.keys[ei], in key) {
+                return Option.[usize].Some(b)
+            }
+            m_h2 = m_h2 & (m_h2 - 1u32)
+        }
+        if match_ctrl_empty(g) != 0u32 {
+            return Option.[usize].None
+        }
+        stride = stride +% GROUP_WIDTH
+        pos = (pos +% stride) & mask
+    }
+}
+
+fn rehash[K](inout s: HashSet[K], new_cap: usize) needs Alloc {
+    assert(new_cap >= MIN_SET_CAP)
+    var new_ctrl = Vec.[u8].with_capacity(new_cap + GROUP_WIDTH)
+    var new_slots = Vec.[u32].with_capacity(new_cap)
+    Vec.resize(inout new_ctrl, new_cap + GROUP_WIDTH, CTRL_EMPTY)
+    Vec.resize(inout new_slots, new_cap, 0u32)
+
+    let n = Vec.len(s.entry_hashes)
+    for ei in 0usize..n {
+        let h = s.entry_hashes[ei]
+        let dst = find_insert_slot(in new_ctrl, new_cap, h)
+        set_ctrl(inout new_ctrl, new_cap, dst, h2_tag(h))
+        new_slots[dst] = u32.trunc(ei)
+    }
+    s.ctrl = move new_ctrl
+    s.slots = move new_slots
+    s.capacity = new_cap
+    s.growth_left = max_load_for_cap(new_cap) - n
+}
+
+fn remove_at_bucket[K](inout s: HashSet[K], b: usize) {
+    let ei = usize.from(s.slots[b])
+    let slot_cap = s.capacity
+    set_ctrl(inout s.ctrl, slot_cap, b, CTRL_DELETED)
+    let last = Vec.len(s.keys) - 1usize
+    let _ = Vec.swap_remove(inout s.keys, ei)
+    let _ = Vec.swap_remove(inout s.entry_hashes, ei)
+    if ei < last {
+        let moved_h = s.entry_hashes[ei]
+        let moved_b = find_bucket_for_entry(in s.ctrl, in s.slots, s.capacity, last, moved_h)
+        s.slots[moved_b] = u32.trunc(ei)
+    }
 }
 
 impl[K] HashSet[K] {
     // Creates an empty generic HashSet with a fresh random seed and no allocated storage.
     pub fn new() -> Self {
-        Self.{ inner: hash_map.HashMap.[K, u8].new() }
+        Self.with_seed(hash_seed.default_hash_seed())
     }
 
     // Creates an empty generic HashSet with an explicit hash seed and no allocated storage.
     pub fn with_seed(seed: u64) -> Self {
-        Self.{ inner: hash_map.HashMap.[K, u8].with_seed(seed) }
+        Self.{
+            ctrl: Vec.[u8].new(),
+            slots: Vec.[u32].new(),
+            keys: Vec.[K].new(),
+            entry_hashes: Vec.[u64].new(),
+            growth_left: 0usize,
+            capacity: 0usize,
+            seed: seed,
+        }
     }
 
     // Creates an empty HashSet with a fresh random seed sized to hold at least items keys.
     pub fn with_capacity(items: usize) -> Self needs Alloc {
-        Self.{ inner: hash_map.HashMap.[K, u8].with_capacity(items) }
+        Self.with_capacity_and_seed(items, hash_seed.default_hash_seed())
     }
 
     // Creates an empty HashSet with an explicit seed sized to hold at least items keys.
     pub fn with_capacity_and_seed(items: usize, seed: u64) -> Self needs Alloc {
-        Self.{ inner: hash_map.HashMap.[K, u8].with_capacity_and_seed(items, seed) }
+        let capacity = set_cap_for_items(items)
+        var s = Self.with_seed(seed)
+        if capacity > 0usize {
+            Vec.resize(inout s.ctrl, capacity + GROUP_WIDTH, CTRL_EMPTY)
+            Vec.resize(inout s.slots, capacity, 0u32)
+            Vec.reserve(inout s.keys, items)
+            Vec.reserve(inout s.entry_hashes, items)
+            s.capacity = capacity
+            s.growth_left = max_load_for_cap(capacity)
+        }
+        move s
     }
 
     // Returns the hash seed of s.
     pub fn seed(in s: Self) -> u64 {
-        hash_map.HashMap.seed(in s.inner)
+        s.seed
     }
 
     // Returns the number of keys stored in s.
     pub fn len(in s: Self) -> usize {
-        hash_map.HashMap.len(in s.inner)
+        Vec.len(s.keys)
     }
 
     // Returns true when s contains no keys.
     pub fn is_empty(in s: Self) -> bool {
-        hash_map.HashMap.is_empty(in s.inner)
+        Vec.is_empty(s.keys)
     }
 
     // Returns the current slot capacity of s.
     pub fn capacity(in s: Self) -> usize {
-        hash_map.HashMap.capacity(in s.inner)
+        s.capacity
     }
 
     // Reserves capacity for at least additional more keys without rehashing.
     pub fn reserve(inout s: Self, additional: usize) needs Alloc {
-        hash_map.HashMap.reserve(inout s.inner, additional)
+        if additional == 0usize {
+            return
+        }
+        let n = Vec.len(s.keys)
+        assert(additional <= (usize.MAX - n))
+        let target_items = n + additional
+        let target_cap = set_cap_for_items(target_items)
+        if target_cap > s.capacity {
+            rehash(inout s, target_cap)
+        } else if (s.capacity > 0usize) and (additional > s.growth_left) {
+            let cur_cap = s.capacity
+            rehash(inout s, cur_cap)
+        }
+        Vec.reserve(inout s.keys, additional)
+        Vec.reserve(inout s.entry_hashes, additional)
     }
 
     // Rebuilds s to the minimum capacity needed for its live keys.
     pub fn shrink_to_fit(inout s: Self) needs Alloc {
-        hash_map.HashMap.shrink_to_fit(inout s.inner)
+        let n = Vec.len(s.keys)
+        if n == 0usize {
+            s.ctrl = Vec.[u8].new()
+            s.slots = Vec.[u32].new()
+            s.keys = Vec.[K].new()
+            s.entry_hashes = Vec.[u64].new()
+            s.growth_left = 0usize
+            s.capacity = 0usize
+            return
+        }
+        let target_cap = set_cap_for_items(n)
+        let has_tombstones = (max_load_for_cap(s.capacity) - n) > s.growth_left
+        if (target_cap < s.capacity) or has_tombstones {
+            rehash(inout s, target_cap)
+        }
+        Vec.shrink_to_fit(inout s.keys)
+        Vec.shrink_to_fit(inout s.entry_hashes)
     }
 
     // Removes all keys from s while retaining allocated capacity.
     pub fn clear(inout s: Self) {
-        hash_map.HashMap.clear(inout s.inner)
+        Vec.clear(inout s.keys)
+        Vec.clear(inout s.entry_hashes)
+        if s.capacity > 0usize {
+            var cs = Vec.as_mut_slice(inout s.ctrl)
+            Slice.fill(inout cs, CTRL_EMPTY)
+            s.growth_left = max_load_for_cap(s.capacity)
+        } else {
+            s.growth_left = 0usize
+        }
     }
 
     // Inserts key into s using hash_fn and eq_fn, returning true when key was newly inserted.
@@ -75,10 +348,66 @@ impl[K] HashSet[K] {
         hash_fn: fn(in K) -> u64,
         eq_fn: fn(in K, in K) -> bool,
     ) -> bool needs Alloc {
-        match hash_map.HashMap.insert_by(inout s.inner, move key, 1u8, hash_fn, eq_fn) {
-            .Some(_) => false,
-            .None => true,
+        let h = wyhash.hash_u64(hash_fn(in key), s.seed)
+        let tag = h2_tag(h)
+        if s.capacity > 0usize {
+            let mask = s.capacity - 1usize
+            var pos = usize.trunc(h) & mask
+            var stride: usize = 0usize
+            var first_free = s.capacity
+            loop {
+                let g = u8x16.load(Vec.as_slice(s.ctrl), pos)
+                var m_h2 = match_ctrl_byte(g, tag)
+                loop {
+                    if m_h2 == 0u32 {
+                        break
+                    }
+                    let bit = usize.from(u32.ctz(m_h2))
+                    let b = (pos + bit) & mask
+                    let ei = usize.from(s.slots[b])
+                    if (s.entry_hashes[ei] == h) and eq_fn(in s.keys[ei], in key) {
+                        return false
+                    }
+                    m_h2 = m_h2 & (m_h2 - 1u32)
+                }
+                if first_free == s.capacity {
+                    let free_mask = match_ctrl_empty_or_deleted(g)
+                    if free_mask != 0u32 {
+                        first_free = (pos + usize.from(u32.ctz(free_mask))) & mask
+                    }
+                }
+                if match_ctrl_empty(g) != 0u32 {
+                    break
+                }
+                stride = stride + GROUP_WIDTH
+                pos = (pos + stride) & mask
+            }
+            if (s.growth_left > 0usize) or (s.ctrl[first_free] == CTRL_DELETED) {
+                let ei = Vec.len(s.keys)
+                assert(ei < 0xFFFF_FFFFusize)
+                if s.ctrl[first_free] == CTRL_EMPTY {
+                    s.growth_left = s.growth_left - 1usize
+                }
+                let slot_cap = s.capacity
+                set_ctrl(inout s.ctrl, slot_cap, first_free, tag)
+                s.slots[first_free] = u32.trunc(ei)
+                Vec.push(inout s.keys, move key)
+                Vec.push(inout s.entry_hashes, h)
+                return true
+            }
         }
+        let new_cap = next_rehash_cap(Vec.len(s.keys), s.capacity)
+        rehash(inout s, new_cap)
+        let dst = find_insert_slot(in s.ctrl, s.capacity, h)
+        let ei = Vec.len(s.keys)
+        assert(ei < 0xFFFF_FFFFusize)
+        s.growth_left = s.growth_left - 1usize
+        let slot_cap = s.capacity
+        set_ctrl(inout s.ctrl, slot_cap, dst, tag)
+        s.slots[dst] = u32.trunc(ei)
+        Vec.push(inout s.keys, move key)
+        Vec.push(inout s.entry_hashes, h)
+        true
     }
 
     // Returns true when key is present in s using hash_fn and eq_fn.
@@ -88,7 +417,10 @@ impl[K] HashSet[K] {
         hash_fn: fn(in K) -> u64,
         eq_fn: fn(in K, in K) -> bool,
     ) -> bool {
-        hash_map.HashMap.contains_by(in s.inner, in key, hash_fn, eq_fn)
+        match find_bucket_by(in s, in key, hash_fn, eq_fn) {
+            .Some(_) => true,
+            .None => false,
+        }
     }
 
     // Removes key from s using hash_fn and eq_fn, returning true when key was present.
@@ -98,35 +430,36 @@ impl[K] HashSet[K] {
         hash_fn: fn(in K) -> u64,
         eq_fn: fn(in K, in K) -> bool,
     ) -> bool {
-        match hash_map.HashMap.remove_by(inout s.inner, in key, hash_fn, eq_fn) {
-            .Some(_) => true,
+        match find_bucket_by(in s, in key, hash_fn, eq_fn) {
+            .Some(b) => {
+                remove_at_bucket(inout s, b)
+                true
+            },
             .None => false,
         }
     }
 
     // Visits every key in s with a shared borrow.
     pub fn each(in s: Self, move f: fn mut(in K) needs ..) needs .. {
-        let slot_count = s.inner.capacity
-        for i in 0usize..slot_count {
-            if s.inner.states[i] == 1u8 {
-                f(in s.inner.keys[i][0usize])
-            }
+        let n = Vec.len(s.keys)
+        for i in 0usize..n {
+            f(in s.keys[i])
         }
     }
 
     // Keeps only keys for which pred returns true.
     pub fn retain(inout s: Self, move pred: fn mut(in K) -> bool needs ..) needs .. {
-        let slot_count = s.inner.capacity
-        for i in 0usize..slot_count {
-            if s.inner.states[i] == 1u8 {
-                let keep = pred(in s.inner.keys[i][0usize])
-                if !keep {
-                    Vec.clear(inout s.inner.keys[i])
-                    Vec.clear(inout s.inner.vals[i])
-                    s.inner.states[i] = 2u8
-                    s.inner.len = s.inner.len - 1usize
-                    s.inner.tombstones = s.inner.tombstones + 1usize
-                }
+        var i: usize = 0usize
+        loop {
+            if i >= Vec.len(s.keys) {
+                break
+            }
+            if pred(in s.keys[i]) {
+                i = i + 1usize
+            } else {
+                let h = s.entry_hashes[i]
+                let b = find_bucket_for_entry(in s.ctrl, in s.slots, s.capacity, i, h)
+                remove_at_bucket(inout s, b)
             }
         }
     }
@@ -139,30 +472,17 @@ impl[K] HashSet[K] {
         eq_fn: fn(in K, in K) -> bool,
     ) needs Alloc {
         var src = move other
-        if Self.is_empty(in src) {
+        let sn = Vec.len(src.keys)
+        if sn == 0usize {
             return
         }
-        Self.reserve(inout s, Self.len(in src))
-        var i = src.inner.capacity
+        Self.reserve(inout s, sn)
         loop {
-            if i == 0usize {
-                break
-            }
-            i = i - 1usize
-            let pk = Vec.pop(inout src.inner.keys)
-            if src.inner.states[i] == 1u8 {
-                match move pk {
-                    .Some(ks_val) => {
-                        var ks = move ks_val
-                        match Vec.pop(inout ks) {
-                            .Some(k) => {
-                                let _ = Self.insert_by(inout s, move k, hash_fn, eq_fn)
-                            },
-                            .None => {},
-                        }
-                    },
-                    .None => {},
-                }
+            match Vec.pop(inout src.keys) {
+                .Some(k) => {
+                    let _ = Self.insert_by(inout s, move k, hash_fn, eq_fn)
+                },
+                .None => { break },
             }
         }
     }
@@ -224,7 +544,10 @@ impl[K] HashSet[K] {
 impl[K: Plain] HashSet[K] {
     // Collects copies of all keys in s into a Vec.
     pub fn to_vec(in s: Self) -> Vec[K] needs Alloc {
-        hash_map.HashMap.keys(in s.inner)
+        let n = Vec.len(s.keys)
+        var out = Vec.[K].with_capacity(n)
+        Vec.extend_from_slice(inout out, Vec.as_slice(s.keys))
+        move out
     }
 
     // Returns a new HashSet containing keys from either a or b.
@@ -308,49 +631,199 @@ impl[K: Plain] HashSet[K] {
 
 impl[K: traits.Hash + traits.Eq] HashSet[K] {
     pub fn insert(inout s: Self, move key: K) -> bool needs Alloc {
-        Self.insert_by(inout s, move key, |in k| K.hash(in k), |in a, in b| K.eq(in a, in b))
+        let h = wyhash.hash_u64(K.hash(in key), s.seed)
+        let tag = h2_tag(h)
+        if s.capacity > 0usize {
+            let mask = s.capacity - 1usize
+            var pos = usize.trunc(h) & mask
+            var stride: usize = 0usize
+            var first_free = s.capacity
+            loop {
+                let g = u8x16.load(Vec.as_slice(s.ctrl), pos)
+                var m_h2 = match_ctrl_byte(g, tag)
+                loop {
+                    if m_h2 == 0u32 {
+                        break
+                    }
+                    let bit = usize.from(u32.ctz(m_h2))
+                    let b = (pos + bit) & mask
+                    let ei = usize.from(s.slots[b])
+                    if (s.entry_hashes[ei] == h) and K.eq(in s.keys[ei], in key) {
+                        return false
+                    }
+                    m_h2 = m_h2 & (m_h2 - 1u32)
+                }
+                if first_free == s.capacity {
+                    let free_mask = match_ctrl_empty_or_deleted(g)
+                    if free_mask != 0u32 {
+                        first_free = (pos + usize.from(u32.ctz(free_mask))) & mask
+                    }
+                }
+                if match_ctrl_empty(g) != 0u32 {
+                    break
+                }
+                stride = stride + GROUP_WIDTH
+                pos = (pos + stride) & mask
+            }
+            if (s.growth_left > 0usize) or (s.ctrl[first_free] == CTRL_DELETED) {
+                let ei = Vec.len(s.keys)
+                assert(ei < 0xFFFF_FFFFusize)
+                if s.ctrl[first_free] == CTRL_EMPTY {
+                    s.growth_left = s.growth_left - 1usize
+                }
+                let slot_cap = s.capacity
+                set_ctrl(inout s.ctrl, slot_cap, first_free, tag)
+                s.slots[first_free] = u32.trunc(ei)
+                Vec.push(inout s.keys, move key)
+                Vec.push(inout s.entry_hashes, h)
+                return true
+            }
+        }
+        let new_cap = next_rehash_cap(Vec.len(s.keys), s.capacity)
+        rehash(inout s, new_cap)
+        let dst = find_insert_slot(in s.ctrl, s.capacity, h)
+        let ei = Vec.len(s.keys)
+        assert(ei < 0xFFFF_FFFFusize)
+        s.growth_left = s.growth_left - 1usize
+        let slot_cap = s.capacity
+        set_ctrl(inout s.ctrl, slot_cap, dst, tag)
+        s.slots[dst] = u32.trunc(ei)
+        Vec.push(inout s.keys, move key)
+        Vec.push(inout s.entry_hashes, h)
+        true
     }
 
     pub fn contains(in s: Self, in key: K) -> bool {
-        Self.contains_by(in s, in key, |in k| K.hash(in k), |in a, in b| K.eq(in a, in b))
+        match find_bucket_trait.[K](in s, in key) {
+            .Some(_) => true,
+            .None => false,
+        }
     }
 
     pub fn remove(inout s: Self, in key: K) -> bool {
-        Self.remove_by(inout s, in key, |in k| K.hash(in k), |in a, in b| K.eq(in a, in b))
+        match find_bucket_trait.[K](in s, in key) {
+            .Some(b) => {
+                remove_at_bucket(inout s, b)
+                true
+            },
+            .None => false,
+        }
     }
 
     pub fn extend(inout s: Self, move other: Self) needs Alloc {
-        Self.extend_by(inout s, move other, |in k| K.hash(in k), |in a, in b| K.eq(in a, in b))
+        var src = move other
+        let sn = Vec.len(src.keys)
+        if sn == 0usize {
+            return
+        }
+        Self.reserve(inout s, sn)
+        loop {
+            match Vec.pop(inout src.keys) {
+                .Some(k) => {
+                    let _ = Self.insert(inout s, move k)
+                },
+                .None => { break },
+            }
+        }
     }
 
     pub fn is_subset(in s: Self, in other: Self) -> bool {
-        Self.is_subset_by(in s, in other, |in k| K.hash(in k), |in a, in b| K.eq(in a, in b))
+        if Self.len(in s) > Self.len(in other) {
+            return false
+        }
+        let n = Vec.len(s.keys)
+        for i in 0usize..n {
+            if !Self.contains(in other, in s.keys[i]) {
+                return false
+            }
+        }
+        true
     }
 
     pub fn is_superset(in s: Self, in other: Self) -> bool {
-        Self.is_superset_by(in s, in other, |in k| K.hash(in k), |in a, in b| K.eq(in a, in b))
+        Self.is_subset(in other, in s)
     }
 
     pub fn is_disjoint(in s: Self, in other: Self) -> bool {
-        Self.is_disjoint_by(in s, in other, |in k| K.hash(in k), |in a, in b| K.eq(in a, in b))
+        if Self.len(in s) <= Self.len(in other) {
+            let n = Vec.len(s.keys)
+            for i in 0usize..n {
+                if Self.contains(in other, in s.keys[i]) {
+                    return false
+                }
+            }
+        } else {
+            let n = Vec.len(other.keys)
+            for i in 0usize..n {
+                if Self.contains(in s, in other.keys[i]) {
+                    return false
+                }
+            }
+        }
+        true
     }
 }
 
 impl[K: Plain + traits.Hash + traits.Eq] HashSet[K] {
     pub fn union(in a: Self, in b: Self) -> Self needs Alloc {
-        Self.union_by(in a, in b, |in k| K.hash(in k), |in a2, in b2| K.eq(in a2, in b2))
+        var out = Self.with_capacity(Self.len(in a) + Self.len(in b))
+        let na = Vec.len(a.keys)
+        for i in 0usize..na {
+            let _ = Self.insert(inout out, a.keys[i])
+        }
+        let nb = Vec.len(b.keys)
+        for i in 0usize..nb {
+            let _ = Self.insert(inout out, b.keys[i])
+        }
+        move out
     }
 
     pub fn intersection(in a: Self, in b: Self) -> Self needs Alloc {
-        Self.intersection_by(in a, in b, |in k| K.hash(in k), |in a2, in b2| K.eq(in a2, in b2))
+        var out = Self.new()
+        if Self.len(in a) <= Self.len(in b) {
+            let na = Vec.len(a.keys)
+            for i in 0usize..na {
+                if Self.contains(in b, in a.keys[i]) {
+                    let _ = Self.insert(inout out, a.keys[i])
+                }
+            }
+        } else {
+            let nb = Vec.len(b.keys)
+            for i in 0usize..nb {
+                if Self.contains(in a, in b.keys[i]) {
+                    let _ = Self.insert(inout out, b.keys[i])
+                }
+            }
+        }
+        move out
     }
 
     pub fn difference(in a: Self, in b: Self) -> Self needs Alloc {
-        Self.difference_by(in a, in b, |in k| K.hash(in k), |in a2, in b2| K.eq(in a2, in b2))
+        var out = Self.new()
+        let na = Vec.len(a.keys)
+        for i in 0usize..na {
+            if !Self.contains(in b, in a.keys[i]) {
+                let _ = Self.insert(inout out, a.keys[i])
+            }
+        }
+        move out
     }
 
     pub fn symmetric_difference(in a: Self, in b: Self) -> Self needs Alloc {
-        Self.symmetric_difference_by(in a, in b, |in k| K.hash(in k), |in a2, in b2| K.eq(in a2, in b2))
+        var out = Self.new()
+        let na = Vec.len(a.keys)
+        for i in 0usize..na {
+            if !Self.contains(in b, in a.keys[i]) {
+                let _ = Self.insert(inout out, a.keys[i])
+            }
+        }
+        let nb = Vec.len(b.keys)
+        for i in 0usize..nb {
+            if !Self.contains(in a, in b.keys[i]) {
+                let _ = Self.insert(inout out, b.keys[i])
+            }
+        }
+        move out
     }
 }
 
@@ -487,4 +960,58 @@ test "HashSet set algebra and Affine String keys with zero leaks" {
     let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
         assert(false)
     })
+}
+
+fn verify_hash_set_edges_and_churn() needs Alloc {
+    let caps: [usize; 7] = [0usize, 1usize, 15usize, 16usize, 17usize, 32usize, 1000usize]
+    for cap_n in caps {
+        var s = HashSet.[u64].with_capacity_and_seed(cap_n, 0x1234u64)
+        for i in 0usize..cap_n {
+            assert(HashSet.insert(inout s, u64.from(i)))
+        }
+        assert(HashSet.len(in s) == cap_n)
+        var seen: usize = 0usize
+        var sum: u64 = 0u64
+        HashSet.each(in s, |in k| {
+            seen = seen + 1usize
+            sum = sum + k
+        })
+        assert(seen == cap_n)
+        if cap_n > 0usize {
+            let n64 = u64.from(cap_n)
+            assert(sum == ((n64 * (n64 - 1u64)) / 2u64))
+        }
+    }
+
+    var churn = HashSet.[String].with_seed(0x55AAu64)
+    for round in 0u32..5u32 {
+        let base = round * 64u32
+        for i in 0u32..64u32 {
+            assert(HashSet.insert(inout churn, String.fmt("s_{}", base + i)))
+        }
+        for i in 0u32..48u32 {
+            let p = String.fmt("s_{}", base + i)
+            assert(HashSet.remove(inout churn, in p))
+        }
+    }
+    assert(HashSet.len(in churn) == 80usize)
+    for round in 0u32..5u32 {
+        let base = round * 64u32
+        for i in 48u32..64u32 {
+            let p = String.fmt("s_{}", base + i)
+            assert(HashSet.contains(in churn, in p))
+        }
+    }
+}
+
+test "HashSet edge capacities 0 through 1000 and Affine tombstone churn with zero leaks" {
+    var ta = mem.TestingAllocator.with_capacity(1048576usize, 8192usize)
+    with Alloc = ta {
+        verify_hash_set_edges_and_churn()
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
 }
