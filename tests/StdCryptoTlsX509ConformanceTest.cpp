@@ -1963,8 +1963,8 @@ TEST(StdCryptoTlsX509ConformanceTest, LiveOpenSslInteropRsaOaepPssAndTls13MtlsRe
 
     ASSERT_NO_FATAL_FAILURE(runOpenSslChecked(
         {"openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", cliKey.string()}));
-    ASSERT_NO_FATAL_FAILURE(
-        runOpenSslChecked({"openssl", "pkey", "-in", cliKey.string(), "-outform", "DER", "-out", cliKeyDer.string()}));
+    ASSERT_NO_FATAL_FAILURE(runOpenSslChecked({"openssl", "pkcs8", "-topk8", "-nocrypt", "-in", cliKey.string(),
+                                               "-outform", "DER", "-out", cliKeyDer.string()}));
     ASSERT_NO_FATAL_FAILURE(
         runOpenSslChecked({"openssl", "pkey", "-in", cliKey.string(), "-pubout", "-out", cliPubPem.string()}));
     ASSERT_NO_FATAL_FAILURE(runOpenSslChecked({"openssl", "req", "-new", "-key", cliKey.string(), "-subj",
