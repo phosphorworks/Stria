@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -4272,6 +4273,171 @@ fn main() -> i32 needs Alloc {
 )";
 
     assertNativeAndCParity(selfHost->native, guard.path(), "lir_drop_edge", kSrc);
+}
+
+bool parseHexUint64(std::string_view text, uint64_t& valueOut)
+{
+    if (text.empty()) {
+        return false;
+    }
+    uint64_t acc = 0ULL;
+    for (const char ch : text) {
+        uint64_t digit = 0ULL;
+        if (ch >= '0' && ch <= '9') {
+            digit = static_cast<uint64_t>(ch - '0');
+        } else if (ch >= 'a' && ch <= 'f') {
+            digit = static_cast<uint64_t>(10 + (ch - 'a'));
+        } else if (ch >= 'A' && ch <= 'F') {
+            digit = static_cast<uint64_t>(10 + (ch - 'A'));
+        } else {
+            return false;
+        }
+        acc = (acc << 4U) | digit;
+    }
+    valueOut = acc;
+    return true;
+}
+
+TEST(NativeLirBackendTest, FloatFmaSoftwareFallbackStaysWithinReservedFrameParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_lir_fma_frame");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    constexpr std::string_view kSrc = R"(module lir_fma_frame
+import std/io as io
+
+fn burn_stack(n: u64, seed: f64) -> f64 {
+    if n == 0x7777_7777u64 { return 0.0 }
+    var acc: u64 = n +% 17u64
+    var f: f64 = seed
+    for _ in 0u64..8u64 {
+        acc = (acc *% 6364136223846793005u64) +% 1442695040888963407u64
+        f = f + f64.from(acc & 0xFFFFu64) * 0.0001
+    }
+    f
+}
+
+fn lir_fma_multi(n: u64, a: f64, b: f64, c: f64, fx: f32, fy: f32, fz: f32) -> u64 {
+    if n == 0x6767_6767u64 { return 0u64 }
+    var acc64: f64 = c
+    var acc32: f32 = fz
+    for i in 0u64..n {
+        let x64 = a + f64.from(i) * 0.0001
+        let t64 = f64.fma(x64, b, acc64)
+        let mid = burn_stack(i, t64)
+        acc64 = f64.fma(mid, b - 0.00005, t64)
+        let x32 = fx + f32.from(i) * 0.001f32
+        let t32 = f32.fma(x32, fy, acc32)
+        acc32 = f32.fma(t32, fy - 0.0005f32, x32)
+    }
+    if n == 0x6868_6868u64 { return 1u64 }
+    bitcast.[u64](acc64) ^ u64.from(bitcast.[u32](acc32))
+}
+
+fn main() -> i32 {
+    io.println(lir_fma_multi(4u64, 1.0000000000000002, 1.0000000000000002, -1.0, 1.0000001f32, 1.0000001f32, -1.0f32))
+    io.println(lir_fma_multi(3u64, 2.5, -4.25, 0.125, 2.5f32, -4.25f32, 0.125f32))
+    0
+}
+)";
+
+    assertNativeAndCParity(selfHost->native, guard.path(), "lir_fma_frame", kSrc);
+
+    const auto natBin = guard.path() / "lir_fma_frame_native";
+    const auto cBin = guard.path() / "lir_fma_frame_c11";
+    const auto softBin = guard.path() / "lir_fma_frame_soft";
+
+    if (StriaTest::hasExecutableInPath("objdump")) {
+        const std::string dis = disassembleNativeBinary(natBin);
+        ASSERT_FALSE(dis.empty());
+        const size_t startPos = dis.find("0x67676767");
+        ASSERT_NE(startPos, std::string::npos) << "missing lir_fma_multi start sentinel";
+        const size_t endPos = dis.find("0x68686868", startPos);
+        ASSERT_NE(endPos, std::string::npos) << "missing lir_fma_multi end sentinel";
+        const size_t proPos = dis.rfind("mov    rbp,rsp", startPos);
+        ASSERT_NE(proPos, std::string::npos) << "missing lir_fma_multi prologue";
+
+        const std::string_view fnWin(dis.data() + proPos, endPos - proPos);
+        EXPECT_NE(fnWin.find("\tcall "), std::string_view::npos) << "expected non-leaf call in lir_fma_multi:\n"
+                                                                 << fnWin;
+        EXPECT_NE(fnWin.find("\tvfmadd231sd "), std::string_view::npos) << "expected f64 FMA3 in lir_fma_multi";
+        EXPECT_NE(fnWin.find("\tvfmadd231ss "), std::string_view::npos) << "expected f32 FMA3 in lir_fma_multi";
+
+        const std::string_view prologueWin(dis.data() + proPos, startPos - proPos);
+        uint64_t pushedCalleeBytes = 0ULL;
+        const char* const kCalleePushes[] = {"\tpush   rbx", "\tpush   r12", "\tpush   r13", "\tpush   r14",
+                                             "\tpush   r15"};
+        for (const char* needle : kCalleePushes) {
+            pushedCalleeBytes += static_cast<uint64_t>(countSubstringLines(prologueWin, needle)) * 8ULL;
+        }
+
+        const size_t subPos = prologueWin.find("sub    rsp,0x");
+        ASSERT_NE(subPos, std::string_view::npos) << "expected sub rsp in lir_fma_multi prologue:\n" << prologueWin;
+        const size_t hexStart = subPos + 13U;
+        size_t hexEnd = hexStart;
+        while (hexEnd < prologueWin.size()
+               && ((prologueWin[hexEnd] >= '0' && prologueWin[hexEnd] <= '9')
+                   || (prologueWin[hexEnd] >= 'a' && prologueWin[hexEnd] <= 'f')
+                   || (prologueWin[hexEnd] >= 'A' && prologueWin[hexEnd] <= 'F'))) {
+            ++hexEnd;
+        }
+        uint64_t subBytes = 0ULL;
+        ASSERT_TRUE(parseHexUint64(prologueWin.substr(hexStart, hexEnd - hexStart), subBytes));
+        const uint64_t reservedBytes = pushedCalleeBytes + subBytes;
+        EXPECT_GE(reservedBytes, 88ULL);
+
+        uint64_t maxRbpOff = 0ULL;
+        size_t scan = 0U;
+        while (true) {
+            const size_t hit = fnWin.find("[rbp-0x", scan);
+            if (hit == std::string_view::npos) {
+                break;
+            }
+            const size_t oStart = hit + 7U;
+            size_t oEnd = oStart;
+            while (oEnd < fnWin.size() && fnWin[oEnd] != ']') {
+                ++oEnd;
+            }
+            uint64_t offVal = 0ULL;
+            ASSERT_TRUE(parseHexUint64(fnWin.substr(oStart, oEnd - oStart), offVal))
+                << "failed to parse offset in: " << fnWin.substr(hit, 16U);
+            maxRbpOff = std::max(maxRbpOff, offVal);
+            scan = oEnd;
+        }
+        EXPECT_GT(maxRbpOff, 0ULL);
+        EXPECT_LE(maxRbpOff, reservedBytes) << "LI_FFMA software fallback referenced [rbp-0x" << std::hex << maxRbpOff
+                                            << "] below reserved frame of 0x" << reservedBytes << std::dec;
+    }
+
+    // Force the SSE2 software FMA fallback by patching the CPUID AVX2/FMA flag store in _start from 1 to 0.
+    std::string elfBytes;
+    ASSERT_TRUE(StriaSelfHost::readFileBytes(natBin, elfBytes));
+    const std::string kCpuidStore("\x41\xC6\x81\x80\x00\x00\x00\x01", 8U);
+    const size_t patchPos = elfBytes.find(kCpuidStore);
+    ASSERT_NE(patchPos, std::string::npos) << "expected CPUID AVX2/FMA flag store in _start";
+    EXPECT_EQ(elfBytes.find(kCpuidStore, patchPos + 1U), std::string::npos);
+    elfBytes[patchPos + 7U] = '\x00';
+    {
+        std::ofstream outFile(softBin, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(outFile.is_open());
+        outFile.write(elfBytes.data(), static_cast<std::streamsize>(elfBytes.size()));
+        ASSERT_TRUE(outFile.good());
+    }
+    std::filesystem::permissions(softBin,
+                                 std::filesystem::perms::owner_read | std::filesystem::perms::owner_write
+                                     | std::filesystem::perms::owner_exec);
+
+    const ProcResult cRun = runCommand({cBin.string()});
+    const ProcResult softRun = runCommand({softBin.string()});
+    ASSERT_EQ(cRun.exitCode, 0) << cRun.stderrText;
+    ASSERT_EQ(softRun.exitCode, 0) << softRun.stderrText;
+    EXPECT_TRUE(softRun.stderrText.empty()) << softRun.stderrText;
+    EXPECT_EQ(softRun.stdoutText, cRun.stdoutText);
 }
 
 #endif // defined(__linux__) && defined(__x86_64__)

@@ -1300,6 +1300,519 @@ fn main() -> i32 {
     EXPECT_EQ(softRun.stdoutText, cRun.stdoutText);
 }
 
+TEST(NativeX86BackendTest, AstMatrixStringAndAggregateRegClobberParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_ast_gp_clobber");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    constexpr std::string_view kSrc = R"(module ast_gp_clobber_parity
+import std/io as io
+
+fn mat2_diag_at(i: usize, vals: view [f32]) -> f32 {
+    let m = mat2.diag(vals[i])
+    m[0u32].x + m[1u32].y
+}
+
+fn mat3_diag_at(i: usize, vals: view [f32]) -> f32 {
+    let m = mat3.diag(vals[i])
+    m[0u32].x + m[1u32].y + m[2u32].z
+}
+
+fn mat2_new_at(i: usize, cols: view [f32x2], c1: f32x2) -> f32 {
+    let m = mat2.new(cols[i], c1)
+    m[0u32].x + m[0u32].y * 2.0f32 + m[1u32].x * 3.0f32 + m[1u32].y * 4.0f32
+}
+
+fn mat4_new_at(i: usize, cols: view [f32x4], c1: f32x4, c2: f32x4, c3: f32x4) -> f32 {
+    let m = mat4.new(cols[i], c1, c2, c3)
+    m[0u32].x + m[1u32].y + m[2u32].z + m[3u32].w
+}
+
+fn from_utf8_at(i: usize, b0: Vec[u8], b1: Vec[u8]) -> usize needs Alloc {
+    match String.from_utf8(if i == 0usize { move b0 } else { move b1 }) {
+        .Some(s) => String.len(s),
+        .None => 999usize,
+    }
+}
+
+fn mat_scale_lr_at(i: usize, mats: view [mat2], scales: view [f32]) -> f32 {
+    let a = mats[i] * scales[i]
+    let b = scales[i] * mats[i]
+    a[0u32].x + a[1u32].y + b[0u32].y * 2.0f32 + b[1u32].x * 3.0f32
+}
+
+fn mat_add_mul_at(i: usize, a: mat2, mats: view [mat2]) -> f32 {
+    let s = a + mats[i]
+    let p = a * mats[i]
+    s[0u32].x + s[1u32].y + p[0u32].x * 2.0f32 + p[1u32].y * 3.0f32
+}
+
+fn mat_vec_at(i: usize, mats: view [mat2], vecs: view [f32x2]) -> f32 {
+    let u = mats[i] * vecs[i]
+    let v = vecs[i] * mats[i]
+    u.x + u.y * 2.0f32 + v.x * 3.0f32 + v.y * 4.0f32
+}
+
+fn neg_mat_at(i: usize, mats: view [mat2]) -> f32 {
+    let n = -mats[i]
+    n[0u32].x + n[0u32].y * 2.0f32 + n[1u32].x * 3.0f32 + n[1u32].y * 4.0f32
+}
+
+fn bool_vec_at(i: usize, a: boolx4, bs: view [boolx4]) -> u32 {
+    let c: boolx4 = a and bs[i]
+    let d: boolx4 = a or bs[i]
+    let eq_all: bool = a == bs[i]
+    let sc = gpu.select(c, u32x4.splat(1u32), u32x4.splat(0u32))
+    let sd = gpu.select(d, u32x4.splat(10u32), u32x4.splat(0u32))
+    sc.x +% sc.y +% sc.z +% sc.w +% sd.x +% sd.y +% sd.z +% sd.w +% (if eq_all { 100u32 } else { 0u32 })
+}
+
+fn agg_vec_cmp_at(i: usize, a: f32x2, bs: view [f32x2]) -> u32 {
+    let lt: boolx2 = a < bs[i]
+    let sel = gpu.select(lt, u32x2.splat(7u32), u32x2.splat(1u32))
+    sel.x +% (sel.y *% 3u32)
+}
+
+fn eq_string_nonplace_at(i: usize, arr: view [String], s: String) -> bool {
+    ({ move s }) == arr[i]
+}
+
+fn ne_string_nonplace_at(i: usize, arr: view [String], s: String) -> bool {
+    ({ move s }) != arr[i]
+}
+
+fn make_bytes(s: Str) -> Vec[u8] needs Alloc {
+    var v = Vec.[u8].with_capacity(Slice.len(s))
+    for i in 0usize..Slice.len(s) {
+        Vec.push(inout v, s[i])
+    }
+    v
+}
+
+fn main() -> i32 needs Alloc {
+    var vals: [f32; 6] = [1.5f32, 2.5f32, 3.5f32, 4.5f32, 5.5f32, 6.5f32]
+    var cols2: [f32x2; 4] = [
+        f32x2.new(1.0f32, 2.0f32),
+        f32x2.new(3.0f32, 4.0f32),
+        f32x2.new(5.0f32, 6.0f32),
+        f32x2.new(7.0f32, 8.0f32),
+    ]
+    io.println(bitcast.[u32](mat2_diag_at(2usize, Slice.as_view(vals))))
+    io.println(bitcast.[u32](mat3_diag_at(3usize, Slice.as_view(vals))))
+    io.println(bitcast.[u32](mat2_new_at(1usize, Slice.as_view(cols2), f32x2.new(9.0f32, 10.0f32))))
+
+    var cols4: [f32x4; 5] = [
+        f32x4.new(1.0f32, 2.0f32, 3.0f32, 4.0f32),
+        f32x4.new(5.0f32, 6.0f32, 7.0f32, 8.0f32),
+        f32x4.new(9.0f32, 10.0f32, 11.0f32, 12.0f32),
+        f32x4.new(13.0f32, 14.0f32, 15.0f32, 16.0f32),
+        f32x4.new(17.0f32, 18.0f32, 19.0f32, 20.0f32),
+    ]
+    io.println(bitcast.[u32](mat4_new_at(1usize, Slice.as_view(cols4), cols4[2usize], cols4[3usize], cols4[4usize])))
+
+    io.println(from_utf8_at(0usize, make_bytes("hi"), make_bytes("phosphor")))
+    io.println(from_utf8_at(1usize, make_bytes("hi"), make_bytes("phosphor")))
+
+    var mats: [mat2; 3] = [
+        mat2.new(f32x2.new(1.0f32, 2.0f32), f32x2.new(3.0f32, 4.0f32)),
+        mat2.new(f32x2.new(2.0f32, 3.0f32), f32x2.new(5.0f32, 7.0f32)),
+        mat2.new(f32x2.new(4.0f32, 1.0f32), f32x2.new(2.0f32, 6.0f32)),
+    ]
+    var scales: [f32; 3] = [2.0f32, 3.0f32, 4.0f32]
+    var vecs: [f32x2; 3] = [
+        f32x2.new(1.0f32, 2.0f32),
+        f32x2.new(3.0f32, 4.0f32),
+        f32x2.new(5.0f32, 6.0f32),
+    ]
+    io.println(bitcast.[u32](mat_scale_lr_at(1usize, Slice.as_view(mats), Slice.as_view(scales))))
+    io.println(bitcast.[u32](mat_add_mul_at(2usize, mats[0usize], Slice.as_view(mats))))
+    io.println(bitcast.[u32](mat_vec_at(1usize, Slice.as_view(mats), Slice.as_view(vecs))))
+    io.println(bitcast.[u32](neg_mat_at(2usize, Slice.as_view(mats))))
+
+    let v4a = f32x4.new(1.0f32, 3.0f32, 2.0f32, 4.0f32)
+    let ba: boolx4 = v4a > f32x4.splat(2.5f32)
+    var bs: [boolx4; 3] = [
+        f32x4.new(0.0f32, 0.0f32, 0.0f32, 0.0f32) > f32x4.splat(1.0f32),
+        f32x4.new(1.0f32, 4.0f32, 1.0f32, 5.0f32) > f32x4.splat(2.5f32),
+        f32x4.new(3.0f32, 3.0f32, 3.0f32, 1.0f32) > f32x4.splat(2.5f32),
+    ]
+    io.println(bool_vec_at(1usize, ba, Slice.as_view(bs)))
+    io.println(bool_vec_at(2usize, ba, Slice.as_view(bs)))
+    io.println(agg_vec_cmp_at(1usize, f32x2.new(2.0f32, 5.0f32), Slice.as_view(vecs)))
+
+    var smalls: [String; 3] = [
+        String.from_str("zero"),
+        String.from_str("match"),
+        String.from_str("two"),
+    ]
+    for k in 0usize..3usize {
+        io.println(eq_string_nonplace_at(k, Slice.as_view(smalls), String.from_str("match")))
+        io.println(ne_string_nonplace_at(k, Slice.as_view(smalls), String.from_str("match")))
+    }
+    0
+}
+)";
+
+    const auto srcPath = guard.path() / "ast_gp_clobber.stria";
+    const auto natBin = guard.path() / "ast_gp_clobber_nat";
+    const auto cBin = guard.path() / "ast_gp_clobber_c11";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kSrc));
+
+    const std::string stdDir = (std::filesystem::path(STRIA_SOURCE_DIR) / "std").string();
+    const ProcResult natBuild = StriaTest::runCommandWithEnv(
+        {selfHost->native.string(), "build-native", srcPath.string(), "-o", natBin.string()},
+        {{"PATH", std::string("")}, {"STRIA_STD_DIR", stdDir}});
+    ASSERT_EQ(natBuild.exitCode, 0) << natBuild.stderrText;
+    EXPECT_TRUE(natBuild.stderrText.empty()) << natBuild.stderrText;
+
+    const ProcResult cBuild = StriaTest::runCommandWithEnv(
+        {selfHost->native.string(), "build", "--backend=c", srcPath.string(), "-o", cBin.string()},
+        {{"STRIA_STD_DIR", stdDir}});
+    ASSERT_EQ(cBuild.exitCode, 0) << cBuild.stderrText;
+
+    const ProcResult natRun = runCommand({natBin.string()});
+    const ProcResult cRun = runCommand({cBin.string()});
+    ASSERT_EQ(cRun.exitCode, 0) << cRun.stderrText;
+    ASSERT_EQ(natRun.exitCode, 0) << natRun.stderrText;
+    EXPECT_TRUE(natRun.stderrText.empty()) << natRun.stderrText;
+    EXPECT_FALSE(cRun.stdoutText.empty());
+    EXPECT_EQ(natRun.stdoutText, cRun.stdoutText);
+
+    // Also verify structural aggregate > 64B non-place needs_drop == in native ELF64 (rt.memcpy path).
+    constexpr std::string_view kLargeAggSrc = R"(module ast_large_agg_eq
+import std/io as io
+
+struct LargeOwned {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    e: u64,
+    f: u64,
+    g: u64,
+    h: u64,
+    text: String,
+}
+
+fn eq_large_nonplace_at(i: usize, j: usize, arr: view [LargeOwned], s: LargeOwned) -> u64 {
+    let eq = ({ move s }) == arr[i]
+    (if eq { 1000u64 } else { 0u64 }) +% u64.from(j)
+}
+
+fn main() -> i32 needs Alloc {
+    var larges: [LargeOwned; 3] = [
+        LargeOwned.{ a: 1u64, b: 2u64, c: 3u64, d: 4u64, e: 5u64, f: 6u64, g: 7u64, h: 8u64, text: String.from_str("L0") },
+        LargeOwned.{ a: 10u64, b: 20u64, c: 30u64, d: 40u64, e: 50u64, f: 60u64, g: 70u64, h: 80u64, text: String.from_str("L1") },
+        LargeOwned.{ a: 11u64, b: 22u64, c: 33u64, d: 44u64, e: 55u64, f: 66u64, g: 77u64, h: 88u64, text: String.from_str("L2") },
+    ]
+    for k in 0usize..3usize {
+        let probe = LargeOwned.{ a: 10u64, b: 20u64, c: 30u64, d: 40u64, e: 50u64, f: 60u64, g: 70u64, h: 80u64, text: String.from_str("L1") }
+        io.println(eq_large_nonplace_at(k, k +% 4usize, Slice.as_view(larges), move probe))
+    }
+    0
+}
+)";
+    const auto largeSrcPath = guard.path() / "ast_large_agg_eq.stria";
+    const auto largeNatBin = guard.path() / "ast_large_agg_eq_nat";
+    ASSERT_TRUE(StriaTest::writeTextFile(largeSrcPath, kLargeAggSrc));
+    const ProcResult largeBuild = StriaTest::runCommandWithEnv(
+        {selfHost->native.string(), "build-native", largeSrcPath.string(), "-o", largeNatBin.string()},
+        {{"PATH", std::string("")}, {"STRIA_STD_DIR", stdDir}});
+    ASSERT_EQ(largeBuild.exitCode, 0) << largeBuild.stderrText;
+    const ProcResult largeRun = runCommand({largeNatBin.string()});
+    ASSERT_EQ(largeRun.exitCode, 0) << largeRun.stderrText;
+    EXPECT_TRUE(largeRun.stderrText.empty()) << largeRun.stderrText;
+    EXPECT_EQ(largeRun.stdoutText, "4\n1005\n6\n");
+}
+
+TEST(NativeX86BackendTest, AstConcurrencyAndArcAllocPreservesLiveXmmParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_ast_xmm_clobber");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    constexpr std::string_view kSrc = R"(module ast_xmm_clobber_parity
+import std/io as io
+import std/mem as mem
+
+struct XmmClobberAlloc {
+    inner: mem.FixedBufferAllocator,
+    sink: f64,
+    alloc_count: usize,
+    free_count: usize,
+}
+
+fn clobber_xmm(seed: f64) -> f64 {
+    if seed == -9999.0 { return clobber_xmm(1.0) }
+    var x0: f64 = seed + 1.0
+    var x1: f64 = seed + 2.0
+    var x2: f64 = seed + 3.0
+    var x3: f64 = seed + 4.0
+    var x4: f64 = seed + 5.0
+    var x5: f64 = seed + 6.0
+    var x6: f64 = seed + 7.0
+    var x7: f64 = seed + 8.0
+    var x8: f64 = seed + 9.0
+    var x9: f64 = seed + 10.0
+    var x10: f64 = seed + 11.0
+    var x11: f64 = seed + 12.0
+    var x12: f64 = seed + 13.0
+    var x13: f64 = seed + 14.0
+    for _ in 0u64..4u64 {
+        x0 = x0 * 1.01 + x13 * 0.01
+        x1 = x1 * 1.02 + x0 * 0.01
+        x2 = x2 * 1.03 + x1 * 0.01
+        x3 = x3 * 1.04 + x2 * 0.01
+        x4 = x4 * 1.05 + x3 * 0.01
+        x5 = x5 * 1.06 + x4 * 0.01
+        x6 = x6 * 1.07 + x5 * 0.01
+        x7 = x7 * 1.08 + x6 * 0.01
+        x8 = x8 * 1.09 + x7 * 0.01
+        x9 = x9 * 1.10 + x8 * 0.01
+        x10 = x10 * 1.11 + x9 * 0.01
+        x11 = x11 * 1.12 + x10 * 0.01
+        x12 = x12 * 1.13 + x11 * 0.01
+        x13 = x13 * 1.14 + x12 * 0.01
+    }
+    x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7 + x8 + x9 + x10 + x11 + x12 + x13
+}
+
+impl XmmClobberAlloc {
+    pub fn new(byte_cap: usize) -> XmmClobberAlloc needs Alloc {
+        XmmClobberAlloc.{
+            inner: mem.FixedBufferAllocator.new(byte_cap),
+            sink: 1.0,
+            alloc_count: 0usize,
+            free_count: 0usize,
+        }
+    }
+}
+
+impl mem.Allocator for XmmClobberAlloc {
+    pub fn alloc(inout self: Self, size: usize, align: usize) -> mem.AllocBlock fails mem.AllocError {
+        self.sink = clobber_xmm(self.sink + f64.from(size))
+        self.alloc_count = self.alloc_count + 1usize
+        mem.FixedBufferAllocator.alloc(inout self.inner, size, align)?
+    }
+
+    pub fn realloc(
+        inout self: Self,
+        block: mem.AllocBlock,
+        new_size: usize,
+        new_align: usize,
+    ) -> mem.AllocBlock fails mem.AllocError {
+        self.sink = clobber_xmm(self.sink + f64.from(new_size))
+        mem.FixedBufferAllocator.realloc(inout self.inner, block, new_size, new_align)?
+    }
+
+    pub fn free(inout self: Self, block: mem.AllocBlock) fails mem.AllocError {
+        self.sink = clobber_xmm(self.sink + 3.5)
+        self.free_count = self.free_count + 1usize
+        mem.FixedBufferAllocator.free(inout self.inner, block)?
+    }
+
+    pub fn read_bytes(in self: Self, block: mem.AllocBlock, offset: usize, inout dst: view mut [u8]) fails mem.AllocError {
+        mem.FixedBufferAllocator.read_bytes(in self.inner, block, offset, inout dst)?
+    }
+
+    pub fn write_bytes(inout self: Self, block: mem.AllocBlock, offset: usize, src: view [u8]) fails mem.AllocError {
+        mem.FixedBufferAllocator.write_bytes(inout self.inner, block, offset, src)?
+    }
+}
+
+fn test_arc_box_xmm(x: f64, y: f64, z: f64) -> u64 needs Alloc {
+    var acc1: f64 = x
+    var acc2: f64 = y
+    var acc3: f64 = z
+    for _ in 0u64..4u64 {
+        acc1 = acc1 * 1.5 + 0.25
+        acc2 = acc2 * 1.25 + 0.5
+        acc3 = acc3 * 1.75 + 0.125
+    }
+    let ab = ArcBox.new(42i64)
+    for _ in 0u64..4u64 {
+        acc1 = acc1 + 0.5
+        acc2 = acc2 + 0.25
+        acc3 = acc3 + 0.125
+    }
+    let unwrapped = ArcBox.try_unwrap(move ab)
+    let v: i64 = match unwrapped {
+        .Some(n) => n,
+        .None => 0i64,
+    }
+    for _ in 0u64..4u64 {
+        acc1 = acc1 + 0.125
+        acc2 = acc2 + 0.0625
+        acc3 = acc3 + 0.03125
+    }
+    bitcast.[u64](acc1 + acc2 + acc3 + f64.from(v))
+}
+
+fn test_weak_lock_xmm(x: f64, y: f64, z: f64) -> u64 needs Alloc {
+    var acc1: f64 = x
+    var acc2: f64 = y
+    var acc3: f64 = z
+    for _ in 0u64..4u64 {
+        acc1 = acc1 * 1.25 + 0.125
+        acc2 = acc2 * 1.5 + 0.25
+        acc3 = acc3 * 1.75 + 0.5
+    }
+    let wl = WeakLock.new(99i64)
+    var got: i64 = 0i64
+    weak_section(wl) {} upgrade |inout val| {
+        got = val + 1i64
+    }
+    for _ in 0u64..4u64 {
+        acc1 = acc1 + 0.25
+        acc2 = acc2 + 0.5
+        acc3 = acc3 + 0.75
+    }
+    bitcast.[u64](acc1 + acc2 + acc3 + f64.from(got))
+}
+
+fn test_scope_spawn_xmm(tag: u64, x: f64, y: f64, z: f64) -> u64 needs Alloc, Tasks {
+    if tag == 0x7171_7171u64 { return 0u64 }
+    var acc1: f64 = x
+    var acc2: f64 = y
+    var acc3: f64 = z
+    for _ in 0u64..4u64 {
+        acc1 = acc1 * 1.5 + 0.5
+        acc2 = acc2 * 1.25 + 0.25
+        acc3 = acc3 * 1.75 + 0.125
+    }
+    let cap_v: i64 = 17i64
+    var r1: i64 = 0i64
+    var r2: i64 = 0i64
+    scope |s| {
+        let t1 = Scope.spawn(inout s, par || -> i64 { cap_v * 2i64 })
+        let indirect_fn: par fn() -> i64 = par || -> i64 { cap_v + 5i64 }
+        let t2 = Scope.spawn(inout s, indirect_fn)
+        r1 = Task.join(move t1)
+        r2 = Task.join(move t2)
+    }
+    for _ in 0u64..4u64 {
+        acc1 = acc1 + 0.5
+        acc2 = acc2 + 0.25
+        acc3 = acc3 + 0.125
+    }
+    if tag == 0x7272_7272u64 { return 1u64 }
+    bitcast.[u64](acc1 + acc2 + acc3 + f64.from(r1 + r2))
+}
+
+fn test_thread_spawn_join_xmm(tag: u64, x: f64, y: f64, z: f64) -> u64 needs Alloc, Threads {
+    if tag == 0x7373_7373u64 { return 0u64 }
+    var acc1: f64 = x
+    var acc2: f64 = y
+    var acc3: f64 = z
+    for _ in 0u64..4u64 {
+        acc1 = acc1 * 1.5 + 0.25
+        acc2 = acc2 * 1.25 + 0.5
+        acc3 = acc3 * 1.75 + 0.75
+    }
+    let cap_n: i64 = 23i64
+    let h = Thread.spawn(own || -> i64 { cap_n * 3i64 })
+    for _ in 0u64..4u64 {
+        acc1 = acc1 + 0.125
+        acc2 = acc2 + 0.25
+        acc3 = acc3 + 0.375
+    }
+    let joined: i64 = JoinHandle.join(move h)
+    for _ in 0u64..4u64 {
+        acc1 = acc1 + 0.5
+        acc2 = acc2 + 0.25
+        acc3 = acc3 + 0.125
+    }
+    if tag == 0x7474_7474u64 { return 1u64 }
+    bitcast.[u64](acc1 + acc2 + acc3 + f64.from(joined))
+}
+
+fn main() -> i32 needs Alloc, Tasks, Threads {
+    var xa = XmmClobberAlloc.new(262144usize)
+    var r_arc: u64 = 0u64
+    var r_wl: u64 = 0u64
+    with Alloc = xa {
+        r_arc = test_arc_box_xmm(1.5, 2.25, 3.75)
+        r_wl = test_weak_lock_xmm(4.5, 5.25, 6.75)
+    }
+    let r_sc = test_scope_spawn_xmm(1u64, 7.5, 8.25, 9.75)
+    let r_th = test_thread_spawn_join_xmm(1u64, 2.5, 3.5, 4.5)
+    io.println(r_arc)
+    io.println(r_wl)
+    io.println(r_sc)
+    io.println(r_th)
+    0
+}
+)";
+
+    const auto srcPath = guard.path() / "ast_xmm_clobber.stria";
+    const auto natBin = guard.path() / "ast_xmm_clobber_nat";
+    const auto cBin = guard.path() / "ast_xmm_clobber_c11";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kSrc));
+
+    const std::string stdDir = (std::filesystem::path(STRIA_SOURCE_DIR) / "std").string();
+    const ProcResult natBuild = StriaTest::runCommandWithEnv(
+        {selfHost->native.string(), "build-native", srcPath.string(), "-o", natBin.string()},
+        {{"PATH", std::string("")}, {"STRIA_STD_DIR", stdDir}});
+    ASSERT_EQ(natBuild.exitCode, 0) << natBuild.stderrText;
+    EXPECT_TRUE(natBuild.stderrText.empty()) << natBuild.stderrText;
+
+    const ProcResult cBuild = StriaTest::runCommandWithEnv(
+        {selfHost->native.string(), "build", "--backend=c", srcPath.string(), "-o", cBin.string()},
+        {{"STRIA_STD_DIR", stdDir}});
+    ASSERT_EQ(cBuild.exitCode, 0) << cBuild.stderrText;
+
+    const ProcResult natRun = runCommand({natBin.string()});
+    const ProcResult cRun = runCommand({cBin.string()});
+    ASSERT_EQ(cRun.exitCode, 0) << cRun.stderrText;
+    ASSERT_EQ(natRun.exitCode, 0) << natRun.stderrText;
+    EXPECT_TRUE(natRun.stderrText.empty()) << natRun.stderrText;
+    EXPECT_FALSE(cRun.stdoutText.empty());
+    EXPECT_EQ(natRun.stdoutText, cRun.stdoutText);
+
+    if (StriaTest::hasExecutableInPath("objdump")) {
+        const ProcResult disRes = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
+                                              "--adjust-vma=0x400000", natBin.string()});
+        ASSERT_EQ(disRes.exitCode, 0) << disRes.stderrText;
+        auto countOccurrences = [](std::string_view hay, std::string_view needle) {
+            size_t cnt = 0U;
+            size_t pos = 0U;
+            while ((pos = hay.find(needle, pos)) != std::string_view::npos) {
+                ++cnt;
+                pos += needle.size();
+            }
+            return cnt;
+        };
+
+        // Verify direct and indirect Scope.spawn calls (4 rt.alloc, 2 submit, 2 wait) save and restore all 3 XMM
+        // accumulators.
+        const size_t scStart = disRes.stdoutText.find("0x71717171");
+        const size_t scEnd = disRes.stdoutText.find("0x72727272", scStart == std::string::npos ? 0U : scStart);
+        ASSERT_NE(scStart, std::string::npos);
+        ASSERT_NE(scEnd, std::string::npos);
+        const std::string_view scWin(disRes.stdoutText.data() + scStart, scEnd - scStart);
+        EXPECT_GE(countOccurrences(scWin, "movdqu XMMWORD PTR [rbp-"), 24U) << scWin;
+        EXPECT_GE(countOccurrences(scWin, "movdqu xmm"), 24U) << scWin;
+
+        // Verify Thread.spawn and JoinHandle.join (5 runtime calls) save and restore all 3 XMM accumulators.
+        const size_t thStart = disRes.stdoutText.find("0x73737373");
+        const size_t thEnd = disRes.stdoutText.find("0x74747474", thStart == std::string::npos ? 0U : thStart);
+        ASSERT_NE(thStart, std::string::npos);
+        ASSERT_NE(thEnd, std::string::npos);
+        const std::string_view thWin(disRes.stdoutText.data() + thStart, thEnd - thStart);
+        EXPECT_GE(countOccurrences(thWin, "movdqu XMMWORD PTR [rbp-"), 15U) << thWin;
+        EXPECT_GE(countOccurrences(thWin, "movdqu xmm"), 15U) << thWin;
+    }
+}
+
 #endif
 
 } // namespace NativeX86BackendDetail
