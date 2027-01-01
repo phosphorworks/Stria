@@ -287,13 +287,33 @@ fn vbyte(dict: view [u8], src: view [u8], vpos: usize) -> u8 {
     src[vpos - dlen]
 }
 
+fn read_u32_le_fast(buf: view [u8], off: usize) -> u32 {
+    let b3 = u32.from(buf[off + 3usize]) << 24u32
+    let b2 = u32.from(buf[off + 2usize]) << 16u32
+    let b1 = u32.from(buf[off + 1usize]) << 8u32
+    let b0 = u32.from(buf[off])
+    b0 | b1 | b2 | b3
+}
+
+fn read_u64_le_fast(buf: view [u8], off: usize) -> u64 {
+    let b7 = u64.from(buf[off + 7usize]) << 56u64
+    let b6 = u64.from(buf[off + 6usize]) << 48u64
+    let b5 = u64.from(buf[off + 5usize]) << 40u64
+    let b4 = u64.from(buf[off + 4usize]) << 32u64
+    let b3 = u64.from(buf[off + 3usize]) << 24u64
+    let b2 = u64.from(buf[off + 2usize]) << 16u64
+    let b1 = u64.from(buf[off + 1usize]) << 8u64
+    let b0 = u64.from(buf[off])
+    b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7
+}
+
 fn vu32_le(dict: view [u8], src: view [u8], vpos: usize) -> u32 {
     let dlen = Slice.len(dict)
     if vpos >= dlen {
-        return bin.read_u32_le(src, vpos - dlen)
+        return read_u32_le_fast(src, vpos - dlen)
     }
     if (vpos + 4usize) <= dlen {
-        return bin.read_u32_le(dict, vpos)
+        return read_u32_le_fast(dict, vpos)
     }
     u32.from(vbyte(dict, src, vpos)) |
     (u32.from(vbyte(dict, src, vpos + 1usize)) << 8u32) |
@@ -301,9 +321,69 @@ fn vu32_le(dict: view [u8], src: view [u8], vpos: usize) -> u32 {
     (u32.from(vbyte(dict, src, vpos + 3usize)) << 24u32)
 }
 
+fn count_match_direct(src: view [u8], cand: usize, cur: usize, match_limit: usize) -> usize {
+    var mlen: usize = 0usize
+    let limit = match_limit - cur
+    let bias = u8x16.splat(127u8)
+    loop {
+        if (mlen + 16usize) > limit {
+            break
+        }
+        let a = u8x16.load(src, cand + mlen)
+        let b = u8x16.load(src, cur + mlen)
+        let neq_mask = vec.bitmask((a ^ b) +| bias)
+        if neq_mask != 0u32 {
+            return mlen + usize.from(u32.ctz(neq_mask))
+        }
+        mlen = mlen + 16usize
+    }
+    loop {
+        if (mlen + 8usize) > limit {
+            break
+        }
+        let diff = read_u64_le_fast(src, cand + mlen) ^ read_u64_le_fast(src, cur + mlen)
+        if diff != 0u64 {
+            return mlen + usize.from(u64.ctz(diff) >> 3u32)
+        }
+        mlen = mlen + 8usize
+    }
+    loop {
+        if mlen >= limit {
+            break
+        }
+        if src[cand + mlen] != src[cur + mlen] {
+            break
+        }
+        mlen = mlen + 1usize
+    }
+    mlen
+}
+
 fn count_match_virtual(dict: view [u8], src: view [u8], ref_vpos: usize, cur_vpos: usize, max_vpos: usize) -> usize {
+    let dlen = Slice.len(dict)
+    if (ref_vpos >= dlen) and (cur_vpos >= dlen) {
+        return count_match_direct(src, ref_vpos - dlen, cur_vpos - dlen, max_vpos - dlen)
+    }
     var mlen: usize = 0usize
     let limit = max_vpos - cur_vpos
+    if cur_vpos >= dlen {
+        let cur_off = cur_vpos - dlen
+        let dict_rem = dlen - ref_vpos
+        let dict_lim = if limit < dict_rem { limit } else { dict_rem }
+        loop {
+            if mlen >= dict_lim {
+                break
+            }
+            if dict[ref_vpos + mlen] != src[cur_off + mlen] {
+                return mlen
+            }
+            mlen = mlen + 1usize
+        }
+        if mlen >= limit {
+            return mlen
+        }
+        return mlen + count_match_direct(src, (ref_vpos + mlen) - dlen, cur_off + mlen, max_vpos - dlen)
+    }
     loop {
         if mlen >= limit {
             break
@@ -314,6 +394,39 @@ fn count_match_virtual(dict: view [u8], src: view [u8], ref_vpos: usize, cur_vpo
         mlen = mlen + 1usize
     }
     mlen
+}
+
+// Copies match_len bytes inside dst from op - offset to op, handling overlap without per-byte dict checks.
+fn copy_match_in_slice(inout dst: view mut [u8], op: usize, offset: usize, match_len: usize) {
+    if match_len == 0usize {
+        return
+    }
+    if offset >= match_len {
+        let src_start = op - offset
+        Slice.copy_within(inout dst, src_start, src_start + match_len, op)
+        return
+    }
+    if offset == 1usize {
+        let b = dst[op - 1usize]
+        let (_, right0) = Slice.split_at_mut(inout dst, op)
+        var right = right0
+        let (seg0, _) = Slice.split_at_mut(inout right, match_len)
+        var seg = seg0
+        Slice.fill(inout seg, b)
+        return
+    }
+    // Doubles the repeated pattern across non-overlapping ranges when 1 < offset < match_len.
+    Slice.copy_within(inout dst, op - offset, op, op)
+    var copied = offset
+    loop {
+        if copied >= match_len {
+            break
+        }
+        let rem = match_len - copied
+        let step = if copied < rem { copied } else { rem }
+        Slice.copy_within(inout dst, op, op + step, op + copied)
+        copied = copied + step
+    }
 }
 
 fn push_u16_le_vec(inout out: Vec[u8], v: u16) needs Alloc {
@@ -421,8 +534,8 @@ fn emit_sequence_into(
     if lit_len > (Slice.len(dst) - op) {
         fail Lz4Error.OutputTooSmall
     }
-    for i in 0usize..lit_len {
-        dst[op + i] = src[anchor + i]
+    if lit_len > 0usize {
+        Slice.copy_at(inout dst, op, src, anchor, lit_len)
     }
     op = op + lit_len
     write_byte_into(inout dst, inout op, u8.trunc(offset & 0xFFusize))?
@@ -443,8 +556,8 @@ fn emit_last_literals_into(inout dst: view mut [u8], inout op: usize, src: view 
     if lit_len > (Slice.len(dst) - op) {
         fail Lz4Error.OutputTooSmall
     }
-    for i in 0usize..lit_len {
-        dst[op + i] = src[anchor + i]
+    if lit_len > 0usize {
+        Slice.copy_at(inout dst, op, src, anchor, lit_len)
     }
     op = op + lit_len
 }
@@ -478,7 +591,7 @@ pub fn compress_block_into(src: view [u8], inout dst: view mut [u8]) -> usize fa
     var search_miss: usize = 64usize
 
     // Seed position 0 into the fast hash table.
-    let h0 = lz4_hash4_fast(bin.read_u32_le(src, 0usize))
+    let h0 = lz4_hash4_fast(read_u32_le_fast(src, 0usize))
     htab.entries[h0] = 1u32
 
     loop {
@@ -486,7 +599,7 @@ pub fn compress_block_into(src: view [u8], inout dst: view mut [u8]) -> usize fa
             break
         }
         let step = search_miss >> 6usize
-        let cur_v = bin.read_u32_le(src, pos)
+        let cur_v = read_u32_le_fast(src, pos)
         let h = lz4_hash4_fast(cur_v)
         let stored = htab.entries[h]
         if pos < 0xFFFFFFFEusize {
@@ -494,7 +607,7 @@ pub fn compress_block_into(src: view [u8], inout dst: view mut [u8]) -> usize fa
         }
         if stored != 0u32 {
             let cand = usize.from(stored - 1u32)
-            if (cand < pos) and ((pos - cand) <= LZ4_MAX_DISTANCE) and (bin.read_u32_le(src, cand) == cur_v) {
+            if (cand < pos) and ((pos - cand) <= LZ4_MAX_DISTANCE) and (read_u32_le_fast(src, cand) == cur_v) {
                 var back_cand = cand
                 var back_pos = pos
                 loop {
@@ -507,16 +620,8 @@ pub fn compress_block_into(src: view [u8], inout dst: view mut [u8]) -> usize fa
                     back_pos = back_pos - 1usize
                     back_cand = back_cand - 1usize
                 }
-                var mlen = LZ4_MIN_MATCH
-                loop {
-                    if (back_pos + mlen) >= match_limit {
-                        break
-                    }
-                    if src[back_cand + mlen] != src[back_pos + mlen] {
-                        break
-                    }
-                    mlen = mlen + 1usize
-                }
+                let mlen = LZ4_MIN_MATCH +
+                count_match_direct(src, back_cand + LZ4_MIN_MATCH, back_pos + LZ4_MIN_MATCH, match_limit)
                 let lit_len = back_pos - anchor
                 let offset = back_pos - back_cand
                 emit_sequence_into(inout dst, inout op, src, anchor, lit_len, offset, mlen)?
@@ -524,7 +629,7 @@ pub fn compress_block_into(src: view [u8], inout dst: view mut [u8]) -> usize fa
                 anchor = pos
                 search_miss = 64usize
                 if (pos > 2usize) and (pos <= mf_limit) and ((pos - 2usize) < 0xFFFFFFFEusize) {
-                    let hprev = lz4_hash4_fast(bin.read_u32_le(src, pos - 2usize))
+                    let hprev = lz4_hash4_fast(read_u32_le_fast(src, pos - 2usize))
                     htab.entries[hprev] = u32.trunc((pos - 2usize) + 1usize)
                 }
                 continue
@@ -576,7 +681,7 @@ fn compress_block_fast_vec(src: view [u8], dict: view [u8], accel: bool) -> Vec[
         }
         let step = if accel { search_miss >> 6usize } else { 1usize }
         let vpos = dlen + pos
-        let cur_v = bin.read_u32_le(src, pos)
+        let cur_v = read_u32_le_fast(src, pos)
         let h = lz4_hash4_fast(cur_v)
         let stored = htab[h]
         if vpos < 0xFFFFFFFEusize {
@@ -609,7 +714,7 @@ fn compress_block_fast_vec(src: view [u8], dict: view [u8], accel: bool) -> Vec[
                 if (pos > 2usize) and (pos <= mf_limit) {
                     let prev_vpos = dlen + (pos - 2usize)
                     if prev_vpos < 0xFFFFFFFEusize {
-                        let hprev = lz4_hash4_fast(bin.read_u32_le(src, pos - 2usize))
+                        let hprev = lz4_hash4_fast(read_u32_le_fast(src, pos - 2usize))
                         htab[hprev] = u32.trunc(prev_vpos + 1usize)
                     }
                 }
@@ -923,8 +1028,8 @@ pub fn decompress_block_into_with_dict(
         if lit_len > (dcap - op) {
             fail Lz4Error.OutputTooSmall
         }
-        for i in 0usize..lit_len {
-            dst[op + i] = src[ip + i]
+        if lit_len > 0usize {
+            Slice.copy_at(inout dst, op, src, ip, lit_len)
         }
         ip = ip + lit_len
         op = op + lit_len
@@ -962,12 +1067,19 @@ pub fn decompress_block_into_with_dict(
             fail Lz4Error.OutputTooSmall
         }
 
-        var ref_vpos = (dlen + op) - offset
-        for _ in 0usize..match_len {
-            let b = if ref_vpos < dlen { d[ref_vpos] } else { dst[ref_vpos - dlen] }
-            dst[op] = b
-            op = op + 1usize
-            ref_vpos = ref_vpos + 1usize
+        if offset <= op {
+            copy_match_in_slice(inout dst, op, offset, match_len)
+            op = op + match_len
+        } else {
+            let need_dict = offset - op
+            let from_dict = if match_len < need_dict { match_len } else { need_dict }
+            Slice.copy_at(inout dst, op, d, dlen - need_dict, from_dict)
+            op = op + from_dict
+            let rem_match = match_len - from_dict
+            if rem_match > 0usize {
+                copy_match_in_slice(inout dst, op, offset, rem_match)
+                op = op + rem_match
+            }
         }
     }
 }
@@ -989,8 +1101,8 @@ pub fn decompress_block_with_dict(
     }
     let d = trim_dict_prefix(dict)
     let dlen = Slice.len(d)
-    let init_cap = if slen < max_output_size { slen } else { max_output_size }
-    var out = Vec.[u8].with_capacity(init_cap)
+    let est_cap = if slen <= (max_output_size / 4usize) { slen * 4usize } else { max_output_size }
+    var out = Vec.[u8].with_capacity(est_cap)
     var ip: usize = 0usize
 
     loop {
@@ -1045,11 +1157,18 @@ pub fn decompress_block_with_dict(
             fail Lz4Error.OutputLimitExceeded
         }
 
-        var ref_vpos = (dlen + out_len) - offset
-        for _ in 0usize..match_len {
-            let b = if ref_vpos < dlen { d[ref_vpos] } else { out[ref_vpos - dlen] }
-            Vec.push(inout out, b)
-            ref_vpos = ref_vpos + 1usize
+        Vec.resize(inout out, out_len + match_len, 0u8)
+        var om = Vec.as_mut_slice(inout out)
+        if offset <= out_len {
+            copy_match_in_slice(inout om, out_len, offset, match_len)
+        } else {
+            let need_dict = offset - out_len
+            let from_dict = if match_len < need_dict { match_len } else { need_dict }
+            Slice.copy_at(inout om, out_len, d, dlen - need_dict, from_dict)
+            let rem_match = match_len - from_dict
+            if rem_match > 0usize {
+                copy_match_in_slice(inout om, out_len + from_dict, offset, rem_match)
+            }
         }
     }
 }
@@ -2616,5 +2735,180 @@ test "lz4 block hc dictionary frame and streaming codecs have zero leaks" {
     assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
     assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
     assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| assert(false))
+}
+
+fn build_single_seq_lz4_block(lits: view [u8], offset: u16, match_len: usize, tail: view [u8]) -> Vec[u8] needs Alloc {
+    var blk = Vec.[u8].new()
+    let lit_len = Slice.len(lits)
+    let lit_nib = if lit_len >= 15usize { 15u8 } else { u8.trunc(lit_len) }
+    let ml_base = match_len - LZ4_MIN_MATCH
+    let ml_nib = if ml_base >= 15usize { 15u8 } else { u8.trunc(ml_base) }
+    Vec.push(inout blk, (lit_nib << 4u8) | ml_nib)
+    if lit_len >= 15usize {
+        push_ext_len_vec(inout blk, lit_len - 15usize)
+    }
+    if lit_len > 0usize {
+        Vec.extend_from_slice(inout blk, lits)
+    }
+    push_u16_le_vec(inout blk, offset)
+    if ml_base >= 15usize {
+        push_ext_len_vec(inout blk, ml_base - 15usize)
+    }
+    emit_last_literals_vec(inout blk, tail, 0usize)
+    move blk
+}
+
+test "lz4 overlapping matches dict straddling match lengths and corrupt streams" {
+    var ta = mem.TestingAllocator.with_capacity(8388608usize, 8192usize)
+    with Alloc = ta {
+        // Exercises overlapping and exact-boundary match copies across offsets 1, 2, 3, 7, < len, == len, and > len.
+        let offsets: [usize; 7] = [1usize, 2usize, 3usize, 7usize, 5usize, 12usize, 16usize]
+        let mlens: [usize; 7] = [43usize, 41usize, 50usize, 61usize, 19usize, 12usize, 10usize]
+        let seed_lits = "ABCDEFGHIJKLMNOPQRST"
+        let tail_lits = "tail!"
+        for ci in 0usize..7usize {
+            let off = offsets[ci]
+            let mlen = mlens[ci]
+            let seed = Slice.sub(seed_lits, 0usize, off)
+            let blk = build_single_seq_lz4_block(seed, u16.trunc(off), mlen, tail_lits)
+
+            var expected = Vec.[u8].new()
+            Vec.extend_from_slice(inout expected, seed)
+            for _ in 0usize..mlen {
+                let b = expected[Vec.len(expected) - off]
+                Vec.push(inout expected, b)
+            }
+            Vec.extend_from_slice(inout expected, tail_lits)
+
+            let dec_vec = decompress_block(Vec.as_slice(blk), 256usize) catch |_| {
+                assert(false)
+                Vec.[u8].new()
+            }
+            assert(lz4_bytes_eq(Vec.as_slice(dec_vec), Vec.as_slice(expected)))
+
+            var dst_buf = Vec.[u8].new()
+            Vec.resize(inout dst_buf, Vec.len(expected), 0u8)
+            let dec_n = {
+                var dm = Vec.as_mut_slice(inout dst_buf)
+                decompress_block_into(Vec.as_slice(blk), inout dm) catch |_| {
+                    assert(false)
+                    0usize
+                }
+            }
+            assert(dec_n == Vec.len(expected))
+            assert(lz4_bytes_eq(Vec.as_slice(dst_buf), Vec.as_slice(expected)))
+        }
+
+        // Exercises dictionary-only, dictionary-to-output straddling, and repeating straddling matches.
+        let dict = "0123456789abcdefghij"
+        let straddle_mlens: [usize; 3] = [4usize, 12usize, 29usize]
+        for si in 0usize..3usize {
+            let mlen = straddle_mlens[si]
+            // Emits 3 literals ("XYZ"), then copies from offset 10 (7 bytes back into dict plus output bytes).
+            let blk = build_single_seq_lz4_block("XYZ", 10u16, mlen, "end!!")
+            var expected = Vec.[u8].new()
+            Vec.extend_from_slice(inout expected, "XYZ")
+            let dlen = Slice.len(dict)
+            var ref_v = (dlen + 3usize) - 10usize
+            for _ in 0usize..mlen {
+                let b = if ref_v < dlen { dict[ref_v] } else { expected[ref_v - dlen] }
+                Vec.push(inout expected, b)
+                ref_v = ref_v + 1usize
+            }
+            Vec.extend_from_slice(inout expected, "end!!")
+
+            let dec_v = decompress_block_with_dict(Vec.as_slice(blk), dict, 256usize) catch |_| {
+                assert(false)
+                Vec.[u8].new()
+            }
+            assert(lz4_bytes_eq(Vec.as_slice(dec_v), Vec.as_slice(expected)))
+
+            var dst_buf = Vec.[u8].new()
+            Vec.resize(inout dst_buf, Vec.len(expected), 0u8)
+            let dec_n = {
+                var dm = Vec.as_mut_slice(inout dst_buf)
+                decompress_block_into_with_dict(Vec.as_slice(blk), dict, inout dm) catch |_| {
+                    assert(false)
+                    0usize
+                }
+            }
+            assert(dec_n == Vec.len(expected))
+            assert(lz4_bytes_eq(Vec.as_slice(dst_buf), Vec.as_slice(expected)))
+        }
+
+        // Exercises match-length detection across 4..=40 byte lengths on compress_block_into.
+        for plen in 4usize..=40usize {
+            var buf = Vec.[u8].with_capacity((plen * 3usize) + 20usize)
+            for k in 0usize..plen {
+                Vec.push(inout buf, u8.trunc(33usize + ((k * 7usize) % 90usize)))
+            }
+            Vec.extend_from_slice(inout buf, "SEP")
+            for k in 0usize..plen {
+                Vec.push(inout buf, u8.trunc(33usize + ((k * 7usize) % 90usize)))
+            }
+            Vec.extend_from_slice(inout buf, "0123456789")
+            let bv = Vec.as_slice(buf)
+            var cb = Vec.[u8].new()
+            Vec.resize(inout cb, compress_block_bound(Slice.len(bv)), 0u8)
+            let cn = {
+                var cm = Vec.as_mut_slice(inout cb)
+                compress_block_into(bv, inout cm) catch |_| {
+                    assert(false)
+                    0usize
+                }
+            }
+            var db = Vec.[u8].new()
+            Vec.resize(inout db, Slice.len(bv), 0u8)
+            let dn = {
+                var dm = Vec.as_mut_slice(inout db)
+                decompress_block_into(Slice.sub(Vec.as_slice(cb), 0usize, cn), inout dm) catch |_| {
+                    assert(false)
+                    0usize
+                }
+            }
+            assert((dn == Slice.len(bv)) and lz4_bytes_eq(Vec.as_slice(db), bv))
+        }
+
+        // Rejects truncated literal extension, truncated offset, out-of-range offset, and small destination buffer.
+        let trunc_lit_ext: [u8; 2] = [0xF0u8, 0xFFu8]
+        var saw_eof1 = false
+        let _ = decompress_block(Slice.as_view(trunc_lit_ext), 512usize) catch |e| {
+            saw_eof1 = Lz4Error.eq(in e, in Lz4Error.UnexpectedEof)
+            Vec.[u8].new()
+        }
+        assert(saw_eof1)
+
+        let trunc_off: [u8; 3] = [0x10u8, 'a', 0x01u8]
+        var saw_eof2 = false
+        let _ = decompress_block(Slice.as_view(trunc_off), 64usize) catch |e| {
+            saw_eof2 = Lz4Error.eq(in e, in Lz4Error.UnexpectedEof)
+            Vec.[u8].new()
+        }
+        assert(saw_eof2)
+
+        let oob_off: [u8; 5] = [0x10u8, 'a', 0x05u8, 0x00u8, 0x00u8]
+        var saw_oob = false
+        let _ = decompress_block_with_dict(Slice.as_view(oob_off), "bc", 64usize) catch |e| {
+            saw_oob = Lz4Error.eq(in e, in Lz4Error.InvalidOffset)
+            Vec.[u8].new()
+        }
+        assert(saw_oob)
+
+        let valid_rle = build_single_seq_lz4_block("A", 1u16, 20usize, "Z")
+        var small_dst: [u8; 10] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        var saw_small = false
+        {
+            var sm = Slice.as_mut(inout small_dst)
+            let _ = decompress_block_into(Vec.as_slice(valid_rle), inout sm) catch |e| {
+                saw_small = Lz4Error.eq(in e, in Lz4Error.OutputTooSmall)
+                0usize
+            }
+        }
+        assert(saw_small)
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
     let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| assert(false))
 }
