@@ -1834,14 +1834,17 @@ TEST(NativeAarch64LirTest, IntegerFloatBitopsSwitchAndSibAcrossAarch64Targets)
         EXPECT_NE(chkWin.find("b.hs\t"), std::string_view::npos) << chkWin;
         EXPECT_NE(chkWin.find("brk\t#0"), std::string_view::npos) << chkWin;
 
-        // Verify signed 64-bit switch handles negative case (-2) and dense 32-bit switch emits LI_SWITCH b.eq chain.
+        // Verify signed 64-bit switch handles negative case (-2) and dense constant 32-bit switch emits a rodata lookup
+        // table.
         const std::string_view swWin = NativeAarch64LirDetail::extractFunctionDisasm(linuxObjDisasm, "switch_signed");
         ASSERT_FALSE(swWin.empty()) << linuxObjDisasm;
         EXPECT_NE(swWin.find("#-0x2"), std::string_view::npos) << swWin;
         EXPECT_NE(swWin.find("csel\t"), std::string_view::npos) << swWin;
         const std::string_view sw32Win = NativeAarch64LirDetail::extractFunctionDisasm(linuxObjDisasm, "switch_i32");
         ASSERT_FALSE(sw32Win.empty()) << linuxObjDisasm;
-        EXPECT_NE(sw32Win.find("b.eq\t"), std::string_view::npos) << sw32Win;
+        EXPECT_NE(sw32Win.find("b.hs\t"), std::string_view::npos) << sw32Win;
+        EXPECT_NE(sw32Win.find("adrp\t"), std::string_view::npos) << sw32Win;
+        EXPECT_NE(sw32Win.find("ldursw\t"), std::string_view::npos) << sw32Win;
     }
 
     // Verify all three executable AArch64 targets emit valid containers and clean disassembly.
@@ -3760,6 +3763,191 @@ fn main() -> i32 {
                                      {{"STRIA_STD_DIR", stdDir}, {"PATH", std::string("")}});
     EXPECT_NE(bBad.exitCode, 0);
     EXPECT_NE(bBad.stderrText.find("E_EMIT_AARCH64"), std::string::npos) << bBad.stderrText;
+}
+
+TEST(NativeAarch64LirTest, MatchFoldingJumpTableBranchFusionAndHeapScalarizeAcrossAarch64Targets)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_a64_match_branch_heap");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto srcPath = guard.path() / "a64_match_branch_heap.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, R"stria(module a64_match_branch_heap
+
+enum Kind {
+    K0, K1, K2, K3, K4, K5, K6, K7,
+    K8, K9, K10, K11, K12, K13, K14, K15,
+    K16, K17, K18, K19, K20, K21, K22, K23,
+    K24, K25, K26, K27, K28, K29, K30, K31,
+}
+
+pub fn kind_id(k: Kind) -> i32 {
+    match k {
+        .K0 => 0, .K1 => 1, .K2 => 2, .K3 => 3, .K4 => 4, .K5 => 5, .K6 => 6, .K7 => 7,
+        .K8 => 8, .K9 => 9, .K10 => 10, .K11 => 11, .K12 => 12, .K13 => 13, .K14 => 14, .K15 => 15,
+        .K16 => 16, .K17 => 17, .K18 => 18, .K19 => 19, .K20 => 20, .K21 => 21, .K22 => 22, .K23 => 23,
+        .K24 => 24, .K25 => 25, .K26 => 26, .K27 => 27, .K28 => 28, .K29 => 29, .K30 => 30, .K31 => 31,
+    }
+}
+
+pub fn kind_weight(k: Kind) -> i32 {
+    match k {
+        .K0 => 10, .K1 => 30, .K2 => 15, .K3 => 7, .K4 => 22, .K5 => 100, .K6 => 4, .K7 => 55,
+        _ => 5,
+    }
+}
+
+pub fn dense_switch_nonconst(tag: i32, x: i32) -> i32 {
+    match tag {
+        -2 => x * 3 - 5,
+        -1 => x ^ 0x55,
+        0 => x + 29,
+        2 => x * 5 + 1,
+        3 => (x >> 1) + 7,
+        4 => x - 19,
+        5 => x * 7 + 3,
+        _ => x + 101,
+    }
+}
+
+pub fn float_branch_nan_mask(a: f64, b: f64, c: f32, d: f32) -> i32 {
+    var mask = 0
+    if (a < b) and (c <= d) { mask = mask | 1 }
+    if !((a < b) or (c > d)) { mask = mask | 2 }
+    if (a == b) or (c != d) { mask = mask | 4 }
+    if (a >= b) and !(c < d) { mask = mask | 8 }
+    mask
+}
+
+@flat
+struct HeapEntry {
+    prio: i32,
+    idx: i32,
+}
+
+fn heap_sift_up(inout heap: Vec[HeapEntry], start: usize) {
+    var pos = start
+    loop {
+        if pos == 0usize { break }
+        let parent = (pos - 1usize) >> 1usize
+        let cur = heap[pos]
+        let pe = heap[parent]
+        if cur.prio >= pe.prio { break }
+        heap[pos] = pe
+        heap[parent] = cur
+        pos = parent
+    }
+}
+
+fn heap_pop(inout heap: Vec[HeapEntry]) -> HeapEntry {
+    let top = heap[0usize]
+    let n = Vec.len(heap)
+    let last = heap[n - 1usize]
+    let _ = Vec.pop(inout heap)
+    let new_n = Vec.len(heap)
+    if new_n > 0usize {
+        var pos = 0usize
+        loop {
+            let left = (pos << 1usize) + 1usize
+            if left >= new_n { break }
+            var best = left
+            let right = left + 1usize
+            if (right < new_n) and (heap[right].prio < heap[left].prio) {
+                best = right
+            }
+            if last.prio <= heap[best].prio { break }
+            heap[pos] = heap[best]
+            pos = best
+        }
+        heap[pos] = last
+    }
+    top
+}
+
+fn main() -> i32 needs Alloc {
+    let a = kind_id(.K0) + kind_id(.K17) + kind_id(.K31)
+    let b = kind_weight(.K0) + kind_weight(.K5) + kind_weight(.K31)
+    var sw_acc: i64 = 0
+    for t in -4..8 {
+        sw_acc = sw_acc + i64.from(dense_switch_nonconst(t, t * 2 + 13))
+    }
+    let nan64 = 0.0 / 0.0
+    let nan32 = 0.0f32 / 0.0f32
+    let m0 = float_branch_nan_mask(1.0, 2.0, 1.0f32, 2.0f32)
+    let m1 = float_branch_nan_mask(nan64, 2.0, 1.0f32, 2.0f32)
+    let m2 = float_branch_nan_mask(2.0, 1.0, nan32, 1.0f32)
+    let m3 = float_branch_nan_mask(-0.0, 0.0, -0.0f32, 0.0f32)
+
+    var heap = Vec.[HeapEntry].new()
+    let prios: [i32; 8] = [42, 7, 19, 3, 25, 11, 1, 30]
+    for i in 0usize..8usize {
+        Vec.push(inout heap, HeapEntry.{ prio: prios[i], idx: i32.trunc(i) })
+        heap_sift_up(inout heap, i)
+    }
+    var heap_chk: i64 = 0
+    for _ in 0usize..8usize {
+        let e = heap_pop(inout heap)
+        heap_chk = heap_chk * 31i64 + i64.from(e.prio * 10 + e.idx)
+    }
+    io.println(a)
+    io.println(b)
+    io.println(sw_acc)
+    io.println(m0 * 1000 + m1 * 100 + m2 * 10 + m3)
+    io.println(heap_chk)
+    0
+}
+)stria"));
+
+    // Verify object disassembly for folded identity enum, rodata table, BR X16 jump table, and fused float branches.
+    const auto objPath = guard.path() / "a64_match_branch_heap.o";
+    ASSERT_NO_FATAL_FAILURE(
+        NativeAarch64LirDetail::compileAarch64(selfHost->native, srcPath, "aarch64-linux-elf", objPath, true));
+    std::string objDisasm;
+    ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyDisasmClean(objPath, "aarch64-linux-elf", objDisasm));
+    if (!objDisasm.empty()) {
+        const std::string_view idWin = NativeAarch64LirDetail::extractFunctionDisasm(objDisasm, "kind_id");
+        ASSERT_FALSE(idWin.empty()) << objDisasm;
+        EXPECT_EQ(idWin.find("b.eq\t"), std::string_view::npos) << idWin;
+
+        const std::string_view wtWin = NativeAarch64LirDetail::extractFunctionDisasm(objDisasm, "kind_weight");
+        ASSERT_FALSE(wtWin.empty()) << objDisasm;
+        EXPECT_NE(wtWin.find("adrp\t"), std::string_view::npos) << wtWin;
+        EXPECT_NE(wtWin.find("ldursw\t"), std::string_view::npos) << wtWin;
+        EXPECT_EQ(wtWin.find("b.eq\t"), std::string_view::npos) << wtWin;
+
+        const std::string_view jtWin =
+            NativeAarch64LirDetail::extractFunctionDisasm(objDisasm, "dense_switch_nonconst");
+        ASSERT_FALSE(jtWin.empty()) << objDisasm;
+        EXPECT_NE(jtWin.find("adr\tx16"), std::string_view::npos) << jtWin;
+        EXPECT_NE(jtWin.find("lsl #2"), std::string_view::npos) << jtWin;
+        EXPECT_NE(jtWin.find("br\tx16"), std::string_view::npos) << jtWin;
+
+        const std::string_view fpWin =
+            NativeAarch64LirDetail::extractFunctionDisasm(objDisasm, "float_branch_nan_mask");
+        ASSERT_FALSE(fpWin.empty()) << objDisasm;
+        EXPECT_NE(fpWin.find("fcmp\t"), std::string_view::npos) << fpWin;
+        EXPECT_EQ(fpWin.find("cset\t"), std::string_view::npos) << fpWin;
+    }
+
+    std::filesystem::path linuxBin;
+    for (const std::string_view target : {"aarch64-linux-elf", "aarch64-freebsd-elf", "aarch64-macos-macho"}) {
+        const auto binPath = guard.path() / ("a64_match_branch_heap_" + std::string(target));
+        ASSERT_NO_FATAL_FAILURE(
+            NativeAarch64LirDetail::compileAarch64(selfHost->native, srcPath, target, binPath, false));
+        std::string binBytes;
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyAarch64Container(binPath, target, false, binBytes));
+        std::string binDis;
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyDisasmClean(binPath, target, binDis));
+        if (target == "aarch64-linux-elf") {
+            linuxBin = binPath;
+        }
+    }
+    ASSERT_NO_FATAL_FAILURE(
+        NativeAarch64LirDetail::verifyGuardedQemuParity(srcPath, linuxBin, guard.path(), "a64_match_branch_heap"));
 }
 
 #endif // defined(__linux__) && defined(__x86_64__)

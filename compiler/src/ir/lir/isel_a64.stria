@@ -767,6 +767,21 @@ fn add_rodata_cstr(inout cb: A64CodeBuf, s: Str) -> u32 needs Alloc {
     off
 }
 
+fn add_rodata_bytes_aligned(inout cb: A64CodeBuf, bytes: view [u8], start: usize, len: usize, align: usize) -> u32 needs Alloc {
+    if align > 1usize {
+        let mask = align - 1usize
+        loop {
+            if (Vec.len(cb.rodata) & mask) == 0usize { break }
+            Vec.push(inout cb.rodata, 0u8)
+        }
+    }
+    let off = u32.trunc(Vec.len(cb.rodata))
+    for i in 0usize..len {
+        Vec.push(inout cb.rodata, bytes[start + i])
+    }
+    off
+}
+
 fn emit_add_u64_off(inout cb: A64CodeBuf, rd: u8, rn: u8, off: u64) needs Alloc {
     if off == 0u64 {
         if rd != rn {
@@ -805,6 +820,14 @@ fn emit_blr(inout cb: A64CodeBuf, rn: u8) needs Alloc {
         return
     }
     emit32(inout cb, 0xD63F0000u32 | (u32.from(rn) << 5u32))
+}
+
+fn emit_br(inout cb: A64CodeBuf, rn: u8) needs Alloc {
+    if rn >= 31u8 {
+        cb.has_encode_error = true
+        return
+    }
+    emit32(inout cb, 0xD61F0000u32 | (u32.from(rn) << 5u32))
 }
 
 fn emit_bcond(inout cb: A64CodeBuf, cond: u8, lbl: u32) needs Alloc {
@@ -10649,6 +10672,12 @@ fn emit_lir_inst(
         let r = if dr != lir.PHYS_NONE { dr } else { SCR0 }
         let ro_off = if (flags & lir.IFLAG_RODATA_STR) != 0u8 {
             add_rodata_cstr(inout cb, String.as_str(f.str_lit_pool[usize.from(aux)]))
+        } else if (flags & lir.IFLAG_RODATA_TABLE) != 0u8 {
+            let tid = usize.from(aux)
+            let t_st = usize.from(f.rodata_table_starts[tid])
+            let t_ln = usize.from(f.rodata_table_lens[tid])
+            let t_al = usize.from(f.rodata_table_aligns[tid])
+            add_rodata_bytes_aligned(inout cb, Vec.as_slice(f.rodata_table_bytes), t_st, t_ln, t_al)
         } else {
             const_rodata_offs[usize.from(aux)]
         }
@@ -11480,6 +11509,106 @@ fn emit_lir_inst(
         let def_e = s1
         let cstart = usize.from(aux)
         let ccount = usize.from(imm)
+
+        // Use a PC-relative branch table of 4-byte B instructions for dense switches with at least six cases.
+        if ccount >= 6usize {
+            var min_v: i64 = if scrut_sgn {
+                i64.from(bitcast.[i32](f.switch_val_pool[cstart]))
+            } else {
+                i64.from(u64.from(f.switch_val_pool[cstart]))
+            }
+            var max_v = min_v
+            for k in 1usize..ccount {
+                let cv_i64 = if scrut_sgn {
+                    i64.from(bitcast.[i32](f.switch_val_pool[cstart + k]))
+                } else {
+                    i64.from(u64.from(f.switch_val_pool[cstart + k]))
+                }
+                if cv_i64 < min_v { min_v = cv_i64 }
+                if cv_i64 > max_v { max_v = cv_i64 }
+            }
+            let span_i64 = (max_v - min_v) + 1i64
+            if (span_i64 >= 6i64) and (span_i64 <= 256i64) {
+                let span = usize.trunc(u64.from(span_i64))
+                if (ccount * 2usize) >= span {
+                    let def_need_t = edge_has_moves(f, def_e)
+                    let def_lbl = if def_need_t {
+                        new_label(inout cb)
+                    } else {
+                        blk_labels[usize.from(f.edge_target[usize.from(def_e)])]
+                    }
+                    var slot_lbls = Vec.[u32].with_capacity(span)
+                    Vec.resize(inout slot_lbls, span, def_lbl)
+                    var slot_filled = Vec.[u8].with_capacity(span)
+                    Vec.resize(inout slot_filled, span, 0u8)
+                    var tramp_lbls = Vec.[u32].new()
+                    var tramp_edges = Vec.[u32].new()
+                    for k in 0usize..ccount {
+                        let cv_i64 = if scrut_sgn {
+                            i64.from(bitcast.[i32](f.switch_val_pool[cstart + k]))
+                        } else {
+                            i64.from(u64.from(f.switch_val_pool[cstart + k]))
+                        }
+                        let slot = usize.trunc(u64.from(cv_i64 - min_v))
+                        if slot_filled[slot] != 0u8 { continue }
+                        slot_filled[slot] = 1u8
+                        let ce = f.switch_edge_pool[cstart + k]
+                        if !edge_has_moves(f, ce) {
+                            slot_lbls[slot] = blk_labels[usize.from(f.edge_target[usize.from(ce)])]
+                        } else {
+                            let tlbl = new_label(inout cb)
+                            slot_lbls[slot] = tlbl
+                            Vec.push(inout tramp_lbls, tlbl)
+                            Vec.push(inout tramp_edges, ce)
+                        }
+                    }
+
+                    if min_v == 0i64 {
+                        if (!is64) or (sr_r != SCR0) {
+                            emit_mov_reg(inout cb, SCR0, sr_r, is64)
+                        }
+                    } else if (min_v > 0i64) and (min_v <= 4095i64) {
+                        emit_sub_imm12(inout cb, SCR0, sr_r, u16.trunc(u64.from(min_v)), is64)
+                    } else if (min_v < 0i64) and ((-min_v) <= 4095i64) {
+                        emit_add_imm12(inout cb, SCR0, sr_r, u16.trunc(u64.from(-min_v)), is64)
+                    } else {
+                        let min_bits = if is64 {
+                            bitcast.[u64](min_v)
+                        } else {
+                            bitcast.[u64](min_v) & 0xFFFF_FFFFu64
+                        }
+                        emit_mov_imm64(inout cb, SCR1, min_bits)
+                        emit_sub_reg(inout cb, SCR0, sr_r, SCR1, is64)
+                    }
+                    emit_cmp_imm12(inout cb, SCR0, u16.trunc(u64.from(span_i64)), is64)
+                    let in_range_lbl = new_label(inout cb)
+                    emit_bcond(inout cb, COND_CC, in_range_lbl)
+                    emit_b(inout cb, def_lbl)
+                    bind_label(inout cb, in_range_lbl)
+                    let jtab_lbl = new_label(inout cb)
+                    emit_adr_label(inout cb, SCR1, jtab_lbl)
+                    emit_add_reg_lsl(inout cb, SCR1, SCR1, SCR0, 2u8)
+                    emit_br(inout cb, SCR1)
+                    bind_label(inout cb, jtab_lbl)
+                    for si in 0usize..span {
+                        emit_b(inout cb, slot_lbls[si])
+                    }
+                    if def_need_t {
+                        bind_label(inout cb, def_lbl)
+                        emit_edge_moves(inout cb, f, def_e, saved_bytes)
+                        emit_b(inout cb, blk_labels[usize.from(f.edge_target[usize.from(def_e)])])
+                    }
+                    for ti in 0usize..Vec.len(tramp_lbls) {
+                        bind_label(inout cb, tramp_lbls[ti])
+                        let ce = tramp_edges[ti]
+                        emit_edge_moves(inout cb, f, ce, saved_bytes)
+                        emit_b(inout cb, blk_labels[usize.from(f.edge_target[usize.from(ce)])])
+                    }
+                    return
+                }
+            }
+        }
+
         var case_tramps = Vec.[u32].with_capacity(ccount)
         for k in 0usize..ccount {
             let cv = f.switch_val_pool[cstart + k]
@@ -18169,4 +18298,43 @@ test "lir_isel_a64 lowers debug lines, vec-for NEON, concurrency, matrices, and 
         emit_lir_function(inout cb_pm, inout rt_pm, inout f_pm, ast.new(), sr, rm, strings, Vec.as_slice(fl_pm), Vec.as_slice(empty_u32), Vec.as_slice(empty_u32), Vec.as_slice(empty_u32), Vec.as_slice(empty_u32), false, true)
         assert(cb_pm.has_encode_error)
     }
+
+    // Verify dense LI_SWITCH emits a PC-relative B-table with BR X16 and LI_RODATA_ADDR emits aligned table bytes.
+    var f_jt = lir.new_func(0u32, lir.LIR_RET_DEFAULT)
+    let b_jt = lir.new_block(inout f_jt, 0u32)
+    let b_def = lir.new_block(inout f_jt, 0u32)
+    let v_scr = lir.new_vreg(inout f_jt, lir.VCLASS_GP, 32u8, true)
+    let v_tbl = lir.new_vreg(inout f_jt, lir.VCLASS_GP, 64u8, false)
+    let raw_t: [u8; 8] = [1u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8]
+    let tid_jt = lir.add_rodata_table(inout f_jt, Slice.as_view(raw_t), 4u32)
+    let _ = lir.append_inst(inout f_jt, b_jt, lir.LI_PARAM_GP, v_scr, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f_jt, b_jt, lir.LI_RODATA_ADDR, v_tbl, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, tid_jt, lir.IFLAG_RODATA_TABLE)
+    f_jt.vreg_phys[usize.from(v_scr)] = X0
+    f_jt.vreg_phys[usize.from(v_tbl)] = X1
+    var sw_vals = Vec.[u32].new()
+    var sw_edges = Vec.[u32].new()
+    let empty_ea = Vec.[u32].new()
+    for ci in 0usize..6usize {
+        let cb_case = lir.new_block(inout f_jt, 0u32)
+        let _ = lir.append_inst(inout f_jt, cb_case, lir.LI_RET, lir.INVALID_VREG, v_tbl, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+        Vec.push(inout sw_vals, bitcast.[u32](i32.trunc(i64.from(ci) - 2i64)))
+        Vec.push(inout sw_edges, lir.add_edge(inout f_jt, cb_case, Vec.as_slice(empty_ea)))
+    }
+    let e_def = lir.add_edge(inout f_jt, b_def, Vec.as_slice(empty_ea))
+    let sw_st = lir.add_switch_cases(inout f_jt, Vec.as_slice(sw_vals), Vec.as_slice(sw_edges))
+    let _ = lir.append_inst(inout f_jt, b_jt, lir.LI_SWITCH, lir.INVALID_VREG, v_scr, e_def, lir.INVALID_VREG, 6u64, sw_st, 0u8)
+    let _ = lir.append_inst(inout f_jt, b_def, lir.LI_RET, lir.INVALID_VREG, v_scr, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    for bi in 0usize..lir.block_count(f_jt) {
+        Vec.push(inout f_jt.rpo_order, u32.trunc(bi))
+    }
+    var cb_jt = test_new_cb()
+    var rt_jt = test_new_rt(inout cb_jt)
+    var fl_jt = Vec.[u32].new()
+    Vec.push(inout fl_jt, new_label(inout cb_jt))
+    emit_lir_function(inout cb_jt, inout rt_jt, inout f_jt, ast.new(), sr, rm, strings, Vec.as_slice(fl_jt), Vec.as_slice(empty_u32), Vec.as_slice(empty_u32), Vec.as_slice(empty_u32), Vec.as_slice(empty_u32), false, true)
+    assert(!cb_jt.has_encode_error)
+    let n_jt = Vec.len(cb_jt.bytes) / 4usize
+    assert(test_find_insn(cb_jt, 0x8B0F0A10u32) < n_jt) // ADD X16, X16, X15, LSL #2
+    assert(test_find_insn(cb_jt, 0xD61F0200u32) < n_jt) // BR X16
+    assert(Vec.len(cb_jt.rodata) >= 8usize)
 }

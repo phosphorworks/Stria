@@ -7496,6 +7496,12 @@ fn emit_lir_inst(
         let r = if dr != lir.PHYS_NONE { dr } else { x86_64.R10 }
         let ro_off = if (flags & lir.IFLAG_RODATA_STR) != 0u8 {
             emit_native_model.add_rodata_cstr(inout em, String.as_str(f.str_lit_pool[usize.from(aux)])).off
+        } else if (flags & lir.IFLAG_RODATA_TABLE) != 0u8 {
+            let tid = usize.from(aux)
+            let t_st = usize.from(f.rodata_table_starts[tid])
+            let t_ln = usize.from(f.rodata_table_lens[tid])
+            let t_al = usize.from(f.rodata_table_aligns[tid])
+            emit_native_model.add_rodata_bytes_aligned(inout em, Vec.as_slice(f.rodata_table_bytes), t_st, t_ln, t_al)
         } else {
             em.const_rodata_offs[usize.from(aux)]
         }
@@ -9174,6 +9180,113 @@ fn emit_lir_inst(
         let sw_start = usize.from(aux)
         let sw_cnt = usize.trunc(imm)
         let def_e = s1
+
+        // Use a PIC-safe 5-byte near-jump table for dense switches with at least six cases.
+        if sw_cnt >= 6usize {
+            var min_v: i64 = if scrut_sgn {
+                i64.from(bitcast.[i32](f.switch_val_pool[sw_start]))
+            } else {
+                i64.from(u64.from(f.switch_val_pool[sw_start]))
+            }
+            var max_v = min_v
+            for ki in 1usize..sw_cnt {
+                let cv_i64 = if scrut_sgn {
+                    i64.from(bitcast.[i32](f.switch_val_pool[sw_start + ki]))
+                } else {
+                    i64.from(u64.from(f.switch_val_pool[sw_start + ki]))
+                }
+                if cv_i64 < min_v { min_v = cv_i64 }
+                if cv_i64 > max_v { max_v = cv_i64 }
+            }
+            let span_i64 = (max_v - min_v) + 1i64
+            if (span_i64 >= 6i64) and (span_i64 <= 256i64) {
+                let span = usize.trunc(u64.from(span_i64))
+                if (sw_cnt * 2usize) >= span {
+                    let def_moves = build_edge_moves(f, def_e, saved_bytes)
+                    let def_tgt = f.edge_target[usize.from(def_e)]
+                    let def_need_tramp = Vec.len(def_moves) > 0usize
+                    let def_lbl = if def_need_tramp {
+                        x86_64.new_label(inout em.cb)
+                    } else {
+                        blk_labels[usize.from(def_tgt)]
+                    }
+
+                    var slot_lbls = Vec.[u32].with_capacity(span)
+                    Vec.resize(inout slot_lbls, span, def_lbl)
+                    var slot_filled = Vec.[u8].with_capacity(span)
+                    Vec.resize(inout slot_filled, span, 0u8)
+                    var tramp_lbls = Vec.[u32].new()
+                    var tramp_edges = Vec.[u32].new()
+                    for ki in 0usize..sw_cnt {
+                        let cv_i64 = if scrut_sgn {
+                            i64.from(bitcast.[i32](f.switch_val_pool[sw_start + ki]))
+                        } else {
+                            i64.from(u64.from(f.switch_val_pool[sw_start + ki]))
+                        }
+                        let slot = usize.trunc(u64.from(cv_i64 - min_v))
+                        if slot_filled[slot] != 0u8 { continue }
+                        slot_filled[slot] = 1u8
+                        let ce = f.switch_edge_pool[sw_start + ki]
+                        let cmoves = build_edge_moves(f, ce, saved_bytes)
+                        let ctgt = f.edge_target[usize.from(ce)]
+                        if Vec.len(cmoves) == 0usize {
+                            slot_lbls[slot] = blk_labels[usize.from(ctgt)]
+                        } else {
+                            let tlbl = x86_64.new_label(inout em.cb)
+                            slot_lbls[slot] = tlbl
+                            Vec.push(inout tramp_lbls, tlbl)
+                            Vec.push(inout tramp_edges, ce)
+                        }
+                    }
+
+                    if scrut_w == 64u8 {
+                        if scrut_r != x86_64.R10 {
+                            x86_64.mov_rr64(inout em.cb, x86_64.R10, scrut_r)
+                        }
+                        if min_v != 0i64 {
+                            if scrut_sgn or (min_v <= 2147483647i64) {
+                                x86_64.sub_ri64(inout em.cb, x86_64.R10, i32.trunc(min_v))
+                            } else {
+                                x86_64.mov_ri32(inout em.cb, x86_64.R11, u32.trunc(u64.from(min_v)))
+                                x86_64.sub_rr64(inout em.cb, x86_64.R10, x86_64.R11)
+                            }
+                        }
+                        x86_64.cmp_ri64(inout em.cb, x86_64.R10, i32.trunc(span_i64))
+                    } else {
+                        x86_64.mov_rr32(inout em.cb, x86_64.R10, scrut_r)
+                        if min_v != 0i64 {
+                            x86_64.sub_ri32(inout em.cb, x86_64.R10, bitcast.[i32](u32.trunc(bitcast.[u64](min_v))))
+                        }
+                        x86_64.cmp_ri32(inout em.cb, x86_64.R10, i32.trunc(span_i64))
+                    }
+                    x86_64.jcc_label(inout em.cb, x86_64.CC_AE, def_lbl)
+                    let jtab_lbl = x86_64.new_label(inout em.cb)
+                    x86_64.lea_rm64_sib(inout em.cb, x86_64.R10, x86_64.R10, x86_64.R10, 4u8, 0)
+                    x86_64.lea_rip_label(inout em.cb, x86_64.R11, jtab_lbl)
+                    x86_64.add_rr64(inout em.cb, x86_64.R10, x86_64.R11)
+                    x86_64.jmp_r(inout em.cb, x86_64.R10)
+                    x86_64.bind_label(inout em.cb, jtab_lbl)
+                    for si in 0usize..span {
+                        x86_64.jmp_label_rel32(inout em.cb, slot_lbls[si])
+                    }
+                    if def_need_tramp {
+                        x86_64.bind_label(inout em.cb, def_lbl)
+                        emit_gen_parallel_moves(inout em, def_moves)
+                        x86_64.jmp_label(inout em.cb, blk_labels[usize.from(def_tgt)])
+                    }
+                    for ti in 0usize..Vec.len(tramp_lbls) {
+                        x86_64.bind_label(inout em.cb, tramp_lbls[ti])
+                        let ce = tramp_edges[ti]
+                        let cmoves = build_edge_moves(f, ce, saved_bytes)
+                        let ctgt = f.edge_target[usize.from(ce)]
+                        emit_gen_parallel_moves(inout em, cmoves)
+                        x86_64.jmp_label(inout em.cb, blk_labels[usize.from(ctgt)])
+                    }
+                    return
+                }
+            }
+        }
+
         for ki in 0usize..sw_cnt {
             let cval = f.switch_val_pool[sw_start + ki]
             let ce = f.switch_edge_pool[sw_start + ki]
