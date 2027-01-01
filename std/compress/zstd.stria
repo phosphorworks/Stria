@@ -4,6 +4,7 @@
 module std/compress/zstd
 
 import std/encoding/bin as bin
+import std/hash/xxhash as xxhash
 import std/io/stream as stream
 import std/mem as mem
 import std/traits as traits
@@ -16,12 +17,6 @@ const SKIPPABLE_MAGIC_MASK: u32 = 0xFFFFFFF0u32
 const SKIPPABLE_MAGIC_BASE: u32 = 0x184D2A50u32
 const MAX_BLOCK_SIZE: usize = 131072usize
 const MAX_WINDOW_SIZE: u64 = 134217728u64
-
-const PRIME64_1: u64 = 0x9E3779B185EBCA87u64
-const PRIME64_2: u64 = 0xC2B2AE3D27D4EB4Fu64
-const PRIME64_3: u64 = 0x165667B19E3779F9u64
-const PRIME64_4: u64 = 0x85EBCA77C2B2AE63u64
-const PRIME64_5: u64 = 0x27D4EB2F165667C5u64
 
 const HASH_BITS: u32 = 13u32
 const HASH_SIZE: usize = 8192usize
@@ -377,9 +372,17 @@ view struct FwdBitReader {
     bit_cnt: u32,
 }
 
+@flat
+struct RbrState {
+    byte_pos: usize,
+    bit_container: u64,
+    bits_consumed: u32,
+    bits_remaining: usize,
+}
+
 view struct RevBitReader {
     data: view [u8],
-    bit_pos: usize,
+    st: RbrState,
 }
 
 struct BitWriter {
@@ -402,96 +405,52 @@ struct FseStep {
     nb_bits: u32,
 }
 
-fn rotl64(x: u64, r: u64) -> u64 {
-    (x << r) | (x >> (64u64 - r))
+@flat
+struct FseFillScratch {
+    fill: [u16; 64],
 }
 
-fn xxh_round(acc: u64, input: u64) -> u64 {
-    let a = acc +% (input *% PRIME64_2)
-    rotl64(a, 31u64) *% PRIME64_1
-}
-
-fn xxh_merge_round(acc: u64, val: u64) -> u64 {
-    let v = xxh_round(0u64, val)
-    ((acc ^ v) *% PRIME64_1) +% PRIME64_4
+@flat
+struct FseCTable {
+    sym_max_bits: [u8; 64],
+    sym_cnt: [u16; 64],
+    sym_split: [u16; 64],
+    sym_cumul: [u16; 64],
+    sym_first_state: [u16; 64],
+    state_table: [u16; 512],
+    acc_log: u32,
 }
 
 // Computes the 64-bit xxHash64 digest of data with the given seed.
 pub fn xxhash64(data: view [u8], seed: u64) -> u64 {
-    let n = Slice.len(data)
-    var pos: usize = 0usize
-    var h64: u64 = 0u64
+    xxhash.xxh64(data, seed)
+}
 
-    if n >= 32usize {
-        var v1 = seed +% PRIME64_1 +% PRIME64_2
-        var v2 = seed +% PRIME64_2
-        var v3 = seed
-        var v4 = seed -% PRIME64_1
-        loop {
-            if (pos + 32usize) > n {
-                break
-            }
-            v1 = xxh_round(v1, bin.read_u64_le(data, pos))
-            v2 = xxh_round(v2, bin.read_u64_le(data, pos + 8usize))
-            v3 = xxh_round(v3, bin.read_u64_le(data, pos + 16usize))
-            v4 = xxh_round(v4, bin.read_u64_le(data, pos + 24usize))
-            pos = pos + 32usize
-        }
-        h64 = rotl64(v1, 1u64) +% rotl64(v2, 7u64) +% rotl64(v3, 12u64) +% rotl64(v4, 18u64)
-        h64 = xxh_merge_round(h64, v1)
-        h64 = xxh_merge_round(h64, v2)
-        h64 = xxh_merge_round(h64, v3)
-        h64 = xxh_merge_round(h64, v4)
-    } else {
-        h64 = seed +% PRIME64_5
-    }
+fn read_u32_le_fast(buf: view [u8], off: usize) -> u32 {
+    let b3 = u32.from(buf[off + 3usize]) << 24u32
+    let b2 = u32.from(buf[off + 2usize]) << 16u32
+    let b1 = u32.from(buf[off + 1usize]) << 8u32
+    let b0 = u32.from(buf[off])
+    b0 | b1 | b2 | b3
+}
 
-    h64 = h64 +% u64.from(n)
-
-    loop {
-        if (pos + 8usize) > n {
-            break
-        }
-        let k1 = xxh_round(0u64, bin.read_u64_le(data, pos))
-        h64 = h64 ^ k1
-        h64 = (rotl64(h64, 27u64) *% PRIME64_1) +% PRIME64_4
-        pos = pos + 8usize
-    }
-
-    if (pos + 4usize) <= n {
-        h64 = h64 ^ (u64.from(bin.read_u32_le(data, pos)) *% PRIME64_1)
-        h64 = (rotl64(h64, 23u64) *% PRIME64_2) +% PRIME64_3
-        pos = pos + 4usize
-    }
-
-    loop {
-        if pos >= n {
-            break
-        }
-        h64 = h64 ^ (u64.from(data[pos]) *% PRIME64_5)
-        h64 = rotl64(h64, 11u64) *% PRIME64_1
-        pos = pos + 1usize
-    }
-
-    h64 = h64 ^ (h64 >> 33u64)
-    h64 = h64 *% PRIME64_2
-    h64 = h64 ^ (h64 >> 29u64)
-    h64 = h64 *% PRIME64_3
-    h64 = h64 ^ (h64 >> 32u64)
-    h64
+fn read_u64_le_fast(buf: view [u8], off: usize) -> u64 {
+    let b7 = u64.from(buf[off + 7usize]) << 56u64
+    let b6 = u64.from(buf[off + 6usize]) << 48u64
+    let b5 = u64.from(buf[off + 5usize]) << 40u64
+    let b4 = u64.from(buf[off + 4usize]) << 32u64
+    let b3 = u64.from(buf[off + 3usize]) << 24u64
+    let b2 = u64.from(buf[off + 2usize]) << 16u64
+    let b1 = u64.from(buf[off + 1usize]) << 8u64
+    let b0 = u64.from(buf[off])
+    b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7
 }
 
 fn high_bit_u32(v: u32) -> u32 {
-    var x = v
-    var b: u32 = 0u32
-    loop {
-        if x <= 1u32 {
-            break
-        }
-        x = x >> 1u32
-        b = b + 1u32
+    if v == 0u32 {
+        return 0u32
     }
-    b
+    31u32 - u32.clz(v)
 }
 
 fn fwd_new(data: view [u8]) -> FwdBitReader {
@@ -550,7 +509,7 @@ fn fwd_bytes_consumed(in r: FwdBitReader) -> usize {
     r.pos - usize.from(r.bit_cnt / 8u32)
 }
 
-fn rbr_new(data: view [u8]) -> RevBitReader fails ZstdError {
+fn rbr_state_init(data: view [u8]) -> RbrState fails ZstdError {
     let n = Slice.len(data)
     if n == 0usize {
         fail ZstdError.CorruptData
@@ -559,53 +518,73 @@ fn rbr_new(data: view [u8]) -> RevBitReader fails ZstdError {
     if last == 0u8 {
         fail ZstdError.CorruptData
     }
-    let hi = high_bit_u32(u32.from(last))
+    let hi = 31u32 - u32.clz(u32.from(last))
     let total_bits = ((n - 1usize) * 8usize) + usize.from(hi)
-    RevBitReader.{ data: data, bit_pos: total_bits }
-}
-
-fn rbr_extract(data: view [u8], start_bit: usize, count: u32) -> u32 {
-    if count == 0u32 {
-        return 0u32
-    }
-    let n = Slice.len(data)
-    let byte_idx = start_bit >> 3usize
-    let bit_off = start_bit & 7usize
-    var acc: u64 = 0u64
-    var k: usize = 0usize
-    loop {
-        if (k >= 6usize) or ((byte_idx + k) >= n) {
-            break
+    if n >= 8usize {
+        let bp = n - 8usize
+        return RbrState.{
+            byte_pos: bp,
+            bit_container: read_u64_le_fast(data, bp),
+            bits_consumed: 8u32 - hi,
+            bits_remaining: total_bits,
         }
-        acc = acc | (u64.from(data[byte_idx + k]) << u64.from(k * 8usize))
-        k = k + 1usize
     }
-    let mask = (1u64 << u64.from(count)) - 1u64
-    u32.trunc((acc >> u64.from(bit_off)) & mask)
+    var acc: u64 = 0u64
+    for k in 0usize..n {
+        acc = acc | (u64.from(data[k]) << u64.from(k * 8usize))
+    }
+    RbrState.{
+        byte_pos: 0usize,
+        bit_container: acc,
+        bits_consumed: 64u32 - u32.trunc(total_bits),
+        bits_remaining: total_bits,
+    }
 }
 
-fn rbr_read(inout r: RevBitReader, count: u32) -> u32 fails ZstdError {
+fn rbr_state_reload(data: view [u8], inout st: RbrState) {
+    if (st.byte_pos == 0usize) or (st.bits_consumed < 8u32) {
+        return
+    }
+    let nb_bytes = usize.from(st.bits_consumed >> 3u32)
+    if st.byte_pos >= nb_bytes {
+        st.byte_pos = st.byte_pos - nb_bytes
+        st.bits_consumed = st.bits_consumed & 7u32
+        st.bit_container = read_u64_le_fast(data, st.byte_pos)
+    } else {
+        let moved = st.byte_pos
+        st.byte_pos = 0usize
+        st.bits_consumed = st.bits_consumed - u32.trunc(moved << 3usize)
+        st.bit_container = read_u64_le_fast(data, 0usize)
+    }
+}
+
+fn rbr_state_read(data: view [u8], inout st: RbrState, count: u32) -> u32 fails ZstdError {
     if count == 0u32 {
         return 0u32
     }
     let c = usize.from(count)
-    if c > r.bit_pos {
+    if c > st.bits_remaining {
         fail ZstdError.CorruptData
     }
-    let start_bit = r.bit_pos - c
-    let val = rbr_extract(r.data, start_bit, count)
-    r.bit_pos = start_bit
+    if (64u32 - st.bits_consumed) < count {
+        rbr_state_reload(data, inout st)
+    }
+    let val = u32.trunc((st.bit_container << u64.from(st.bits_consumed)) >> u64.from(64u32 - count))
+    st.bits_consumed = st.bits_consumed + count
+    st.bits_remaining = st.bits_remaining - c
     val
 }
 
-fn rbr_peek_padded(in r: RevBitReader, max_bits: u32) -> u32 {
-    let mb = usize.from(max_bits)
-    if r.bit_pos >= mb {
-        return rbr_extract(r.data, r.bit_pos - mb, max_bits)
-    }
-    let avail = u32.trunc(r.bit_pos)
-    let low = rbr_extract(r.data, 0usize, avail)
-    low << (max_bits - avail)
+fn rbr_new(data: view [u8]) -> RevBitReader fails ZstdError {
+    let st = rbr_state_init(data)?
+    RevBitReader.{ data: data, st: st }
+}
+
+fn rbr_read(inout r: RevBitReader, count: u32) -> u32 fails ZstdError {
+    var st = r.st
+    let val = rbr_state_read(r.data, inout st, count)?
+    r.st = st
+    val
 }
 
 fn fse_build_table(in norm: NormScratch, num_syms: usize, acc_log: u32) -> FseTable fails ZstdError {
@@ -882,8 +861,8 @@ fn huff_read_tree(data: view [u8], inout consumed: usize) -> HuffTable fails Zst
         wb.weights[wb.count] = fse.sym[st1]
         wb.count = wb.count + 1usize
         let nb1 = u32.from(fse.bits[st1])
-        if usize.from(nb1) > rbr.bit_pos {
-            if rbr.bit_pos != 0usize {
+        if usize.from(nb1) > rbr.st.bits_remaining {
+            if rbr.st.bits_remaining != 0usize {
                 fail ZstdError.CorruptData
             }
             if wb.count >= 255usize {
@@ -902,8 +881,8 @@ fn huff_read_tree(data: view [u8], inout consumed: usize) -> HuffTable fails Zst
         wb.weights[wb.count] = fse.sym[st2]
         wb.count = wb.count + 1usize
         let nb2 = u32.from(fse.bits[st2])
-        if usize.from(nb2) > rbr.bit_pos {
-            if rbr.bit_pos != 0usize {
+        if usize.from(nb2) > rbr.st.bits_remaining {
+            if rbr.st.bits_remaining != 0usize {
                 fail ZstdError.CorruptData
             }
             if wb.count >= 255usize {
@@ -921,19 +900,130 @@ fn huff_read_tree(data: view [u8], inout consumed: usize) -> HuffTable fails Zst
     huff_build_from_weights(inout wb)?
 }
 
-fn huff_decode_stream(stream: view [u8], in ht: HuffTable, out_len: usize, inout out: Vec[u8]) needs Alloc fails ZstdError {
-    var rbr = rbr_new(stream)?
-    for _ in 0usize..out_len {
-        let peek = usize.from(rbr_peek_padded(rbr, ht.max_bits))
-        let nb = u32.from(ht.bits[peek])
-        if (nb == 0u32) or (usize.from(nb) > rbr.bit_pos) {
+fn huff_decode_into_slice(
+    stream: view [u8],
+    in ht: HuffTable,
+    inout dst: view mut [u8],
+    start: usize,
+    out_len: usize,
+) fails ZstdError {
+    var st = rbr_state_init(stream)?
+    let max_bits = ht.max_bits
+    let shift_base = 64u32 - max_bits
+    let end_pos = start + out_len
+    var pos = start
+
+    // Decodes four symbols per reload check because 4 * max_bits <= 44 fits inside 57+ buffered bits.
+    if (max_bits >= 1u32) and (max_bits <= 11u32) {
+        var container = st.bit_container
+        var consumed = st.bits_consumed
+        var byte_pos = st.byte_pos
+        loop {
+            if (byte_pos == 0usize) or ((pos + 4usize) > end_pos) {
+                break
+            }
+            if consumed > 20u32 {
+                let nb_bytes = usize.from(consumed >> 3u32)
+                if byte_pos >= nb_bytes {
+                    byte_pos = byte_pos - nb_bytes
+                    consumed = consumed & 7u32
+                    container = read_u64_le_fast(stream, byte_pos)
+                } else {
+                    let moved = byte_pos
+                    byte_pos = 0usize
+                    consumed = consumed - u32.trunc(moved << 3usize)
+                    container = read_u64_le_fast(stream, 0usize)
+                    if (64u32 - consumed) < 44u32 {
+                        break
+                    }
+                }
+            }
+            let p0 = usize.from((container << u64.from(consumed)) >> u64.from(shift_base))
+            dst[pos] = ht.sym[p0]
+            consumed = consumed + u32.from(ht.bits[p0])
+
+            let p1 = usize.from((container << u64.from(consumed)) >> u64.from(shift_base))
+            dst[pos + 1usize] = ht.sym[p1]
+            consumed = consumed + u32.from(ht.bits[p1])
+
+            let p2 = usize.from((container << u64.from(consumed)) >> u64.from(shift_base))
+            dst[pos + 2usize] = ht.sym[p2]
+            consumed = consumed + u32.from(ht.bits[p2])
+
+            let p3 = usize.from((container << u64.from(consumed)) >> u64.from(shift_base))
+            dst[pos + 3usize] = ht.sym[p3]
+            consumed = consumed + u32.from(ht.bits[p3])
+
+            pos = pos + 4usize
+        }
+        st.byte_pos = byte_pos
+        st.bit_container = container
+        st.bits_consumed = consumed
+        st.bits_remaining = (byte_pos * 8usize) + usize.from(64u32 - consumed)
+    }
+
+    loop {
+        if pos >= end_pos {
+            break
+        }
+        if st.bits_remaining == 0usize {
             fail ZstdError.CorruptData
         }
-        Vec.push(inout out, ht.sym[peek])
-        rbr.bit_pos = rbr.bit_pos - usize.from(nb)
+        if (st.byte_pos > 0usize) and ((64u32 - st.bits_consumed) < max_bits) {
+            rbr_state_reload(stream, inout st)
+        }
+        let peek = usize.from((st.bit_container << u64.from(st.bits_consumed)) >> u64.from(shift_base))
+        let nb = u32.from(ht.bits[peek])
+        if (nb == 0u32) or (usize.from(nb) > st.bits_remaining) {
+            fail ZstdError.CorruptData
+        }
+        dst[pos] = ht.sym[peek]
+        st.bits_consumed = st.bits_consumed + nb
+        st.bits_remaining = st.bits_remaining - usize.from(nb)
+        pos = pos + 1usize
     }
-    if rbr.bit_pos != 0usize {
+    if st.bits_remaining != 0usize {
         fail ZstdError.CorruptData
+    }
+}
+
+fn huff_decode_stream(stream: view [u8], in ht: HuffTable, out_len: usize, inout out: Vec[u8]) needs Alloc fails ZstdError {
+    let start = Vec.len(out)
+    Vec.resize(inout out, start + out_len, 0u8)
+    var om = Vec.as_mut_slice(inout out)
+    huff_decode_into_slice(stream, in ht, inout om, start, out_len)?
+}
+
+// Copies match_len bytes inside dst from op - offset to op, handling overlap without per-byte dict checks.
+fn zstd_copy_match_in_slice(inout dst: view mut [u8], op: usize, offset: usize, match_len: usize) {
+    if match_len == 0usize {
+        return
+    }
+    if offset >= match_len {
+        let src_start = op - offset
+        Slice.copy_within(inout dst, src_start, src_start + match_len, op)
+        return
+    }
+    if offset == 1usize {
+        let b = dst[op - 1usize]
+        let (_, right0) = Slice.split_at_mut(inout dst, op)
+        var right = right0
+        let (seg0, _) = Slice.split_at_mut(inout right, match_len)
+        var seg = seg0
+        Slice.fill(inout seg, b)
+        return
+    }
+    // Doubles the repeated pattern across non-overlapping ranges when 1 < offset < match_len.
+    Slice.copy_within(inout dst, op - offset, op, op)
+    var copied = offset
+    loop {
+        if copied >= match_len {
+            break
+        }
+        let rem = match_len - copied
+        let step = if copied < rem { copied } else { rem }
+        Slice.copy_within(inout dst, op, op + step, op + copied)
+        copied = copied + step
     }
 }
 
@@ -987,9 +1077,8 @@ fn decode_literals(
             }
             let b = block[pos]
             pos = pos + 1usize
-            for _ in 0usize..regen_size {
-                Vec.push(inout lits, b)
-            }
+            let start = Vec.len(lits)
+            Vec.resize(inout lits, start + regen_size, b)
         }
         return
     }
@@ -1047,6 +1136,7 @@ fn decode_literals(
     }
 
     if num_streams == 1usize {
+        Vec.reserve(inout lits, regen_size)
         huff_decode_stream(Slice.sub(block, pos, section_end), st.huff, regen_size, inout lits)?
     } else {
         if (regen_size < 6usize) or ((section_end - pos) < 6usize) {
@@ -1066,6 +1156,7 @@ fn decode_literals(
         }
         let last_chunk = regen_size - (chunk * 3usize)
 
+        Vec.reserve(inout lits, regen_size)
         huff_decode_stream(Slice.sub(block, pos, pos + s1), st.huff, chunk, inout lits)?
         pos = pos + s1
         huff_decode_stream(Slice.sub(block, pos, pos + s2), st.huff, chunk, inout lits)?
@@ -1192,11 +1283,14 @@ fn decode_compressed_block(
     if pos >= n {
         fail ZstdError.CorruptData
     }
-    var rbr = rbr_new(Slice.sub(block, pos, n))?
-    var ll_st = usize.from(rbr_read(inout rbr, st.ll.acc_log)?)
-    var of_st = usize.from(rbr_read(inout rbr, st.of.acc_log)?)
-    var ml_st = usize.from(rbr_read(inout rbr, st.ml.acc_log)?)
+    let seq_stream = Slice.sub(block, pos, n)
+    var rbr_st = rbr_state_init(seq_stream)?
+    var ll_st = usize.from(rbr_state_read(seq_stream, inout rbr_st, st.ll.acc_log)?)
+    var of_st = usize.from(rbr_state_read(seq_stream, inout rbr_st, st.of.acc_log)?)
+    var ml_st = usize.from(rbr_state_read(seq_stream, inout rbr_st, st.ml.acc_log)?)
 
+    let lits_view = Vec.as_slice(lits)
+    let dict_len = Slice.len(dict_content)
     var lit_pos: usize = 0usize
     for seq_i in 0usize..num_seq {
         let of_code = u32.from(st.of.sym[of_st])
@@ -1206,19 +1300,19 @@ fn decode_compressed_block(
             fail ZstdError.CorruptData
         }
 
-        let of_extra = rbr_read(inout rbr, of_code)?
+        let of_extra = rbr_state_read(seq_stream, inout rbr_st, of_code)?
         let of_val = (1u32 << of_code) + of_extra
-        let ml_extra = rbr_read(inout rbr, u32.from(ML_BITS[ml_code]))?
+        let ml_extra = rbr_state_read(seq_stream, inout rbr_st, u32.from(ML_BITS[ml_code]))?
         let match_len = usize.from(ML_BASE[ml_code] + ml_extra)
-        let ll_extra = rbr_read(inout rbr, u32.from(LL_BITS[ll_code]))?
+        let ll_extra = rbr_state_read(seq_stream, inout rbr_st, u32.from(LL_BITS[ll_code]))?
         let lit_len = usize.from(LL_BASE[ll_code] + ll_extra)
 
         if (seq_i + 1usize) < num_seq {
-            let ll_add = rbr_read(inout rbr, u32.from(st.ll.bits[ll_st]))?
+            let ll_add = rbr_state_read(seq_stream, inout rbr_st, u32.from(st.ll.bits[ll_st]))?
             ll_st = usize.from(st.ll.base[ll_st]) + usize.from(ll_add)
-            let ml_add = rbr_read(inout rbr, u32.from(st.ml.bits[ml_st]))?
+            let ml_add = rbr_state_read(seq_stream, inout rbr_st, u32.from(st.ml.bits[ml_st]))?
             ml_st = usize.from(st.ml.base[ml_st]) + usize.from(ml_add)
-            let of_add = rbr_read(inout rbr, u32.from(st.of.bits[of_st]))?
+            let of_add = rbr_state_read(seq_stream, inout rbr_st, u32.from(st.of.bits[of_st]))?
             of_st = usize.from(st.of.base[of_st]) + usize.from(of_add)
         }
 
@@ -1265,20 +1359,17 @@ fn decode_compressed_block(
         if lit_len > (total_lits - lit_pos) {
             fail ZstdError.CorruptData
         }
-        let block_produced = Vec.len(out) - block_out_start
-        if (lit_len + match_len) > (block_max_size - block_produced) {
+        let out_pos = Vec.len(out)
+        let block_produced = out_pos - block_out_start
+        let step_total = lit_len + match_len
+        if step_total > (block_max_size - block_produced) {
             fail ZstdError.InvalidBlock
         }
-        if (lit_len + match_len) > (max_out - Vec.len(out)) {
+        if step_total > (max_out - out_pos) {
             fail ZstdError.OutputLimitExceeded
         }
-        if lit_len > 0usize {
-            Vec.extend_from_slice(inout out, Slice.sub(Vec.as_slice(lits), lit_pos, lit_pos + lit_len))
-            lit_pos = lit_pos + lit_len
-        }
 
-        let frame_avail = Vec.len(out) - frame_start_out
-        let dict_len = Slice.len(dict_content)
+        let frame_avail = (out_pos - frame_start_out) + lit_len
         if offset == 0usize {
             fail ZstdError.CorruptData
         }
@@ -1293,21 +1384,28 @@ fn decode_compressed_block(
         } else if u64.from(offset) > window_size {
             fail ZstdError.CorruptData
         }
-        for _ in 0usize..match_len {
-            let cur_avail = Vec.len(out) - frame_start_out
-            var b: u8 = 0u8
-            if offset <= cur_avail {
-                let src_idx = Vec.len(out) - offset
-                b = out[src_idx]
-            } else {
-                let back = offset - cur_avail
-                b = dict_content[dict_len - back]
+
+        Vec.resize(inout out, out_pos + step_total, 0u8)
+        var om = Vec.as_mut_slice(inout out)
+        if lit_len > 0usize {
+            Slice.copy_at(inout om, out_pos, lits_view, lit_pos, lit_len)
+            lit_pos = lit_pos + lit_len
+        }
+        let match_dst = out_pos + lit_len
+        if offset <= frame_avail {
+            zstd_copy_match_in_slice(inout om, match_dst, offset, match_len)
+        } else {
+            let need_dict = offset - frame_avail
+            let from_dict = if match_len < need_dict { match_len } else { need_dict }
+            Slice.copy_at(inout om, match_dst, dict_content, dict_len - need_dict, from_dict)
+            let rem_match = match_len - from_dict
+            if rem_match > 0usize {
+                zstd_copy_match_in_slice(inout om, match_dst + from_dict, offset, rem_match)
             }
-            Vec.push(inout out, b)
         }
     }
 
-    if rbr.bit_pos != 0usize {
+    if rbr_st.bits_remaining != 0usize {
         fail ZstdError.CorruptData
     }
     let rem_lits = total_lits - lit_pos
@@ -1470,6 +1568,9 @@ fn decompress_internal_limited(
                     fail ZstdError.UnsupportedFeature
                 }
             }
+            let cap_bound = (u64.from(n) * 16u64) + 4096u64
+            let reserve_n = if fcs < cap_bound { usize.trunc(fcs) } else { usize.trunc(cap_bound) }
+            Vec.reserve(inout out, reserve_n)
         }
         let block_max_size: usize = if window_size < u64.from(MAX_BLOCK_SIZE) {
             usize.trunc(window_size)
@@ -1527,9 +1628,8 @@ fn decompress_internal_limited(
                 if bsize > (max_out - Vec.len(out)) {
                     fail ZstdError.OutputLimitExceeded
                 }
-                for _ in 0usize..bsize {
-                    Vec.push(inout out, val)
-                }
+                let start_o = Vec.len(out)
+                Vec.resize(inout out, start_o + bsize, val)
             } else if btype == 2u32 {
                 if (n - pos) < bsize {
                     fail ZstdError.UnexpectedEof
@@ -1851,29 +1951,84 @@ fn enc_of_code(of_val: u32) -> u32 {
     high_bit_u32(of_val)
 }
 
-fn fse_first_state(in tbl: FseTable, sym: u8) -> u32 {
+fn fse_build_ctable(in tbl: FseTable) -> FseCTable {
+    var ct = FseCTable.{ ..zeroed }
+    ct.acc_log = tbl.acc_log
     let table_size = usize.from(1u32 << tbl.acc_log)
     for u in 0usize..table_size {
-        if tbl.sym[u] == sym {
-            return u32.trunc(u)
+        let s = usize.from(tbl.sym[u])
+        ct.sym_cnt[s] = ct.sym_cnt[s] + 1u16
+    }
+    var cumul: u16 = 0u16
+    for s in 0usize..64usize {
+        ct.sym_cumul[s] = cumul
+        let c = u32.from(ct.sym_cnt[s])
+        if c > 0u32 {
+            let mb = tbl.acc_log - high_bit_u32(c)
+            ct.sym_max_bits[s] = u8.trunc(mb)
+            ct.sym_split[s] = u16.trunc((c << mb) - u32.trunc(table_size))
+            cumul = cumul + ct.sym_cnt[s]
         }
     }
-    0u32
+    var sc = FseFillScratch.{ ..zeroed }
+    for u in 0usize..table_size {
+        let s = usize.from(tbl.sym[u])
+        let f = sc.fill[s]
+        if f == 0u16 {
+            ct.sym_first_state[s] = u16.trunc(u)
+        }
+        ct.state_table[usize.from(ct.sym_cumul[s] + f)] = u16.trunc(u)
+        sc.fill[s] = f + 1u16
+    }
+    ct
 }
 
-fn fse_find_prev(in tbl: FseTable, sym: u8, target_state: u32) -> FseStep {
-    let table_size = usize.from(1u32 << tbl.acc_log)
-    for u in 0usize..table_size {
-        if tbl.sym[u] == sym {
-            let base = u32.from(tbl.base[u])
-            let nb = u32.from(tbl.bits[u])
-            let span = 1u32 << nb
-            if (target_state >= base) and (target_state < (base + span)) {
-                return FseStep.{ prev_state: u32.trunc(u), bits_val: target_state - base, nb_bits: nb }
-            }
-        }
+fn fse_encode_step(in ct: FseCTable, sym: usize, target_state: u32) -> FseStep {
+    let mb = u32.from(ct.sym_max_bits[sym])
+    let nb = if target_state < u32.from(ct.sym_split[sym]) { mb - 1u32 } else { mb }
+    let x = target_state + (1u32 << ct.acc_log)
+    let ns = x >> nb
+    let bits_val = x & ((1u32 << nb) - 1u32)
+    let idx = usize.from(ct.sym_cumul[sym]) + usize.from(ns - u32.from(ct.sym_cnt[sym]))
+    FseStep.{
+        prev_state: u32.from(ct.state_table[idx]),
+        bits_val: bits_val,
+        nb_bits: nb,
     }
-    FseStep.{ prev_state: 0u32, bits_val: 0u32, nb_bits: 0u32 }
+}
+
+fn zstd_count_match(data: view [u8], cand: usize, cur: usize, start_ml: usize, max_l: usize) -> usize {
+    var ml = start_ml
+    let bias = u8x16.splat(127u8)
+    loop {
+        if (ml + 16usize) > max_l {
+            break
+        }
+        let a = u8x16.load(data, cand + ml)
+        let b = u8x16.load(data, cur + ml)
+        let neq_mask = vec.bitmask((a ^ b) +| bias)
+        if neq_mask != 0u32 {
+            return ml + usize.from(u32.ctz(neq_mask))
+        }
+        ml = ml + 16usize
+    }
+    loop {
+        if (ml + 8usize) > max_l {
+            break
+        }
+        let diff = read_u64_le_fast(data, cand + ml) ^ read_u64_le_fast(data, cur + ml)
+        if diff != 0u64 {
+            return ml + usize.from(u64.ctz(diff) >> 3u32)
+        }
+        ml = ml + 8usize
+    }
+    loop {
+        if (ml >= max_l) or (data[cand + ml] != data[cur + ml]) {
+            break
+        }
+        ml = ml + 1usize
+    }
+    ml
 }
 
 fn is_uniform_slice(s: view [u8]) -> bool {
@@ -1891,7 +2046,7 @@ fn is_uniform_slice(s: view [u8]) -> bool {
 }
 
 fn zstd_hash4_bits(data: view [u8], pos: usize, hash_bits: u32, hash_mask: usize) -> usize {
-    let v = bin.read_u32_le(data, pos)
+    let v = read_u32_le_fast(data, pos)
     usize.from(((v *% 2654435761u32) >> (32u32 - hash_bits)) & u32.trunc(hash_mask))
 }
 
@@ -2333,13 +2488,7 @@ fn zstd_try_rep_off(
     if (full_data[cp] == full_data[pos]) and
         (full_data[cp + 1usize] == full_data[pos + 1usize]) and
         (full_data[cp + 2usize] == full_data[pos + 2usize]) {
-        var ml: usize = 3usize
-        loop {
-            if (ml >= max_l) or (full_data[cp + ml] != full_data[pos + ml]) {
-                break
-            }
-            ml = ml + 1usize
-        }
+        let ml = zstd_count_match(full_data, cp, pos, 3usize, max_l)
         if ml > best_len {
             best_len = ml
             best_off = cand_off
@@ -2386,7 +2535,8 @@ fn zstd_find_match(
         return ZstdMatch.{ len: best_len, off: best_off }
     }
 
-    let h = zstd_hash4_bits(full_data, pos, params.hash_bits, hash_mask)
+    let cur_v4 = read_u32_le_fast(full_data, pos)
+    let h = usize.from(((cur_v4 *% 2654435761u32) >> (32u32 - params.hash_bits)) & u32.trunc(hash_mask))
     var cand = head[h]
     var chain: usize = 0usize
     loop {
@@ -2401,15 +2551,11 @@ fn zstd_find_match(
         if dist > max_dist {
             break
         }
-        if (best_len < max_l) and (full_data[cpos + best_len] == full_data[pos + best_len]) {
-            var ml: usize = 0usize
-            loop {
-                if (ml >= max_l) or (full_data[cpos + ml] != full_data[pos + ml]) {
-                    break
-                }
-                ml = ml + 1usize
-            }
-            if (ml >= 4usize) and (ml > best_len) {
+        if (best_len < max_l) and
+            (full_data[cpos + best_len] == full_data[pos + best_len]) and
+            (read_u32_le_fast(full_data, cpos) == cur_v4) {
+            let ml = zstd_count_match(full_data, cpos, pos, 4usize, max_l)
+            if ml > best_len {
                 best_len = ml
                 best_off = dist
                 if (best_len >= params.nice_len) or (best_len == max_l) {
@@ -2451,9 +2597,9 @@ fn encode_compressed_block(
     block_end: usize,
     inout head: Vec[u32],
     inout prev: Vec[u32],
-    in predef_ll: FseTable,
-    in predef_of: FseTable,
-    in predef_ml: FseTable,
+    in predef_ll_ct: FseCTable,
+    in predef_of_ct: FseCTable,
+    in predef_ml_ct: FseCTable,
     params: ZstdLevelParams,
     win_cap: usize,
     inout rep1: usize,
@@ -2639,9 +2785,9 @@ fn encode_compressed_block(
     var ll_mode: u8 = 0u8
     var of_mode: u8 = 0u8
     var ml_mode: u8 = 0u8
-    var ll_tbl = predef_ll
-    var of_tbl = predef_of
-    var ml_tbl = predef_ml
+    var ll_ct = predef_ll_ct
+    var of_ct = predef_of_ct
+    var ml_ct = predef_ml_ct
     var ll_rle_sym: u8 = 0u8
     var of_rle_sym: u8 = 0u8
     var ml_rle_sym: u8 = 0u8
@@ -2669,17 +2815,20 @@ fn encode_compressed_block(
         if same_ll {
             ll_mode = 1u8
             ll_rle_sym = c_ll0
-            ll_tbl = fse_build_rle(c_ll0)
+            let rle_t = fse_build_rle(c_ll0)
+            ll_ct = fse_build_ctable(in rle_t)
         }
         if same_of {
             of_mode = 1u8
             of_rle_sym = c_of0
-            of_tbl = fse_build_rle(c_of0)
+            let rle_t = fse_build_rle(c_of0)
+            of_ct = fse_build_ctable(in rle_t)
         }
         if same_ml {
             ml_mode = 1u8
             ml_rle_sym = c_ml0
-            ml_tbl = fse_build_rle(c_ml0)
+            let rle_t = fse_build_rle(c_ml0)
+            ml_ct = fse_build_ctable(in rle_t)
         }
     }
 
@@ -2703,9 +2852,9 @@ fn encode_compressed_block(
     let last_mlc = enc_ml_code(last_s.ml)
     let last_ofc = enc_of_code(last_s.of_val)
 
-    var ll_st = fse_first_state(ll_tbl, u8.trunc(last_llc))
-    var ml_st = fse_first_state(ml_tbl, u8.trunc(last_mlc))
-    var of_st = fse_first_state(of_tbl, u8.trunc(last_ofc))
+    var ll_st = u32.from(ll_ct.sym_first_state[last_llc])
+    var ml_st = u32.from(ml_ct.sym_first_state[last_mlc])
+    var of_st = u32.from(of_ct.sym_first_state[usize.from(last_ofc)])
 
     bw_write(inout bw, last_s.ll - LL_BASE[last_llc], u32.from(LL_BITS[last_llc]))
     bw_write(inout bw, last_s.ml - ML_BASE[last_mlc], u32.from(ML_BITS[last_mlc]))
@@ -2722,9 +2871,9 @@ fn encode_compressed_block(
         let mlc = enc_ml_code(s.ml)
         let ofc = enc_of_code(s.of_val)
 
-        let of_step = fse_find_prev(of_tbl, u8.trunc(ofc), of_st)
-        let ml_step = fse_find_prev(ml_tbl, u8.trunc(mlc), ml_st)
-        let ll_step = fse_find_prev(ll_tbl, u8.trunc(llc), ll_st)
+        let of_step = fse_encode_step(in of_ct, usize.from(ofc), of_st)
+        let ml_step = fse_encode_step(in ml_ct, mlc, ml_st)
+        let ll_step = fse_encode_step(in ll_ct, llc, ll_st)
 
         bw_write(inout bw, of_step.bits_val, of_step.nb_bits)
         bw_write(inout bw, ml_step.bits_val, ml_step.nb_bits)
@@ -2739,9 +2888,9 @@ fn encode_compressed_block(
         bw_write(inout bw, s.of_val - (1u32 << ofc), ofc)
     }
 
-    bw_write(inout bw, ml_st, ml_tbl.acc_log)
-    bw_write(inout bw, of_st, of_tbl.acc_log)
-    bw_write(inout bw, ll_st, ll_tbl.acc_log)
+    bw_write(inout bw, ml_st, ml_ct.acc_log)
+    bw_write(inout bw, of_st, of_ct.acc_log)
+    bw_write(inout bw, ll_st, ll_ct.acc_log)
     bw_finish_sentinel(inout bw)
 
     Vec.extend_from_slice(inout out, Vec.as_slice(bw.out))
@@ -2882,6 +3031,9 @@ fn compress_frame_opts(
     let ll_tbl = fse_build_predef_ll() catch |_| FseTable.{ ..zeroed }
     let of_tbl = fse_build_predef_of() catch |_| FseTable.{ ..zeroed }
     let ml_tbl = fse_build_predef_ml() catch |_| FseTable.{ ..zeroed }
+    let ll_ct = fse_build_ctable(in ll_tbl)
+    let of_ct = fse_build_ctable(in of_tbl)
+    let ml_ct = fse_build_ctable(in ml_tbl)
 
     let hash_size = usize.from(1u32 << params.hash_bits)
     let hash_mask = hash_size - 1usize
@@ -2945,9 +3097,9 @@ fn compress_frame_opts(
                 block_end,
                 inout head,
                 inout prev,
-                in ll_tbl,
-                in of_tbl,
-                in ml_tbl,
+                in ll_ct,
+                in of_ct,
+                in ml_ct,
                 params,
                 win_cap,
                 inout rep1,
@@ -3012,129 +3164,7 @@ pub fn compress_with_checksum(data: view [u8]) -> Vec[u8] needs Alloc {
     compress_frame_opts(data, in opts, false, in empty_dict) catch |_| Vec.[u8].new()
 }
 
-// ---- Streaming xxHash64 and Zstandard Adapters ----
-
-@flat
-struct Xxh64State {
-    v1: u64,
-    v2: u64,
-    v3: u64,
-    v4: u64,
-    total_len: u64,
-    buf: [u8; 32],
-    buf_len: usize,
-    seed: u64,
-}
-
-fn xxh64_init(seed: u64) -> Xxh64State {
-    var st = Xxh64State.{ ..zeroed }
-    st.v1 = seed +% PRIME64_1 +% PRIME64_2
-    st.v2 = seed +% PRIME64_2
-    st.v3 = seed
-    st.v4 = seed -% PRIME64_1
-    st.seed = seed
-    st
-}
-
-fn xxh64_update(inout st: Xxh64State, data: view [u8]) {
-    let n = Slice.len(data)
-    if n == 0usize {
-        return
-    }
-    st.total_len = st.total_len +% u64.from(n)
-    var pos: usize = 0usize
-
-    if (st.buf_len + n) < 32usize {
-        for i in 0usize..n {
-            st.buf[st.buf_len + i] = data[i]
-        }
-        st.buf_len = st.buf_len + n
-        return
-    }
-
-    if st.buf_len > 0usize {
-        let fill = 32usize - st.buf_len
-        for i in 0usize..fill {
-            st.buf[st.buf_len + i] = data[i]
-        }
-        let bv = Slice.as_view(st.buf)
-        let w0 = bin.read_u64_le(bv, 0usize)
-        let w1 = bin.read_u64_le(bv, 8usize)
-        let w2 = bin.read_u64_le(bv, 16usize)
-        let w3 = bin.read_u64_le(bv, 24usize)
-        st.v1 = xxh_round(st.v1, w0)
-        st.v2 = xxh_round(st.v2, w1)
-        st.v3 = xxh_round(st.v3, w2)
-        st.v4 = xxh_round(st.v4, w3)
-        pos = fill
-        st.buf_len = 0usize
-    }
-
-    loop {
-        if (pos + 32usize) > n {
-            break
-        }
-        st.v1 = xxh_round(st.v1, bin.read_u64_le(data, pos))
-        st.v2 = xxh_round(st.v2, bin.read_u64_le(data, pos + 8usize))
-        st.v3 = xxh_round(st.v3, bin.read_u64_le(data, pos + 16usize))
-        st.v4 = xxh_round(st.v4, bin.read_u64_le(data, pos + 24usize))
-        pos = pos + 32usize
-    }
-
-    let rem = n - pos
-    for i in 0usize..rem {
-        st.buf[i] = data[pos + i]
-    }
-    st.buf_len = rem
-}
-
-fn xxh64_digest(in st: Xxh64State) -> u64 {
-    var h64: u64 = 0u64
-    if st.total_len >= 32u64 {
-        h64 = rotl64(st.v1, 1u64) +% rotl64(st.v2, 7u64) +% rotl64(st.v3, 12u64) +% rotl64(st.v4, 18u64)
-        h64 = xxh_merge_round(h64, st.v1)
-        h64 = xxh_merge_round(h64, st.v2)
-        h64 = xxh_merge_round(h64, st.v3)
-        h64 = xxh_merge_round(h64, st.v4)
-    } else {
-        h64 = st.seed +% PRIME64_5
-    }
-
-    h64 = h64 +% st.total_len
-    let bv = Slice.as_view(st.buf)
-    let n = st.buf_len
-    var pos: usize = 0usize
-
-    loop {
-        if (pos + 8usize) > n {
-            break
-        }
-        let k1 = xxh_round(0u64, bin.read_u64_le(bv, pos))
-        h64 = h64 ^ k1
-        h64 = (rotl64(h64, 27u64) *% PRIME64_1) +% PRIME64_4
-        pos = pos + 8usize
-    }
-    if (pos + 4usize) <= n {
-        h64 = h64 ^ (u64.from(bin.read_u32_le(bv, pos)) *% PRIME64_1)
-        h64 = (rotl64(h64, 23u64) *% PRIME64_2) +% PRIME64_3
-        pos = pos + 4usize
-    }
-    loop {
-        if pos >= n {
-            break
-        }
-        h64 = h64 ^ (u64.from(bv[pos]) *% PRIME64_5)
-        h64 = rotl64(h64, 11u64) *% PRIME64_1
-        pos = pos + 1usize
-    }
-
-    h64 = h64 ^ (h64 >> 33u64)
-    h64 = h64 *% PRIME64_2
-    h64 = h64 ^ (h64 >> 29u64)
-    h64 = h64 *% PRIME64_3
-    h64 = h64 ^ (h64 >> 32u64)
-    h64
-}
+// ---- Streaming Zstandard Adapters ----
 
 @flat
 struct ZstdSmallBuf8 {
@@ -3165,10 +3195,8 @@ fn zr_read_into_block_in[R: stream.Read](inout self: ZstdReader[R], count: usize
             stream.read_exact(inout self.inner, inout sub)?
         }
         {
-            let dst = Vec.as_mut_slice(inout self.block_in)
-            for i in 0usize..step {
-                dst[done + i] = tmp.bytes[i]
-            }
+            var dst = Vec.as_mut_slice(inout self.block_in)
+            Slice.copy_at(inout dst, done, Slice.as_view(tmp.bytes), 0usize, step)
         }
         done = done + step
     }
@@ -3180,67 +3208,39 @@ fn zr_copy_lits_to_win[R: stream.Read](
     count: usize,
     inout wp: usize,
 ) {
+    if count == 0usize {
+        return
+    }
+    let wcap = self.win_cap
     let wmask = self.win_mask
-    var done: usize = 0usize
-    var tmp = ZstdSkipScratch.{ ..zeroed }
-    loop {
-        if done >= count {
-            return
+    var win_local = mem_replace(inout self.win, Vec.[u8].new())
+    {
+        let lv = Vec.as_slice(self.lits_buf)
+        var wm = Vec.as_mut_slice(inout win_local)
+        let first = wcap - wp
+        if count <= first {
+            Slice.copy_at(inout wm, wp, lv, src_off, count)
+            wp = (wp + count) & wmask
+        } else {
+            Slice.copy_at(inout wm, wp, lv, src_off, first)
+            let second = count - first
+            Slice.copy_at(inout wm, 0usize, lv, src_off + first, second)
+            wp = second & wmask
         }
-        let rem = count - done
-        let step = if rem < 256usize { rem } else { 256usize }
-        {
-            let lv = Vec.as_slice(self.lits_buf)
-            for i in 0usize..step {
-                tmp.bytes[i] = lv[src_off + done + i]
-            }
-        }
-        {
-            let w = Vec.as_mut_slice(inout self.win)
-            for i in 0usize..step {
-                w[wp] = tmp.bytes[i]
-                wp = (wp + 1usize) & wmask
-            }
-        }
-        done = done + step
+    }
+    self.win = move win_local
+}
+
+fn zr_rbr_init(data: view [u8]) -> RbrState fails stream.IoError {
+    rbr_state_init(data) catch |_| {
+        fail stream.IoError.InvalidData
     }
 }
 
-fn zr_rbr_init_bits(data: view [u8]) -> usize fails stream.IoError {
-    let n = Slice.len(data)
-    if n == 0usize {
+fn zr_rbr_read_bits(data: view [u8], inout st: RbrState, count: u32) -> u32 fails stream.IoError {
+    rbr_state_read(data, inout st, count) catch |_| {
         fail stream.IoError.InvalidData
     }
-    let last = data[n - 1usize]
-    if last == 0u8 {
-        fail stream.IoError.InvalidData
-    }
-    let hi = high_bit_u32(u32.from(last))
-    ((n - 1usize) * 8usize) + usize.from(hi)
-}
-
-fn zr_rbr_read_bits(data: view [u8], inout bit_pos: usize, count: u32) -> u32 fails stream.IoError {
-    if count == 0u32 {
-        return 0u32
-    }
-    let c = usize.from(count)
-    if c > bit_pos {
-        fail stream.IoError.InvalidData
-    }
-    let start_bit = bit_pos - c
-    let val = rbr_extract(data, start_bit, count)
-    bit_pos = start_bit
-    val
-}
-
-fn zr_rbr_peek_padded(data: view [u8], bit_pos: usize, max_bits: u32) -> u32 {
-    let mb = usize.from(max_bits)
-    if bit_pos >= mb {
-        return rbr_extract(data, bit_pos - mb, max_bits)
-    }
-    let avail = u32.trunc(bit_pos)
-    let low = rbr_extract(data, 0usize, avail)
-    low << (max_bits - avail)
 }
 
 fn zr_huff_decode_block_in[R: stream.Read](
@@ -3254,25 +3254,20 @@ fn zr_huff_decode_block_in[R: stream.Read](
     if out_len > (Vec.len(self.lits_buf) - lits_len) {
         fail stream.IoError.InvalidData
     }
-    var bit_pos = zr_rbr_init_bits(Slice.sub(Vec.as_slice(self.block_in), stream_start, stream_end))?
-    for _ in 0usize..out_len {
-        let peek = usize.from(
-            zr_rbr_peek_padded(Slice.sub(Vec.as_slice(self.block_in), stream_start, stream_end), bit_pos, ht.max_bits),
-        )
-        let nb = u32.from(ht.bits[peek])
-        if (nb == 0u32) or (usize.from(nb) > bit_pos) {
-            fail stream.IoError.InvalidData
+    var lbuf = mem_replace(inout self.lits_buf, Vec.[u8].new())
+    var failed = false
+    {
+        let stream_view = Slice.sub(Vec.as_slice(self.block_in), stream_start, stream_end)
+        var lm = Vec.as_mut_slice(inout lbuf)
+        huff_decode_into_slice(stream_view, in ht, inout lm, lits_len, out_len) catch |_| {
+            failed = true
         }
-        {
-            let lm = Vec.as_mut_slice(inout self.lits_buf)
-            lm[lits_len] = ht.sym[peek]
-        }
-        lits_len = lits_len + 1usize
-        bit_pos = bit_pos - usize.from(nb)
     }
-    if bit_pos != 0usize {
+    self.lits_buf = move lbuf
+    if failed {
         fail stream.IoError.InvalidData
     }
+    lits_len = lits_len + out_len
 }
 
 fn zr_decode_literals[R: stream.Read](
@@ -3475,7 +3470,7 @@ pub struct ZstdReader[R] {
     window_size: u64,
     block_max_size: usize,
     frame_st: FrameState,
-    xxh: Xxh64State,
+    xxh: xxhash.Xxh64,
     has_dict: bool,
     dict: ZstdDict,
 }
@@ -3517,7 +3512,7 @@ impl[R: stream.Read] ZstdReader[R] {
             window_size: 0u64,
             block_max_size: MAX_BLOCK_SIZE,
             frame_st: FrameState.{ ..zeroed },
-            xxh: xxh64_init(0u64),
+            xxh: xxhash.Xxh64.new(0u64),
             has_dict: false,
             dict: ZstdDict.empty(),
         }
@@ -3746,7 +3741,7 @@ fn zr_parse_frame_header[R: stream.Read](
             self.frame_st.rep2 = 4usize
             self.frame_st.rep3 = 8usize
         }
-        self.xxh = xxh64_init(0u64)
+        self.xxh = xxhash.Xxh64.new(0u64)
         return true
     }
 }
@@ -3757,7 +3752,7 @@ fn zr_feed_xxh_ring(
     win_mask: usize,
     start_pos: usize,
     count: usize,
-    inout xxh: Xxh64State,
+    inout xxh: xxhash.Xxh64,
 ) {
     if count == 0usize {
         return
@@ -3765,10 +3760,10 @@ fn zr_feed_xxh_ring(
     let wv = Vec.as_slice(win)
     let first = win_cap - start_pos
     if count <= first {
-        xxh64_update(inout xxh, Slice.sub(wv, start_pos, start_pos + count))
+        xxhash.Xxh64.update(inout xxh, Slice.sub(wv, start_pos, start_pos + count))
     } else {
-        xxh64_update(inout xxh, Slice.sub(wv, start_pos, win_cap))
-        xxh64_update(inout xxh, Slice.sub(wv, 0usize, count - first))
+        xxhash.Xxh64.update(inout xxh, Slice.sub(wv, start_pos, win_cap))
+        xxhash.Xxh64.update(inout xxh, Slice.sub(wv, 0usize, count - first))
     }
 }
 
@@ -3862,10 +3857,10 @@ fn zr_decode_compressed_block_ring[R: stream.Read](
         fail stream.IoError.InvalidData
     }
     let stream_start = pos
-    var bit_pos = zr_rbr_init_bits(Slice.sub(Vec.as_slice(self.block_in), stream_start, bsize))?
-    var ll_st = usize.from(zr_rbr_read_bits(Slice.sub(Vec.as_slice(self.block_in), stream_start, bsize), inout bit_pos, ll_tbl.acc_log)?)
-    var of_st = usize.from(zr_rbr_read_bits(Slice.sub(Vec.as_slice(self.block_in), stream_start, bsize), inout bit_pos, of_tbl.acc_log)?)
-    var ml_st = usize.from(zr_rbr_read_bits(Slice.sub(Vec.as_slice(self.block_in), stream_start, bsize), inout bit_pos, ml_tbl.acc_log)?)
+    var rbr_st = zr_rbr_init(Slice.sub(Vec.as_slice(self.block_in), stream_start, bsize))?
+    var ll_st = usize.from(zr_rbr_read_bits(Slice.sub(Vec.as_slice(self.block_in), stream_start, bsize), inout rbr_st, ll_tbl.acc_log)?)
+    var of_st = usize.from(zr_rbr_read_bits(Slice.sub(Vec.as_slice(self.block_in), stream_start, bsize), inout rbr_st, of_tbl.acc_log)?)
+    var ml_st = usize.from(zr_rbr_read_bits(Slice.sub(Vec.as_slice(self.block_in), stream_start, bsize), inout rbr_st, ml_tbl.acc_log)?)
 
     var lit_pos: usize = 0usize
     var wp = self.win_pos
@@ -3883,19 +3878,19 @@ fn zr_decode_compressed_block_ring[R: stream.Read](
             fail stream.IoError.InvalidData
         }
 
-        let of_extra = zr_rbr_read_bits(Slice.sub(Vec.as_slice(self.block_in), stream_start, bsize), inout bit_pos, of_code)?
+        let of_extra = zr_rbr_read_bits(Slice.sub(Vec.as_slice(self.block_in), stream_start, bsize), inout rbr_st, of_code)?
         let of_val = (1u32 << of_code) + of_extra
-        let ml_extra = zr_rbr_read_bits(Slice.sub(Vec.as_slice(self.block_in), stream_start, bsize), inout bit_pos, u32.from(ML_BITS[ml_code]))?
+        let ml_extra = zr_rbr_read_bits(Slice.sub(Vec.as_slice(self.block_in), stream_start, bsize), inout rbr_st, u32.from(ML_BITS[ml_code]))?
         let match_len = usize.from(ML_BASE[ml_code] + ml_extra)
-        let ll_extra = zr_rbr_read_bits(Slice.sub(Vec.as_slice(self.block_in), stream_start, bsize), inout bit_pos, u32.from(LL_BITS[ll_code]))?
+        let ll_extra = zr_rbr_read_bits(Slice.sub(Vec.as_slice(self.block_in), stream_start, bsize), inout rbr_st, u32.from(LL_BITS[ll_code]))?
         let lit_len = usize.from(LL_BASE[ll_code] + ll_extra)
 
         if (seq_i + 1usize) < num_seq {
-            let ll_add = zr_rbr_read_bits(Slice.sub(Vec.as_slice(self.block_in), stream_start, bsize), inout bit_pos, u32.from(ll_tbl.bits[ll_st]))?
+            let ll_add = zr_rbr_read_bits(Slice.sub(Vec.as_slice(self.block_in), stream_start, bsize), inout rbr_st, u32.from(ll_tbl.bits[ll_st]))?
             ll_st = usize.from(ll_tbl.base[ll_st]) + usize.from(ll_add)
-            let ml_add = zr_rbr_read_bits(Slice.sub(Vec.as_slice(self.block_in), stream_start, bsize), inout bit_pos, u32.from(ml_tbl.bits[ml_st]))?
+            let ml_add = zr_rbr_read_bits(Slice.sub(Vec.as_slice(self.block_in), stream_start, bsize), inout rbr_st, u32.from(ml_tbl.bits[ml_st]))?
             ml_st = usize.from(ml_tbl.base[ml_st]) + usize.from(ml_add)
-            let of_add = zr_rbr_read_bits(Slice.sub(Vec.as_slice(self.block_in), stream_start, bsize), inout bit_pos, u32.from(of_tbl.bits[of_st]))?
+            let of_add = zr_rbr_read_bits(Slice.sub(Vec.as_slice(self.block_in), stream_start, bsize), inout rbr_st, u32.from(of_tbl.bits[of_st]))?
             of_st = usize.from(of_tbl.base[of_st]) + usize.from(of_add)
         }
 
@@ -3975,27 +3970,34 @@ fn zr_decode_compressed_block_ring[R: stream.Read](
         } else if (u64.from(offset) > win_lim) or (offset > wcap) {
             fail stream.IoError.InvalidData
         }
-        for _ in 0usize..match_len {
-            var b: u8 = 0u8
-            if u64.from(offset) <= fprod {
-                let src_idx = (wp + wcap - offset) & wmask
-                b = self.win[src_idx]
-            } else {
-                let back = usize.trunc(u64.from(offset) - fprod)
-                b = self.dict.content[dict_len - back]
+        if (u64.from(offset) <= fprod) and (offset <= wp) and ((wp + match_len) <= wcap) {
+            var wm = Vec.as_mut_slice(inout self.win)
+            zstd_copy_match_in_slice(inout wm, wp, offset, match_len)
+            wp = (wp + match_len) & wmask
+            fprod = fprod + u64.from(match_len)
+        } else {
+            for _ in 0usize..match_len {
+                var b: u8 = 0u8
+                if u64.from(offset) <= fprod {
+                    let src_idx = (wp + wcap - offset) & wmask
+                    b = self.win[src_idx]
+                } else {
+                    let back = usize.trunc(u64.from(offset) - fprod)
+                    b = self.dict.content[dict_len - back]
+                }
+                {
+                    let w = Vec.as_mut_slice(inout self.win)
+                    w[wp] = b
+                }
+                wp = (wp + 1usize) & wmask
+                fprod = fprod + 1u64
             }
-            {
-                let w = Vec.as_mut_slice(inout self.win)
-                w[wp] = b
-            }
-            wp = (wp + 1usize) & wmask
-            fprod = fprod + 1u64
         }
         block_produced = block_produced + match_len
         tot = tot + match_len
     }
 
-    if bit_pos != 0usize {
+    if rbr_st.bits_remaining != 0usize {
         fail stream.IoError.InvalidData
     }
     let rem_lits = total_lits - lit_pos
@@ -4123,7 +4125,7 @@ fn zr_decode_next_block[R: stream.Read](inout self: ZstdReader[R]) fails stream.
                 stream.read_exact(inout self.inner, inout sub)?
             }
             let want_chk = bin.read_u32_le(Slice.as_view(cb.bytes), 0usize)
-            let got_chk = u32.trunc(xxh64_digest(in self.xxh) & 0xFFFFFFFFu64)
+            let got_chk = u32.trunc(xxhash.Xxh64.finish(in self.xxh) & 0xFFFFFFFFu64)
             if got_chk != want_chk {
                 fail stream.IoError.InvalidData
             }
@@ -4142,13 +4144,15 @@ impl[R: stream.Read] stream.Read for ZstdReader[R] {
             if self.out_avail > 0usize {
                 let take = if want < self.out_avail { want } else { self.out_avail }
                 let read_start = (self.win_pos + self.win_cap - self.out_avail) & self.win_mask
-                let wmask = self.win_mask
+                let wcap = self.win_cap
                 {
                     let wv = Vec.as_slice(self.win)
-                    var rp = read_start
-                    for i in 0usize..take {
-                        dst[i] = wv[rp]
-                        rp = (rp + 1usize) & wmask
+                    let first = wcap - read_start
+                    if take <= first {
+                        Slice.copy_at(inout dst, 0usize, wv, read_start, take)
+                    } else {
+                        Slice.copy_at(inout dst, 0usize, wv, read_start, first)
+                        Slice.copy_at(inout dst, first, wv, 0usize, take - first)
                     }
                 }
                 self.out_avail = self.out_avail - take
@@ -4181,13 +4185,13 @@ pub struct ZstdWriter[W] {
     has_dict: bool,
     dict: ZstdDict,
     dict_seeded: bool,
-    xxh: Xxh64State,
+    xxh: xxhash.Xxh64,
     rep1: usize,
     rep2: usize,
     rep3: usize,
-    ll_tbl: FseTable,
-    of_tbl: FseTable,
-    ml_tbl: FseTable,
+    ll_ct: FseCTable,
+    of_ct: FseCTable,
+    ml_ct: FseCTable,
     total_in: u64,
     finished: bool,
 }
@@ -4242,7 +4246,7 @@ fn zw_emit_block[W: stream.Write](inout self: ZstdWriter[W], is_last: bool) need
 
     if self.checksum_enabled {
         var xxh_copy = self.xxh
-        xxh64_update(inout xxh_copy, Vec.as_slice(self.buf))
+        xxhash.Xxh64.update(inout xxh_copy, Vec.as_slice(self.buf))
         self.xxh = xxh_copy
     }
 
@@ -4286,9 +4290,9 @@ fn zw_emit_block[W: stream.Write](inout self: ZstdWriter[W], is_last: bool) need
         }
         let work_view: view [u8] = if use_dict_now { Vec.as_slice(work_buf) } else { Vec.as_slice(self.buf) }
 
-        let ll_t = self.ll_tbl
-        let of_t = self.of_tbl
-        let ml_t = self.ml_tbl
+        let ll_c = self.ll_ct
+        let of_c = self.of_ct
+        let ml_c = self.ml_ct
         var r1 = self.rep1
         var r2 = self.rep2
         var r3 = self.rep3
@@ -4298,9 +4302,9 @@ fn zw_emit_block[W: stream.Write](inout self: ZstdWriter[W], is_last: bool) need
             block_start + blen,
             inout head,
             inout prev,
-            in ll_t,
-            in of_t,
-            in ml_t,
+            in ll_c,
+            in of_c,
+            in ml_c,
             params,
             win_cap,
             inout r1,
@@ -4331,6 +4335,9 @@ impl[W: stream.Write] ZstdWriter[W] {
         let ll_tbl = fse_build_predef_ll() catch |_| FseTable.{ ..zeroed }
         let of_tbl = fse_build_predef_of() catch |_| FseTable.{ ..zeroed }
         let ml_tbl = fse_build_predef_ml() catch |_| FseTable.{ ..zeroed }
+        let ll_ct = fse_build_ctable(in ll_tbl)
+        let of_ct = fse_build_ctable(in of_tbl)
+        let ml_ct = fse_build_ctable(in ml_tbl)
         Self.{
             inner: move inner,
             buf: Vec.[u8].with_capacity(MAX_BLOCK_SIZE),
@@ -4340,13 +4347,13 @@ impl[W: stream.Write] ZstdWriter[W] {
             has_dict: false,
             dict: ZstdDict.empty(),
             dict_seeded: false,
-            xxh: xxh64_init(0u64),
+            xxh: xxhash.Xxh64.new(0u64),
             rep1: 1usize,
             rep2: 4usize,
             rep3: 8usize,
-            ll_tbl: ll_tbl,
-            of_tbl: of_tbl,
-            ml_tbl: ml_tbl,
+            ll_ct: ll_ct,
+            of_ct: of_ct,
+            ml_ct: ml_ct,
             total_in: 0u64,
             finished: false,
         }
@@ -4402,7 +4409,7 @@ impl[W: stream.Write] ZstdWriter[W] {
         if !s.finished {
             zw_emit_block(inout s, true)?
             if s.checksum_enabled {
-                let chk = u32.trunc(xxh64_digest(in s.xxh) & 0xFFFFFFFFu64)
+                let chk = u32.trunc(xxhash.Xxh64.finish(in s.xxh) & 0xFFFFFFFFu64)
                 var cb = ZstdSmallBuf8.{ ..zeroed }
                 {
                     var ms = Slice.as_mut(inout cb.bytes)
@@ -4476,7 +4483,7 @@ fn bytes_eq(a: view [u8], b: view [u8]) -> bool {
 
 test "xxhash64 standard vectors" {
     assert(xxhash64("", 0u64) == 0xEF46DB3751D8E999u64)
-    assert(xxhash64("", PRIME64_1) == 0x6EC6D05F61C7E7A7u64)
+    assert(xxhash64("", 0x9E3779B185EBCA87u64) == 0x6EC6D05F61C7E7A7u64)
     assert(xxhash64("a", 0u64) == 0xD24EC4F1A98C6E5Bu64)
     assert(xxhash64("abc", 0u64) == 0x44BC2CF5AD770999u64)
     assert(xxhash64("123456789", 0u64) == 0x8CB841DB40E6AE83u64)
@@ -4725,12 +4732,12 @@ test "streaming ZstdWriter and ZstdReader multi-chunk flush limit checksum and l
     with Alloc = ta {
         // Verify incremental xxHash64 matches one-shot xxhash64 across chunk boundaries.
         let sample = "0123456789abcdef0123456789abcdef0123456789"
-        var xs = xxh64_init(12345u64)
-        xxh64_update(inout xs, Slice.sub(sample, 0usize, 5usize))
-        xxh64_update(inout xs, Slice.sub(sample, 5usize, 19usize))
-        xxh64_update(inout xs, Slice.sub(sample, 19usize, 37usize))
-        xxh64_update(inout xs, Slice.sub(sample, 37usize, 42usize))
-        assert(xxh64_digest(in xs) == xxhash64(sample, 12345u64))
+        var xs = xxhash.Xxh64.new(12345u64)
+        xxhash.Xxh64.update(inout xs, Slice.sub(sample, 0usize, 5usize))
+        xxhash.Xxh64.update(inout xs, Slice.sub(sample, 5usize, 19usize))
+        xxhash.Xxh64.update(inout xs, Slice.sub(sample, 19usize, 37usize))
+        xxhash.Xxh64.update(inout xs, Slice.sub(sample, 37usize, 42usize))
+        assert(xxhash.Xxh64.finish(in xs) == xxhash64(sample, 12345u64))
 
         // Multi-chunk streaming ZstdWriter with flush and checksum.
         var payload = Vec.[u8].with_capacity(4096usize)
@@ -5039,6 +5046,197 @@ test "zstd levels 1..=19 skippable size_hint raw and formatted dicts and streami
         var cf_big_out = Vec.[u8].new()
         let _ = (stream.read_to_end(inout zr_big, inout cf_big_out) catch |_| 0usize)
         assert(bytes_eq(Vec.as_slice(cf_big_out), Vec.as_slice(cf_oneshot)))
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| assert(false))
+}
+
+struct ZstdSmallChunkReader {
+    data: Vec[u8],
+    pos: usize,
+    step: usize,
+}
+
+impl stream.Read for ZstdSmallChunkReader {
+    fn read(inout self: Self, inout dst: view mut [u8]) -> usize fails stream.IoError {
+        let total = Vec.len(self.data)
+        if (self.pos >= total) or (Slice.len(dst) == 0usize) {
+            return 0usize
+        }
+        let avail = total - self.pos
+        var take = if avail < self.step { avail } else { self.step }
+        if Slice.len(dst) < take {
+            take = Slice.len(dst)
+        }
+        Slice.copy_at(inout dst, 0usize, Vec.as_slice(self.data), self.pos, take)
+        self.pos = self.pos + take
+        take
+    }
+}
+
+fn verify_fse_ctable_exact(in tbl: FseTable) {
+    let ct = fse_build_ctable(in tbl)
+    let table_size = usize.from(1u32 << tbl.acc_log)
+    for s in 0usize..64usize {
+        if ct.sym_cnt[s] == 0u16 {
+            continue
+        }
+        assert(usize.from(tbl.sym[usize.from(ct.sym_first_state[s])]) == s)
+        for target in 0usize..table_size {
+            let step = fse_encode_step(in ct, s, u32.trunc(target))
+            let ps = usize.from(step.prev_state)
+            assert(usize.from(tbl.sym[ps]) == s)
+            assert(u32.from(tbl.bits[ps]) == step.nb_bits)
+            let decoded_next = usize.from(tbl.base[ps]) + usize.from(step.bits_val)
+            assert(decoded_next == target)
+        }
+    }
+}
+
+test "zstd fse ctable invariant huffman streams overlaps large multi-block streaming and errors" {
+    var ta = mem.TestingAllocator.with_capacity(33554432usize, 32768usize)
+    with Alloc = ta {
+        // Verifies FseCTable invertibility against decoder FseTable across predefined and RLE tables.
+        let ll_t = fse_build_predef_ll() catch |_| FseTable.{ ..zeroed }
+        let of_t = fse_build_predef_of() catch |_| FseTable.{ ..zeroed }
+        let ml_t = fse_build_predef_ml() catch |_| FseTable.{ ..zeroed }
+        let rle_t = fse_build_rle(7u8)
+        verify_fse_ctable_exact(in ll_t)
+        verify_fse_ctable_exact(in of_t)
+        verify_fse_ctable_exact(in ml_t)
+        verify_fse_ctable_exact(in rle_t)
+
+        // Exercises 1-stream (< 1024 B) and 4-stream (>= 1024 B, non-multiple of 4) Huffman literal blocks.
+        let huff_sizes: [usize; 5] = [64usize, 513usize, 1025usize, 1027usize, 4099usize]
+        for hi in 0usize..5usize {
+            let sz = huff_sizes[hi]
+            var hbuf = Vec.[u8].with_capacity(sz)
+            var rng: u32 = 0x2468ACE1u32 +% u32.trunc(hi * 997usize)
+            for k in 0usize..sz {
+                rng = (rng *% 1664525u32) +% 1013904223u32
+                let pick = (rng >> 24u32) % 100u32
+                let ch: u8 = if pick < 55u32 {
+                    'e'
+                } else if pick < 80u32 {
+                    't'
+                } else if pick < 92u32 {
+                    'a'
+                } else {
+                    u8.trunc(97usize + (k % 12usize))
+                }
+                Vec.push(inout hbuf, ch)
+            }
+            let hv = Vec.as_slice(hbuf)
+            let comp = compress_with_checksum(hv)
+            let dec = decompress(Vec.as_slice(comp)) catch |_| {
+                assert(false)
+                Vec.[u8].new()
+            }
+            assert(bytes_eq(Vec.as_slice(dec), hv))
+
+            // Verifies streaming ZstdReader fed 3-byte chunks decodes identically.
+            var comp_copy = Vec.[u8].with_capacity(Vec.len(comp))
+            Vec.extend_from_slice(inout comp_copy, Vec.as_slice(comp))
+            var cr = ZstdSmallChunkReader.{ data: move comp_copy, pos: 0usize, step: 3usize }
+            var zr = ZstdReader.[ZstdSmallChunkReader].new(move cr)
+            var sdec = Vec.[u8].new()
+            let _ = (stream.read_to_end(inout zr, inout sdec) catch |_| {
+                assert(false)
+                0usize
+            })
+            assert(bytes_eq(Vec.as_slice(sdec), hv))
+        }
+
+        // Exercises overlapping match offsets (1, 2, 3, 7) and non-overlapping matches inside compressed blocks.
+        var ov_in = Vec.[u8].with_capacity(4096usize)
+        for _ in 0usize..120usize {
+            Vec.push(inout ov_in, 'Q')
+        }
+        for _ in 0usize..90usize {
+            Vec.extend_from_slice(inout ov_in, "ab")
+        }
+        for _ in 0usize..80usize {
+            Vec.extend_from_slice(inout ov_in, "xyz")
+        }
+        for _ in 0usize..70usize {
+            Vec.extend_from_slice(inout ov_in, "0123456")
+        }
+        Vec.extend_from_slice(inout ov_in, "|unique_sep|")
+        for _ in 0usize..12usize {
+            Vec.extend_from_slice(inout ov_in, "0123456xyzabQ")
+        }
+        let ov_v = Vec.as_slice(ov_in)
+        let ov_c = compress_with_checksum(ov_v)
+        assert(Vec.len(ov_c) < (Slice.len(ov_v) / 2usize))
+        let ov_d = decompress(Vec.as_slice(ov_c)) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        assert(bytes_eq(Vec.as_slice(ov_d), ov_v))
+
+        // Exercises large > 128 KiB multi-block payload with checksum and small-chunk streaming decode.
+        var large_in = Vec.[u8].with_capacity(170000usize)
+        var lrng: u32 = 0x517CC1B7u32
+        for li in 0usize..2400usize {
+            Vec.extend_from_slice(inout large_in, "row_")
+            Vec.push(inout large_in, u8.trunc(48usize + ((li / 100usize) % 10usize)))
+            Vec.push(inout large_in, u8.trunc(48usize + ((li / 10usize) % 10usize)))
+            Vec.push(inout large_in, u8.trunc(48usize + (li % 10usize)))
+            Vec.extend_from_slice(inout large_in, ": alpha_beta_gamma_delta_")
+            for _ in 0usize..16usize {
+                lrng = (lrng *% 1664525u32) +% 1013904223u32
+                Vec.push(inout large_in, u8.trunc(97usize + usize.from((lrng >> 24u32) % 8u32)))
+            }
+            Vec.extend_from_slice(inout large_in, "____tail____\n")
+        }
+        let lv = Vec.as_slice(large_in)
+        assert(Slice.len(lv) > MAX_BLOCK_SIZE)
+        let large_c = compress_with_checksum(lv)
+        let want_chk = u32.trunc(xxhash64(lv, 0u64) & 0xFFFFFFFFu64)
+        let got_trailer = bin.read_u32_le(Vec.as_slice(large_c), Vec.len(large_c) - 4usize)
+        assert(got_trailer == want_chk)
+
+        let large_d = decompress(Vec.as_slice(large_c)) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        assert(bytes_eq(Vec.as_slice(large_d), lv))
+
+        var large_c_copy = Vec.[u8].with_capacity(Vec.len(large_c))
+        Vec.extend_from_slice(inout large_c_copy, Vec.as_slice(large_c))
+        var lcr = ZstdSmallChunkReader.{ data: move large_c_copy, pos: 0usize, step: 7usize }
+        var lzr = ZstdReader.[ZstdSmallChunkReader].new(move lcr)
+        var large_sd = Vec.[u8].new()
+        let _ = (stream.read_to_end(inout lzr, inout large_sd) catch |_| {
+            assert(false)
+            0usize
+        })
+        assert(bytes_eq(Vec.as_slice(large_sd), lv))
+
+        // Rejects corrupt reverse bitstream with zero final byte (missing sentinel bit).
+        var bad_sentinel = Vec.[u8].new()
+        push_u32_le(inout bad_sentinel, ZSTD_MAGIC)
+        Vec.push(inout bad_sentinel, 0x20u8)
+        Vec.push(inout bad_sentinel, 8u8)
+        push_u24_le(inout bad_sentinel, 1u32 | (2u32 << 1u32) | (7u32 << 3u32))
+        Vec.push(inout bad_sentinel, 0x00u8)
+        Vec.push(inout bad_sentinel, 0x01u8)
+        Vec.push(inout bad_sentinel, 0x54u8)
+        Vec.push(inout bad_sentinel, 0x00u8)
+        Vec.push(inout bad_sentinel, 0x00u8)
+        Vec.push(inout bad_sentinel, 0x00u8)
+        Vec.push(inout bad_sentinel, 0x00u8)
+        var saw_bad_sent = false
+        let _ = decompress(Vec.as_slice(bad_sentinel)) catch |e| {
+            match e {
+                .CorruptData => { saw_bad_sent = true },
+                _ => assert(false),
+            }
+            Vec.[u8].new()
+        }
+        assert(saw_bad_sent)
     }
     let st = mem.TestingAllocator.stats(in ta)
     assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
