@@ -27,32 +27,32 @@ std::string moduleFilterForRelPath(std::string_view relPath)
 
 constexpr const char* kPortableModules[] = {
     "net/addr.stria",
-    "mime.stria",
-    "url.stria",
-    "ws.stria",
+    "http/mime.stria",
+    "http/url.stria",
+    "net/ws.stria",
 };
 
 #if defined(__linux__) && defined(__x86_64__)
 constexpr const char* kLinuxModules[] = {
-    "dns.stria",     "http.stria",     "http/client.stria", "net/tcp.stria",
+    "net/dns.stria", "http.stria",     "http/client.stria", "net/tcp.stria",
     "net/udp.stria", "net/unix.stria", "net/resolve.stria", "net.stria",
 };
 
 constexpr const char* kAllModules[] = {
-    "net/addr.stria", "net/tcp.stria", "net/udp.stria", "net/unix.stria", "net/resolve.stria", "net.stria",
-    "mime.stria",     "url.stria",     "dns.stria",     "http.stria",     "http/client.stria", "ws.stria",
+    "net/addr.stria",  "net/tcp.stria",  "net/udp.stria", "net/unix.stria", "net/resolve.stria", "net.stria",
+    "http/mime.stria", "http/url.stria", "net/dns.stria", "http.stria",     "http/client.stria", "net/ws.stria",
 };
 
 constexpr std::string_view kCombinedMainSrc = R"(
 module main
 
-import std/dns as dns
 import std/http as http
+import std/http/url as url
 import std/net/addr as addr
+import std/net/dns as dns
 import std/net/tcp as tcp
 import std/net/udp as udp
-import std/url as url
-import std/ws as ws
+import std/net/ws as ws
 
 @flat
 struct DnsBuf {
@@ -350,12 +350,12 @@ constexpr std::string_view kHttpRegexAndStableDomMainSrc = R"stria(
 module main
 
 import std/collections/stable_vec as svec
+import std/encoding/toml as toml
 import std/http as http
 import std/json/doc as jdoc
 import std/json/format as jfmt
 import std/json/parse as jparse
 import std/regex as regex
-import std/toml as toml
 
 fn main() needs Alloc {
     // 1. std/http literal and linear-time std/regex routing with full-path anchoring and RFC 9112 targets.
@@ -499,7 +499,7 @@ fn main() needs Alloc {
         .None => assert(false),
     }
 
-    // 3. std/toml StableVec-backed multi-chunk DOM parse and format round-trip.
+    // 3. std/encoding/toml StableVec-backed multi-chunk DOM parse and format round-trip.
     var toml_src = String.with_capacity(2048usize)
     String.push_str(inout toml_src, "[routes]\n")
     for i in 0usize..80usize {
@@ -534,11 +534,11 @@ fn main() needs Alloc {
 constexpr std::string_view kIpv6DnsHttpMimeMainSrc = R"stria(
 module main
 
-import std/dns as dns
 import std/http as http
+import std/http/mime as mime
 import std/io/stream as stream
-import std/mime as mime
 import std/net/addr as addr
+import std/net/dns as dns
 import std/traits as traits
 
 fn assert_str_eq(s: String, expected: Str) {
@@ -602,7 +602,7 @@ fn main() needs Alloc {
     assert((Vec.len(rcfg.nameservers) == 2usize) and (Vec.len(rcfg.search) == 1usize))
     assert((rcfg.ndots == 2u32) and (rcfg.timeout_secs == 3u32) and (rcfg.attempts == 4u32))
 
-    // 3. std/mime MediaType and RFC 7578 multipart/form-data streaming round-trip.
+    // 3. std/http/mime MediaType and RFC 7578 multipart/form-data streaming round-trip.
     var mt = mime.MediaType.parse("Text/Plain; Charset=\"utf-8\"") catch |_| {
         assert(false)
         return
@@ -1072,14 +1072,14 @@ import std/crypto/tls13 as tls13
 import std/crypto/x509 as x509
 import std/http as http
 import std/http/client as http_client
+import std/http/url as url
 import std/io/stream as stream
 import std/net/addr as addr
 import std/net/tcp as tcp
+import std/net/ws as ws
 import std/os/linux as linux
 import std/rand/csprng as csprng
 import std/time/civil as civil
-import std/url as url
-import std/ws as ws
 
 struct E2eWsMemStream {
     rx: Vec[u8],

@@ -33,8 +33,8 @@ const std::vector<std::string>& crossOsTargets()
 const std::vector<std::string>& checkMatrixModules()
 {
     static const std::vector<std::string> kModules = {
-        "toml.stria",
-        "bigint.stria",
+        "encoding/toml.stria",
+        "math/bigint.stria",
     };
     return kModules;
 }
@@ -83,13 +83,13 @@ const char* endToEndSpecSource()
     return R"(
 module std_spec_toml_sync_bigint_e2e
 
-import std/bigint as bigint
+import std/encoding/toml as toml
 import std/io/stream as stream
+import std/math/bigint as bigint
 import std/mem as mem
 import std/sync/atomic as atomic
 import std/sync/mutex as mutex
 import std/sync/thread as thread
-import std/toml as toml
 
 struct BuilderWorker {
     out_tid: ArcBox[Atomic[u64]],
@@ -475,7 +475,8 @@ TEST(StdSpecTomlSyncBigintTest, SelfHostInlineTestsPassForTomlSyncAndBigint)
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
 
     const std::filesystem::path stdRoot = std::filesystem::path(STRIA_SOURCE_DIR) / "std";
-    // toml.stria and bigint.stria inline tests already run under selfHost->native in StdUnicodeTomlBigintTest.
+    // encoding/toml.stria and math/bigint.stria inline tests already run under selfHost->native in
+    // StdUnicodeTomlBigintTest.
     const auto& mods = syncInlineTestModules();
     const ProcResult res = StriaSelfHost::runStdModuleBatchInlineTests(selfHost->native.string(), stdRoot, mods,
                                                                        {"--backend=native"}, {}, true);

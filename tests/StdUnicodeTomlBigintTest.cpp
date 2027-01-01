@@ -27,21 +27,21 @@ std::string moduleFilterForRelPath(std::string_view relPath)
 }
 
 constexpr const char* kPortableModules[] = {
-    "unicode/width.stria",    "unicode/case.stria", "unicode/grapheme.stria", "utf16.stria", "encoding/base32.stria",
-    "encoding/percent.stria", "toml.stria",         "bigint.stria",
+    "unicode/width.stria",   "unicode/case.stria",     "unicode/grapheme.stria", "text/utf16.stria",
+    "encoding/base32.stria", "encoding/percent.stria", "encoding/toml.stria",    "math/bigint.stria",
 };
 
 constexpr std::string_view kCombinedMainSrc = R"(
 module main
 
-import std/bigint as bigint
 import std/encoding/base32 as base32
 import std/encoding/percent as percent
-import std/toml as toml
+import std/encoding/toml as toml
+import std/math/bigint as bigint
+import std/text/utf16 as utf16
 import std/unicode/case as ucase
 import std/unicode/grapheme as grapheme
 import std/unicode/width as width
-import std/utf16 as utf16
 
 fn main() needs Alloc {
     // Parse a TOML configuration containing Unicode, encoded fields, and a 128-bit modulus.
@@ -691,16 +691,16 @@ TEST(StdUnicodeTomlBigintTest, StdRegexCompleteDualCompilerParity)
 }
 
 constexpr const char* kJsonTomlModules[] = {
-    "json/doc.stria", "json/parse.stria", "json/format.stria", "json.stria", "toml.stria",
+    "json/doc.stria", "json/parse.stria", "json/format.stria", "json.stria", "encoding/toml.stria",
 };
 
 constexpr std::string_view kJsonTomlCompleteParitySrc = R"stria(
 module main
 
+import std/encoding/toml as toml
 import std/io/stream as stream
 import std/json as json
 import std/mem as mem
-import std/toml as toml
 
 fn main() needs Alloc {
     var ta = mem.TestingAllocator.new()

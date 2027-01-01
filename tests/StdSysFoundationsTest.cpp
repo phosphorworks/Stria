@@ -2095,6 +2095,7 @@ module main
 
 import std/compress/deflate as deflate
 import std/compress/gzip as gzip
+import std/encoding/toml as toml
 import std/http as http
 import std/io as io
 import std/json/doc as jdoc
@@ -2102,7 +2103,6 @@ import std/json/format as jfmt
 import std/json/parse as jparse
 import std/mem as mem
 import std/regex as regex
-import std/toml as toml
 
 fn assert_clean_ta(in ta: mem.TestingAllocator) {
     let st = mem.TestingAllocator.stats(in ta)
@@ -2428,7 +2428,7 @@ fn verify_all_modules() needs Alloc {
     assert(fba_st.live_allocs == 0usize)
     assert(fba_st.live_bytes == 0usize)
 
-    // 2. std/toml (valid + malformed)
+    // 2. std/encoding/toml (valid + malformed)
     mem.TestingAllocator.reset(inout ta)
     let t_ok: bool = {
         with Alloc = ta {

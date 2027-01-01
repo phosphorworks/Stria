@@ -46,9 +46,9 @@ std::string stdDirStr()
 }
 
 constexpr const char* kConformanceModules[] = {
-    "dns.stria",  "net/resolve.stria", "http.stria",         "http/client.stria",
-    "uuid.stria", "time/civil.stria",  "encoding/pem.stria", "compress/lz4.stria",
-    "mime.stria", "sync/thread.stria", "sync/channel.stria", "bigint.stria",
+    "net/dns.stria",   "net/resolve.stria", "http.stria",         "http/client.stria",
+    "uuid.stria",      "time/civil.stria",  "encoding/pem.stria", "compress/lz4.stria",
+    "http/mime.stria", "sync/thread.stria", "sync/channel.stria", "math/bigint.stria",
 };
 
 constexpr const char* kAllSevenTargetTriples[] = {
@@ -72,14 +72,14 @@ constexpr OsTargetCheck kOsModuleChecks[] = {
 constexpr std::string_view kCombinedConformanceProgram = R"stria(
 module main
 
-import std/bigint as bigint
 import std/compress/lz4 as lz4
-import std/dns as dns
 import std/encoding/pem as pem
 import std/http as http
+import std/http/mime as mime
 import std/io as io
 import std/io/stream as stream
-import std/mime as mime
+import std/math/bigint as bigint
+import std/net/dns as dns
 import std/sync/arc as arc
 import std/sync/channel as channel
 import std/sync/thread as thread

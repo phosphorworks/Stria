@@ -64,7 +64,7 @@ TEST(StdCoreFoundationsTest, NewStdModulesPassStriaTest)
 #endif
 
     const char* portableModules[] = {
-        "strconv.stria",
+        "text/strconv.stria",
         "traits.stria",
         "io/stream.stria",
         "fmt.stria",
@@ -418,7 +418,7 @@ TEST(StdCoreFoundationsTest, SelfHostNativeTypechecksAllNewStdModules)
 
     const char* modules[] = {
         "os/linux.stria",
-        "strconv.stria",
+        "text/strconv.stria",
         "traits.stria",
         "io/stream.stria",
         "io/fd.stria",
@@ -682,7 +682,7 @@ import std/fmt as fmt
 import std/hash/fnv as fnv
 import std/io/stream as stream
 import std/mem as mem
-import std/strconv as strconv
+import std/text/strconv as strconv
 import std/traits as traits
 
 @flat

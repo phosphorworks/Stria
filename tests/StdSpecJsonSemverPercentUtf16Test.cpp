@@ -24,7 +24,7 @@ std::string stdDirStr()
 
 constexpr const char* kSpecModules[] = {
     "json/doc.stria",        "json/parse.stria",       "json/patch.stria", "json.stria",
-    "encoding/semver.stria", "encoding/percent.stria", "utf16.stria",      "unicode/grapheme.stria",
+    "encoding/semver.stria", "encoding/percent.stria", "text/utf16.stria", "unicode/grapheme.stria",
 };
 
 constexpr const char* kSevenTargets[] = {
@@ -39,9 +39,9 @@ import std/encoding/percent as percent
 import std/encoding/semver as semver
 import std/json as json
 import std/mem as mem
+import std/text/utf16 as utf16
 import std/traits as traits
 import std/unicode/grapheme as grapheme
-import std/utf16 as utf16
 
 fn verify_json_spec() needs Alloc {
     // 1. Duplicate-key policy (LastWins, FirstWins, Reject) on small and hash-indexed objects.

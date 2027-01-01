@@ -71,7 +71,7 @@ void emitChunkedHexDecode(std::ostringstream& out, std::string_view varName, std
 constexpr const char* kTargetModules[] = {
     "compress/lz4.stria",
     "encoding/csv.stria",
-    "mime.stria",
+    "http/mime.stria",
     "time/civil.stria",
 };
 
@@ -86,9 +86,9 @@ import std/compress as compress
 import std/compress/lz4 as lz4
 import std/encoding/bin as bin
 import std/encoding/csv as csv
+import std/http/mime as mime
 import std/io/stream as stream
 import std/mem as mem
-import std/mime as mime
 import std/time/civil as civil
 import std/time/duration as duration
 import std/traits as traits

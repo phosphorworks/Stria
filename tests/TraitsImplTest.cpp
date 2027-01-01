@@ -352,7 +352,7 @@ import std/math/mat as mat
 import std/math/scalar as scalar
 import std/time/duration as duration
 import std/net/addr as addr
-import std/bigint as bigint
+import std/math/bigint as bigint
 
 @flat
 struct UserKey {
@@ -470,7 +470,7 @@ fn main() -> i32 needs Alloc {
     assert(scalar.clamp_ord.[i32](15, 0, 10) == 10)
     assert(scalar.approx_eq.[f32](scalar.hypot.[f32](3.0f32, 4.0f32), 5.0f32, 1.0e-5f32))
 
-    // std/time/duration, std/net/addr, and std/bigint trait impls.
+    // std/time/duration, std/net/addr, and std/math/bigint trait impls.
     let d1 = duration.Duration.from_millis(250u64)
     let d2 = duration.Duration.from_secs(1u64)
     assert(duration.Duration.cmp(in d1, in d2) < 0)
@@ -1438,8 +1438,8 @@ TEST(TraitsImplTest, StdTraitsUnitTestsPass)
         "math/mat.stria",
         "time/duration.stria",
         "net/addr.stria",
-        "bigint.stria",
-        "url.stria",
+        "math/bigint.stria",
+        "http/url.stria",
     };
     const ProcResult res = StriaSelfHost::runStdModuleBatchInlineTests(STRIA_BIN_PATH, stdDir, stdModules);
     ASSERT_EQ(res.exitCode, 0) << "stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
