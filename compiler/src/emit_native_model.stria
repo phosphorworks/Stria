@@ -3803,3 +3803,314 @@ pub fn new_native_emitter(
 ) -> NativeEmitter needs Alloc {
     new_native_emitter_for_os(sr, inline_info, TARGET_OS_LINUX)
 }
+
+// SysV AMD64 C-ABI eightbyte classification tags shared by AST and LIR call lowering.
+pub const CABI_NO_CLASS: u8 = 0u8
+pub const CABI_INTEGER: u8 = 1u8
+pub const CABI_SSE: u8 = 2u8
+pub const CABI_MEMORY: u8 = 3u8
+pub const CABI_SSEUP: u8 = 4u8
+
+@flat
+pub struct CAbiAggClass {
+    is_mem: bool,
+    eb0: u8,
+    eb1: u8,
+    n_eb: u8,
+    size: u64,
+    align: u64,
+}
+
+fn cabi_merge_class(a: u8, b: u8) -> u8 {
+    if a == b { return a }
+    if a == CABI_NO_CLASS { return b }
+    if b == CABI_NO_CLASS { return a }
+    if (a == CABI_MEMORY) or (b == CABI_MEMORY) { return CABI_MEMORY }
+    if (a == CABI_INTEGER) or (b == CABI_INTEGER) { return CABI_INTEGER }
+    CABI_SSE
+}
+
+fn cabi_update_eb(eb_idx: u64, cls: u8, inout eb0: u8, inout eb1: u8) {
+    if eb_idx == 0u64 {
+        eb0 = cabi_merge_class(eb0, cls)
+    } else if eb_idx == 1u64 {
+        eb1 = cabi_merge_class(eb1, cls)
+    }
+}
+
+fn cabi_classify_field_rec(
+    in tp: types.TypePool,
+    tid: u32,
+    base_off: u64,
+    inout eb0: u8,
+    inout eb1: u8,
+    depth: u32,
+) -> bool needs Alloc {
+    if depth > 32u32 {
+        return false
+    }
+    let u = unwrap_distinct(tp, tid)
+    let sz = type_size(tp, u)
+    if sz == 0u64 {
+        return true
+    }
+    if (base_off + sz) > 16u64 {
+        return false
+    }
+    let k = types.kind_of(tp, u)
+    if (k == types.TK_F32) or (k == types.TK_F64) {
+        if (base_off % sz) != 0u64 {
+            return false
+        }
+        cabi_update_eb(base_off / 8u64, CABI_SSE, inout eb0, inout eb1)
+        return true
+    }
+    if k == types.TK_SIMD_VEC {
+        let al = type_align(tp, u)
+        if (al > 1u64) and ((base_off % al) != 0u64) {
+            return false
+        }
+        if sz == 8u64 {
+            cabi_update_eb(base_off / 8u64, CABI_SSE, inout eb0, inout eb1)
+            return true
+        }
+        if (sz == 16u64) and (base_off == 0u64) {
+            cabi_update_eb(0u64, CABI_SSE, inout eb0, inout eb1)
+            cabi_update_eb(1u64, CABI_SSEUP, inout eb0, inout eb1)
+            return true
+        }
+        return false
+    }
+    if (k == types.TK_I128) or (k == types.TK_U128) {
+        let al = type_align(tp, u)
+        if (base_off % al) != 0u64 {
+            return false
+        }
+        cabi_update_eb(base_off / 8u64, CABI_INTEGER, inout eb0, inout eb1)
+        cabi_update_eb((base_off + 8u64) / 8u64, CABI_INTEGER, inout eb0, inout eb1)
+        return true
+    }
+    if is_scalar_gp(tp, u) {
+        let al = type_align(tp, u)
+        if (al > 1u64) and ((base_off % al) != 0u64) {
+            return false
+        }
+        let eb_lo = base_off / 8u64
+        let eb_hi = (base_off + sz - 1u64) / 8u64
+        cabi_update_eb(eb_lo, CABI_INTEGER, inout eb0, inout eb1)
+        if eb_hi != eb_lo {
+            cabi_update_eb(eb_hi, CABI_INTEGER, inout eb0, inout eb1)
+        }
+        return true
+    }
+    if k == types.TK_ARRAY {
+        let ap = usize.from(types.payload_of(tp, u))
+        let elem = tp.arrays[ap].elem
+        let cnt = tp.arrays[ap].length
+        let es = type_size(tp, elem)
+        for i in 0u64..cnt {
+            if !cabi_classify_field_rec(tp, elem, base_off + (i * es), inout eb0, inout eb1, depth + 1u32) {
+                return false
+            }
+        }
+        return true
+    }
+    if k == types.TK_STRUCT {
+        let sp = usize.from(types.payload_of(tp, u))
+        let sl = types.struct_layout_of(tp, u)
+        if !sl.valid {
+            return false
+        }
+        let fn_len = Vec.len(tp.structs[sp].fields)
+        if (fn_len == 0usize) and (!tp.structs[sp].is_extern_c) {
+            cabi_update_eb(base_off / 8u64, CABI_INTEGER, inout eb0, inout eb1)
+            return true
+        }
+        for fi in 0usize..fn_len {
+            let foff = if tp.structs[sp].is_union { 0u64 } else { sl.fields[fi].byte_offset }
+            if !cabi_classify_field_rec(tp, tp.structs[sp].fields[fi].ty, base_off + foff, inout eb0, inout eb1, depth + 1u32) {
+                return false
+            }
+        }
+        return true
+    }
+    if k == types.TK_TUPLE {
+        let tpp = usize.from(types.payload_of(tp, u))
+        let en = Vec.len(tp.tuples[tpp].elems)
+        var off: u64 = 0u64
+        for ei in 0usize..en {
+            let ety = tp.tuples[tpp].elems[ei]
+            let eal = type_align(tp, ety)
+            off = align_up_u64(off, eal)
+            if !cabi_classify_field_rec(tp, ety, base_off + off, inout eb0, inout eb1, depth + 1u32) {
+                return false
+            }
+            off = off + type_size(tp, ety)
+        }
+        return true
+    }
+    false
+}
+
+pub fn classify_cabi_agg(in tp: types.TypePool, ty: u32) -> CAbiAggClass needs Alloc {
+    let u = unwrap_distinct(tp, ty)
+    let sz = type_size(tp, u)
+    let al = type_align(tp, u)
+    if (sz == 0u64) or (sz > 16u64) {
+        return CAbiAggClass.{ is_mem: sz > 16u64, eb0: CABI_NO_CLASS, eb1: CABI_NO_CLASS, n_eb: 0u8, size: sz, align: al }
+    }
+    var eb0 = CABI_NO_CLASS
+    var eb1 = CABI_NO_CLASS
+    let ok = cabi_classify_field_rec(tp, u, 0u64, inout eb0, inout eb1, 0u32)
+    if (!ok) or (eb0 == CABI_MEMORY) or (eb1 == CABI_MEMORY) {
+        return CAbiAggClass.{ is_mem: true, eb0: CABI_MEMORY, eb1: CABI_MEMORY, n_eb: 0u8, size: sz, align: al }
+    }
+    if (eb1 == CABI_SSEUP) and (eb0 != CABI_SSE) {
+        eb1 = CABI_SSE
+    }
+    let n_eb: u8 = if sz <= 8u64 { 1u8 } else { 2u8 }
+    CAbiAggClass.{ is_mem: false, eb0: eb0, eb1: eb1, n_eb: n_eb, size: sz, align: al }
+}
+
+pub fn emit_cabi_extend_gp_rax(inout em: NativeEmitter, in tp: types.TypePool, ty: u32, is_ret: bool) needs Alloc {
+    let u = unwrap_distinct(tp, ty)
+    let k = types.kind_of(tp, u)
+    if k == types.TK_BOOL {
+        x86_64.movzx_r64_r8(inout em.cb, x86_64.RAX, x86_64.RAX)
+        if is_ret {
+            x86_64.test_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+            x86_64.setcc(inout em.cb, x86_64.CC_NE, x86_64.RAX)
+            x86_64.movzx_r64_r8(inout em.cb, x86_64.RAX, x86_64.RAX)
+        }
+    } else if k == types.TK_U8 {
+        x86_64.movzx_r64_r8(inout em.cb, x86_64.RAX, x86_64.RAX)
+    } else if k == types.TK_I8 {
+        x86_64.movsx_r64_r8(inout em.cb, x86_64.RAX, x86_64.RAX)
+    } else if k == types.TK_U16 {
+        x86_64.movzx_r64_r16(inout em.cb, x86_64.RAX, x86_64.RAX)
+    } else if k == types.TK_I16 {
+        x86_64.movsx_r64_r16(inout em.cb, x86_64.RAX, x86_64.RAX)
+    } else if k == types.TK_U32 {
+        x86_64.mov_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+    } else if k == types.TK_ENUM {
+        let ep = usize.from(types.payload_of(tp, u))
+        if tp.enums[ep].is_open_extern_c {
+            x86_64.movsx_r64_r32(inout em.cb, x86_64.RAX, x86_64.RAX)
+        } else {
+            x86_64.mov_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+        }
+    } else if k == types.TK_I32 {
+        x86_64.movsx_r64_r32(inout em.cb, x86_64.RAX, x86_64.RAX)
+    }
+}
+
+// Returns true when an AST subtree invokes capability cid directly or through a callee.
+pub fn node_uses_cap(in pool: ast.AstPool, in sr: sema.SemaResult, node: u32, cid: u32) -> bool {
+    if node == ast.INVALID_NODE { return false }
+    let idx = usize.from(node)
+    let nk = pool.kinds[idx]
+    if nk == ast.NODE_CALL_EXPR {
+        let tk = node_tk(sr, node)
+        let tgt = node_tgt(sr, node)
+        if (tk == sema.TGT_CAP_CALL) and (usize.from(tgt) < Vec.len(sr.cap_calls)) and
+            (sr.cap_calls[usize.from(tgt)].cap_id == cid) {
+            return true
+        }
+        if (tk == sema.TGT_RNG_OP) and (cid == sema.CAP_RNG) {
+            return true
+        }
+        if (tk == sema.TGT_FN) and (usize.from(tgt) < Vec.len(sr.fns)) {
+            let ncaps = Vec.len(sr.fns[usize.from(tgt)].needs_caps)
+            for ni in 0usize..ncaps {
+                if sr.fns[usize.from(tgt)].needs_caps[ni] == cid {
+                    return true
+                }
+            }
+        }
+        if node_uses_cap(pool, sr, pool.c[idx], cid) { return true }
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            let arg = list_item(pool, s, i)
+            if (arg != ast.INVALID_NODE) and node_uses_cap(pool, sr, pool.a[usize.from(arg)], cid) {
+                return true
+            }
+        }
+        return false
+    }
+    if nk == ast.NODE_BLOCK {
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            if node_uses_cap(pool, sr, list_item(pool, s, i), cid) {
+                return true
+            }
+        }
+        return false
+    }
+    if nk == ast.NODE_LAMBDA_EXPR {
+        return node_uses_cap(pool, sr, pool.extra[idx], cid)
+    }
+    if nk == ast.NODE_FOR_STMT {
+        return node_uses_cap(pool, sr, pool.b[idx], cid) or node_uses_cap(pool, sr, pool.c[idx], cid)
+    }
+    if (nk == ast.NODE_STRUCT_LIT_EXPR) or (nk == ast.NODE_TUPLE_EXPR) or (nk == ast.NODE_ARRAY_EXPR) or
+        (nk == ast.NODE_MATCH_EXPR) {
+        if (nk == ast.NODE_MATCH_EXPR) and node_uses_cap(pool, sr, pool.c[idx], cid) {
+            return true
+        }
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            let it = list_item(pool, s, i)
+            if it == ast.INVALID_NODE { continue }
+            if nk == ast.NODE_STRUCT_LIT_EXPR {
+                if node_uses_cap(pool, sr, pool.a[usize.from(it)], cid) { return true }
+            } else if nk == ast.NODE_MATCH_EXPR {
+                if node_uses_cap(pool, sr, pool.b[usize.from(it)], cid) or
+                    node_uses_cap(pool, sr, pool.c[usize.from(it)], cid) {
+                    return true
+                }
+            } else if node_uses_cap(pool, sr, it, cid) {
+                return true
+            }
+        }
+        return false
+    }
+    if nk == ast.NODE_WITH_STMT {
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            let b = list_item(pool, s, i)
+            if (b != ast.INVALID_NODE) and
+                (node_uses_cap(pool, sr, pool.extra[usize.from(b)], cid) or
+                    node_uses_cap(pool, sr, pool.a[usize.from(b)], cid)) {
+                return true
+            }
+        }
+        return node_uses_cap(pool, sr, pool.c[idx], cid)
+    }
+    if nk == ast.NODE_LET_STMT {
+        return node_uses_cap(pool, sr, pool.c[idx], cid)
+    }
+    if nk == ast.NODE_VAR_STMT {
+        return node_uses_cap(pool, sr, pool.b[idx], cid)
+    }
+    if (nk == ast.NODE_ASSIGN_STMT) or (nk == ast.NODE_BINARY_EXPR) or (nk == ast.NODE_INDEX_EXPR) or
+        (nk == ast.NODE_CATCH_EXPR) or (nk == ast.NODE_COALESCE_EXPR) or (nk == ast.NODE_RANGE_EXPR) {
+        return node_uses_cap(pool, sr, pool.a[idx], cid) or node_uses_cap(pool, sr, pool.b[idx], cid)
+    }
+    if (nk == ast.NODE_IF_EXPR) or (nk == ast.NODE_WEAK_STMT) {
+        return node_uses_cap(pool, sr, pool.a[idx], cid) or
+            node_uses_cap(pool, sr, pool.b[idx], cid) or
+            node_uses_cap(pool, sr, pool.c[idx], cid)
+    }
+    if (nk == ast.NODE_EXPR_STMT) or (nk == ast.NODE_RETURN_STMT) or (nk == ast.NODE_BREAK_STMT) or
+        (nk == ast.NODE_DEFER_STMT) or (nk == ast.NODE_ERRDEFER_STMT) or (nk == ast.NODE_UNARY_EXPR) or
+        (nk == ast.NODE_FIELD_EXPR) or (nk == ast.NODE_TUPLE_INDEX_EXPR) or (nk == ast.NODE_TRY_EXPR) or
+        (nk == ast.NODE_FAIL_EXPR) or (nk == ast.NODE_MOVE_EXPR) or (nk == ast.NODE_LOOP_EXPR) or
+        (nk == ast.NODE_TRUST_EXPR) or (nk == ast.NODE_SCOPE_STMT) {
+        return node_uses_cap(pool, sr, pool.a[idx], cid)
+    }
+    false
+}

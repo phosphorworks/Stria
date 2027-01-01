@@ -215,6 +215,30 @@ pub const WLOP_NEW: u32 = 0u32
 pub const WLOP_LOCK: u32 = 1u32
 pub const WLOP_UNLOCK: u32 = 2u32
 
+// Sub-opcodes stored in inst_aux for LI_CAP_OP.
+pub const CAPOP_CLOCK_NOW: u32 = 0u32
+pub const CAPOP_RNG_NEXT: u32 = 1u32
+pub const CAPOP_RNG_RANGE: u32 = 2u32
+pub const CAPOP_RNG_UNIFORM_U: u32 = 3u32
+pub const CAPOP_RNG_UNIFORM_I: u32 = 4u32
+pub const CAPOP_RNG_FILL: u32 = 5u32
+pub const CAPOP_PUSH: u32 = 6u32
+pub const CAPOP_POP: u32 = 7u32
+
+// Sub-opcodes stored in inst_aux for LI_FFI_OP.
+pub const FFIOP_CHECK_NONNULL: u32 = 0u32
+pub const FFIOP_CFN_FROM_FN: u32 = 1u32
+pub const FFIOP_CSTR_LEN: u32 = 2u32
+pub const FFIOP_CSTR_AS_BYTES: u32 = 3u32
+pub const FFIOP_CSTR_TO_STR: u32 = 4u32
+
+// Sub-opcodes stored in inst_aux for LI_INT128_OP.
+pub const I128_MUL_WIDE_U: u32 = 0u32
+pub const I128_MUL_WIDE_S: u32 = 1u32
+pub const I128_BINOP: u32 = 2u32
+pub const I128_CMP: u32 = 3u32
+pub const I128_UNARY: u32 = 4u32
+
 // Instruction flags stored in inst_flags.
 // Low 3 bits (0x07) hold CMP_* on LI_BR_CMP and non-branch flags elsewhere.
 pub const CMP_MASK: u8 = 0x07u8
@@ -404,6 +428,13 @@ pub const LI_ATOMIC_OP: u16 = 127u16
 pub const LI_SYS_ATOMIC_OP: u16 = 128u16
 pub const LI_ARC_OP: u16 = 129u16
 pub const LI_WEAK_LOCK_OP: u16 = 130u16
+pub const LI_CLOSURE_MAKE: u16 = 131u16
+pub const LI_CALL_INDIRECT: u16 = 132u16
+pub const LI_CAP_OP: u16 = 133u16
+pub const LI_FFI_OP: u16 = 134u16
+pub const LI_CABI_CALL: u16 = 135u16
+pub const LI_CONST_MATERIALIZE: u16 = 136u16
+pub const LI_INT128_OP: u16 = 137u16
 
 pub fn simd_elem_lanes(elem_code: u32) -> u32 {
     if (elem_code == SELEM_I8) or (elem_code == SELEM_U8) { return 16u32 }
@@ -727,7 +758,7 @@ pub fn is_terminator_op(op: u16) -> bool {
 
 pub fn uses_call_desc(op: u16) -> bool {
     (op == LI_CALL_DIRECT) or (op == LI_TAILCALL) or (op == LI_SLICE_OP) or (op == LI_SYSCALL) or (op == LI_SYS_OP) or
-        (op == LI_SIMD_CONSTRUCT)
+        (op == LI_SIMD_CONSTRUCT) or (op == LI_CLOSURE_MAKE) or (op == LI_CALL_INDIRECT) or (op == LI_CABI_CALL)
 }
 
 pub fn append_inst(
@@ -1270,6 +1301,13 @@ pub fn op_name(op: u16) -> Str {
     if op == LI_SYS_ATOMIC_OP { return "sys_atomic_op" }
     if op == LI_ARC_OP { return "arc_op" }
     if op == LI_WEAK_LOCK_OP { return "weak_lock_op" }
+    if op == LI_CLOSURE_MAKE { return "closure_make" }
+    if op == LI_CALL_INDIRECT { return "call_indirect" }
+    if op == LI_CAP_OP { return "cap_op" }
+    if op == LI_FFI_OP { return "ffi_op" }
+    if op == LI_CABI_CALL { return "cabi_call" }
+    if op == LI_CONST_MATERIALIZE { return "const_materialize" }
+    if op == LI_INT128_OP { return "int128_op" }
     "invalid"
 }
 
@@ -1907,6 +1945,93 @@ fn verify_regclass_inst(in f: LirFunc, ii: usize) -> bool {
             return f.vreg_class[usize.from(s1)] == VCLASS_GP
         }
         return true
+    }
+    if op == LI_CLOSURE_MAKE {
+        let cdi = usize.from(f.inst_aux[ii])
+        if (cdi >= Vec.len(f.call_callee_fi)) or (dst != INVALID_VREG) or (s0 == INVALID_VREG) or
+            (f.vreg_class[usize.from(s0)] != VCLASS_GP) {
+            return false
+        }
+        if (s1 != INVALID_VREG) and (f.vreg_class[usize.from(s1)] != VCLASS_GP) {
+            return false
+        }
+        return true
+    }
+    if op == LI_CALL_INDIRECT {
+        let cdi = usize.from(f.inst_aux[ii])
+        if (cdi >= Vec.len(f.call_callee_fi)) or (f.inst_flags[ii] > 2u8) { return false }
+        if (f.inst_flags[ii] == 0u8) and ((s0 == INVALID_VREG) or (f.vreg_class[usize.from(s0)] != VCLASS_GP)) {
+            return false
+        }
+        if (f.inst_flags[ii] == 2u8) and (s0 != INVALID_VREG) and (f.vreg_class[usize.from(s0)] != VCLASS_GP) {
+            return false
+        }
+        return true
+    }
+    if op == LI_CAP_OP {
+        let sub = f.inst_aux[ii]
+        if sub > CAPOP_POP { return false }
+        if (sub == CAPOP_CLOCK_NOW) or (sub == CAPOP_RNG_NEXT) {
+            return (dst != INVALID_VREG) and (f.vreg_class[usize.from(dst)] == VCLASS_GP)
+        }
+        if sub == CAPOP_RNG_RANGE {
+            return (dst != INVALID_VREG) and (s0 != INVALID_VREG) and
+                (f.vreg_class[usize.from(dst)] == VCLASS_GP) and (f.vreg_class[usize.from(s0)] == VCLASS_GP)
+        }
+        if (sub == CAPOP_RNG_UNIFORM_U) or (sub == CAPOP_RNG_UNIFORM_I) {
+            return (dst != INVALID_VREG) and (s0 != INVALID_VREG) and (s1 != INVALID_VREG) and
+                (f.vreg_class[usize.from(dst)] == VCLASS_GP) and (f.vreg_class[usize.from(s0)] == VCLASS_GP) and
+                (f.vreg_class[usize.from(s1)] == VCLASS_GP)
+        }
+        if (sub == CAPOP_RNG_FILL) or (sub == CAPOP_PUSH) {
+            return (dst == INVALID_VREG) and (s0 != INVALID_VREG) and (s1 != INVALID_VREG) and
+                (f.vreg_class[usize.from(s0)] == VCLASS_GP) and (f.vreg_class[usize.from(s1)] == VCLASS_GP)
+        }
+        return (dst == INVALID_VREG) and (s0 != INVALID_VREG) and (f.vreg_class[usize.from(s0)] == VCLASS_GP)
+    }
+    if op == LI_FFI_OP {
+        let sub = f.inst_aux[ii]
+        if sub > FFIOP_CSTR_TO_STR { return false }
+        if sub == FFIOP_CHECK_NONNULL {
+            return (dst == INVALID_VREG) and (s0 != INVALID_VREG) and (f.vreg_class[usize.from(s0)] == VCLASS_GP)
+        }
+        if sub == FFIOP_CFN_FROM_FN {
+            return (dst != INVALID_VREG) and (f.vreg_class[usize.from(dst)] == VCLASS_GP)
+        }
+        if sub == FFIOP_CSTR_LEN {
+            return (dst != INVALID_VREG) and (s0 != INVALID_VREG) and
+                (f.vreg_class[usize.from(dst)] == VCLASS_GP) and (f.vreg_class[usize.from(s0)] == VCLASS_GP)
+        }
+        return (dst == INVALID_VREG) and (s0 != INVALID_VREG) and (s1 != INVALID_VREG) and
+            (f.vreg_class[usize.from(s0)] == VCLASS_GP) and (f.vreg_class[usize.from(s1)] == VCLASS_GP)
+    }
+    if op == LI_CABI_CALL {
+        let cdi = usize.from(f.inst_aux[ii])
+        if cdi >= Vec.len(f.call_callee_fi) { return false }
+        if (f.inst_flags[ii] == 1u8) and ((s0 == INVALID_VREG) or (f.vreg_class[usize.from(s0)] != VCLASS_GP)) {
+            return false
+        }
+        if (s1 != INVALID_VREG) and (f.vreg_class[usize.from(s1)] != VCLASS_GP) {
+            return false
+        }
+        return true
+    }
+    if op == LI_CONST_MATERIALIZE {
+        return (dst != INVALID_VREG) and (f.vreg_class[usize.from(dst)] == VCLASS_GP)
+    }
+    if op == LI_INT128_OP {
+        let sub = f.inst_aux[ii]
+        if sub > I128_UNARY { return false }
+        if (s0 == INVALID_VREG) or (f.vreg_class[usize.from(s0)] != VCLASS_GP) { return false }
+        if sub == I128_CMP {
+            return (dst != INVALID_VREG) and (s1 != INVALID_VREG) and
+                (f.vreg_class[usize.from(dst)] == VCLASS_GP) and (f.vreg_class[usize.from(s1)] == VCLASS_GP)
+        }
+        if sub == I128_UNARY {
+            return (dst == INVALID_VREG) and (s1 != INVALID_VREG) and (f.vreg_class[usize.from(s1)] == VCLASS_GP)
+        }
+        return (dst == INVALID_VREG) and (s1 != INVALID_VREG) and (s2 != INVALID_VREG) and
+            (f.vreg_class[usize.from(s1)] == VCLASS_GP) and (f.vreg_class[usize.from(s2)] == VCLASS_GP)
     }
     if op == LI_CALL_RET3 {
         let prev = f.inst_prev[ii]

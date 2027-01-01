@@ -549,6 +549,28 @@ const char* rvsdgOpName(RvsdgOp op)
         return "ArcWith";
     case RvsdgOp::WeakLock:
         return "WeakLock";
+    case RvsdgOp::Lambda:
+        return "Lambda";
+    case RvsdgOp::FnRef:
+        return "FnRef";
+    case RvsdgOp::ClosureCall:
+        return "ClosureCall";
+    case RvsdgOp::CapHandler:
+        return "CapHandler";
+    case RvsdgOp::CapCall:
+        return "CapCall";
+    case RvsdgOp::RngOp:
+        return "RngOp";
+    case RvsdgOp::WithCap:
+        return "WithCap";
+    case RvsdgOp::CPtrOp:
+        return "CPtrOp";
+    case RvsdgOp::CFnOp:
+        return "CFnOp";
+    case RvsdgOp::CStrOp:
+        return "CStrOp";
+    case RvsdgOp::CAbiCall:
+        return "CAbiCall";
     case RvsdgOp::Return:
         return "Return";
     case RvsdgOp::Break:
@@ -592,11 +614,65 @@ const char* rvsdgRegionKindName(RvsdgRegionKind kind)
         return "ArcWith";
     case RvsdgRegionKind::WeakLock:
         return "WeakLock";
+    case RvsdgRegionKind::WithCap:
+        return "WithCap";
     }
     return "Invalid";
 }
 
 namespace {
+
+bool parseIntLiteralU128(std::string_view raw, uint64_t& outLo, uint64_t& outHi)
+{
+    uint64_t base = 10ULL;
+    size_t i = 0;
+    if (raw.size() >= 2 && raw[0] == '0') {
+        if (raw[1] == 'x' || raw[1] == 'X') {
+            base = 16ULL;
+            i = 2;
+        } else if (raw[1] == 'b' || raw[1] == 'B') {
+            base = 2ULL;
+            i = 2;
+        } else if (raw[1] == 'o' || raw[1] == 'O') {
+            base = 8ULL;
+            i = 2;
+        }
+    }
+    uint64_t lo = 0ULL;
+    uint64_t hi = 0ULL;
+    bool sawDigit = false;
+    while (i < raw.size()) {
+        const char ch = raw[i++];
+        if (ch == '_') {
+            continue;
+        }
+        uint64_t d = 99ULL;
+        if (ch >= '0' && ch <= '9') {
+            d = static_cast<uint64_t>(ch - '0');
+        } else if (base == 16ULL && ch >= 'a' && ch <= 'f') {
+            d = static_cast<uint64_t>(ch - 'a' + 10);
+        } else if (base == 16ULL && ch >= 'A' && ch <= 'F') {
+            d = static_cast<uint64_t>(ch - 'A' + 10);
+        }
+        if (d >= base) {
+            break;
+        }
+        sawDigit = true;
+        const uint64_t loL = lo & 0xFFFFFFFFULL;
+        const uint64_t loH = lo >> 32U;
+        const uint64_t p0 = loL * base + d;
+        const uint64_t p1 = loH * base + (p0 >> 32U);
+        const uint64_t carry = p1 >> 32U;
+        hi = hi * base + carry;
+        lo = (p0 & 0xFFFFFFFFULL) | ((p1 & 0xFFFFFFFFULL) << 32U);
+    }
+    if (!sawDigit) {
+        return false;
+    }
+    outLo = lo;
+    outHi = hi;
+    return true;
+}
 
 bool parseIntLiteralU64(std::string_view raw, uint64_t& out)
 {
@@ -981,6 +1057,117 @@ private:
         return 0;
     }
 
+    void markAllLocalRefsMutated(NodeId n)
+    {
+        if (n == kInvalidNode || n >= m_ast.kinds.size()) {
+            return;
+        }
+        const NodeKind k = m_ast.kinds[n];
+        if (k == NodeKind::IdentExpr && m_sema.nodeTargetKinds[n] == TargetKind::Local) {
+            markMutLocal(m_sema.nodeTargets[n]);
+            return;
+        }
+        switch (k) {
+        case NodeKind::VarStmt:
+            markAllLocalRefsMutated(m_ast.b[n]);
+            break;
+        case NodeKind::AssignStmt:
+            markAllLocalRefsMutated(m_ast.a[n]);
+            markAllLocalRefsMutated(m_ast.b[n]);
+            break;
+        case NodeKind::CallArg:
+        case NodeKind::FieldInit:
+            markAllLocalRefsMutated(m_ast.a[n]);
+            break;
+        case NodeKind::Block:
+        case NodeKind::TupleExpr:
+        case NodeKind::ArrayExpr:
+        case NodeKind::RaceExpr:
+        case NodeKind::CallExpr: {
+            if (k == NodeKind::CallExpr) {
+                markAllLocalRefsMutated(m_ast.c[n]);
+            }
+            const uint32_t s = m_ast.a[n];
+            const uint32_t c = m_ast.b[n];
+            for (uint32_t i = 0; i < c; ++i) {
+                markAllLocalRefsMutated(listItem(s, i));
+            }
+            break;
+        }
+        case NodeKind::LetStmt:
+            markAllLocalRefsMutated(m_ast.c[n]);
+            break;
+        case NodeKind::ExprStmt:
+        case NodeKind::ReturnStmt:
+        case NodeKind::BreakStmt:
+        case NodeKind::UnaryExpr:
+        case NodeKind::MoveExpr:
+        case NodeKind::FieldExpr:
+        case NodeKind::TupleIndexExpr:
+        case NodeKind::TryExpr:
+        case NodeKind::FailExpr:
+        case NodeKind::LoopExpr:
+        case NodeKind::TrustExpr:
+        case NodeKind::DeferStmt:
+        case NodeKind::ErrDeferStmt:
+        case NodeKind::ScopeStmt:
+            markAllLocalRefsMutated(m_ast.a[n]);
+            break;
+        case NodeKind::BinaryExpr:
+        case NodeKind::RangeExpr:
+        case NodeKind::CoalesceExpr:
+        case NodeKind::IndexExpr:
+        case NodeKind::CatchExpr:
+            markAllLocalRefsMutated(m_ast.a[n]);
+            markAllLocalRefsMutated(m_ast.b[n]);
+            break;
+        case NodeKind::IfExpr:
+        case NodeKind::ForStmt:
+        case NodeKind::WeakStmt:
+            markAllLocalRefsMutated(m_ast.a[n]);
+            markAllLocalRefsMutated(m_ast.b[n]);
+            markAllLocalRefsMutated(m_ast.c[n]);
+            break;
+        case NodeKind::WithStmt: {
+            const uint32_t bs = m_ast.a[n];
+            const uint32_t bc = m_ast.b[n];
+            for (uint32_t i = 0; i < bc; ++i) {
+                const NodeId bind = listItem(bs, i);
+                if (bind != kInvalidNode && m_ast.kinds[bind] == NodeKind::CapBind) {
+                    markAllLocalRefsMutated(m_ast.d[bind]);
+                    markAllLocalRefsMutated(m_ast.a[bind]);
+                }
+            }
+            markAllLocalRefsMutated(m_ast.c[n]);
+            break;
+        }
+        case NodeKind::MatchExpr: {
+            markAllLocalRefsMutated(m_ast.c[n]);
+            const uint32_t s = m_ast.a[n];
+            const uint32_t c = m_ast.b[n];
+            for (uint32_t i = 0; i < c; ++i) {
+                const NodeId arm = listItem(s, i);
+                markAllLocalRefsMutated(m_ast.b[arm]);
+                markAllLocalRefsMutated(m_ast.c[arm]);
+            }
+            break;
+        }
+        case NodeKind::StructLitExpr: {
+            const uint32_t s = m_ast.a[n];
+            const uint32_t c = m_ast.b[n];
+            for (uint32_t i = 0; i < c; ++i) {
+                markAllLocalRefsMutated(m_ast.a[listItem(s, i)]);
+            }
+            break;
+        }
+        case NodeKind::LambdaExpr:
+            markAllLocalRefsMutated(m_ast.d[n]);
+            break;
+        default:
+            break;
+        }
+    }
+
     void collectMutatedLocals(NodeId n)
     {
         if (n == kInvalidNode || n >= m_ast.kinds.size()) {
@@ -1029,6 +1216,7 @@ private:
         case NodeKind::ArrayExpr:
         case NodeKind::RaceExpr:
         case NodeKind::CallExpr: {
+            bool skipArcWithLam = false;
             if (k == NodeKind::CallExpr) {
                 collectMutatedLocals(m_ast.c[n]);
                 const TargetKind ctk = m_sema.nodeTargetKinds[n];
@@ -1038,12 +1226,16 @@ private:
                     const NodeId fnExpr = (fnArg != kInvalidNode) ? m_ast.a[fnArg] : kInvalidNode;
                     if (fnExpr != kInvalidNode && m_ast.kinds[fnExpr] == NodeKind::LambdaExpr) {
                         collectMutatedLocals(m_ast.d[fnExpr]);
+                        skipArcWithLam = true;
                     }
                 }
             }
             const uint32_t s = m_ast.a[n];
             const uint32_t c = m_ast.b[n];
             for (uint32_t i = 0; i < c; ++i) {
+                if (skipArcWithLam && i == 1U) {
+                    continue;
+                }
                 collectMutatedLocals(listItem(s, i));
             }
             break;
@@ -1129,6 +1321,11 @@ private:
             }
             break;
         }
+        case NodeKind::LambdaExpr:
+            if (!m_isKernel) {
+                markAllLocalRefsMutated(m_ast.d[n]);
+            }
+            break;
         default:
             break;
         }
@@ -2249,74 +2446,189 @@ private:
             const uint32_t bs = m_ast.a[st];
             const uint32_t bc = m_ast.b[st];
             const NodeId body = m_ast.c[st];
-            if (!m_isKernel && bc == 1U) {
-                const NodeId bind = listItem(bs, 0U);
-                if (bind != kInvalidNode && m_ast.kinds[bind] == NodeKind::CapBind
-                    && m_sema.nodeTargetKinds[bind] == TargetKind::WithAllocBind) {
-                    const uint32_t bindIdx = m_sema.nodeTargets[bind];
-                    const RvsdgNodeId ctxRef = tryLowerPlaceRef(region, m_ast.a[bind]);
-                    if (ctxRef != kInvalidRvsdgNode) {
-                        const TypeId wTy = m_sema.nodeTypes[st];
-                        const bool wWant = wantVal && (wTy != kUnitType && wTy != kNeverType);
-                        const RvsdgRegionId wReg = m_graph.addRegion(RvsdgRegionKind::WithAlloc, region);
-                        const RvsdgNodeId wSt =
-                            m_graph.addNode(wReg, RvsdgOp::StateToken, kUnitType, m_ast.spans[st], st, {});
-                        m_graph.setRegionArgs(wReg, {wSt});
-                        const RvsdgNodeId savedState = m_state;
-                        const size_t ssaMark = m_ssaTrail.size();
-                        m_state = wSt;
-                        const RvsdgNodeId wVal = (body != kInvalidNode && m_ast.kinds[body] == NodeKind::Block)
-                            ? lowerBlock(wReg, body, wWant)
-                            : lowerValueExpr(wReg, body, wWant);
-                        std::vector<RvsdgNodeId> wRes = {m_state};
-                        if (wWant && wVal != kInvalidRvsdgNode) {
-                            wRes.push_back(wVal);
-                        }
-                        m_graph.setRegionResults(wReg, wRes);
-                        unwindLocalSsa(ssaMark);
-                        const RvsdgNodeId wNode =
-                            m_graph.addNode(region, RvsdgOp::WithAlloc, wWant ? wTy : kUnitType, m_ast.spans[st], st,
-                                            {savedState, ctxRef}, 0, wReg, bindIdx, 0);
-                        m_graph.regionOwnerNodes[wReg] = wNode;
-                        m_state = wNode;
-                        if (m_graph.regionTerminates[wReg] != 0) {
-                            m_graph.regionTerminates[region] = 1;
-                        }
-                        return wWant ? wNode : kInvalidRvsdgNode;
+            if (!m_isKernel && bc >= 1U) {
+                struct WithSpec
+                {
+                    uint8_t kind = 0; // 0 = WithAlloc, 1 = WithScratch, 2 = WithCap
+                    uint32_t auxId = 0;
+                    NodeId bindNode = kInvalidNode;
+                    RvsdgNodeId valNode = kInvalidRvsdgNode;
+                };
+                std::vector<WithSpec> specs;
+                specs.reserve(bc);
+                bool allOk = true;
+                bool hasPreBlock = false;
+                for (uint32_t bi = 0; bi < bc; ++bi) {
+                    const NodeId bind = listItem(bs, bi);
+                    if (bind == kInvalidNode || m_ast.kinds[bind] != NodeKind::CapBind) {
+                        allOk = false;
+                        break;
                     }
-                } else if (bind != kInvalidNode && m_ast.kinds[bind] == NodeKind::CapBind
-                           && (m_sema.nodeTargetKinds[bind] == TargetKind::CapHandlerLit
-                               || m_sema.nodeTargetKinds[bind] == TargetKind::None)
-                           && m_sema.nodeTargets[bind] == kCapScratch) {
-                    const RvsdgNodeId arenaRef = tryLowerPlaceRef(region, m_ast.a[bind]);
-                    if (arenaRef != kInvalidRvsdgNode) {
-                        const TypeId wTy = m_sema.nodeTypes[st];
-                        const bool wWant = wantVal && (wTy != kUnitType && wTy != kNeverType);
-                        const RvsdgRegionId wReg = m_graph.addRegion(RvsdgRegionKind::WithScratch, region);
-                        const RvsdgNodeId wSt =
-                            m_graph.addNode(wReg, RvsdgOp::StateToken, kUnitType, m_ast.spans[st], st, {});
-                        m_graph.setRegionArgs(wReg, {wSt});
-                        const RvsdgNodeId savedState = m_state;
-                        const size_t ssaMark = m_ssaTrail.size();
-                        m_state = wSt;
-                        const RvsdgNodeId wVal = (body != kInvalidNode && m_ast.kinds[body] == NodeKind::Block)
-                            ? lowerBlock(wReg, body, wWant)
-                            : lowerValueExpr(wReg, body, wWant);
-                        std::vector<RvsdgNodeId> wRes = {m_state};
-                        if (wWant && wVal != kInvalidRvsdgNode) {
-                            wRes.push_back(wVal);
+                    if (m_ast.d[bind] != kInvalidNode && m_ast.kinds[m_ast.d[bind]] == NodeKind::Block) {
+                        hasPreBlock = true;
+                    }
+                    const TargetKind btk = m_sema.nodeTargetKinds[bind];
+                    const uint32_t cid = m_sema.nodeTargets[bind];
+                    if (btk == TargetKind::WithAllocBind) {
+                        if (!isLowerablePlaceRef(m_ast.a[bind])) {
+                            allOk = false;
+                            break;
                         }
-                        m_graph.setRegionResults(wReg, wRes);
-                        unwindLocalSsa(ssaMark);
-                        const RvsdgNodeId wNode =
-                            m_graph.addNode(region, RvsdgOp::WithScratch, wWant ? wTy : kUnitType, m_ast.spans[st], st,
-                                            {savedState, arenaRef}, 0, wReg, 0, 0);
-                        m_graph.regionOwnerNodes[wReg] = wNode;
-                        m_state = wNode;
-                        if (m_graph.regionTerminates[wReg] != 0) {
+                        specs.push_back(WithSpec{0U, cid, bind, kInvalidRvsdgNode});
+                    } else if ((btk == TargetKind::CapHandlerLit || btk == TargetKind::None) && cid == kCapScratch) {
+                        if (!isLowerablePlaceRef(m_ast.a[bind])) {
+                            allOk = false;
+                            break;
+                        }
+                        specs.push_back(WithSpec{1U, 0U, bind, kInvalidRvsdgNode});
+                    } else if (cid < m_sema.caps.size()
+                               && (!m_sema.caps[cid].isBuiltin || cid == kCapClock || cid == kCapRng)) {
+                        specs.push_back(WithSpec{2U, cid, bind, kInvalidRvsdgNode});
+                    } else {
+                        allOk = false;
+                        break;
+                    }
+                }
+                if (allOk) {
+                    const TypeId wTy = m_sema.nodeTypes[st];
+                    const bool wWant = wantVal && (wTy != kUnitType && wTy != kNeverType);
+                    RvsdgRegionId evalReg = region;
+                    RvsdgRegionId wrapScopeReg = kInvalidRvsdgRegion;
+                    RvsdgNodeId wrapSavedState = kInvalidRvsdgNode;
+                    size_t wrapSsaMark = 0;
+                    if (hasPreBlock) {
+                        wrapScopeReg = m_graph.addRegion(RvsdgRegionKind::Scope, region);
+                        const RvsdgNodeId sSt =
+                            m_graph.addNode(wrapScopeReg, RvsdgOp::StateToken, kUnitType, m_ast.spans[st], st, {});
+                        m_graph.setRegionArgs(wrapScopeReg, {sSt});
+                        wrapSavedState = m_state;
+                        wrapSsaMark = m_ssaTrail.size();
+                        m_state = sSt;
+                        evalReg = wrapScopeReg;
+                    }
+                    bool preDiverged = false;
+                    for (size_t bi = 0; bi < specs.size(); ++bi) {
+                        const NodeId bind = specs[bi].bindNode;
+                        const NodeId preBlock = m_ast.d[bind];
+                        if (preBlock != kInvalidNode && m_ast.kinds[preBlock] == NodeKind::Block) {
+                            const uint32_t ps = m_ast.a[preBlock];
+                            const uint32_t pc = m_ast.b[preBlock];
+                            for (uint32_t pi = 0; pi < pc; ++pi) {
+                                const NodeId pst = listItem(ps, pi);
+                                if (pst != kInvalidNode) {
+                                    (void)lowerStmt(evalReg, pst, false);
+                                    if (m_graph.regionTerminates[evalReg] != 0) {
+                                        preDiverged = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (preDiverged) {
+                                break;
+                            }
+                        }
+                        if (specs[bi].kind == 0U || specs[bi].kind == 1U) {
+                            specs[bi].valNode = tryLowerPlaceRef(evalReg, m_ast.a[bind]);
+                            if (m_graph.regionTerminates[evalReg] != 0) {
+                                preDiverged = true;
+                                break;
+                            }
+                            if (specs[bi].valNode == kInvalidRvsdgNode) {
+                                allOk = false;
+                                break;
+                            }
+                        } else {
+                            specs[bi].valNode = lowerExpr(evalReg, m_ast.a[bind]);
+                            if (m_graph.regionTerminates[evalReg] != 0) {
+                                preDiverged = true;
+                                break;
+                            }
+                            if (specs[bi].valNode == kInvalidRvsdgNode) {
+                                allOk = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (allOk && !preDiverged) {
+                        std::vector<RvsdgRegionId> regs(specs.size(), kInvalidRvsdgRegion);
+                        std::vector<RvsdgNodeId> savedStates(specs.size(), kInvalidRvsdgNode);
+                        std::vector<size_t> ssaMarks(specs.size(), 0);
+                        RvsdgRegionId curReg = evalReg;
+                        for (size_t bi = 0; bi < specs.size(); ++bi) {
+                            const RvsdgRegionKind rk = (specs[bi].kind == 0U)
+                                ? RvsdgRegionKind::WithAlloc
+                                : (specs[bi].kind == 1U ? RvsdgRegionKind::WithScratch : RvsdgRegionKind::WithCap);
+                            const RvsdgRegionId wReg = m_graph.addRegion(rk, curReg);
+                            const RvsdgNodeId wSt =
+                                m_graph.addNode(wReg, RvsdgOp::StateToken, kUnitType, m_ast.spans[st], st, {});
+                            m_graph.setRegionArgs(wReg, {wSt});
+                            regs[bi] = wReg;
+                            savedStates[bi] = m_state;
+                            ssaMarks[bi] = m_ssaTrail.size();
+                            m_state = wSt;
+                            curReg = wReg;
+                        }
+                        RvsdgNodeId curVal = (body != kInvalidNode && m_ast.kinds[body] == NodeKind::Block)
+                            ? lowerBlock(curReg, body, wWant)
+                            : lowerValueExpr(curReg, body, wWant);
+                        for (size_t bi = specs.size(); bi-- > 0;) {
+                            const RvsdgRegionId wReg = regs[bi];
+                            const RvsdgRegionId parentReg = (bi == 0) ? evalReg : regs[bi - 1U];
+                            std::vector<RvsdgNodeId> wRes = {m_state};
+                            if (wWant && curVal != kInvalidRvsdgNode) {
+                                wRes.push_back(curVal);
+                            }
+                            m_graph.setRegionResults(wReg, wRes);
+                            unwindLocalSsa(ssaMarks[bi]);
+                            const RvsdgOp wOp = (specs[bi].kind == 0U)
+                                ? RvsdgOp::WithAlloc
+                                : (specs[bi].kind == 1U ? RvsdgOp::WithScratch : RvsdgOp::WithCap);
+                            const RvsdgNodeId wNode =
+                                m_graph.addNode(parentReg, wOp, wWant ? wTy : kUnitType, m_ast.spans[st], st,
+                                                {savedStates[bi], specs[bi].valNode}, 0, wReg, specs[bi].auxId, 0);
+                            m_graph.regionOwnerNodes[wReg] = wNode;
+                            m_state = wNode;
+                            if (m_graph.regionTerminates[wReg] != 0) {
+                                m_graph.regionTerminates[parentReg] = 1;
+                            }
+                            curVal = wWant ? wNode : kInvalidRvsdgNode;
+                        }
+                        if (hasPreBlock) {
+                            std::vector<RvsdgNodeId> sRes = {m_state};
+                            if (wWant && curVal != kInvalidRvsdgNode) {
+                                sRes.push_back(curVal);
+                            }
+                            m_graph.setRegionResults(wrapScopeReg, sRes);
+                            unwindLocalSsa(wrapSsaMark);
+                            const RvsdgNodeId sNode =
+                                m_graph.addNode(region, RvsdgOp::Scope, wWant ? wTy : kUnitType, m_ast.spans[st], st,
+                                                {wrapSavedState}, 0, wrapScopeReg, 0, 0);
+                            m_graph.regionOwnerNodes[wrapScopeReg] = sNode;
+                            m_state = sNode;
+                            if (m_graph.regionTerminates[wrapScopeReg] != 0) {
+                                m_graph.regionTerminates[region] = 1;
+                            }
+                            return wWant ? sNode : kInvalidRvsdgNode;
+                        }
+                        return curVal;
+                    }
+                    if (hasPreBlock) {
+                        if (preDiverged) {
+                            m_graph.setRegionResults(wrapScopeReg, {m_state});
+                            unwindLocalSsa(wrapSsaMark);
+                            const RvsdgNodeId sNode =
+                                m_graph.addNode(region, RvsdgOp::Scope, kUnitType, m_ast.spans[st], st,
+                                                {wrapSavedState}, 0, wrapScopeReg, 0, 0);
+                            m_graph.regionOwnerNodes[wrapScopeReg] = sNode;
+                            m_state = sNode;
                             m_graph.regionTerminates[region] = 1;
+                            return kInvalidRvsdgNode;
                         }
-                        return wWant ? wNode : kInvalidRvsdgNode;
+                        m_graph.setRegionResults(wrapScopeReg, {m_state});
+                        unwindLocalSsa(wrapSsaMark);
+                        m_state = wrapSavedState;
+                    } else if (preDiverged) {
+                        return kInvalidRvsdgNode;
                     }
                 }
             }
@@ -2425,6 +2737,24 @@ private:
                 }
             }
             if (tk == TokenKind::IntLit) {
+                TypeId uLit = ty;
+                while (m_sema.types.kindOf(uLit) == TypeKind::Distinct) {
+                    uLit = m_sema.types.distinctInfo(uLit).underlying;
+                }
+                const TypeKind uLitK = m_sema.types.kindOf(uLit);
+                if (uLitK == TypeKind::I128 || uLitK == TypeKind::U128) {
+                    uint64_t lo = 0;
+                    uint64_t hi = 0;
+                    if (parseIntLiteralU128(m_strings.view(m_ast.names[id]), lo, hi)) {
+                        uint8_t fl = kRvsdgFlagPure;
+                        if (uLitK == TypeKind::I128) {
+                            fl |= kRvsdgFlagSigned;
+                        }
+                        return m_graph.addNode(region, RvsdgOp::ConstInt, ty, sp, id, {}, lo,
+                                               static_cast<uint32_t>(hi & 0xFFFFFFFFULL),
+                                               static_cast<uint32_t>(hi >> 32U), fl);
+                    }
+                }
                 uint64_t val = 0;
                 if (parseIntLiteralU64(m_strings.view(m_ast.names[id]), val)) {
                     uint8_t fl = kRvsdgFlagPure;
@@ -2469,6 +2799,12 @@ private:
             if (tk == TargetKind::ConstParam) {
                 const uint64_t v = m_sema.constParamValues[m_sema.nodeTargets[id]];
                 return m_graph.addNode(region, RvsdgOp::ConstInt, ty, sp, id, {}, v, 0, 0, kRvsdgFlagPure);
+            }
+            if (!m_isKernel && tk == TargetKind::FnValue) {
+                const uint32_t fidx = m_sema.nodeTargets[id];
+                if (fidx < m_sema.fns.size() && !m_sema.fns[fidx].isExternC && m_sema.fns[fidx].hasBody) {
+                    return m_graph.addNode(region, RvsdgOp::FnRef, ty, sp, id, {}, 0, fidx, 0, kRvsdgFlagPure);
+                }
             }
             return m_graph.addNode(region, RvsdgOp::OpaqueExpr, ty, sp, id, {m_state});
         }
@@ -2677,6 +3013,12 @@ private:
                 return m_graph.addNode(region, RvsdgOp::EnumConstruct, ty, sp, id, {}, 0, m_sema.nodeTargets[id], 0,
                                        kRvsdgFlagPure);
             }
+            if (!m_isKernel && tk == TargetKind::FnValue) {
+                const uint32_t fidx = m_sema.nodeTargets[id];
+                if (fidx < m_sema.fns.size() && !m_sema.fns[fidx].isExternC && m_sema.fns[fidx].hasBody) {
+                    return m_graph.addNode(region, RvsdgOp::FnRef, ty, sp, id, {}, 0, fidx, 0, kRvsdgFlagPure);
+                }
+            }
             return m_graph.addNode(region, RvsdgOp::OpaqueExpr, ty, sp, id, {m_state});
         }
         case NodeKind::FieldExpr: {
@@ -2821,6 +3163,12 @@ private:
                 return m_graph.addNode(region, RvsdgOp::EnumConstruct, ty, sp, id, {}, 0, m_sema.nodeTargets[id], 0,
                                        kRvsdgFlagPure);
             }
+            if (!m_isKernel && tk == TargetKind::FnValue) {
+                const uint32_t fidx = m_sema.nodeTargets[id];
+                if (fidx < m_sema.fns.size() && !m_sema.fns[fidx].isExternC && m_sema.fns[fidx].hasBody) {
+                    return m_graph.addNode(region, RvsdgOp::FnRef, ty, sp, id, {}, 0, fidx, 0, kRvsdgFlagPure);
+                }
+            }
             if (tk == TargetKind::SimdLane) {
                 const RvsdgNodeId bv = lowerExpr(region, base);
                 if (bv == kInvalidRvsdgNode) {
@@ -2907,7 +3255,67 @@ private:
             const uint8_t fl = (!m_isKernel && m_sema.types.needsDrop(ty)) ? 0U : kRvsdgFlagPure;
             return m_graph.addNode(region, RvsdgOp::ArrayConstruct, ty, sp, id, elems, 0, 0, 0, fl);
         }
+        case NodeKind::LambdaExpr: {
+            if (!m_isKernel) {
+                const uint32_t lamId = m_sema.nodeTargets[id];
+                if (lamId < m_sema.lambdas.size()) {
+                    const TypeId fty = m_sema.lambdas[lamId].fnType;
+                    if (m_sema.types.kindOf(fty) == TypeKind::FnType) {
+                        const ClosureKind ck = m_sema.types.fnTypeInfo(fty).kind;
+                        if (ck != ClosureKind::OwnFn && ck != ClosureKind::OwnFnMut && ck != ClosureKind::OwnFnOnce) {
+                            const RvsdgNodeId ln =
+                                m_graph.addNode(region, RvsdgOp::Lambda, ty, sp, id, {m_state}, 0, lamId, 0, 0);
+                            m_state = ln;
+                            return ln;
+                        }
+                    }
+                }
+            }
+            return m_graph.addNode(region, RvsdgOp::OpaqueExpr, ty, sp, id, {m_state});
+        }
         case NodeKind::StructLitExpr: {
+            if (!m_isKernel && m_sema.nodeTargetKinds[id] == TargetKind::CapHandlerLit) {
+                const uint32_t cid = m_sema.nodeTargets[id];
+                if (cid < m_sema.caps.size()) {
+                    const auto& methods = m_sema.caps[cid].methods;
+                    const uint32_t mn = static_cast<uint32_t>(methods.size());
+                    std::vector<RvsdgNodeId> mvals(mn, kInvalidRvsdgNode);
+                    const uint32_t s = m_ast.a[id];
+                    const uint32_t c = m_ast.b[id];
+                    for (uint32_t i = 0; i < c; ++i) {
+                        const NodeId fiNode = listItem(s, i);
+                        const SymId fnSym = m_ast.names[fiNode];
+                        const RvsdgNodeId fv = lowerExpr(region, m_ast.a[fiNode]);
+                        if (fv == kInvalidRvsdgNode) {
+                            return kInvalidRvsdgNode;
+                        }
+                        for (uint32_t mi = 0; mi < mn; ++mi) {
+                            if (methods[mi].name == fnSym) {
+                                mvals[mi] = fv;
+                                break;
+                            }
+                        }
+                    }
+                    bool allPresent = true;
+                    for (uint32_t mi = 0; mi < mn; ++mi) {
+                        if (mvals[mi] == kInvalidRvsdgNode) {
+                            allPresent = false;
+                            break;
+                        }
+                    }
+                    if (allPresent) {
+                        std::vector<RvsdgNodeId> ins;
+                        ins.reserve(1U + mn);
+                        ins.push_back(m_state);
+                        ins.insert(ins.end(), mvals.begin(), mvals.end());
+                        const RvsdgNodeId hn =
+                            m_graph.addNode(region, RvsdgOp::CapHandler, ty, sp, id, ins, 0, cid, mn, 0);
+                        m_state = hn;
+                        return hn;
+                    }
+                }
+                return m_graph.addNode(region, RvsdgOp::OpaqueExpr, ty, sp, id, {m_state});
+            }
             if (m_sema.types.kindOf(ty) == TypeKind::TableRow) {
                 const TypeId tblTy = m_sema.types.tableRowTarget(ty);
                 const auto& cols = m_sema.types.tableInfo(tblTy).cols;
@@ -2940,6 +3348,27 @@ private:
             const auto& si = m_sema.types.structInfo(ty);
             const uint32_t s = m_ast.a[id];
             const uint32_t c = m_ast.b[id];
+            if (si.isUnion) {
+                uint32_t initIdx = 0U;
+                RvsdgNodeId initVal = kInvalidRvsdgNode;
+                for (uint32_t i = 0; i < c; ++i) {
+                    const NodeId fiNode = listItem(s, i);
+                    const SymId fnSym = m_ast.names[fiNode];
+                    const RvsdgNodeId fv = lowerMoveOrExpr(region, m_ast.a[fiNode]);
+                    for (size_t k = 0; k < si.fields.size(); ++k) {
+                        if (si.fields[k].name == fnSym) {
+                            initIdx = static_cast<uint32_t>(k);
+                            initVal = fv;
+                            break;
+                        }
+                    }
+                }
+                const uint8_t fl = (!m_isKernel && m_sema.types.needsDrop(ty)) ? 0U : kRvsdgFlagPure;
+                if (initVal != kInvalidRvsdgNode) {
+                    return m_graph.addNode(region, RvsdgOp::StructConstruct, ty, sp, id, {initVal}, 0, initIdx, 1U, fl);
+                }
+                return m_graph.addNode(region, RvsdgOp::StructConstruct, ty, sp, id, {}, 0, 0U, 0U, fl);
+            }
             std::vector<RvsdgNodeId> fieldVals(si.fields.size(), kInvalidRvsdgNode);
             for (uint32_t i = 0; i < c; ++i) {
                 const NodeId fiNode = listItem(s, i);
@@ -2975,6 +3404,8 @@ private:
             }
             return m_graph.addNode(region, RvsdgOp::IndexLoad, ty, sp, id, {m_state, baseVal, idxVal}, 0, 0, 0, 0);
         }
+        case NodeKind::TrustExpr:
+            return lowerExpr(region, m_ast.a[id]);
         case NodeKind::Block: {
             const bool wantVal = (ty != kUnitType && ty != kNeverType);
             if (!m_isKernel && blockNeedsScope(id)) {
@@ -3349,7 +3780,8 @@ private:
         if (ci.foldedValue.kind == ConstValue::Kind::Embed) {
             return m_graph.addNode(region, RvsdgOp::ConstEmbed, ty, sp, id, {}, 0, cid, 1U, kRvsdgFlagPure);
         }
-        if (ci.foldedValue.kind == ConstValue::Kind::Array || ci.foldedValue.kind == ConstValue::Kind::Struct) {
+        if (ci.foldedValue.kind == ConstValue::Kind::Array || ci.foldedValue.kind == ConstValue::Kind::Struct
+            || ci.foldedValue.kind == ConstValue::Kind::CapHandler) {
             return m_graph.addNode(region, RvsdgOp::ConstAddr, ty, sp, id, {}, 0, cid, 0, kRvsdgFlagPure);
         }
         return m_graph.addNode(region, RvsdgOp::OpaqueExpr, ty, sp, id, {m_state});
@@ -5090,6 +5522,37 @@ private:
 
         if (tk == TargetKind::Fn) {
             const uint32_t calleeFnIdx = m_sema.nodeTargets[id];
+            if (!m_isKernel && calleeFnIdx < m_sema.fns.size() && m_sema.fns[calleeFnIdx].isExternC) {
+                std::vector<RvsdgNodeId> callInputs;
+                callInputs.reserve(1U + c);
+                callInputs.push_back(kInvalidRvsdgNode);
+                const auto& params = m_sema.fns[calleeFnIdx].params;
+                for (uint32_t i = 0; i < c; ++i) {
+                    const NodeId argExpr = m_ast.a[listItem(s, i)];
+                    const ParamMode pmode = (i < params.size()) ? params[i].mode : ParamMode::In;
+                    const TypeId pty = (i < params.size()) ? params[i].type : m_sema.nodeTypes[argExpr];
+                    if (isParamPassedByPtr(m_sema.types, pty, pmode)) {
+                        const RvsdgNodeId pref = tryLowerPlaceRef(region, argExpr);
+                        if (pref == kInvalidRvsdgNode) {
+                            const RvsdgNodeId on = m_graph.addNode(region, RvsdgOp::OpaqueExpr, ty, sp, id, {m_state});
+                            m_state = on;
+                            return on;
+                        }
+                        callInputs.push_back(pref);
+                    } else {
+                        const RvsdgNodeId v = lowerExpr(region, argExpr);
+                        if (v == kInvalidRvsdgNode) {
+                            return kInvalidRvsdgNode;
+                        }
+                        callInputs.push_back(v);
+                    }
+                }
+                callInputs[0] = m_state;
+                const RvsdgNodeId cn =
+                    m_graph.addNode(region, RvsdgOp::CAbiCall, ty, sp, id, callInputs, 0ULL, calleeFnIdx, 0, 0);
+                m_state = cn;
+                return cn;
+            }
             for (uint32_t i = 0; i < c; ++i) {
                 const NodeId arg = listItem(s, i);
                 const NodeId argExpr = m_ast.a[arg];
@@ -5296,6 +5759,262 @@ private:
                 }
             }
             return cn;
+        }
+
+        if (!m_isKernel && tk == TargetKind::ClosureCall) {
+            TypeId fnTy = m_sema.nodeTargets[id];
+            while (m_sema.types.kindOf(fnTy) == TypeKind::Distinct) {
+                fnTy = m_sema.types.distinctInfo(fnTy).underlying;
+            }
+            if (m_sema.types.kindOf(fnTy) == TypeKind::FnType) {
+                const auto& fti = m_sema.types.fnTypeInfo(fnTy);
+                const RvsdgNodeId calleeVal = lowerExpr(region, m_ast.c[id]);
+                if (calleeVal == kInvalidRvsdgNode) {
+                    return kInvalidRvsdgNode;
+                }
+                std::vector<RvsdgNodeId> callInputs;
+                callInputs.reserve(2U + c);
+                callInputs.push_back(kInvalidRvsdgNode);
+                callInputs.push_back(calleeVal);
+                for (uint32_t i = 0; i < c; ++i) {
+                    const NodeId argExpr = m_ast.a[listItem(s, i)];
+                    const ParamMode pmode = (i < fti.paramModes.size()) ? fti.paramModes[i] : ParamMode::In;
+                    const TypeId pty = (i < fti.paramTypes.size()) ? fti.paramTypes[i] : m_sema.nodeTypes[argExpr];
+                    const bool isInout = (pmode == ParamMode::Inout);
+                    const bool isIntMut = (!isInout && pmode != ParamMode::Move && m_sema.types.isInteriorMut(pty));
+                    if (isInout || isIntMut) {
+                        const RvsdgNodeId pref = tryLowerPlaceRef(region, argExpr);
+                        if (pref == kInvalidRvsdgNode) {
+                            const RvsdgNodeId on = m_graph.addNode(region, RvsdgOp::OpaqueExpr, ty, sp, id, {m_state});
+                            m_state = on;
+                            return on;
+                        }
+                        callInputs.push_back(pref);
+                    } else {
+                        const bool isInBorrow = (pmode == ParamMode::InBorrow);
+                        const RvsdgNodeId v =
+                            isInBorrow ? lowerExpr(region, argExpr) : lowerMoveOrExpr(region, argExpr);
+                        if (v == kInvalidRvsdgNode) {
+                            return kInvalidRvsdgNode;
+                        }
+                        callInputs.push_back(v);
+                    }
+                }
+                callInputs[0] = m_state;
+                const RvsdgNodeId cn =
+                    m_graph.addNode(region, RvsdgOp::ClosureCall, ty, sp, id, callInputs, 0ULL, fnTy, 0, 0);
+                m_state = cn;
+                return cn;
+            }
+        }
+        if (!m_isKernel && tk == TargetKind::CFnCall) {
+            TypeId cfnTy = m_sema.nodeTargets[id];
+            while (m_sema.types.kindOf(cfnTy) == TypeKind::Distinct) {
+                cfnTy = m_sema.types.distinctInfo(cfnTy).underlying;
+            }
+            if (m_sema.types.kindOf(cfnTy) == TypeKind::CFn) {
+                const RvsdgNodeId fnPtr = lowerExpr(region, m_ast.c[id]);
+                if (fnPtr == kInvalidRvsdgNode) {
+                    return kInvalidRvsdgNode;
+                }
+                std::vector<RvsdgNodeId> callInputs;
+                callInputs.reserve(2U + c);
+                callInputs.push_back(kInvalidRvsdgNode);
+                callInputs.push_back(fnPtr);
+                for (uint32_t i = 0; i < c; ++i) {
+                    const RvsdgNodeId v = lowerExpr(region, m_ast.a[listItem(s, i)]);
+                    if (v == kInvalidRvsdgNode) {
+                        return kInvalidRvsdgNode;
+                    }
+                    callInputs.push_back(v);
+                }
+                callInputs[0] = m_state;
+                const RvsdgNodeId cn =
+                    m_graph.addNode(region, RvsdgOp::CAbiCall, ty, sp, id, callInputs, 1ULL, cfnTy, 0, 0);
+                m_state = cn;
+                return cn;
+            }
+        }
+        if (!m_isKernel && tk == TargetKind::CapCall) {
+            const uint32_t ccIdx = m_sema.nodeTargets[id];
+            if (ccIdx < m_sema.capCalls.size()) {
+                const auto& cc = m_sema.capCalls[ccIdx];
+                if (cc.capId == kCapClock || cc.capId == kCapRng
+                    || (cc.capId < m_sema.caps.size() && !m_sema.caps[cc.capId].isBuiltin
+                        && cc.methodIdx < m_sema.caps[cc.capId].methods.size())) {
+                    std::vector<RvsdgNodeId> callInputs;
+                    callInputs.reserve(1U + c);
+                    callInputs.push_back(kInvalidRvsdgNode);
+                    const bool hasMethods =
+                        (cc.capId < m_sema.caps.size() && cc.methodIdx < m_sema.caps[cc.capId].methods.size());
+                    for (uint32_t i = 0; i < c; ++i) {
+                        const NodeId argExpr = m_ast.a[listItem(s, i)];
+                        const ParamMode pmode =
+                            (hasMethods && i < m_sema.caps[cc.capId].methods[cc.methodIdx].params.size())
+                            ? m_sema.caps[cc.capId].methods[cc.methodIdx].params[i].mode
+                            : ParamMode::In;
+                        const TypeId pty = (hasMethods && i < m_sema.caps[cc.capId].methods[cc.methodIdx].params.size())
+                            ? m_sema.caps[cc.capId].methods[cc.methodIdx].params[i].type
+                            : m_sema.nodeTypes[argExpr];
+                        const bool isInout = (pmode == ParamMode::Inout);
+                        const bool isIntMut = (!isInout && pmode != ParamMode::Move && m_sema.types.isInteriorMut(pty));
+                        if (isInout || isIntMut) {
+                            const RvsdgNodeId pref = tryLowerPlaceRef(region, argExpr);
+                            if (pref == kInvalidRvsdgNode) {
+                                const RvsdgNodeId on =
+                                    m_graph.addNode(region, RvsdgOp::OpaqueExpr, ty, sp, id, {m_state});
+                                m_state = on;
+                                return on;
+                            }
+                            callInputs.push_back(pref);
+                        } else {
+                            const bool isInBorrow = (pmode == ParamMode::InBorrow);
+                            const RvsdgNodeId v =
+                                isInBorrow ? lowerExpr(region, argExpr) : lowerMoveOrExpr(region, argExpr);
+                            if (v == kInvalidRvsdgNode) {
+                                return kInvalidRvsdgNode;
+                            }
+                            callInputs.push_back(v);
+                        }
+                    }
+                    callInputs[0] = m_state;
+                    const RvsdgNodeId cn =
+                        m_graph.addNode(region, RvsdgOp::CapCall, ty, sp, id, callInputs, 0ULL, ccIdx, 0, 0);
+                    m_state = cn;
+                    return cn;
+                }
+            }
+        }
+        if (!m_isKernel
+            && (tk == TargetKind::RngRangeU64 || tk == TargetKind::RngUniformU64 || tk == TargetKind::RngUniformI64
+                || tk == TargetKind::RngNextF64 || tk == TargetKind::RngNextBool || tk == TargetKind::RngFillBytes)) {
+            uint32_t sub = 0U;
+            if (tk == TargetKind::RngRangeU64) {
+                sub = 0U;
+            } else if (tk == TargetKind::RngUniformU64) {
+                sub = 1U;
+            } else if (tk == TargetKind::RngUniformI64) {
+                sub = 2U;
+            } else if (tk == TargetKind::RngNextF64) {
+                sub = 3U;
+            } else if (tk == TargetKind::RngNextBool) {
+                sub = 4U;
+            } else {
+                sub = 5U;
+            }
+            std::vector<RvsdgNodeId> ins;
+            ins.reserve(1U + c);
+            ins.push_back(kInvalidRvsdgNode);
+            for (uint32_t i = 0; i < c; ++i) {
+                const RvsdgNodeId v = lowerExpr(region, m_ast.a[listItem(s, i)]);
+                if (v == kInvalidRvsdgNode) {
+                    return kInvalidRvsdgNode;
+                }
+                ins.push_back(v);
+            }
+            ins[0] = m_state;
+            const RvsdgNodeId rn = m_graph.addNode(region, RvsdgOp::RngOp, ty, sp, id, ins, 0ULL, sub, 0, 0);
+            m_state = rn;
+            return rn;
+        }
+        if (!m_isKernel
+            && (tk == TargetKind::CPtrNull || tk == TargetKind::CPtrIsNull || tk == TargetKind::CPtrFromAddr
+                || tk == TargetKind::CPtrToAddr || tk == TargetKind::CPtrAsCStr || tk == TargetKind::CPtrOffset
+                || tk == TargetKind::CPtrAdd || tk == TargetKind::CPtrSub || tk == TargetKind::CPtrCast
+                || tk == TargetKind::CPtrRead || tk == TargetKind::CPtrWrite)) {
+            uint32_t sub = 0U;
+            uint32_t pty = 0U;
+            if (tk == TargetKind::CPtrNull) {
+                sub = 0U;
+            } else if (tk == TargetKind::CPtrFromAddr || tk == TargetKind::CPtrToAddr || tk == TargetKind::CPtrAsCStr
+                       || tk == TargetKind::CPtrCast) {
+                sub = 1U;
+            } else if (tk == TargetKind::CPtrIsNull) {
+                sub = 2U;
+            } else if (tk == TargetKind::CPtrOffset || tk == TargetKind::CPtrAdd) {
+                sub = 3U;
+            } else if (tk == TargetKind::CPtrSub) {
+                sub = 4U;
+            } else if (tk == TargetKind::CPtrRead) {
+                sub = 5U;
+            } else {
+                sub = 6U;
+            }
+            if ((sub == 3U || sub == 4U || sub == 6U) && c >= 1U) {
+                TypeId pArgTy = m_sema.nodeTypes[m_ast.a[listItem(s, 0U)]];
+                while (m_sema.types.kindOf(pArgTy) == TypeKind::Distinct) {
+                    pArgTy = m_sema.types.distinctInfo(pArgTy).underlying;
+                }
+                if (m_sema.types.kindOf(pArgTy) == TypeKind::CPtr) {
+                    pty = m_sema.types.cPtrInfo(pArgTy).pointee;
+                }
+            }
+            std::vector<RvsdgNodeId> ins;
+            ins.reserve(1U + c);
+            ins.push_back(kInvalidRvsdgNode);
+            for (uint32_t i = 0; i < c; ++i) {
+                const RvsdgNodeId v = lowerExpr(region, m_ast.a[listItem(s, i)]);
+                if (v == kInvalidRvsdgNode) {
+                    return kInvalidRvsdgNode;
+                }
+                ins.push_back(v);
+            }
+            ins[0] = m_state;
+            const RvsdgNodeId cn = m_graph.addNode(region, RvsdgOp::CPtrOp, ty, sp, id, ins, 0ULL, sub, pty, 0);
+            m_state = cn;
+            return cn;
+        }
+        if (!m_isKernel
+            && (tk == TargetKind::CFnFromFn || tk == TargetKind::CFnNull || tk == TargetKind::CFnIsNull
+                || tk == TargetKind::CFnAddr || tk == TargetKind::CFnToPtr || tk == TargetKind::CFnFromPtr
+                || tk == TargetKind::CFnFromAddr)) {
+            uint32_t sub = 3U;
+            uint32_t aux2 = 0U;
+            std::vector<RvsdgNodeId> ins;
+            ins.push_back(kInvalidRvsdgNode);
+            if (tk == TargetKind::CFnFromFn) {
+                sub = 0U;
+                aux2 = m_sema.nodeTargets[id];
+            } else if (tk == TargetKind::CFnNull) {
+                sub = 1U;
+            } else {
+                sub = (tk == TargetKind::CFnIsNull) ? 2U : 3U;
+                if (c >= 1U) {
+                    const RvsdgNodeId v = lowerExpr(region, m_ast.a[listItem(s, 0U)]);
+                    if (v == kInvalidRvsdgNode) {
+                        return kInvalidRvsdgNode;
+                    }
+                    ins.push_back(v);
+                }
+            }
+            ins[0] = m_state;
+            const RvsdgNodeId cn = m_graph.addNode(region, RvsdgOp::CFnOp, ty, sp, id, ins, 0ULL, sub, aux2, 0);
+            m_state = cn;
+            return cn;
+        }
+        if (!m_isKernel
+            && (tk == TargetKind::CStrLen || tk == TargetKind::CStrAsBytes || tk == TargetKind::CStrAsBytesWithNul
+                || tk == TargetKind::CStrToStr)) {
+            uint32_t sub = 0U;
+            if (tk == TargetKind::CStrLen) {
+                sub = 0U;
+            } else if (tk == TargetKind::CStrAsBytes) {
+                sub = 1U;
+            } else if (tk == TargetKind::CStrAsBytesWithNul) {
+                sub = 2U;
+            } else {
+                sub = 3U;
+            }
+            if (c == 1U) {
+                const RvsdgNodeId v = lowerExpr(region, m_ast.a[listItem(s, 0U)]);
+                if (v == kInvalidRvsdgNode) {
+                    return kInvalidRvsdgNode;
+                }
+                const RvsdgNodeId cn =
+                    m_graph.addNode(region, RvsdgOp::CStrOp, ty, sp, id, {m_state, v}, 0ULL, sub, 0, 0);
+                m_state = cn;
+                return cn;
+            }
         }
 
         const uint32_t lowerArgCount = (tk == TargetKind::SamplerGather && c > 0U) ? (c - 1U) : c;
@@ -7141,7 +7860,8 @@ private:
                 continue;
             }
             if (op == RvsdgOp::Catch || op == RvsdgOp::Scope || op == RvsdgOp::Defer || op == RvsdgOp::ErrDefer
-                || op == RvsdgOp::WithAlloc || op == RvsdgOp::WithScratch || op == RvsdgOp::ArcWith) {
+                || op == RvsdgOp::WithAlloc || op == RvsdgOp::WithScratch || op == RvsdgOp::ArcWith
+                || op == RvsdgOp::WithCap) {
                 const RvsdgRegionId subReg = m_graph.nodeAux[cur];
                 rewriteRegionPorts(subReg);
                 visitRegion(subReg, scopes, cseEliminated, constFolded);
@@ -7640,7 +8360,7 @@ private:
                 continue;
             }
             if (op == RvsdgOp::Catch || op == RvsdgOp::Scope || op == RvsdgOp::WithAlloc || op == RvsdgOp::WithScratch
-                || op == RvsdgOp::ArcWith) {
+                || op == RvsdgOp::ArcWith || op == RvsdgOp::WithCap) {
                 const RvsdgRegionId subReg = m_graph.nodeAux[cur];
                 const size_t fmark = m_facts.size();
                 const size_t nmark = m_nonNegTrail.size();
@@ -7727,7 +8447,7 @@ void runDce(RvsdgGraph& graph, const TypePool& types, RvsdgRegionId root, size_t
                 }
             } else if (op == RvsdgOp::Theta || op == RvsdgOp::Catch || op == RvsdgOp::Scope || op == RvsdgOp::Defer
                        || op == RvsdgOp::ErrDefer || op == RvsdgOp::WithAlloc || op == RvsdgOp::WithScratch
-                       || op == RvsdgOp::ArcWith) {
+                       || op == RvsdgOp::ArcWith || op == RvsdgOp::WithCap) {
                 self(self, graph.nodeAux[n]);
             }
         }
