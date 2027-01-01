@@ -993,12 +993,29 @@ fn main() -> i32 {
         EXPECT_NE(rWasmBad.exitCode, 0) << rWasmBad.stdoutText << rWasmBad.stderrText;
         EXPECT_FALSE((rWasmBad.stdoutText + rWasmBad.stderrText).empty());
 
-        // Clean non-zero diagnostic for slice reflection on aarch64-linux-elf.
-        const auto a64Bad = tmp.path() / ("fields_" + std::to_string(bi) + "_a64");
-        const ProcResult rA64Bad = runCommand({bin, "build-native", "--no-cache", "--target", "aarch64-linux-elf",
-                                               slicePath.string(), "-o", a64Bad.string()});
-        EXPECT_NE(rA64Bad.exitCode, 0) << rA64Bad.stdoutText << rA64Bad.stderrText;
-        EXPECT_FALSE((rA64Bad.stdoutText + rA64Bad.stderrText).empty());
+        // Slice reflection on aarch64-linux-elf succeeds in self-hosted LIR and stays fail-closed in bootstrap.
+        const auto a64Out = tmp.path() / ("fields_" + std::to_string(bi) + "_a64");
+        const ProcResult rA64 = runCommand({bin, "build-native", "--no-cache", "--target", "aarch64-linux-elf",
+                                            slicePath.string(), "-o", a64Out.string()});
+        if (bi == 0U) {
+            EXPECT_NE(rA64.exitCode, 0) << rA64.stdoutText << rA64.stderrText;
+            EXPECT_FALSE((rA64.stdoutText + rA64.stderrText).empty());
+        } else {
+            ASSERT_EQ(rA64.exitCode, 0) << rA64.stderrText << rA64.stdoutText;
+            const std::string elfBytes = readFileBytes(a64Out);
+            ASSERT_GE(elfBytes.size(), 20U);
+            EXPECT_EQ(elfBytes.substr(0, 4),
+                      std::string("\x7F"
+                                  "ELF",
+                                  4));
+            EXPECT_EQ(static_cast<unsigned char>(elfBytes[18]), 183U);
+            EXPECT_EQ(static_cast<unsigned char>(elfBytes[19]), 0U);
+            const auto a64Obj = tmp.path() / ("fields_" + std::to_string(bi) + "_a64.o");
+            const ProcResult rA64Obj = runCommand({bin, "build-native", "--no-cache", "--target", "aarch64-linux-elf",
+                                                   "--emit-obj", slicePath.string(), "-o", a64Obj.string()});
+            EXPECT_NE(rA64Obj.exitCode, 0) << rA64Obj.stdoutText << rA64Obj.stderrText;
+            EXPECT_FALSE((rA64Obj.stdoutText + rA64Obj.stderrText).empty());
+        }
     }
 }
 
