@@ -2319,4 +2319,248 @@ version = "0.1.0"
 }
 #endif
 
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
+TEST(StdNetProtocolsTest, UnixStreamFromRawFdAndScmRightsParity)
+{
+    const auto dir = StriaTest::makeUniqueTempDir("stria_unix_from_raw_fd");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const std::string stdDir = (std::filesystem::path(STRIA_SOURCE_DIR) / "std").string();
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty()) << "no C compiler found in PATH";
+
+    constexpr std::string_view kSrc = R"stria(module unix_from_raw_fd_test
+
+import std/net/unix as unix
+import std/os/errno as errno
+
+@target(os = .Linux)
+import std/os/linux as linux
+
+@target(os = .FreeBSD)
+import std/os/freebsd as freebsd
+
+@flat
+struct SmallBuf {
+    bytes: [u8; 32],
+}
+
+fn make_raw_socketpair() -> (i32, i32, i32) {
+    match target.os {
+        .Linux => linux.socketpair(linux.AF_UNIX, linux.SOCK_STREAM | linux.SOCK_CLOEXEC, 0),
+        .FreeBSD => freebsd.socketpair(freebsd.AF_UNIX, freebsd.SOCK_STREAM | freebsd.SOCK_CLOEXEC, 0),
+        _ => (-1, -1, -1),
+    }
+}
+
+fn make_raw_pipe() -> (i32, i32, i32) {
+    match target.os {
+        .Linux => linux.pipe2(linux.O_CLOEXEC),
+        .FreeBSD => freebsd.pipe2(freebsd.O_CLOEXEC),
+        _ => (-1, -1, -1),
+    }
+}
+
+fn check_fd_cloexec(fd: i32) -> bool {
+    match target.os {
+        .Linux => {
+            let fl = linux.fcntl_getfd(fd)
+            (fl >= 0) and ((fl & linux.FD_CLOEXEC) != 0)
+        }
+        .FreeBSD => {
+            let fl = freebsd.fcntl_getfd(fd)
+            (fl >= 0) and ((fl & freebsd.FD_CLOEXEC) != 0)
+        }
+        _ => false,
+    }
+}
+
+fn raw_write_str(fd: i32, s: Str) -> i64 {
+    match target.os {
+        .Linux => linux.write(fd, s),
+        .FreeBSD => freebsd.write(fd, s),
+        _ => -1i64,
+    }
+}
+
+fn raw_read_buf(fd: i32, inout buf: view mut [u8]) -> i64 {
+    match target.os {
+        .Linux => linux.read_mut(fd, inout buf),
+        .FreeBSD => freebsd.read_mut(fd, inout buf),
+        _ => -1i64,
+    }
+}
+
+fn raw_close(fd: i32) -> i32 {
+    match target.os {
+        .Linux => linux.close(fd),
+        .FreeBSD => freebsd.close(fd),
+        _ => -1,
+    }
+}
+
+fn main() -> i32 needs Alloc {
+    var rej1 = false
+    let _ = (unix.UnixStream.from_raw_fd(-1) catch |e| {
+        rej1 = (e == errno.EINVAL)
+        unix.UnixStream.empty()
+    })
+    if !rej1 {
+        return 1
+    }
+    var rej2 = false
+    let _ = (unix.UnixStream.from_raw_fd(-42) catch |e| {
+        rej2 = (e == errno.EINVAL)
+        unix.UnixStream.empty()
+    })
+    if !rej2 {
+        return 2
+    }
+
+    let (src, fd0, fd1) = make_raw_socketpair()
+    if (src != 0) or (fd0 < 0) or (fd1 < 0) {
+        return 3
+    }
+    var a = unix.UnixStream.from_raw_fd(fd0) catch |_| {
+        return 4
+    }
+    var b = unix.UnixStream.from_raw_fd(fd1) catch |_| {
+        return 5
+    }
+    if (unix.UnixStream.raw_fd(in a) != fd0) or (unix.UnixStream.raw_fd(in b) != fd1) {
+        return 6
+    }
+
+    let _ = (unix.UnixStream.write_all(in a, "hello-raw") catch |_| {
+        return 7
+    })
+    var rbuf = SmallBuf.{ ..zeroed }
+    var rsub = Slice.sub(Slice.as_mut(inout rbuf.bytes), 0usize, 9usize)
+    let nr = unix.UnixStream.read(in b, inout rsub) catch |_| {
+        return 8
+    }
+    if (nr != 9usize) or (Slice.sub(Slice.as_view(rbuf.bytes), 0usize, 9usize) != "hello-raw") {
+        return 9
+    }
+
+    let (prc, pr, pw) = make_raw_pipe()
+    if prc != 0 {
+        return 10
+    }
+    let send_arr: [i32; 1] = [pw]
+    let sent = unix.UnixStream.send_fds(in a, "wl!", Slice.as_view(send_arr)) catch |_| {
+        return 11
+    }
+    if sent != 3usize {
+        return 12
+    }
+    var pbuf = SmallBuf.{ ..zeroed }
+    var psub = Slice.sub(Slice.as_mut(inout pbuf.bytes), 0usize, 3usize)
+    var recv_fds = Vec.[i32].new()
+    let got = unix.UnixStream.recv_fds(in b, inout psub, inout recv_fds) catch |_| {
+        return 13
+    }
+    if (got != 3usize) or (Slice.sub(Slice.as_view(pbuf.bytes), 0usize, 3usize) != "wl!") {
+        return 14
+    }
+    if Vec.len(recv_fds) != 1usize {
+        return 15
+    }
+    let dup_pw = recv_fds[0usize]
+    if (dup_pw < 0) or (dup_pw == pw) or (!check_fd_cloexec(dup_pw)) {
+        return 16
+    }
+    if raw_write_str(dup_pw, "scm-raw-fd") != 10i64 {
+        return 17
+    }
+    var pipe_in = SmallBuf.{ ..zeroed }
+    var pipe_sub = Slice.sub(Slice.as_mut(inout pipe_in.bytes), 0usize, 10usize)
+    if raw_read_buf(pr, inout pipe_sub) != 10i64 {
+        return 18
+    }
+    if Slice.sub(Slice.as_view(pipe_in.bytes), 0usize, 10usize) != "scm-raw-fd" {
+        return 19
+    }
+    if (raw_close(dup_pw) != 0) or (raw_close(pr) != 0) or (raw_close(pw) != 0) {
+        return 20
+    }
+
+    let detached = unix.UnixStream.into_raw_fd(inout b)
+    if (detached != fd1) or (unix.UnixStream.raw_fd(in b) != -1) or (unix.UnixStream.close(inout b) != 0) {
+        return 21
+    }
+    var b2 = unix.UnixStream.from_raw_fd(detached) catch |_| {
+        return 22
+    }
+    if (unix.UnixStream.close(inout a) != 0) or (unix.UnixStream.close(inout b2) != 0) {
+        return 23
+    }
+    io.println("unix from_raw_fd ok")
+    0
+}
+)stria";
+
+    const auto srcPath = guard.path() / "unix_from_raw_fd.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kSrc));
+
+    // Verify FreeBSD typechecking and native ELF64 emission on every host OS.
+    const ProcResult chkFreeBsd = StriaTest::runCommandWithEnv(
+        {STRIA_SELFHOST_BIN_PATH, "check", "--target", "x86_64-unknown-freebsd", srcPath.string()},
+        {{"STRIA_STD_DIR", stdDir}});
+    EXPECT_EQ(chkFreeBsd.exitCode, 0) << chkFreeBsd.stderrText;
+    EXPECT_TRUE(chkFreeBsd.stderrText.empty()) << chkFreeBsd.stderrText;
+
+    const auto fbsdNatBin = guard.path() / "unix_from_raw_fd_freebsd";
+    const ProcResult buildFreeBsdNat =
+        StriaTest::runCommandWithEnv({STRIA_SELFHOST_BIN_PATH, "build-native", "--no-cache", "--target",
+                                      "x86_64-freebsd-elf", srcPath.string(), "-o", fbsdNatBin.string()},
+                                     {{"STRIA_STD_DIR", stdDir}, {"PATH", std::string{}}});
+    EXPECT_EQ(buildFreeBsdNat.exitCode, 0) << buildFreeBsdNat.stdoutText << "\n" << buildFreeBsdNat.stderrText;
+    EXPECT_TRUE(buildFreeBsdNat.stderrText.empty()) << buildFreeBsdNat.stderrText;
+
+    const auto bootC = guard.path() / "boot.c";
+    const auto shC = guard.path() / "selfhost.c";
+    const auto natBin = guard.path() / "native_bin";
+
+    const ProcResult emitBoot = StriaTest::runCommandWithEnv(
+        {STRIA_BOOTSTRAP_BIN_PATH, "emit-c", srcPath.string(), "-o", bootC.string()}, {{"STRIA_STD_DIR", stdDir}});
+    ASSERT_EQ(emitBoot.exitCode, 0) << emitBoot.stderrText;
+    EXPECT_TRUE(emitBoot.stderrText.empty()) << emitBoot.stderrText;
+
+    const ProcResult emitSh = StriaTest::runCommandWithEnv(
+        {STRIA_SELFHOST_BIN_PATH, "emit-c", srcPath.string(), "-o", shC.string()}, {{"STRIA_STD_DIR", stdDir}});
+    ASSERT_EQ(emitSh.exitCode, 0) << emitSh.stderrText;
+    EXPECT_TRUE(emitSh.stderrText.empty()) << emitSh.stderrText;
+
+    std::string buildErr;
+    const auto bootBin = guard.path() / "boot_bin";
+    ASSERT_TRUE(StriaSelfHost::buildStandaloneProgram(bootC, compilers[0], bootBin, buildErr)) << buildErr;
+    const ProcResult runBoot = runCommand({bootBin.string()});
+    ASSERT_EQ(runBoot.exitCode, 0) << runBoot.stderrText;
+    EXPECT_EQ(runBoot.stdoutText, "unix from_raw_fd ok\n");
+
+    const auto shBin = guard.path() / "sh_bin";
+    ASSERT_TRUE(StriaSelfHost::buildStandaloneProgram(shC, compilers[0], shBin, buildErr)) << buildErr;
+    const ProcResult runSh = runCommand({shBin.string()});
+    ASSERT_EQ(runSh.exitCode, 0) << runSh.stderrText;
+    EXPECT_EQ(runSh.stdoutText, "unix from_raw_fd ok\n");
+
+#if defined(__FreeBSD__)
+    constexpr const char* kHostNatTarget = "x86_64-freebsd-elf";
+#else
+    constexpr const char* kHostNatTarget = "x86_64-linux-elf";
+#endif
+    const ProcResult buildNat =
+        StriaTest::runCommandWithEnv({STRIA_SELFHOST_BIN_PATH, "build-native", "--no-cache", "--target", kHostNatTarget,
+                                      srcPath.string(), "-o", natBin.string()},
+                                     {{"STRIA_STD_DIR", stdDir}, {"PATH", std::string{}}});
+    ASSERT_EQ(buildNat.exitCode, 0) << buildNat.stdoutText << "\n" << buildNat.stderrText;
+    EXPECT_TRUE(buildNat.stderrText.empty()) << buildNat.stderrText;
+    const ProcResult runNat = runCommand({natBin.string()});
+    ASSERT_EQ(runNat.exitCode, 0) << runNat.stderrText;
+    EXPECT_EQ(runNat.stdoutText, "unix from_raw_fd ok\n");
+}
+#endif
+
 } // namespace StdNetProtocolsDetail

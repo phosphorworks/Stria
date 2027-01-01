@@ -4,7 +4,7 @@
 module std/sys/mmap
 
 // Cross-OS virtual memory mappings (mmap on POSIX, VirtualAlloc/VirtualProtect/VirtualFree on Windows)
-// and Linux memfd with fcntl file sealing support.
+// and Linux/FreeBSD memfd with fcntl file sealing support.
 
 import std/os/errno as errno
 
@@ -57,7 +57,7 @@ pub const MAP_ANONYMOUS: i32 = match target.os {
 pub const MFD_CLOEXEC: u32 = 1u32
 pub const MFD_ALLOW_SEALING: u32 = 2u32
 
-// Linux memfd sealing flags for MemFd.add_seals and MemFd.get_seals.
+// File sealing flags for MemFd.add_seals and MemFd.get_seals (F_SEAL_FUTURE_WRITE is Linux-only).
 pub const F_SEAL_SEAL: u32 = 0x0001u32
 pub const F_SEAL_SHRINK: u32 = 0x0002u32
 pub const F_SEAL_GROW: u32 = 0x0004u32
@@ -170,7 +170,7 @@ fn win_page_protect(prot: i32) -> u32 {
     windows.PAGE_NOACCESS
 }
 
-// Handle to an anonymous Linux memfd file descriptor.
+// Handle to an anonymous Linux or FreeBSD memfd file descriptor.
 @flat
 pub struct MemFd {
     fd: i32,
@@ -205,7 +205,7 @@ struct PageCopyBuf {
     bytes: [u8; 4096],
 }
 
-@target(os = .Linux)
+@target(os = .Linux | .FreeBSD)
 @flat
 struct TestReadBuf {
     bytes: [u8; 32],
@@ -229,7 +229,20 @@ impl MemFd {
                 }
                 MemFd.{ fd: fd, size: size }
             }
-            .FreeBSD => fail err_notsup(),
+            .FreeBSD => {
+                let fd = freebsd.memfd_create(name, flags | freebsd.MFD_CLOEXEC)
+                if fd < 0 {
+                    fail freebsd.to_portable_errno(-fd)
+                }
+                if size > 0usize {
+                    let rc = freebsd.ftruncate(fd, i64.trunc(size))
+                    if rc < 0 {
+                        let _ = freebsd.close(fd)
+                        fail freebsd.to_portable_errno(-rc)
+                    }
+                }
+                MemFd.{ fd: fd, size: size }
+            }
             .MacOS => fail err_notsup(),
             .Windows => fail err_notsup(),
             .Wasi => fail err_notsup(),
@@ -254,7 +267,13 @@ impl MemFd {
                 }
                 self.size = new_size
             }
-            .FreeBSD => fail err_notsup(),
+            .FreeBSD => {
+                let rc = freebsd.ftruncate(self.fd, i64.trunc(new_size))
+                if rc < 0 {
+                    fail freebsd.to_portable_errno(-rc)
+                }
+                self.size = new_size
+            }
             .MacOS => fail err_notsup(),
             .Windows => fail err_notsup(),
             .Wasi => fail err_notsup(),
@@ -273,7 +292,12 @@ impl MemFd {
                     fail -rc
                 }
             }
-            .FreeBSD => fail err_notsup(),
+            .FreeBSD => {
+                let rc = freebsd.fcntl_add_seals(self.fd, seals)
+                if rc < 0 {
+                    fail freebsd.to_portable_errno(-rc)
+                }
+            }
             .MacOS => fail err_notsup(),
             .Windows => fail err_notsup(),
             .Wasi => fail err_notsup(),
@@ -293,7 +317,13 @@ impl MemFd {
                 }
                 u32.trunc(rc)
             }
-            .FreeBSD => fail err_notsup(),
+            .FreeBSD => {
+                let rc = freebsd.fcntl_get_seals(self.fd)
+                if rc < 0 {
+                    fail freebsd.to_portable_errno(-rc)
+                }
+                u32.trunc(rc)
+            }
             .MacOS => fail err_notsup(),
             .Windows => fail err_notsup(),
             .Wasi => fail err_notsup(),
@@ -313,7 +343,13 @@ impl MemFd {
                 }
                 usize.trunc(nr)
             }
-            .FreeBSD => fail err_notsup(),
+            .FreeBSD => {
+                let nr = freebsd.pread(m.fd, inout dst, offset)
+                if nr < 0i64 {
+                    fail freebsd.to_portable_errno(i32.trunc(-nr))
+                }
+                usize.trunc(nr)
+            }
             .MacOS => fail err_notsup(),
             .Windows => fail err_notsup(),
             .Wasi => fail err_notsup(),
@@ -333,7 +369,13 @@ impl MemFd {
                 }
                 usize.trunc(nw)
             }
-            .FreeBSD => fail err_notsup(),
+            .FreeBSD => {
+                let nw = freebsd.pwrite(m.fd, src, offset)
+                if nw < 0i64 {
+                    fail freebsd.to_portable_errno(i32.trunc(-nw))
+                }
+                usize.trunc(nw)
+            }
             .MacOS => fail err_notsup(),
             .Windows => fail err_notsup(),
             .Wasi => fail err_notsup(),
@@ -347,7 +389,10 @@ impl MemFd {
         }
         let rc = match target.os {
             .Linux => linux.close(m.fd),
-            .FreeBSD => freebsd.close(m.fd),
+            .FreeBSD => {
+                let frc = freebsd.close(m.fd)
+                if frc < 0 { -freebsd.to_portable_errno(-frc) } else { 0 }
+            }
             .MacOS => macos.close(m.fd),
             .Windows => 0,
             .Wasi => 0,
@@ -756,7 +801,7 @@ test "mapping empty validation is portable" {
     assert(anon_zero)
 }
 
-@target(os = .Linux)
+@target(os = .Linux | .FreeBSD)
 test "memfd shared mapping sealing anonymous mapping protect and error checks work" {
     var mfd = MemFd.create("stria_mmap_test", 4096usize) catch |_| {
         assert(false)
@@ -793,7 +838,7 @@ test "memfd shared mapping sealing anonymous mapping protect and error checks wo
     // Writes and size changes fail with EPERM after sealing.
     var sealed_write_denied = false
     let _ = (MemFd.write_at(in sealed, 0i64, "denied") catch |e| {
-        assert(e == linux.EPERM)
+        assert(e == errno.EPERM)
         sealed_write_denied = true
         0usize
     })
@@ -801,14 +846,14 @@ test "memfd shared mapping sealing anonymous mapping protect and error checks wo
 
     var sealed_shrink_denied = false
     let _ = (MemFd.truncate(inout sealed, 1024usize) catch |e| {
-        assert(e == linux.EPERM)
+        assert(e == errno.EPERM)
         sealed_shrink_denied = true
     })
     assert(sealed_shrink_denied)
 
     var sealed_grow_denied = false
     let _ = (MemFd.truncate(inout sealed, 8192usize) catch |e| {
-        assert(e == linux.EPERM)
+        assert(e == errno.EPERM)
         sealed_grow_denied = true
     })
     assert(sealed_grow_denied)
@@ -822,9 +867,10 @@ test "memfd shared mapping sealing anonymous mapping protect and error checks wo
         0u32
     }
     assert((locked_seals & F_SEAL_SEAL) != 0u32)
+    let reseal_flag = if target.os == .Linux { F_SEAL_FUTURE_WRITE } else { F_SEAL_WRITE }
     var lock_denied = false
-    let _ = (MemFd.add_seals(in sealed, F_SEAL_FUTURE_WRITE) catch |e| {
-        assert(e == linux.EPERM)
+    let _ = (MemFd.add_seals(in sealed, reseal_flag) catch |e| {
+        assert(e == errno.EPERM)
         lock_denied = true
     })
     assert(lock_denied)
@@ -857,7 +903,7 @@ test "memfd shared mapping sealing anonymous mapping protect and error checks wo
     var neg_read = false
     var via_fd_s2 = Slice.sub(Slice.as_mut(inout via_fd.bytes), 0usize, 11usize)
     let _ = (MemFd.read_at(in mfd, -1i64, inout via_fd_s2) catch |e| {
-        assert(e == linux.EINVAL)
+        assert(e == errno.EINVAL)
         neg_read = true
         0usize
     })
@@ -865,7 +911,7 @@ test "memfd shared mapping sealing anonymous mapping protect and error checks wo
 
     var neg_write = false
     let _ = (MemFd.write_at(in mfd, -1i64, "x") catch |e| {
-        assert(e == linux.EINVAL)
+        assert(e == errno.EINVAL)
         neg_write = true
         0usize
     })
@@ -887,7 +933,7 @@ test "memfd shared mapping sealing anonymous mapping protect and error checks wo
     // protect after unmap fails with EINVAL.
     var prot_unmapped = false
     let _ = (Mapping.protect(inout fm, PROT_READ) catch |e| {
-        assert(e == linux.EINVAL)
+        assert(e == errno.EINVAL)
         prot_unmapped = true
     })
     assert(prot_unmapped)
@@ -899,7 +945,7 @@ test "memfd shared mapping sealing anonymous mapping protect and error checks wo
     var closed_r = false
     var via_fd_s3 = Slice.sub(Slice.as_mut(inout via_fd.bytes), 0usize, 11usize)
     let _ = (MemFd.read_at(in mfd, 0i64, inout via_fd_s3) catch |e| {
-        assert(e == linux.EBADF)
+        assert(e == errno.EBADF)
         closed_r = true
         0usize
     })
@@ -907,7 +953,7 @@ test "memfd shared mapping sealing anonymous mapping protect and error checks wo
 
     var closed_w = false
     let _ = (MemFd.write_at(in mfd, 0i64, "x") catch |e| {
-        assert(e == linux.EBADF)
+        assert(e == errno.EBADF)
         closed_w = true
         0usize
     })
@@ -916,7 +962,7 @@ test "memfd shared mapping sealing anonymous mapping protect and error checks wo
     // Invalid MemFd.create names and invalid Mapping.map_anonymous/map_file arguments fail with EINVAL.
     var empty_name = false
     let _ = (MemFd.create("", 4096usize) catch |e| {
-        assert(e == linux.EINVAL)
+        assert(e == errno.EINVAL)
         empty_name = true
         MemFd.{ fd: -1, size: 0usize }
     })
@@ -928,7 +974,7 @@ test "memfd shared mapping sealing anonymous mapping protect and error checks wo
     Vec.push(inout nul_name_bytes, 'b')
     var nul_name = false
     let _ = (MemFd.create(Vec.as_slice(nul_name_bytes), 4096usize) catch |e| {
-        assert(e == linux.EINVAL)
+        assert(e == errno.EINVAL)
         nul_name = true
         MemFd.{ fd: -1, size: 0usize }
     })
@@ -938,7 +984,7 @@ test "memfd shared mapping sealing anonymous mapping protect and error checks wo
     Vec.resize(inout long_name_bytes, 250usize, 'x')
     var long_name = false
     let _ = (MemFd.create(Vec.as_slice(long_name_bytes), 4096usize) catch |e| {
-        assert(e == linux.EINVAL)
+        assert(e == errno.EINVAL)
         long_name = true
         MemFd.{ fd: -1, size: 0usize }
     })
@@ -946,7 +992,7 @@ test "memfd shared mapping sealing anonymous mapping protect and error checks wo
 
     var anon_zero = false
     let _ = (Mapping.map_anonymous(0usize, PROT_READ) catch |e| {
-        assert(e == linux.EINVAL)
+        assert(e == errno.EINVAL)
         anon_zero = true
         Mapping.{ addr: 0u64, len: 0usize, prot: PROT_NONE }
     })
@@ -954,7 +1000,7 @@ test "memfd shared mapping sealing anonymous mapping protect and error checks wo
 
     var file_bad = false
     let _ = (Mapping.map_file(-1, 4096usize, PROT_READ, MAP_SHARED, 0i64) catch |e| {
-        assert(e == linux.EINVAL)
+        assert(e == errno.EINVAL)
         file_bad = true
         Mapping.{ addr: 0u64, len: 0usize, prot: PROT_NONE }
     })

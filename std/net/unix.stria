@@ -358,6 +358,17 @@ impl UnixStream {
         Self.{ fd: -1 }
     }
 
+    // Wraps an existing AF_UNIX socket descriptor into a UnixStream handle.
+    pub fn from_raw_fd(fd: i32) -> Self fails i32 {
+        if (target.os == .Windows) or (target.os == .Wasi) {
+            fail errno.EOPNOTSUPP
+        }
+        if fd < 0 {
+            fail errno.EINVAL
+        }
+        Self.{ fd: fd }
+    }
+
     // Creates a connected pair of AF_UNIX stream sockets with close-on-exec.
     pub fn pair() -> (Self, Self) fails i32 {
         match target.os {
@@ -829,6 +840,13 @@ impl UnixStream {
         s.fd
     }
 
+    // Releases ownership of the raw descriptor and resets the handle to -1 without closing it.
+    pub fn into_raw_fd(inout s: Self) -> i32 {
+        let fd = s.fd
+        s.fd = -1
+        fd
+    }
+
     // Sets SO_RCVTIMEO on stream s in milliseconds (0 disables the timeout).
     pub fn set_read_timeout_ms(in s: Self, timeout_ms: u64) fails i32 {
         match target.os {
@@ -1268,4 +1286,88 @@ test "unix stream timeouts shutdown and stream traits have zero leaks" {
     let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
         assert(false)
     })
+}
+
+@target(os = .Linux | .FreeBSD)
+test "unix stream from_raw_fd validates descriptors and supports SCM_RIGHTS" {
+    var neg_rejected = false
+    let _ = (UnixStream.from_raw_fd(-1) catch |e| {
+        assert(e == errno.EINVAL)
+        neg_rejected = true
+        UnixStream.empty()
+    })
+    assert(neg_rejected)
+
+    let (rc, fd0, fd1) = match target.os {
+        .Linux => linux.socketpair(linux.AF_UNIX, linux.SOCK_STREAM | linux.SOCK_CLOEXEC, 0),
+        .FreeBSD => freebsd.socketpair(freebsd.AF_UNIX, freebsd.SOCK_STREAM | freebsd.SOCK_CLOEXEC, 0),
+        _ => (-1, -1, -1),
+    }
+    assert((rc == 0) and (fd0 >= 0) and (fd1 >= 0))
+
+    var a = UnixStream.from_raw_fd(fd0) catch |_| {
+        assert(false)
+        UnixStream.empty()
+    }
+    var b = UnixStream.from_raw_fd(fd1) catch |_| {
+        assert(false)
+        UnixStream.empty()
+    }
+    assert((UnixStream.raw_fd(in a) == fd0) and (UnixStream.raw_fd(in b) == fd1))
+
+    let (p_rc, pr, pw) = match target.os {
+        .Linux => linux.pipe2(linux.O_CLOEXEC),
+        .FreeBSD => freebsd.pipe2(freebsd.O_CLOEXEC),
+        _ => (-1, -1, -1),
+    }
+    assert(p_rc == 0)
+
+    let send_arr: [i32; 1] = [pw]
+    let sent = UnixStream.send_fds(in a, "raw", Slice.as_view(send_arr)) catch |_| {
+        assert(false)
+        0usize
+    }
+    assert(sent == 3usize)
+
+    var rbuf = UnixEchoBuf.{ ..zeroed }
+    var rsub = Slice.sub(Slice.as_mut(inout rbuf.bytes), 0usize, 3usize)
+    var recv_fds = Vec.[i32].new()
+    let got = UnixStream.recv_fds(in b, inout rsub, inout recv_fds) catch |_| {
+        assert(false)
+        0usize
+    }
+    assert((got == 3usize) and (Slice.sub(Slice.as_view(rbuf.bytes), 0usize, 3usize) == "raw"))
+    assert(Vec.len(recv_fds) == 1usize)
+
+    let dup_pw = recv_fds[0usize]
+    assert((dup_pw >= 0) and (dup_pw != pw))
+    var pbuf = UnixEchoBuf.{ ..zeroed }
+    match target.os {
+        .Linux => {
+            assert(linux.write(dup_pw, "ok!") == 3i64)
+            assert(linux.read(pr, Slice.sub(Slice.as_mut(inout pbuf.bytes), 0usize, 3usize)) == 3i64)
+            assert(linux.close(dup_pw) == 0)
+            assert(linux.close(pr) == 0)
+            assert(linux.close(pw) == 0)
+        }
+        .FreeBSD => {
+            assert(freebsd.write(dup_pw, "ok!") == 3i64)
+            assert(freebsd.read(pr, Slice.sub(Slice.as_mut(inout pbuf.bytes), 0usize, 3usize)) == 3i64)
+            assert(freebsd.close(dup_pw) == 0)
+            assert(freebsd.close(pr) == 0)
+            assert(freebsd.close(pw) == 0)
+        }
+        _ => {},
+    }
+    assert(Slice.sub(Slice.as_view(pbuf.bytes), 0usize, 3usize) == "ok!")
+
+    let raw_b = UnixStream.into_raw_fd(inout b)
+    assert((raw_b == fd1) and (UnixStream.raw_fd(in b) == -1))
+    assert(UnixStream.close(inout b) == 0)
+    var b_re = UnixStream.from_raw_fd(raw_b) catch |_| {
+        assert(false)
+        UnixStream.empty()
+    }
+    assert(UnixStream.close(inout a) == 0)
+    assert(UnixStream.close(inout b_re) == 0)
 }
