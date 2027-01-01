@@ -1609,13 +1609,13 @@ uint16_t pickEphemeralLoopbackPort()
     }
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = 0;
     uint16_t port = 0U;
     if (::bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0) {
         socklen_t len = sizeof(addr);
         if (::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0) {
-            port = ::ntohs(addr.sin_port);
+            port = ntohs(addr.sin_port);
         }
     }
     ::close(fd);
@@ -1742,8 +1742,8 @@ bool waitForLoopbackPortReady(uint16_t port, ScopedChildProcess& child, int time
         if (fd >= 0) {
             sockaddr_in addr{};
             addr.sin_family = AF_INET;
-            addr.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
-            addr.sin_port = ::htons(port);
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_port = htons(port);
             if (::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0) {
                 ::close(fd);
                 return true;
