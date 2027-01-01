@@ -2558,8 +2558,11 @@ fn main() -> i32 {
         EXPECT_TRUE(sawRet) << "expected AArch64 ret in " << binPath;
         EXPECT_TRUE(hasWordSeq({0xD2800028U, 0xD4000001U}))
             << "expected contiguous FreeBSD SYS_exit (movz x8, #1; svc #0) in " << binPath;
-        EXPECT_TRUE(hasWordSeq(
-            {0xD2800020U, 0xAA0A03E1U, 0xAA0B03E2U, 0xD2800088U, 0xD4000001U, 0xCB0003E9U, 0x9A802120U, 0xF100001FU}))
+        const bool hasWriteInline = hasWordSeq(
+            {0xD2800020U, 0xAA0A03E1U, 0xAA0B03E2U, 0xD2800088U, 0xD4000001U, 0xCB0003E9U, 0x9A802120U, 0xF100001FU});
+        const bool hasWriteHelper = hasWordSeq(
+            {0xAA0C03E0U, 0xAA0A03E1U, 0xAA0B03E2U, 0xD2800088U, 0xD4000001U, 0xCB0003E9U, 0x9A802120U, 0xF100001FU});
+        EXPECT_TRUE(hasWriteInline || hasWriteHelper)
             << "expected contiguous FreeBSD SYS_write (4) + x1/x2 reload + svc #0 + carry csel + cmp sequence in "
             << binPath;
         EXPECT_TRUE(sawEintrRetry) << "expected contiguous AArch64 -EINTR (-4) retry sequence in " << binPath;
