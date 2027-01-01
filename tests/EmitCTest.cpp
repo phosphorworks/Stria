@@ -2620,4 +2620,192 @@ fn main(args: view [Str]) -> i32 {
 #endif
 }
 
+TEST(EmitCTest, HardwareVectorAndScalarFmaC11ParityAndDisasm)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto compilers = StriaTest::detectCCompilers();
+    if (compilers.empty()) {
+        GTEST_SKIP() << "no C11 compiler found on PATH";
+    }
+
+    const auto tmpDir = StriaTest::makeUniqueTempDir("stria_hw_fma_c11_");
+    ASSERT_FALSE(tmpDir.empty());
+    const StriaTest::TempDirGuard guard(tmpDir);
+    const std::string stdDir = std::string(STRIA_SOURCE_DIR) + "/std";
+    const auto src128Path = guard.path() / "hw_fma_128.stria";
+    const auto src256Path = guard.path() / "hw_fma_256.stria";
+
+    // Exact IEEE-754 single-rounding FMA check:
+    // (1 + 2^-23) * (1 + 2^-23) - (1 + 2^-22) == 2^-46 (0x28800000), while unfused mul+add rounds to 0.
+    // (1 + 2^-52) * (1 + 2^-52) - (1 + 2^-51) == 2^-104 (0x3970000000000000), while unfused rounds to 0.
+    ASSERT_TRUE(StriaTest::writeTextFile(src128Path, R"stria(module hw_fma_128
+import std/io as io
+
+fn run_f32x4_fma(a: f32x4, b: f32x4, c: f32x4) -> f32x4 {
+    vec.fma(a, b, c)
+}
+
+fn run_f64x2_fma(a: f64x2, b: f64x2, c: f64x2) -> f64x2 {
+    vec.fma(a, b, c)
+}
+
+fn run_f32x2_fma(a: f32x2, b: f32x2, c: f32x2) -> f32x2 {
+    vec.fma(a, b, c)
+}
+
+fn run_scalar_fma(af: f32, bf: f32, cf: f32, ad: f64, bd: f64, cd: f64) -> (u32, u64) {
+    (bitcast.[u32](f32.fma(af, bf, cf)), bitcast.[u64](f64.fma(ad, bd, cd)))
+}
+
+fn main() -> i32 needs Alloc {
+    let f32_a = bitcast.[f32](0x3F80_0001u32)
+    let f32_c = bitcast.[f32](0xBF80_0002u32)
+    let f64_a = bitcast.[f64](0x3FF0_0000_0000_0001u64)
+    let f64_c = bitcast.[f64](0xBFF0_0000_0000_0002u64)
+
+    let r4 = run_f32x4_fma(f32x4.splat(f32_a), f32x4.splat(f32_a), f32x4.splat(f32_c))
+    let d2 = run_f64x2_fma(f64x2.splat(f64_a), f64x2.splat(f64_a), f64x2.splat(f64_c))
+    let r2 = run_f32x2_fma(f32x2.splat(f32_a), f32x2.splat(f32_a), f32x2.splat(f32_c))
+    let (sf, sd) = run_scalar_fma(f32_a, f32_a, f32_c, f64_a, f64_a, f64_c)
+
+    for i in 0usize..4usize {
+        assert(bitcast.[u32](vec.extract(r4, i)) == 0x2880_0000u32)
+    }
+    for i in 0usize..2usize {
+        assert(bitcast.[u64](vec.extract(d2, i)) == 0x3970_0000_0000_0000u64)
+        assert(bitcast.[u32](vec.extract(r2, i)) == 0x2880_0000u32)
+    }
+    assert(sf == 0x2880_0000u32)
+    assert(sd == 0x3970_0000_0000_0000u64)
+    let msg = String.fmt("fma_ok {} {}", sf, sd)
+    io.println(String.as_str(msg))
+    0
+}
+)stria"));
+
+    ASSERT_TRUE(StriaTest::writeTextFile(src256Path, R"stria(module hw_fma_256
+import std/io as io
+
+fn run_f32x8_fma(a: f32x8, b: f32x8, c: f32x8) -> f32x8 {
+    vec.fma(a, b, c)
+}
+
+fn run_f64x4_fma(a: f64x4, b: f64x4, c: f64x4) -> f64x4 {
+    vec.fma(a, b, c)
+}
+
+fn main() -> i32 needs Alloc {
+    let f32_a = bitcast.[f32](0x3F80_0001u32)
+    let f32_c = bitcast.[f32](0xBF80_0002u32)
+    let f64_a = bitcast.[f64](0x3FF0_0000_0000_0001u64)
+    let f64_c = bitcast.[f64](0xBFF0_0000_0000_0002u64)
+
+    let r8 = run_f32x8_fma(f32x8.splat(f32_a), f32x8.splat(f32_a), f32x8.splat(f32_c))
+    let d4 = run_f64x4_fma(f64x4.splat(f64_a), f64x4.splat(f64_a), f64x4.splat(f64_c))
+    for i in 0usize..8usize {
+        assert(bitcast.[u32](vec.extract(r8, i)) == 0x2880_0000u32)
+    }
+    for i in 0usize..4usize {
+        assert(bitcast.[u64](vec.extract(d4, i)) == 0x3970_0000_0000_0000u64)
+    }
+    let msg = String.fmt("fma_ok {} {}", bitcast.[u32](vec.extract(r8, 7usize)), bitcast.[u64](vec.extract(d4, 3usize)))
+    io.println(String.as_str(msg))
+    0
+}
+)stria"));
+
+    const std::string kExpectedStdout = "fma_ok 679477248 4138808057553485824\n";
+
+#if defined(__x86_64__)
+    // Write a SIGILL-guarded probe to check whether the host CPU executes -mavx -mfma instructions.
+    const auto avxFmaProbeC = guard.path() / "avx_fma_probe.c";
+    ASSERT_TRUE(StriaTest::writeTextFile(avxFmaProbeC,
+                                         "#include <immintrin.h>\n"
+                                         "#include <signal.h>\n"
+                                         "#include <stdlib.h>\n"
+                                         "static void on_ill(int s) { (void)s; _Exit(2); }\n"
+                                         "int main(void) {\n"
+                                         "    signal(SIGILL, on_ill);\n"
+                                         "    volatile float a = 1.0f;\n"
+                                         "    __m256 va = _mm256_set1_ps(a);\n"
+                                         "    __m256 vr = _mm256_fmadd_ps(va, va, _mm256_set1_ps(-1.0f));\n"
+                                         "    float out[8];\n"
+                                         "    _mm256_storeu_ps(out, vr);\n"
+                                         "    return out[0] == 0.0f ? 0 : 1;\n"
+                                         "}\n"));
+#endif
+
+    auto verifyCompiler = [&](const std::string& striaBin, const std::filesystem::path& inSrc, const std::string& tag,
+                              bool check256, std::string& emittedC) {
+        const auto cPath = guard.path() / (tag + ".c");
+        const ProcResult emitRes = StriaTest::runCommandWithEnv(
+            {striaBin, "emit-c", inSrc.string(), "-o", cPath.string()}, {{"STRIA_STD_DIR", stdDir}});
+        ASSERT_EQ(emitRes.exitCode, 0) << tag << " emit-c:\n" << emitRes.stderrText;
+        emittedC = readWholeTextFile(cPath);
+        if (check256) {
+            EXPECT_NE(emittedC.find("_mm256_fmadd_ps"), std::string::npos) << tag;
+            EXPECT_NE(emittedC.find("_mm256_fmadd_pd"), std::string::npos) << tag;
+        }
+        EXPECT_NE(emittedC.find("_mm_fmadd_ps"), std::string::npos) << tag;
+        EXPECT_NE(emittedC.find("_mm_fmadd_pd"), std::string::npos) << tag;
+        EXPECT_NE(emittedC.find("vfmaq_f32"), std::string::npos) << tag;
+        EXPECT_NE(emittedC.find("vfmaq_f64"), std::string::npos) << tag;
+        EXPECT_NE(emittedC.find("stria_fmaf"), std::string::npos) << tag;
+        EXPECT_NE(emittedC.find("stria_fma("), std::string::npos) << tag;
+
+        for (size_t ci = 0; ci < compilers.size(); ++ci) {
+            const std::string& cc = compilers[ci];
+            const auto portBin = guard.path() / (tag + "_" + std::to_string(ci) + "_port.out");
+            const ProcResult portCc =
+                runCommand({cc, "-std=c11", "-O3", "-ffp-contract=off", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+                            "-Wno-overlength-strings", cPath.string(), "-o", portBin.string(), "-lm", "-pthread"});
+            ASSERT_EQ(portCc.exitCode, 0) << tag << " " << cc << " portable:\n" << portCc.stderrText;
+            const ProcResult portRun = runCommand({portBin.string()});
+            ASSERT_EQ(portRun.exitCode, 0) << tag << " " << cc << " portable run:\n" << portRun.stderrText;
+            EXPECT_EQ(portRun.stdoutText, kExpectedStdout) << tag << " " << cc << " portable";
+
+#if defined(__x86_64__)
+            // Verify -O3 -mavx -mfma -ffp-contract=off compiles vector and scalar FMA to vfmadd with zero libm calls.
+            const auto asmPath = guard.path() / (tag + "_" + std::to_string(ci) + "_fma.s");
+            const ProcResult asmCc = runCommand({cc, "-std=c11", "-O3", "-mavx", "-mfma", "-ffp-contract=off", "-Wall",
+                                                 "-Wextra", "-Wpedantic", "-Werror", "-Wno-overlength-strings", "-S",
+                                                 cPath.string(), "-o", asmPath.string()});
+            ASSERT_EQ(asmCc.exitCode, 0) << tag << " " << cc << " -mavx -mfma -S:\n" << asmCc.stderrText;
+            const std::string asmText = readWholeTextFile(asmPath);
+            EXPECT_NE(asmText.find("vfmadd"), std::string::npos) << tag << " " << cc;
+            EXPECT_EQ(asmText.find("call\tfmaf"), std::string::npos) << tag << " " << cc;
+            EXPECT_EQ(asmText.find("callq\tfmaf"), std::string::npos) << tag << " " << cc;
+            EXPECT_EQ(asmText.find("call\tfma@"), std::string::npos) << tag << " " << cc;
+            EXPECT_EQ(asmText.find("callq\tfma@"), std::string::npos) << tag << " " << cc;
+
+            // Execute under -mavx -mfma when the host CPU passes the SIGILL-guarded hardware FMA probe.
+            const auto probeBin = guard.path() / (tag + "_" + std::to_string(ci) + "_avxfma_probe");
+            const ProcResult probeCc =
+                runCommand({cc, "-std=c11", "-O2", "-mavx", "-mfma", avxFmaProbeC.string(), "-o", probeBin.string()});
+            if (probeCc.exitCode == 0 && runCommand({probeBin.string()}).exitCode == 0) {
+                const auto fmaBin = guard.path() / (tag + "_" + std::to_string(ci) + "_avxfma.out");
+                const ProcResult fmaCc = runCommand(
+                    {cc, "-std=c11", "-O3", "-mavx", "-mfma", "-ffp-contract=off", "-Wall", "-Wextra", "-Wpedantic",
+                     "-Werror", "-Wno-overlength-strings", cPath.string(), "-o", fmaBin.string(), "-lm", "-pthread"});
+                ASSERT_EQ(fmaCc.exitCode, 0) << tag << " " << cc << " -mavx -mfma:\n" << fmaCc.stderrText;
+                const ProcResult fmaRun = runCommand({fmaBin.string()});
+                ASSERT_EQ(fmaRun.exitCode, 0) << tag << " " << cc << " -mavx -mfma run:\n" << fmaRun.stderrText;
+                EXPECT_EQ(fmaRun.stdoutText, kExpectedStdout) << tag << " " << cc << " -mavx -mfma";
+            }
+#endif
+        }
+    };
+
+    std::string bootC;
+    ASSERT_NO_FATAL_FAILURE(verifyCompiler(STRIA_BIN_PATH, src128Path, "bootstrap_128", false, bootC));
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    std::string self128C;
+    ASSERT_NO_FATAL_FAILURE(verifyCompiler(selfHost->native.string(), src128Path, "selfhost_128", false, self128C));
+    std::string self256C;
+    ASSERT_NO_FATAL_FAILURE(verifyCompiler(selfHost->native.string(), src256Path, "selfhost_256", true, self256C));
+#endif
+}
+
 } // namespace

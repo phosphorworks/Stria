@@ -7327,16 +7327,14 @@ pub fn main() -> i32 needs Alloc {
         expectLirMem2RegConstFold(fma128Win, "hot_fma128_loop");
         EXPECT_NE(fma128Win.find("\tvfmadd231ps "), std::string_view::npos) << fma128Win;
         EXPECT_NE(fma128Win.find("\tvfmadd231pd "), std::string_view::npos) << fma128Win;
-        // Verify zero stack spills between the CPUID branch and vfmadd231ps on the FMA3 fast path.
-        const size_t fmaPos = fma128Win.find("\tvfmadd231ps ");
-        ASSERT_NE(fmaPos, std::string_view::npos);
-        const std::string_view preFma = fma128Win.substr(0, fmaPos);
-        const size_t jePos = preFma.rfind("\tje ");
-        ASSERT_NE(jePos, std::string_view::npos) << fma128Win;
-        const std::string_view fastPath = preFma.substr(jePos);
-        EXPECT_EQ(fastPath.find("PTR [rbp"), std::string_view::npos)
+        // Verify function-entry FMA3 dispatch leaves zero per-instruction CPUID branches and zero stack spills in the
+        // loop.
+        EXPECT_EQ(fma128Win.find("\tje "), std::string_view::npos)
+            << "expected zero per-instruction CPUID branch inside 128-bit FMA3 fast path:\n"
+            << fma128Win;
+        EXPECT_EQ(fma128Win.find("PTR [rbp"), std::string_view::npos)
             << "expected zero stack spills on 128-bit FMA3 fast path:\n"
-            << fastPath;
+            << fma128Win;
 
         // Verify the 256-bit AVX2 loop inlines the leaf helper with YMM FMA3, vzeroupper, zero calls, and zero spills.
         const std::string_view avx256Win = extractWindowBetweenSentinels(dis, "0x59595959", "\tret");
@@ -10424,6 +10422,338 @@ fn main() -> i32 needs Alloc {
         ASSERT_FALSE(directWin.empty()) << "missing read_after_direct_cptr_write window";
         EXPECT_GE(countLenReloads(directWin), 2U) << "expected Vec.len reloads inside direct CPtr.write loop:\n"
                                                   << directWin;
+    }
+}
+
+TEST(NativeLirBackendTest, LirSimd256MinMaxReduceAndScalarFmaAudioParityAndDisasm)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const auto tmpDir = StriaTest::makeUniqueTempDir("stria_lir_audio_simd_");
+    ASSERT_FALSE(tmpDir.empty());
+    const StriaTest::TempDirGuard guard(tmpDir);
+    const std::string stdDir = std::string(STRIA_SOURCE_DIR) + "/std";
+    const auto srcPath = guard.path() / "audio_simd_parity.stria";
+    const auto cBin = guard.path() / "audio_simd_c11";
+    const auto natBin = guard.path() / "audio_simd_nat";
+
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, R"stria(module audio_simd_parity
+import std/io as io
+
+const Q32_FRAC_MASK: u64 = 0xFFFF_FFFFu64
+const Q32_INV_F32: f32 = 2.3283064365386963e-10f32
+
+fn audio_fma_hot(
+    samples: view [i16],
+    p_start: u64,
+    step_q32: u64,
+    gl: f32,
+    bus_l: view mut [f32],
+    n: usize,
+) -> u64 {
+    if n == 0x6161_6161usize {
+        return 0u64
+    }
+    var p = p_start
+    let scale_l = gl * (1.0f32 / 32768.0f32)
+    for j in 0usize..n {
+        let o = usize.from(p >> 32u64)
+        let s0 = f32.from(samples[o])
+        let s1 = f32.from(samples[o +% 1usize])
+        let tf = f32.from(bitcast.[i64](p & Q32_FRAC_MASK)) * Q32_INV_F32
+        let s = f32.fma(s1 - s0, tf, s0)
+        bus_l[j] = f32.fma(s, scale_l, bus_l[j])
+        p = p +% step_q32
+    }
+    p
+}
+
+fn limiter_hot(
+    left: view [f32],
+    right: view [f32],
+    inout peak_l: f32,
+    inout peak_r: f32,
+    n8: usize,
+) -> u32 {
+    if n8 == 0x6262_6262usize {
+        return 0u32
+    }
+    let abs_m = u32x8.splat(0x7FFF_FFFFu32)
+    var vpl = f32x8.splat(peak_l)
+    var vpr = f32x8.splat(peak_r)
+    var max_u: u32 = 0u32
+    var k: usize = 0usize
+    loop {
+        if k >= n8 { break }
+        let vl = f32x8.load(left, k)
+        let vr = f32x8.load(right, k)
+        let ab = bitcast.[u32x8](vl) & abs_m
+        let rm = vec.reduce_max(ab)
+        if rm > max_u { max_u = rm }
+        vpl = vec.max(vpl, vec.abs(vl))
+        vpr = vec.max(vpr, vec.abs(vr))
+        k = k +% 8usize
+    }
+    peak_l = vec.reduce_max(vpl)
+    peak_r = vec.reduce_max(vpr)
+    max_u
+}
+
+@flat
+struct ArrWrap {
+    data: [f32; 256],
+}
+
+fn const_win_hot(in w: ArrWrap, n8: usize) -> f32 {
+    if n8 == 0x6363_6363usize {
+        return 0.0f32
+    }
+    let s = Slice.as_view(w.data)
+    var acc = f32x8.splat(0.0f32)
+    var k: usize = 0usize
+    loop {
+        if k >= n8 { break }
+        acc = vec.max(acc, f32x8.load(s, k))
+        k = k +% 8usize
+    }
+    vec.reduce_max(acc)
+}
+
+// Keep 16 live 256-bit f32x8 vectors across spilled scalar FMA, 128-bit vec.fma, 128-bit vec.max,
+// and 256-bit vec.reduce_max so every YMM0..YMM13 upper-128-bit lane must survive temp saves.
+fn live_ymm_pressure_across_spills(a: view [f32], b: view [f32]) -> f32 {
+    let y0 = f32x8.load(a, 0usize) + f32x8.new(1.0f32, 2.0f32, 3.0f32, 4.0f32, 101.0f32, 102.0f32, 103.0f32, 104.0f32)
+    let y1 = f32x8.load(a, 8usize) + f32x8.new(1.0f32, 2.0f32, 3.0f32, 4.0f32, 111.0f32, 112.0f32, 113.0f32, 114.0f32)
+    let y2 = f32x8.load(a, 16usize) + f32x8.new(1.0f32, 2.0f32, 3.0f32, 4.0f32, 121.0f32, 122.0f32, 123.0f32, 124.0f32)
+    let y3 = f32x8.load(a, 24usize) + f32x8.new(1.0f32, 2.0f32, 3.0f32, 4.0f32, 131.0f32, 132.0f32, 133.0f32, 134.0f32)
+    let y4 = f32x8.load(a, 32usize) + f32x8.new(1.0f32, 2.0f32, 3.0f32, 4.0f32, 141.0f32, 142.0f32, 143.0f32, 144.0f32)
+    let y5 = f32x8.load(a, 40usize) + f32x8.new(1.0f32, 2.0f32, 3.0f32, 4.0f32, 151.0f32, 152.0f32, 153.0f32, 154.0f32)
+    let y6 = f32x8.load(a, 48usize) + f32x8.new(1.0f32, 2.0f32, 3.0f32, 4.0f32, 161.0f32, 162.0f32, 163.0f32, 164.0f32)
+    let y7 = f32x8.load(a, 56usize) + f32x8.new(1.0f32, 2.0f32, 3.0f32, 4.0f32, 171.0f32, 172.0f32, 173.0f32, 174.0f32)
+    let y8 = f32x8.load(b, 0usize) + f32x8.new(1.0f32, 2.0f32, 3.0f32, 4.0f32, 181.0f32, 182.0f32, 183.0f32, 184.0f32)
+    let y9 = f32x8.load(b, 8usize) + f32x8.new(1.0f32, 2.0f32, 3.0f32, 4.0f32, 191.0f32, 192.0f32, 193.0f32, 194.0f32)
+    let y10 = f32x8.load(b, 16usize) + f32x8.new(1.0f32, 2.0f32, 3.0f32, 4.0f32, 201.0f32, 202.0f32, 203.0f32, 204.0f32)
+    let y11 = f32x8.load(b, 24usize) + f32x8.new(1.0f32, 2.0f32, 3.0f32, 4.0f32, 211.0f32, 212.0f32, 213.0f32, 214.0f32)
+    let y12 = f32x8.load(b, 32usize) + f32x8.new(1.0f32, 2.0f32, 3.0f32, 4.0f32, 221.0f32, 222.0f32, 223.0f32, 224.0f32)
+    let y13 = f32x8.load(b, 40usize) + f32x8.new(1.0f32, 2.0f32, 3.0f32, 4.0f32, 231.0f32, 232.0f32, 233.0f32, 234.0f32)
+    let y14 = f32x8.load(b, 48usize) + f32x8.new(1.0f32, 2.0f32, 3.0f32, 4.0f32, 241.0f32, 242.0f32, 243.0f32, 244.0f32)
+    let y15 = f32x8.load(b, 56usize) + f32x8.new(1.0f32, 2.0f32, 3.0f32, 4.0f32, 251.0f32, 252.0f32, 253.0f32, 254.0f32)
+
+    let sf0 = a[64usize]
+    let sf1 = b[64usize]
+    let sf2 = a[65usize]
+    let sf_out = f32.fma(sf0, sf1, sf2)
+
+    let x0 = f32x4.load(a, 68usize)
+    let x1 = f32x4.load(b, 68usize)
+    let x2 = f32x4.load(a, 72usize)
+    let x_fma = vec.fma(x0, x1, x2)
+    let x_max = vec.max(x_fma, f32x4.load(b, 72usize))
+    let x_min = vec.min(x_fma, x2)
+
+    let r_max = vec.reduce_max(y15)
+    let r_min = vec.reduce_min(y14)
+    let r128_max = vec.reduce_max(x_max)
+    let r128_min = vec.reduce_min(x_min)
+
+    let sum_a = ((y0 + y1) + (y2 + y3)) + ((y4 + y5) + (y6 + y7))
+    let sum_b = ((y8 + y9) + (y10 + y11)) + ((y12 + y13) + (y14 + y15))
+    let tot = sum_a + sum_b
+    let hi = vec.extract(tot, 4usize) + vec.extract(tot, 5usize) + vec.extract(tot, 6usize) + vec.extract(tot, 7usize)
+    assert(hi > 10000.0f32)
+    hi + sf_out + r_max + r_min + r128_max + r128_min
+}
+
+fn main() -> i32 needs Alloc {
+    let pos0_f32: f32 = 0.0f32
+    let neg0_f32: f32 = bitcast.[f32](0x8000_0000u32)
+    let nan_f32: f32 = bitcast.[f32](0x7FC0_0001u32)
+    let inf_f32: f32 = bitcast.[f32](0x7F80_0000u32)
+    let ninf_f32: f32 = bitcast.[f32](0xFF80_0000u32)
+
+    let a8 = f32x8.new(pos0_f32, neg0_f32, nan_f32, 3.5f32, -2.5f32, inf_f32, nan_f32, -0.0f32)
+    let b8 = f32x8.new(neg0_f32, pos0_f32, 4.25f32, nan_f32, 1.5f32, ninf_f32, nan_f32, neg0_f32)
+    let mn8 = vec.min(a8, b8)
+    let mx8 = vec.max(a8, b8)
+    assert(bitcast.[u32](vec.extract(mn8, 0usize)) == 0x8000_0000u32)
+    assert(bitcast.[u32](vec.extract(mn8, 1usize)) == 0x8000_0000u32)
+    assert(bitcast.[u32](vec.extract(mn8, 2usize)) == bitcast.[u32](4.25f32))
+    assert(bitcast.[u32](vec.extract(mn8, 3usize)) == bitcast.[u32](3.5f32))
+    assert(bitcast.[u32](vec.extract(mn8, 4usize)) == bitcast.[u32](-2.5f32))
+    assert(bitcast.[u32](vec.extract(mn8, 5usize)) == 0xFF80_0000u32)
+    assert(vec.extract(mn8, 6usize) != vec.extract(mn8, 6usize))
+    assert(bitcast.[u32](vec.extract(mn8, 7usize)) == 0x8000_0000u32)
+
+    assert(bitcast.[u32](vec.extract(mx8, 0usize)) == 0x0000_0000u32)
+    assert(bitcast.[u32](vec.extract(mx8, 1usize)) == 0x0000_0000u32)
+    assert(bitcast.[u32](vec.extract(mx8, 2usize)) == bitcast.[u32](4.25f32))
+    assert(bitcast.[u32](vec.extract(mx8, 3usize)) == bitcast.[u32](3.5f32))
+    assert(bitcast.[u32](vec.extract(mx8, 4usize)) == bitcast.[u32](1.5f32))
+    assert(bitcast.[u32](vec.extract(mx8, 5usize)) == 0x7F80_0000u32)
+    assert(vec.extract(mx8, 6usize) != vec.extract(mx8, 6usize))
+    assert(bitcast.[u32](vec.extract(mx8, 7usize)) == 0x8000_0000u32)
+
+    let z8 = f32x8.new(nan_f32, pos0_f32, neg0_f32, nan_f32, pos0_f32, pos0_f32, nan_f32, pos0_f32)
+    assert(bitcast.[u32](vec.reduce_min(z8)) == 0x8000_0000u32)
+    assert(bitcast.[u32](vec.reduce_max(z8)) == 0x0000_0000u32)
+    let all_nan8 = f32x8.splat(nan_f32)
+    let rn8 = vec.reduce_min(all_nan8)
+    assert(rn8 != rn8)
+
+    let pos0_f64: f64 = 0.0
+    let neg0_f64: f64 = bitcast.[f64](0x8000_0000_0000_0000u64)
+    let nan_f64: f64 = bitcast.[f64](0x7FF8_0000_0000_0001u64)
+    let d4a = f64x4.new(pos0_f64, neg0_f64, nan_f64, -7.25)
+    let d4b = f64x4.new(neg0_f64, pos0_f64, 9.5, nan_f64)
+    let d4mn = vec.min(d4a, d4b)
+    let d4mx = vec.max(d4a, d4b)
+    assert(bitcast.[u64](vec.extract(d4mn, 0usize)) == 0x8000_0000_0000_0000u64)
+    assert(bitcast.[u64](vec.extract(d4mn, 1usize)) == 0x8000_0000_0000_0000u64)
+    assert(bitcast.[u64](vec.extract(d4mn, 2usize)) == bitcast.[u64](9.5))
+    assert(bitcast.[u64](vec.extract(d4mn, 3usize)) == bitcast.[u64](-7.25))
+    assert(bitcast.[u64](vec.extract(d4mx, 0usize)) == 0u64)
+    assert(bitcast.[u64](vec.extract(d4mx, 1usize)) == 0u64)
+    assert(bitcast.[u64](vec.extract(d4mx, 2usize)) == bitcast.[u64](9.5))
+    assert(bitcast.[u64](vec.extract(d4mx, 3usize)) == bitcast.[u64](-7.25))
+    let dz4 = f64x4.new(nan_f64, pos0_f64, neg0_f64, nan_f64)
+    assert(bitcast.[u64](vec.reduce_min(dz4)) == 0x8000_0000_0000_0000u64)
+    assert(bitcast.[u64](vec.reduce_max(dz4)) == 0u64)
+
+    // 128-bit float & integer min/max/reduce edge cases.
+    let a4 = f32x4.new(pos0_f32, neg0_f32, nan_f32, -4.0f32)
+    let b4 = f32x4.new(neg0_f32, pos0_f32, 2.0f32, nan_f32)
+    assert(bitcast.[u32](vec.extract(vec.min(a4, b4), 0usize)) == 0x8000_0000u32)
+    assert(bitcast.[u32](vec.extract(vec.max(a4, b4), 0usize)) == 0u32)
+    assert(bitcast.[u32](vec.extract(vec.min(a4, b4), 2usize)) == bitcast.[u32](2.0f32))
+    assert(bitcast.[u32](vec.extract(vec.max(a4, b4), 3usize)) == bitcast.[u32](-4.0f32))
+    assert(bitcast.[u32](vec.reduce_min(a4)) == bitcast.[u32](-4.0f32))
+    assert(bitcast.[u32](vec.reduce_max(a4)) == 0u32)
+
+    let u8v = u32x8.new(10u32, 0xFFFF_FFF0u32, 3u32, 0x8000_0001u32, 7u32, 0x7FFF_FFFFu32, 0u32, 42u32)
+    assert(vec.reduce_min(u8v) == 0u32)
+    assert(vec.reduce_max(u8v) == 0xFFFF_FFF0u32)
+    let i8v = i32x8.new(-5, 100, -2147483647 - 1, 7, 2147483647, -1, 0, 42)
+    assert(vec.reduce_min(i8v) == (-2147483647 - 1))
+    assert(vec.reduce_max(i8v) == 2147483647)
+
+    let b32 = u8x32.new(
+        10u8, 250u8, 3u8, 128u8, 7u8, 127u8, 1u8, 42u8,
+        9u8, 200u8, 255u8, 2u8, 88u8, 4u8, 19u8, 22u8,
+        5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8,
+        13u8, 14u8, 0u8, 16u8, 17u8, 18u8, 19u8, 20u8,
+    )
+    assert(vec.reduce_min(b32) == 0u8)
+    assert(vec.reduce_max(b32) == 255u8)
+
+    let i16v = i16x8.new(-300i16, 12i16, -32767i16 - 1i16, 5i16, 32767i16, -1i16, 0i16, 4i16)
+    assert(vec.reduce_min(i16v) == (-32767i16 - 1i16))
+    assert(vec.reduce_max(i16v) == 32767i16)
+    let u16v = u16x8.new(9u16, 65535u16, 3u16, 32768u16, 7u16, 1u16, 0u16, 4u16)
+    assert(vec.reduce_min(u16v) == 0u16)
+    assert(vec.reduce_max(u16v) == 65535u16)
+    let i8x = i8x16.new(-5i8, 12i8, -127i8 - 1i8, 5i8, 127i8, -1i8, 0i8, 4i8, 9i8, -7i8, 10i8, -2i8, 8i8, 1i8, -9i8, 2i8)
+    assert(vec.reduce_min(i8x) == (-127i8 - 1i8))
+    assert(vec.reduce_max(i8x) == 127i8)
+
+    let i64v = i64x2.new(-9000000000000i64, 9000000000000i64)
+    assert(vec.reduce_min(i64v) == -9000000000000i64)
+    assert(vec.reduce_max(i64v) == 9000000000000i64)
+    let u64v = u64x2.new(5u64, 0xFFFF_FFFF_FFFF_FFFEu64)
+    assert(vec.reduce_min(u64v) == 5u64)
+    assert(vec.reduce_max(u64v) == 0xFFFF_FFFF_FFFF_FFFEu64)
+
+    // Audio hot loops parity.
+    var pcm = Vec.[i16].new()
+    for i in 0usize..1024usize {
+        Vec.push(inout pcm, i16.trunc(((i * 97usize) & 1023usize)) - 512i16)
+    }
+    var bus_l = Vec.[f32].new()
+    var bus_r = Vec.[f32].new()
+    Vec.resize(inout bus_l, 256usize, 0.0f32)
+    Vec.resize(inout bus_r, 256usize, -0.0625f32)
+    let end_p = audio_fma_hot(Vec.as_slice(pcm), 0x0000_0001_4000_0000u64, 0x0000_0001_1333_3333u64, 0.75f32, Vec.as_mut_slice(inout bus_l), 256usize)
+    var pl: f32 = 0.0f32
+    var pr: f32 = 0.0f32
+    let max_u = limiter_hot(Vec.as_slice(bus_l), Vec.as_slice(bus_r), inout pl, inout pr, 256usize)
+    var w = ArrWrap.{ ..zeroed }
+    for i in 0usize..256usize {
+        w.data[i] = bus_l[i]
+    }
+    let cw = const_win_hot(in w, 256usize)
+    let ymm_hi = live_ymm_pressure_across_spills(Vec.as_slice(bus_l), Vec.as_slice(bus_r))
+    let line = String.fmt(
+        "audio_ok {} {} {} {} {} {} {}",
+        end_p,
+        max_u,
+        bitcast.[u32](pl),
+        bitcast.[u32](pr),
+        bitcast.[u32](cw),
+        bitcast.[u32](bus_l[127usize]),
+        bitcast.[u32](ymm_hi),
+    )
+    io.println(String.as_str(line))
+    0
+}
+)stria"));
+
+    const ProcResult bC =
+        runCommandWithEnv({selfHost->native.string(), "build", "--backend=c", srcPath.string(), "-o", cBin.string()},
+                          {{"STRIA_STD_DIR", stdDir}});
+    ASSERT_EQ(bC.exitCode, 0) << bC.stderrText;
+    const ProcResult bNat = runCommandWithEnv(
+        {selfHost->native.string(), "build-native", "--no-cache", srcPath.string(), "-o", natBin.string()},
+        {{"STRIA_STD_DIR", stdDir}, {"PATH", std::string("")}});
+    ASSERT_EQ(bNat.exitCode, 0) << bNat.stderrText;
+
+    const ProcResult rC = runCommand({cBin.string()});
+    const ProcResult rNat = runCommand({natBin.string()});
+    ASSERT_EQ(rC.exitCode, 0) << rC.stderrText;
+    ASSERT_EQ(rNat.exitCode, 0) << rNat.stderrText;
+    EXPECT_TRUE(rC.stderrText.empty()) << rC.stderrText;
+    EXPECT_TRUE(rNat.stderrText.empty()) << rNat.stderrText;
+    EXPECT_EQ(rNat.stdoutText, rC.stdoutText);
+    EXPECT_NE(rNat.stdoutText.find("audio_ok "), std::string::npos) << rNat.stdoutText;
+
+    if (StriaTest::hasGnuObjdump()) {
+        const std::string dis = disassembleNativeBinary(natBin);
+        ASSERT_FALSE(dis.empty());
+
+        const std::string_view fmaWin = extractWindowBetweenSentinels(dis, "0x61616161", "\tret");
+        ASSERT_FALSE(fmaWin.empty()) << "missing audio_fma_hot window";
+        EXPECT_NE(fmaWin.find("\tvfmadd231ss "), std::string_view::npos) << fmaWin;
+        EXPECT_NE(fmaWin.find("\tvcvtsi2ss "), std::string_view::npos) << fmaWin;
+        EXPECT_EQ(fmaWin.find("BYTE PTR"), std::string_view::npos)
+            << "expected zero per-instruction CPUID checks in audio_fma_hot fast path:\n"
+            << fmaWin;
+        EXPECT_EQ(fmaWin.find("PTR [rbp"), std::string_view::npos)
+            << "expected zero rbp stack spills in audio_fma_hot fast path:\n"
+            << fmaWin;
+
+        const std::string_view limWin = extractWindowBetweenSentinels(dis, "0x62626262", "\tret");
+        ASSERT_FALSE(limWin.empty()) << "missing limiter_hot window";
+        EXPECT_NE(limWin.find("\tvextracti128 "), std::string_view::npos) << limWin;
+        EXPECT_NE(limWin.find("\tvpmaxud "), std::string_view::npos) << limWin;
+        EXPECT_NE(limWin.find("\tvmaxps "), std::string_view::npos) << limWin;
+        EXPECT_NE(limWin.find("\tvblendvps "), std::string_view::npos) << limWin;
+        EXPECT_EQ(limWin.find("\tcmova "), std::string_view::npos)
+            << "expected zero scalar cmova reduction loop in limiter_hot:\n"
+            << limWin;
+        const size_t limLoopBack = limWin.find("\tjb ");
+        ASSERT_NE(limLoopBack, std::string_view::npos) << limWin;
+        const std::string_view limLoop = limWin.substr(0, limLoopBack);
+        EXPECT_EQ(limLoop.find("PTR [rbp"), std::string_view::npos)
+            << "expected zero rbp stack spills in limiter_hot loop:\n"
+            << limLoop;
+
+        const std::string_view cwWin = extractWindowBetweenSentinels(dis, "0x63636363", "\tret");
+        ASSERT_FALSE(cwWin.empty()) << "missing const_win_hot window";
+        EXPECT_NE(cwWin.find(",0xf8"), std::string_view::npos) << cwWin;
+        EXPECT_EQ(cwWin.find("\tsub "), std::string_view::npos) << cwWin;
+        EXPECT_EQ(cwWin.find("PTR [rbp"), std::string_view::npos) << cwWin;
+        EXPECT_NE(cwWin.find("\tvextractf128 "), std::string_view::npos) << cwWin;
+        EXPECT_NE(cwWin.find("\tvmovhlps "), std::string_view::npos) << cwWin;
+        EXPECT_NE(cwWin.find("\tvshufps "), std::string_view::npos) << cwWin;
     }
 }
 

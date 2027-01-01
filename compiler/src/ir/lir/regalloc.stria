@@ -187,16 +187,6 @@ fn inst_clobbers(arch: u8, in f: lir.LirFunc, ci: usize) -> (u32, u32) {
             return (MASK_RAX | MASK_RCX | MASK_RDX, MASK_XMM012)
         }
     }
-    if op == lir.LI_FFMA {
-        return (MASK_RAX | MASK_RCX | MASK_RDX, MASK_XMM012)
-    }
-    if op == lir.LI_SIMD_FMA {
-        let dst = f.inst_dst[ci]
-        if (dst != lir.INVALID_VREG) and (f.vreg_width[usize.from(dst)] == lir.VWIDTH_256) {
-            return (0u32, 0u32)
-        }
-        return (MASK_RAX | MASK_RCX | MASK_RDX, MASK_XMM012)
-    }
     (0u32, 0u32)
 }
 
@@ -258,6 +248,9 @@ fn spill_or_remat_vreg(inout f: lir.LirFunc, v: u32, is_remat: bool, inout next_
     }
     let w = f.vreg_width[vi]
     let sz: u32 = if w == lir.VWIDTH_256 { 32u32 } else if w == 128u8 { 16u32 } else { 8u32 }
+    if sz >= 16u32 {
+        next_spill_bytes = (next_spill_bytes + 15u32) & (~15u32)
+    }
     next_spill_bytes = next_spill_bytes + sz
     f.vreg_is_remat[vi] = 0u8
     f.vreg_spill_slot[vi] = 0 - i32.trunc(next_spill_bytes)
@@ -739,12 +732,18 @@ pub fn allocate_registers_for_arch(inout f: lir.LirFunc, arch: u8) needs Alloc {
     }
 
     // 4. Separate intervals into GP and XMM lists with clobber masks and remat flags.
+    var next_spill_bytes: u32 = 0u32
     var gp_ivs = Vec.[LiveInterval].with_capacity(nv)
     var xmm_ivs = Vec.[LiveInterval].with_capacity(nv)
     let cn = Vec.len(clobbers)
     for vi in 1usize..nv {
         let s = iv_start[vi]
         if s == INVALID_POS { continue }
+        if (arch == ARCH_A64) and (f.vreg_width[vi] == lir.VWIDTH_256) {
+            // AArch64 NEON registers are 128-bit, so back 256-bit vectors in 32-byte stack slots.
+            spill_or_remat_vreg(inout f, u32.trunc(vi), false, inout next_spill_bytes)
+            continue
+        }
         var e = iv_end[vi]
         if e <= s { e = s + 1u32 }
         let is_gp = f.vreg_class[vi] == lir.VCLASS_GP
@@ -863,7 +862,7 @@ pub fn allocate_registers_for_arch(inout f: lir.LirFunc, arch: u8) needs Alloc {
                     (f.vreg_width[usize.from(dv)] != lir.VWIDTH_256) {
                     avoid_vreg[usize.from(dv)] = s1
                 }
-            } else if (dv != lir.INVALID_VREG) and (op == lir.LI_SIMD_FMA) {
+            } else if (dv != lir.INVALID_VREG) and ((op == lir.LI_SIMD_FMA) or (op == lir.LI_FFMA)) {
                 let s2 = f.inst_src2[ci]
                 if (s2 != lir.INVALID_VREG) and (s2 != dv) {
                     let ds = iv_start[usize.from(dv)]
@@ -938,7 +937,6 @@ pub fn allocate_registers_for_arch(inout f: lir.LirFunc, arch: u8) needs Alloc {
         }
     }
 
-    var next_spill_bytes: u32 = 0u32
     if arch == ARCH_A64 {
         // 25 allocatable AArch64 GP registers (X15..X17 reserved scratch, X18 platform-reserved, X29..X31 FP/LR/SP).
         var a64_gp_pool: [u8; 25] = [

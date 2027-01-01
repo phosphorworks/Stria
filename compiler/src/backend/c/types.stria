@@ -187,7 +187,7 @@ fn emit_simd_helpers(inout em: emit_c_model.Emitter, in tp: types.TypePool, in s
         let fmin_fn = if is_f32 { "stria_fminf" } else { "stria_fmin" }
         let fmax_fn = if is_f32 { "stria_fmaxf" } else { "stria_fmax" }
         let fabs_fn = if is_f32 { "fabsf" } else { "fabs" }
-        let fma_fn = if is_f32 { "fmaf" } else { "fma" }
+        let fma_fn = if is_f32 { "stria_fmaf" } else { "stria_fma" }
         let zero_lit = if is_f32 { "0.0f" } else { "0.0" }
         emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_add({} a, {} b) {{ {} r; for (size_t i = 0; i < {}u; ++i) r.v[i] = a.v[i] + b.v[i]; return r; }}\n", vt, vt, vt, vt, vt, n))
         emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_sub({} a, {} b) {{ {} r; for (size_t i = 0; i < {}u; ++i) r.v[i] = a.v[i] - b.v[i]; return r; }}\n", vt, vt, vt, vt, vt, n))
@@ -198,7 +198,53 @@ fn emit_simd_helpers(inout em: emit_c_model.Emitter, in tp: types.TypePool, in s
         emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_min({} a, {} b) {{ {} r; for (size_t i = 0; i < {}u; ++i) r.v[i] = {}(a.v[i], b.v[i]); return r; }}\n", vt, vt, vt, vt, vt, n, fmin_fn))
         emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_max({} a, {} b) {{ {} r; for (size_t i = 0; i < {}u; ++i) r.v[i] = {}(a.v[i], b.v[i]); return r; }}\n", vt, vt, vt, vt, vt, n, fmax_fn))
         emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_abs({} a) {{ {} r; for (size_t i = 0; i < {}u; ++i) r.v[i] = {}(a.v[i]); return r; }}\n", vt, vt, vt, vt, n, fabs_fn))
-        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_fma({} a, {} b, {} c) {{ {} r; for (size_t i = 0; i < {}u; ++i) r.v[i] = {}(a.v[i], b.v[i], c.v[i]); return r; }}\n", vt, vt, vt, vt, vt, vt, n, fma_fn))
+        if is_f32 and ((n == 8u32) or (n == 4u32)) {
+            emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_fma({} a, {} b, {} c) {{\n    {} r;\n", vt, vt, vt, vt, vt, vt))
+            if n == 8u32 {
+                String.push_str(inout em.out, "#if defined(__FMA__) && defined(__AVX__)\n")
+                String.push_str(inout em.out, "    _mm256_storeu_ps(r.v, _mm256_fmadd_ps(_mm256_loadu_ps(a.v), _mm256_loadu_ps(b.v), _mm256_loadu_ps(c.v)));\n")
+                String.push_str(inout em.out, "#elif defined(__FMA__)\n")
+                String.push_str(inout em.out, "    for (size_t i = 0u; i < 8u; i += 4u) { _mm_storeu_ps(r.v + i, _mm_fmadd_ps(_mm_loadu_ps(a.v + i), _mm_loadu_ps(b.v + i), _mm_loadu_ps(c.v + i))); }\n")
+                String.push_str(inout em.out, "#elif defined(__ARM_NEON) && defined(__ARM_FEATURE_FMA)\n")
+                String.push_str(inout em.out, "    for (size_t i = 0u; i < 8u; i += 4u) { vst1q_f32(r.v + i, vfmaq_f32(vld1q_f32(c.v + i), vld1q_f32(a.v + i), vld1q_f32(b.v + i))); }\n")
+                String.push_str(inout em.out, "#else\n")
+                String.push_str(inout em.out, "    for (size_t i = 0u; i < 8u; ++i) r.v[i] = stria_fmaf(a.v[i], b.v[i], c.v[i]);\n")
+                String.push_str(inout em.out, "#endif\n")
+            } else {
+                String.push_str(inout em.out, "#if defined(__FMA__)\n")
+                String.push_str(inout em.out, "    _mm_storeu_ps(r.v, _mm_fmadd_ps(_mm_loadu_ps(a.v), _mm_loadu_ps(b.v), _mm_loadu_ps(c.v)));\n")
+                String.push_str(inout em.out, "#elif defined(__ARM_NEON) && defined(__ARM_FEATURE_FMA)\n")
+                String.push_str(inout em.out, "    vst1q_f32(r.v, vfmaq_f32(vld1q_f32(c.v), vld1q_f32(a.v), vld1q_f32(b.v)));\n")
+                String.push_str(inout em.out, "#else\n")
+                String.push_str(inout em.out, "    for (size_t i = 0u; i < 4u; ++i) r.v[i] = stria_fmaf(a.v[i], b.v[i], c.v[i]);\n")
+                String.push_str(inout em.out, "#endif\n")
+            }
+            String.push_str(inout em.out, "    return r;\n}\n")
+        } else if (!is_f32) and ((n == 4u32) or (n == 2u32)) {
+            emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_fma({} a, {} b, {} c) {{\n    {} r;\n", vt, vt, vt, vt, vt, vt))
+            if n == 4u32 {
+                String.push_str(inout em.out, "#if defined(__FMA__) && defined(__AVX__)\n")
+                String.push_str(inout em.out, "    _mm256_storeu_pd(r.v, _mm256_fmadd_pd(_mm256_loadu_pd(a.v), _mm256_loadu_pd(b.v), _mm256_loadu_pd(c.v)));\n")
+                String.push_str(inout em.out, "#elif defined(__FMA__)\n")
+                String.push_str(inout em.out, "    for (size_t i = 0u; i < 4u; i += 2u) { _mm_storeu_pd(r.v + i, _mm_fmadd_pd(_mm_loadu_pd(a.v + i), _mm_loadu_pd(b.v + i), _mm_loadu_pd(c.v + i))); }\n")
+                String.push_str(inout em.out, "#elif defined(__ARM_NEON) && defined(__ARM_FEATURE_FMA) && defined(__aarch64__)\n")
+                String.push_str(inout em.out, "    for (size_t i = 0u; i < 4u; i += 2u) { vst1q_f64(r.v + i, vfmaq_f64(vld1q_f64(c.v + i), vld1q_f64(a.v + i), vld1q_f64(b.v + i))); }\n")
+                String.push_str(inout em.out, "#else\n")
+                String.push_str(inout em.out, "    for (size_t i = 0u; i < 4u; ++i) r.v[i] = stria_fma(a.v[i], b.v[i], c.v[i]);\n")
+                String.push_str(inout em.out, "#endif\n")
+            } else {
+                String.push_str(inout em.out, "#if defined(__FMA__)\n")
+                String.push_str(inout em.out, "    _mm_storeu_pd(r.v, _mm_fmadd_pd(_mm_loadu_pd(a.v), _mm_loadu_pd(b.v), _mm_loadu_pd(c.v)));\n")
+                String.push_str(inout em.out, "#elif defined(__ARM_NEON) && defined(__ARM_FEATURE_FMA) && defined(__aarch64__)\n")
+                String.push_str(inout em.out, "    vst1q_f64(r.v, vfmaq_f64(vld1q_f64(c.v), vld1q_f64(a.v), vld1q_f64(b.v)));\n")
+                String.push_str(inout em.out, "#else\n")
+                String.push_str(inout em.out, "    for (size_t i = 0u; i < 2u; ++i) r.v[i] = stria_fma(a.v[i], b.v[i], c.v[i]);\n")
+                String.push_str(inout em.out, "#endif\n")
+            }
+            String.push_str(inout em.out, "    return r;\n}\n")
+        } else {
+            emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_fma({} a, {} b, {} c) {{ {} r; for (size_t i = 0; i < {}u; ++i) r.v[i] = {}(a.v[i], b.v[i], c.v[i]); return r; }}\n", vt, vt, vt, vt, vt, vt, n, fma_fn))
+        }
         emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_dot({} a, {} b) {{ {} acc = {}; for (size_t i = 0; i < {}u; ++i) acc += a.v[i] * b.v[i]; return acc; }}\n", et, vt, vt, vt, et, zero_lit, n))
         emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_sum({} a) {{ {} acc = {}; for (size_t i = 0; i < {}u; ++i) acc += a.v[i]; return acc; }}\n", et, vt, vt, et, zero_lit, n))
         let sqrt_fn = if is_f32 { "sqrtf" } else { "sqrt" }
