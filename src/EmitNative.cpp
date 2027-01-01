@@ -4332,7 +4332,9 @@ private:
         m_cb.jmpLabel(m_epilogueLabel);
 
         m_cb.bindLabel(okLbl);
-        if (!isUnitOrNever(ty)) {
+        if (unwrapDistinct(ty) == kNeverType) {
+            m_cb.ud2();
+        } else if (!isUnitOrNever(ty)) {
             m_cb.movRM64(kR10, kRbp, resPtrSlot);
             m_cb.leaRM(kR10, kR10, static_cast<int32_t>(calleeOff));
             if (isAggregate(ty)) {
@@ -4367,7 +4369,9 @@ private:
         m_cb.jccLabel(kCcNe, errLbl);
 
         const uint32_t poff = resultPayloadOffset(okTy, ci.errType);
-        if (hasVal) {
+        if (okTy == kNeverType) {
+            m_cb.ud2();
+        } else if (hasVal) {
             m_cb.movRM64(kR11, kRbp, resPtrSlot);
             m_cb.leaRM(kR11, kR11, static_cast<int32_t>(poff));
             m_cb.leaRM(kR10, kRbp, outSlot);
