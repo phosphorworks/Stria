@@ -531,12 +531,14 @@ bool isInteriorMutImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& activ
     }
 }
 
-bool isSendImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
+bool isShareImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& activeSend, TypesSmallTypeSet& activeShare);
+
+bool isSendImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& activeSend, TypesSmallTypeSet& activeShare)
 {
-    if (!active.insert(id)) {
+    if (!activeSend.insert(id)) {
         return true;
     }
-    const ScopedVisit guard{active};
+    const ScopedVisit guard{activeSend};
     switch (pool.kindOf(id)) {
     case TypeKind::Error:
     case TypeKind::Unit:
@@ -580,7 +582,7 @@ bool isSendImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
     case TypeKind::Id:
         return true;
     case TypeKind::Vec:
-        return isSendImpl(pool, pool.vecInfo(id).elem, active);
+        return isSendImpl(pool, pool.vecInfo(id).elem, activeSend, activeShare);
     case TypeKind::Str:
     case TypeKind::ViewSlice:
     case TypeKind::ErrorTrace:
@@ -604,30 +606,32 @@ bool isSendImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
         return false;
     case TypeKind::WeakLock: {
         const TypeId inner = pool.weakLockInfo(id).inner;
-        return !pool.isView(inner) && isSendImpl(pool, inner, active);
+        return !pool.isView(inner) && isSendImpl(pool, inner, activeSend, activeShare);
     }
     case TypeKind::JoinHandle: {
         const auto& jh = pool.joinHandleInfo(id);
-        return !pool.isView(jh.ret) && isSendImpl(pool, jh.ret, active)
-            && (jh.err == kErrorType || isSendImpl(pool, jh.err, active));
+        return !pool.isView(jh.ret) && isSendImpl(pool, jh.ret, activeSend, activeShare)
+            && (jh.err == kErrorType || isSendImpl(pool, jh.err, activeSend, activeShare));
     }
     case TypeKind::ArcBox: {
         const TypeId inner = pool.arcBoxInfo(id).inner;
-        return !pool.isView(inner) && isSendImpl(pool, inner, active) && pool.isShare(inner);
+        return !pool.isView(inner) && isSendImpl(pool, inner, activeSend, activeShare)
+            && isShareImpl(pool, inner, activeSend, activeShare);
     }
     case TypeKind::WeakBox: {
         const TypeId inner = pool.weakBoxInfo(id).inner;
-        return !pool.isView(inner) && isSendImpl(pool, inner, active) && pool.isShare(inner);
+        return !pool.isView(inner) && isSendImpl(pool, inner, activeSend, activeShare)
+            && isShareImpl(pool, inner, activeSend, activeShare);
     }
     case TypeKind::Distinct:
-        return isSendImpl(pool, pool.distinctInfo(id).underlying, active);
+        return isSendImpl(pool, pool.distinctInfo(id).underlying, activeSend, activeShare);
     case TypeKind::Struct: {
         const auto& s = pool.structInfo(id);
         if (s.isView || s.isThreadConfined || s.isOpaque || s.isCppOpaque) {
             return false;
         }
         for (const auto& f : s.fields) {
-            if (!isSendImpl(pool, f.type, active)) {
+            if (!isSendImpl(pool, f.type, activeSend, activeShare)) {
                 return false;
             }
         }
@@ -636,7 +640,7 @@ bool isSendImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
     case TypeKind::Enum:
         for (const auto& v : pool.enumInfo(id).variants) {
             for (TypeId pt : v.payloads) {
-                if (!isSendImpl(pool, pt, active)) {
+                if (!isSendImpl(pool, pt, activeSend, activeShare)) {
                     return false;
                 }
             }
@@ -645,7 +649,7 @@ bool isSendImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
     case TypeKind::Table: {
         const auto& ti = pool.tableInfo(id);
         for (const auto& c : ti.cols) {
-            if (!isSendImpl(pool, c.type, active)) {
+            if (!isSendImpl(pool, c.type, activeSend, activeShare)) {
                 return false;
             }
         }
@@ -654,7 +658,7 @@ bool isSendImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
     case TypeKind::TableRow: {
         const auto& ti = pool.tableInfo(pool.tableRowTarget(id));
         for (const auto& c : ti.cols) {
-            if (!isSendImpl(pool, c.type, active)) {
+            if (!isSendImpl(pool, c.type, activeSend, activeShare)) {
                 return false;
             }
         }
@@ -662,18 +666,18 @@ bool isSendImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
     }
     case TypeKind::Tuple:
         for (TypeId elem : pool.tupleInfo(id).elems) {
-            if (!isSendImpl(pool, elem, active)) {
+            if (!isSendImpl(pool, elem, activeSend, activeShare)) {
                 return false;
             }
         }
         return true;
     case TypeKind::Array:
-        return isSendImpl(pool, pool.arrayInfo(id).elem, active);
+        return isSendImpl(pool, pool.arrayInfo(id).elem, activeSend, activeShare);
     case TypeKind::Option:
-        return isSendImpl(pool, pool.optionInfo(id).inner, active);
+        return isSendImpl(pool, pool.optionInfo(id).inner, activeSend, activeShare);
     case TypeKind::ErrorUnion:
         for (TypeId v : pool.errorUnionInfo(id).variants) {
-            if (!isSendImpl(pool, v, active)) {
+            if (!isSendImpl(pool, v, activeSend, activeShare)) {
                 return false;
             }
         }
@@ -682,12 +686,12 @@ bool isSendImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
     return false;
 }
 
-bool isShareImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
+bool isShareImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& activeSend, TypesSmallTypeSet& activeShare)
 {
-    if (!active.insert(id)) {
+    if (!activeShare.insert(id)) {
         return true;
     }
-    const ScopedVisit guard{active};
+    const ScopedVisit guard{activeShare};
     switch (pool.kindOf(id)) {
     case TypeKind::Error:
     case TypeKind::Unit:
@@ -730,24 +734,26 @@ bool isShareImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
     case TypeKind::Id:
         return true;
     case TypeKind::Vec:
-        return isShareImpl(pool, pool.vecInfo(id).elem, active);
+        return isShareImpl(pool, pool.vecInfo(id).elem, activeSend, activeShare);
     case TypeKind::WeakLock: {
         const TypeId inner = pool.weakLockInfo(id).inner;
-        return !pool.isView(inner) && pool.isSend(inner);
+        return !pool.isView(inner) && isSendImpl(pool, inner, activeSend, activeShare);
     }
     case TypeKind::JoinHandle:
         return true;
     case TypeKind::ArcBox: {
         const TypeId inner = pool.arcBoxInfo(id).inner;
-        return !pool.isView(inner) && pool.isSend(inner) && isShareImpl(pool, inner, active);
+        return !pool.isView(inner) && isSendImpl(pool, inner, activeSend, activeShare)
+            && isShareImpl(pool, inner, activeSend, activeShare);
     }
     case TypeKind::WeakBox: {
         const TypeId inner = pool.weakBoxInfo(id).inner;
-        return !pool.isView(inner) && pool.isSend(inner) && isShareImpl(pool, inner, active);
+        return !pool.isView(inner) && isSendImpl(pool, inner, activeSend, activeShare)
+            && isShareImpl(pool, inner, activeSend, activeShare);
     }
     case TypeKind::ViewSlice: {
         const auto& vs = pool.viewSliceInfo(id);
-        return !vs.isMut && isShareImpl(pool, vs.elem, active);
+        return !vs.isMut && isShareImpl(pool, vs.elem, activeSend, activeShare);
     }
     case TypeKind::CFn:
         return true;
@@ -773,14 +779,14 @@ bool isShareImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
     case TypeKind::Uniform:
         return false;
     case TypeKind::Distinct:
-        return isShareImpl(pool, pool.distinctInfo(id).underlying, active);
+        return isShareImpl(pool, pool.distinctInfo(id).underlying, activeSend, activeShare);
     case TypeKind::Struct: {
         const auto& s = pool.structInfo(id);
         if (s.isThreadConfined || s.isOpaque || s.isCppOpaque) {
             return false;
         }
         for (const auto& f : s.fields) {
-            if (!isShareImpl(pool, f.type, active)) {
+            if (!isShareImpl(pool, f.type, activeSend, activeShare)) {
                 return false;
             }
         }
@@ -789,7 +795,7 @@ bool isShareImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
     case TypeKind::Enum:
         for (const auto& v : pool.enumInfo(id).variants) {
             for (TypeId pt : v.payloads) {
-                if (!isShareImpl(pool, pt, active)) {
+                if (!isShareImpl(pool, pt, activeSend, activeShare)) {
                     return false;
                 }
             }
@@ -798,7 +804,7 @@ bool isShareImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
     case TypeKind::Table: {
         const auto& ti = pool.tableInfo(id);
         for (const auto& c : ti.cols) {
-            if (!isShareImpl(pool, c.type, active)) {
+            if (!isShareImpl(pool, c.type, activeSend, activeShare)) {
                 return false;
             }
         }
@@ -807,7 +813,7 @@ bool isShareImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
     case TypeKind::TableRow: {
         const auto& ti = pool.tableInfo(pool.tableRowTarget(id));
         for (const auto& c : ti.cols) {
-            if (!isShareImpl(pool, c.type, active)) {
+            if (!isShareImpl(pool, c.type, activeSend, activeShare)) {
                 return false;
             }
         }
@@ -815,18 +821,18 @@ bool isShareImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
     }
     case TypeKind::Tuple:
         for (TypeId elem : pool.tupleInfo(id).elems) {
-            if (!isShareImpl(pool, elem, active)) {
+            if (!isShareImpl(pool, elem, activeSend, activeShare)) {
                 return false;
             }
         }
         return true;
     case TypeKind::Array:
-        return isShareImpl(pool, pool.arrayInfo(id).elem, active);
+        return isShareImpl(pool, pool.arrayInfo(id).elem, activeSend, activeShare);
     case TypeKind::Option:
-        return isShareImpl(pool, pool.optionInfo(id).inner, active);
+        return isShareImpl(pool, pool.optionInfo(id).inner, activeSend, activeShare);
     case TypeKind::ErrorUnion:
         for (TypeId v : pool.errorUnionInfo(id).variants) {
-            if (!isShareImpl(pool, v, active)) {
+            if (!isShareImpl(pool, v, activeSend, activeShare)) {
                 return false;
             }
         }
@@ -2304,16 +2310,18 @@ bool TypePool::isInteriorMut(TypeId id) const
 bool TypePool::isSend(TypeId id) const
 {
     return cachedProp(id, kSendValid, kSendVal, [](const TypePool& pool, TypeId tid) {
-        TypesSmallTypeSet visited;
-        return isSendImpl(pool, tid, visited);
+        TypesSmallTypeSet activeSend;
+        TypesSmallTypeSet activeShare;
+        return isSendImpl(pool, tid, activeSend, activeShare);
     });
 }
 
 bool TypePool::isShare(TypeId id) const
 {
     return cachedProp(id, kShareValid, kShareVal, [](const TypePool& pool, TypeId tid) {
-        TypesSmallTypeSet visited;
-        return isShareImpl(pool, tid, visited);
+        TypesSmallTypeSet activeSend;
+        TypesSmallTypeSet activeShare;
+        return isShareImpl(pool, tid, activeSend, activeShare);
     });
 }
 

@@ -4229,7 +4229,6 @@ private:
         } else if (k == TypeKind::Vec) {
             emitted.insert(tid);
             const TypeId elem = m_sema.types.vecInfo(tid).elem;
-            emitTypeDefRecursive(elem, emitted);
             m_out << "struct " << cType(tid) << " {\n"
                   << "    " << cType(elem) << "* data;\n"
                   << "    size_t len;\n"
@@ -4238,7 +4237,6 @@ private:
         } else if (k == TypeKind::TempVec) {
             emitted.insert(tid);
             const TypeId elem = m_sema.types.tempVecInfo(tid).elem;
-            emitTypeDefRecursive(elem, emitted);
             m_out << "struct " << cType(tid) << " {\n"
                   << "    " << cType(elem) << "* data;\n"
                   << "    size_t len;\n"
@@ -4330,36 +4328,10 @@ private:
                   << "}\n\n";
         } else if (k == TypeKind::WeakLock) {
             emitted.insert(tid);
-            const TypeId inner = m_sema.types.weakLockInfo(tid).inner;
-            emitTypeDefRecursive(inner, emitted);
             const std::string ct = cType(tid);
-            const std::string ci = cType(inner);
-            m_out << "struct " << ct << "_inner {\n"
-                  << "    pthread_mutex_t mu;\n"
-                  << "    " << ci << " val;\n"
-                  << "};\n"
-                  << "struct " << ct << " {\n"
+            m_out << "struct " << ct << " {\n"
                   << "    " << ct << "_inner* inner;\n"
-                  << "};\n"
-                  << "STRIA_MAYBE_UNUSED static inline " << ct << " " << ct << "_new(" << ci << " val) {\n"
-                  << "    " << ct << "_inner* in = (" << ct << "_inner*)stria_alloc(sizeof(" << ct
-                  << "_inner), _Alignof(" << ct << "_inner));\n"
-                  << "    memset(in, 0, sizeof(" << ct << "_inner));\n"
-                  << "    pthread_mutexattr_t attr;\n"
-                  << "    if (pthread_mutexattr_init(&attr) != 0) { stria_free(in, sizeof(" << ct
-                  << "_inner), _Alignof(" << ct << "_inner)); stria_trap(\"WeakLock init failed\"); }\n"
-                  << "    if (pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_ERRORCHECK) != 0\n"
-                  << "        || pthread_mutex_init(&in->mu, &attr) != 0) {\n"
-                  << "        pthread_mutexattr_destroy(&attr);\n"
-                  << "        stria_free(in, sizeof(" << ct << "_inner), _Alignof(" << ct << "_inner));\n"
-                  << "        stria_trap(\"WeakLock init failed\");\n"
-                  << "    }\n"
-                  << "    pthread_mutexattr_destroy(&attr);\n"
-                  << "    in->val = val;\n"
-                  << "    " << ct << " w;\n"
-                  << "    w.inner = in;\n"
-                  << "    return w;\n"
-                  << "}\n\n";
+                  << "};\n\n";
         } else if (k == TypeKind::Task) {
             emitted.insert(tid);
             const auto& ti = m_sema.types.taskInfo(tid);
@@ -4385,14 +4357,12 @@ private:
         } else if (k == TypeKind::ArcBox) {
             emitted.insert(tid);
             const TypeId inner = m_sema.types.arcBoxInfo(tid).inner;
-            emitTypeDefRecursive(inner, emitted);
             m_out << "struct " << cType(tid) << " {\n"
                   << "    struct stria_arc_cb_" << inner << "* cb;\n"
                   << "};\n\n";
         } else if (k == TypeKind::WeakBox) {
             emitted.insert(tid);
             const TypeId inner = m_sema.types.weakBoxInfo(tid).inner;
-            emitTypeDefRecursive(inner, emitted);
             m_out << "struct " << cType(tid) << " {\n"
                   << "    struct stria_arc_cb_" << inner << "* cb;\n"
                   << "};\n\n";
@@ -4618,6 +4588,36 @@ private:
         std::unordered_set<TypeId> emitted;
         for (TypeId tid = 1; tid < m_sema.types.count(); ++tid) {
             emitTypeDefRecursive(tid, emitted);
+        }
+
+        // Emit WeakLock inner storage and constructors after all inner value types exist.
+        for (TypeId wid : m_sema.types.allWeakLockTypes()) {
+            const TypeId inner = m_sema.types.weakLockInfo(wid).inner;
+            const std::string ct = cType(wid);
+            const std::string ci = cType(inner);
+            m_out << "struct " << ct << "_inner {\n"
+                  << "    pthread_mutex_t mu;\n"
+                  << "    " << ci << " val;\n"
+                  << "};\n"
+                  << "STRIA_MAYBE_UNUSED static inline " << ct << " " << ct << "_new(" << ci << " val) {\n"
+                  << "    " << ct << "_inner* in = (" << ct << "_inner*)stria_alloc(sizeof(" << ct
+                  << "_inner), _Alignof(" << ct << "_inner));\n"
+                  << "    memset(in, 0, sizeof(" << ct << "_inner));\n"
+                  << "    pthread_mutexattr_t attr;\n"
+                  << "    if (pthread_mutexattr_init(&attr) != 0) { stria_free(in, sizeof(" << ct
+                  << "_inner), _Alignof(" << ct << "_inner)); stria_trap(\"WeakLock init failed\"); }\n"
+                  << "    if (pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_ERRORCHECK) != 0\n"
+                  << "        || pthread_mutex_init(&in->mu, &attr) != 0) {\n"
+                  << "        pthread_mutexattr_destroy(&attr);\n"
+                  << "        stria_free(in, sizeof(" << ct << "_inner), _Alignof(" << ct << "_inner));\n"
+                  << "        stria_trap(\"WeakLock init failed\");\n"
+                  << "    }\n"
+                  << "    pthread_mutexattr_destroy(&attr);\n"
+                  << "    in->val = val;\n"
+                  << "    " << ct << " w;\n"
+                  << "    w.inner = in;\n"
+                  << "    return w;\n"
+                  << "}\n\n";
         }
 
         // Emit deduplicated ArcBox/WeakBox control block definitions after all inner types exist.
