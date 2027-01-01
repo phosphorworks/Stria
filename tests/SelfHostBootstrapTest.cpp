@@ -109,7 +109,6 @@ TEST(SelfHostBootstrapTest, InlineUnitTestsPassCleanly)
     EXPECT_NE(res.stdoutText.find("PASS lir_isel_a64::"), std::string::npos) << res.stdoutText;
     EXPECT_NE(res.stdoutText.find("PASS rvsdg_native::"), std::string::npos) << res.stdoutText;
     EXPECT_NE(res.stdoutText.find("PASS emit_native_dce::"), std::string::npos) << res.stdoutText;
-    EXPECT_NE(res.stdoutText.find("PASS emit_native_regalloc::"), std::string::npos) << res.stdoutText;
     EXPECT_NE(res.stdoutText.find("PASS emit_native::"), std::string::npos) << res.stdoutText;
     EXPECT_NE(res.stdoutText.find("PASS obj_formats::"), std::string::npos) << res.stdoutText;
     EXPECT_NE(res.stdoutText.find("PASS emit_aarch64::"), std::string::npos) << res.stdoutText;

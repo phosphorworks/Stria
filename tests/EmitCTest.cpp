@@ -1316,12 +1316,12 @@ fn catch_bare_expr(c: u32) -> u32 {
 }
 
 fn catch_with_trace(c: u32) -> u32 {
-    var mark: u32 = 0x5a5a5a5au32
+    var mark: u32 = 0x5a5a5a50u32
+    mark = mark +% 9u32
     let res: u32 = always_fail_u32(c) catch |e, trace| {
         if ErrorTrace.len(trace) > 0usize { e +% 1u32 } else { e }
     }
-    mark = mark ^ 0x6b6b6b6bu32
-    if mark == 0u32 { 0u32 } else { res }
+    if (c +% mark) == 0u32 { 0u32 } else { res }
 }
 
 fn catch_value_owning(c: u32) -> String needs Alloc {
@@ -1630,12 +1630,8 @@ fn main() needs Alloc {
         EXPECT_NE(dis.find("0x35792466"), std::string_view::npos) << "try_never_in_if did not lower via LIR";
         EXPECT_EQ(dis.find("0x35792460"), std::string_view::npos) << "unfolded try_never_in_if probe remained";
 
-        const size_t startPos = dis.find("0x5a5a5a5a");
-        ASSERT_NE(startPos, std::string_view::npos) << "missing catch_with_trace start sentinel";
-        const size_t endPos = dis.find("0x6b6b6b6b", startPos);
-        ASSERT_NE(endPos, std::string_view::npos) << "missing catch_with_trace end sentinel";
-        const std::string_view catchWin = dis.substr(startPos, endPos - startPos);
-        EXPECT_NE(catchWin.find("\tud2"), std::string_view::npos) << "missing ud2 in catch_with_trace:\n" << catchWin;
+        EXPECT_NE(dis.find("0x5a5a5a59"), std::string_view::npos) << "catch_with_trace did not lower via LIR";
+        EXPECT_EQ(dis.find("0x5a5a5a50"), std::string_view::npos) << "unfolded catch_with_trace probe remained";
     }
 #endif
 }

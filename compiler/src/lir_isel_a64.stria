@@ -8508,8 +8508,7 @@ fn emit_lir_a64_final_ops_inst(
             emit_store_gp_off_with(inout cb, X12, SP, prev_c_off, 8u32, SCR2)
             emit_store_gp_off(inout cb, X10, X11, 0, 8u32)
 
-            let is_sub_simd = emit_native_model.is_simd_64(sr.types, ret_ty) or emit_native_model.is_simd_96(sr.types, ret_ty)
-            let need_sret = is_fallible or (emit_native_model.is_aggregate(sr.types, ret_ty) and ((!is_direct_lam) or (!is_sub_simd)))
+            let need_sret = is_fallible or emit_native_model.is_aggregate(sr.types, ret_ty)
             if need_sret {
                 emit_add_imm12(inout cb, X8, X9, u16.trunc(emit_native_par.NODE_HEADER_SIZE), true)
             }
@@ -8527,13 +8526,6 @@ fn emit_lir_a64_final_ops_inst(
                 let hdr_i = i32.trunc(emit_native_par.NODE_HEADER_SIZE)
                 if emit_native_model.is_simd_128(sr.types, ret_ty) {
                     emit_store_fp_w_off_with(inout cb, V0, X9, hdr_i, 128u8, SCR2)
-                } else if emit_native_model.is_simd_64(sr.types, ret_ty) {
-                    emit_store_fp_w_off_with(inout cb, V0, X9, hdr_i, 64u8, SCR2)
-                } else if emit_native_model.is_simd_96(sr.types, ret_ty) {
-                    for li in 0u32..3u32 {
-                        emit_neon_umov(inout cb, X10, V0, li, 4u32)
-                        emit_store_gp_off(inout cb, X10, X9, hdr_i + i32.trunc(li * 4u32), 4u32)
-                    }
                 } else if emit_native_model.is_scalar_float(sr.types, ret_ty) {
                     let fw: u8 = if types.kind_of(sr.types, ret_ty) == types.TK_F32 { 32u8 } else { 64u8 }
                     emit_store_fp_w_off_with(inout cb, V0, X9, hdr_i, fw, SCR2)
@@ -8602,8 +8594,7 @@ fn emit_lir_a64_final_ops_inst(
         emit_mov_imm64(inout cb, X10, node_sz)
         emit_store_gp_off(inout cb, X10, X9, 56, 8u32)
 
-        let is_sub_simd = emit_native_model.is_simd_64(sr.types, ret_ty) or emit_native_model.is_simd_96(sr.types, ret_ty)
-        let need_sret = emit_native_model.is_aggregate(sr.types, ret_ty) and (!is_sub_simd)
+        let need_sret = emit_native_model.is_aggregate(sr.types, ret_ty)
         if need_sret {
             emit_add_imm12(inout cb, X8, X9, 64u16, true)
         }
@@ -8613,13 +8604,6 @@ fn emit_lir_a64_final_ops_inst(
             emit_load_gp_off_with(inout cb, X9, SP, node_off, 8u32, false, SCR2)
             if emit_native_model.is_simd_128(sr.types, ret_ty) {
                 emit_store_fp_w_off_with(inout cb, V0, X9, 64, 128u8, SCR2)
-            } else if emit_native_model.is_simd_64(sr.types, ret_ty) {
-                emit_store_fp_w_off_with(inout cb, V0, X9, 64, 64u8, SCR2)
-            } else if emit_native_model.is_simd_96(sr.types, ret_ty) {
-                for li in 0u32..3u32 {
-                    emit_neon_umov(inout cb, X10, V0, li, 4u32)
-                    emit_store_gp_off(inout cb, X10, X9, 64 + i32.trunc(li * 4u32), 4u32)
-                }
             } else if emit_native_model.is_scalar_float(sr.types, ret_ty) {
                 let fw: u8 = if types.kind_of(sr.types, ret_ty) == types.TK_F32 { 32u8 } else { 64u8 }
                 emit_store_fp_w_off_with(inout cb, V0, X9, 64, fw, SCR2)
@@ -9151,6 +9135,8 @@ fn emit_lir_a64_final_ops_inst(
         var cur_scr: u32 = 64u32 // grid_ptr(0), tx(8), ty(16), tz(24), kz(32), ky(40), kx(48), fpcr(56)
         let gid_val_rel = cur_scr
         cur_scr = cur_scr + 16u32
+        let gid_ptr_rel = cur_scr
+        cur_scr = cur_scr + 8u32
         var arg_rels = Vec.[u32].with_capacity(ac)
         for ai in 0usize..ac {
             let ak = f.call_arg_kind_pool[as_ + ai]
@@ -9164,8 +9150,7 @@ fn emit_lir_a64_final_ops_inst(
             }
         }
 
-        // Map kernel bindings and global_id onto kernel parameters matching emit_aarch64's kernel ABI.
-        // param_kind: 0=gp, 1=f32, 2=f64, 3=simd128, 4=deref_simd64, 5=deref_simd96, 6=gid_vec3_q.
+        // Map kernel bindings and global_id onto LIR kernel parameters (0=gp, 1=f32, 2=f64, 3=simd128).
         var param_rels = Vec.[u32].with_capacity(pn)
         var param_kinds = Vec.[u8].with_capacity(pn)
         Vec.resize(inout param_rels, pn, 0u32)
@@ -9177,8 +9162,6 @@ fn emit_lir_a64_final_ops_inst(
                 continue
             }
             let p_idx = usize.from(kb.param_idx)
-            let p_info = sr.fns[kfi].params[p_idx]
-            let pty = emit_native_model.unwrap_distinct(sr.types, p_info.ty)
             let ak = f.call_arg_kind_pool[as_ + kai]
             param_rels[p_idx] = arg_rels[kai]
             if ak == lir.CARG_F32 {
@@ -9187,10 +9170,6 @@ fn emit_lir_a64_final_ops_inst(
                 param_kinds[p_idx] = 2u8
             } else if ak == lir.CARG_SIMD128 {
                 param_kinds[p_idx] = 3u8
-            } else if (p_info.mode != types.PARAM_INOUT) and emit_native_model.is_simd_64(sr.types, pty) {
-                param_kinds[p_idx] = 4u8
-            } else if (p_info.mode != types.PARAM_INOUT) and emit_native_model.is_simd_96(sr.types, pty) {
-                param_kinds[p_idx] = 5u8
             } else {
                 param_kinds[p_idx] = 0u8
             }
@@ -9198,8 +9177,8 @@ fn emit_lir_a64_final_ops_inst(
         }
         if sr.kernels[k_idx].has_global_id {
             let gid_p = usize.from(sr.kernels[k_idx].global_id_param_idx)
-            param_rels[gid_p] = gid_val_rel
-            param_kinds[gid_p] = if sr.kernels[k_idx].global_id_is_vec3 { 6u8 } else { 0u8 }
+            param_rels[gid_p] = if sr.kernels[k_idx].global_id_is_vec3 { gid_ptr_rel } else { gid_val_rel }
+            param_kinds[gid_p] = 0u8
         }
 
         var gp_rels = Vec.[u32].new()
@@ -9226,13 +9205,13 @@ fn emit_lir_a64_final_ops_inst(
                     Vec.push(inout fp_rels, prel)
                     Vec.push(inout fp_kinds, pk)
                 } else {
-                    if (pk == 3u8) or (pk == 5u8) or (pk == 6u8) {
+                    if pk == 3u8 {
                         out_stk_cur = align_up_u32(out_stk_cur, 16u32)
                     }
                     Vec.push(inout stk_rels, prel)
                     Vec.push(inout stk_kinds, pk)
                     Vec.push(inout stk_offs, out_stk_cur)
-                    out_stk_cur = out_stk_cur + (if (pk == 3u8) or (pk == 5u8) or (pk == 6u8) { 16u32 } else { 8u32 })
+                    out_stk_cur = out_stk_cur + (if pk == 3u8 { 16u32 } else { 8u32 })
                 }
             }
         }
@@ -9269,6 +9248,11 @@ fn emit_lir_a64_final_ops_inst(
         let kx_off = i32.trunc(aligned_out_stk + 48u32)
         let fpcr_off = i32.trunc(aligned_out_stk + 56u32)
         let gid_off = i32.trunc(aligned_out_stk + gid_val_rel)
+        let gid_ptr_off = i32.trunc(aligned_out_stk + gid_ptr_rel)
+        if sr.kernels[k_idx].has_global_id and sr.kernels[k_idx].global_id_is_vec3 {
+            emit_add_signed_off(inout cb, X9, SP, gid_off)
+            emit_store_gp_off_with(inout cb, X9, SP, gid_ptr_off, 8u32, SCR2)
+        }
 
         let ovf_lbl = new_label(inout cb)
         let dims_ok_lbl = new_label(inout cb)
@@ -9362,20 +9346,8 @@ fn emit_lir_a64_final_ops_inst(
             } else if sk == 2u8 {
                 emit_load_fp_w_off_with(inout cb, VSCR0, SP, s_off, 64u8, SCR2)
                 emit_store_fp_w_off_with(inout cb, VSCR0, SP, d_off, 64u8, SCR2)
-            } else if (sk == 3u8) or (sk == 6u8) {
-                emit_load_fp_w_off_with(inout cb, VSCR0, SP, s_off, 128u8, SCR2)
-                emit_store_fp_w_off_with(inout cb, VSCR0, SP, d_off, 128u8, SCR2)
-            } else if sk == 4u8 {
-                emit_load_gp_off_with(inout cb, X9, SP, s_off, 8u32, false, SCR2)
-                emit_load_fp_w_off_with(inout cb, VSCR0, X9, 0, 64u8, SCR2)
-                emit_store_fp_w_off_with(inout cb, VSCR0, SP, d_off, 64u8, SCR2)
             } else {
-                emit_load_gp_off_with(inout cb, X9, SP, s_off, 8u32, false, SCR2)
-                emit_neon_movi_zero(inout cb, VSCR0)
-                for li in 0u32..3u32 {
-                    emit_load_gp_off(inout cb, X10, X9, i32.trunc(li * 4u32), 4u32, false)
-                    emit_neon_ins_gp(inout cb, VSCR0, X10, li, 4u32)
-                }
+                emit_load_fp_w_off_with(inout cb, VSCR0, SP, s_off, 128u8, SCR2)
                 emit_store_fp_w_off_with(inout cb, VSCR0, SP, d_off, 128u8, SCR2)
             }
         }
@@ -9389,19 +9361,8 @@ fn emit_lir_a64_final_ops_inst(
                 emit_load_fp_w_off_with(inout cb, u8.trunc(xi), SP, s_off, 32u8, SCR2)
             } else if fk == 2u8 {
                 emit_load_fp_w_off_with(inout cb, u8.trunc(xi), SP, s_off, 64u8, SCR2)
-            } else if (fk == 3u8) or (fk == 6u8) {
-                emit_load_fp_w_off_with(inout cb, u8.trunc(xi), SP, s_off, 128u8, SCR2)
-            } else if fk == 4u8 {
-                emit_load_gp_off_with(inout cb, X9, SP, s_off, 8u32, false, SCR2)
-                emit_load_fp_w_off_with(inout cb, u8.trunc(xi), X9, 0, 64u8, SCR2)
             } else {
-                let vt = u8.trunc(xi)
-                emit_load_gp_off_with(inout cb, X9, SP, s_off, 8u32, false, SCR2)
-                emit_neon_movi_zero(inout cb, vt)
-                for li in 0u32..3u32 {
-                    emit_load_gp_off(inout cb, X10, X9, i32.trunc(li * 4u32), 4u32, false)
-                    emit_neon_ins_gp(inout cb, vt, X10, li, 4u32)
-                }
+                emit_load_fp_w_off_with(inout cb, u8.trunc(xi), SP, s_off, 128u8, SCR2)
             }
         }
         emit_bl(inout cb, fn_labels[kfi])
@@ -11655,6 +11616,24 @@ pub fn emit_lir_function(
         cur_frame = align_up_u32(cur_frame, 16u32) + (q_cnt * 16u32)
         q_call_save_base_slot = 0 - i32.trunc(cur_frame) - saved_bytes
     }
+    var has_env_param = false
+    if rpo_len > 0usize {
+        var cur_ep = f.blk_first_inst[0usize]
+        loop {
+            if cur_ep == lir.INVALID_INST { break }
+            let epi = usize.from(cur_ep)
+            if (f.inst_op[epi] == lir.LI_PARAM_GP) and (f.inst_aux[epi] == lir.PARAM_ENV_AUX) {
+                has_env_param = true
+                break
+            }
+            cur_ep = f.inst_next[epi]
+        }
+    }
+    var env_save_slot: i32 = 0
+    if has_env_param {
+        cur_frame = align_up_u32(cur_frame + 8u32, 8u32)
+        env_save_slot = 0 - i32.trunc(cur_frame) - saved_bytes
+    }
     var call_slice_base_slot: i32 = 0
     if max_call_slices > 0u32 {
         cur_frame = align_up_u32(cur_frame, 16u32) + 16u32
@@ -11701,6 +11680,9 @@ pub fn emit_lir_function(
     if local_frame_bytes > 0u32 {
         emit_sp_adjust(inout cb, local_frame_bytes, true)
     }
+    if has_env_param {
+        emit_store_gp_off_with(inout cb, SCR0, FP, env_save_slot, 8u32, SCR1)
+    }
 
     // 4. Materialize incoming parameters from X0..X7, X8 (sret), V0..V7, and stack args into allocated locations.
     if rpo_len > 0usize {
@@ -11727,6 +11709,9 @@ pub fn emit_lir_function(
                         if (!is_fp) and (pidx == lir.PARAM_SRET_AUX) {
                             sk = LOC_REG
                             sr_r = X8
+                        } else if (!is_fp) and (pidx == lir.PARAM_ENV_AUX) {
+                            sk = LOC_SLOT
+                            ss = env_save_slot
                         } else if pidx < 8u32 {
                             sk = LOC_REG
                             sr_r = u8.trunc(pidx)
@@ -11748,7 +11733,7 @@ pub fn emit_lir_function(
                                 src_imm: 0u64,
                             },
                         )
-                        if (!is_fp) and (pidx != lir.PARAM_SRET_AUX) and (f.vreg_width[di] < 64u8) {
+                        if (!is_fp) and (pidx != lir.PARAM_SRET_AUX) and (pidx != lir.PARAM_ENV_AUX) and (f.vreg_width[di] < 64u8) {
                             Vec.push(inout narrow_params, dst)
                         }
                     }
@@ -17856,17 +17841,17 @@ test "lir_isel_a64 lowers debug lines, vec-for NEON, concurrency, matrices, and 
     assert(test_find_insn(cb, 0xC8DFFDEAu32) < n) // LDAR X10, [X15]
     assert(test_find_insn(cb, 0xD53B4409u32) < n) // MRS X9, FPCR
     assert(test_find_insn(cb, 0xD51B4409u32) < n) // MSR FPCR, X9
-    assert(test_find_insn(cb, 0x4F00E400u32) < n) // MOVI V0.16B, #0 (simd96 zero-init)
-    assert(test_find_insn(cb, 0x4E041D40u32) < n) // INS V0.S[0], W10 (simd96 lane 0)
-    assert(test_find_insn(cb, 0x4E0C1D40u32) < n) // INS V0.S[1], W10 (simd96 lane 1)
-    assert(test_find_insn(cb, 0x4E141D40u32) < n) // INS V0.S[2], W10 (simd96 lane 2)
+    assert(test_find_insn(cb, 0xF84583E1u32) < n) // LDUR X1, [SP, #88] passes f32x3 by GP pointer
+    assert(test_find_insn(cb, 0x4F00E400u32) == n) // No MOVI V0.16B, #0 vector materialization
+    assert(test_find_insn(cb, 0x4E041D40u32) == n) // No INS V0.S[0], W10 vector materialization
     assert(test_find_insn(cb, 0x3DC00120u32) == n) // No 16-byte LDR Q0, [X9] over-read
     assert(test_find_insn(cb, 0x3C9F0FE8u32) < n) // STR Q8, [SP, #-16]!
     assert(test_find_insn(cb, 0x3CC107E8u32) < n) // LDR Q8, [SP], #16
 
-    // Verify stack-overflow deref_simd96 (sk == 5u8) uses MOVI + 3x INS on VSCR0 with zero LDR Q29.
+    // Verify f32x3 and u32x3 global_id kernel arguments pass GP pointers in X0..X7 and GP stack slots.
     var sr_stk = sema_model.make_sema_result(0usize, 0u32)
     let ty_s96 = types.intern_simd_vec(inout sr_stk.types, types.TY_F32, 3u32)
+    let ty_u96 = types.intern_simd_vec(inout sr_stk.types, types.TY_U32, 3u32)
     var sk_params = Vec.[sema_model.FnParamInfo].new()
     var sk_binds = Vec.[sema_model.KernelParamBinding].new()
     var sk_av = Vec.[u32].new()
@@ -17891,6 +17876,7 @@ test "lir_isel_a64 lowers debug lines, vec-for NEON, concurrency, matrices, and 
             },
         )
     }
+    Vec.push(inout sk_params, sema_model.make_param(0u32, ty_u96, types.PARAM_IN, 9u32))
     Vec.push(
         inout sr_stk.fns,
         sema_model.FnInfo.{
@@ -17939,9 +17925,9 @@ test "lir_isel_a64 lowers debug lines, vec-for NEON, concurrency, matrices, and 
             is_fast_gpu: true,
             early_fragment_tests: false,
             depth_mode: 0u8,
-            has_global_id: false,
-            global_id_is_vec3: false,
-            global_id_param_idx: 0u32,
+            has_global_id: true,
+            global_id_is_vec3: true,
+            global_id_param_idx: 9u32,
             has_push_constant: false,
             push_param_idx: 0u32,
             push_type: types.TY_ERROR,
@@ -17977,8 +17963,12 @@ test "lir_isel_a64 lowers debug lines, vec-for NEON, concurrency, matrices, and 
     emit_lir_function(inout cb_sk, inout rt_sk, inout f_sk, ast.new(), sr_stk, rm, strings, Vec.as_slice(fl_sk), Vec.as_slice(empty_u32), Vec.as_slice(empty_u32), Vec.as_slice(empty_u32), Vec.as_slice(empty_u32), false, true)
     assert(!cb_sk.has_encode_error)
     let n_sk = Vec.len(cb_sk.bytes) / 4usize
-    assert(test_find_insn(cb_sk, 0x4F00E41Du32) < n_sk) // MOVI V29.16B, #0
-    assert(test_find_insn(cb_sk, 0x4E141D5Du32) < n_sk) // INS V29.S[2], W10
+    assert(test_find_insn(cb_sk, 0x910143E9u32) < n_sk) // ADD X9, SP, #80 computes gid pointer
+    assert(test_find_insn(cb_sk, 0xF80603E9u32) < n_sk) // STUR X9, [SP, #96] stores gid pointer
+    assert(test_find_insn(cb_sk, 0xF80003E9u32) < n_sk) // STUR X9, [SP, #0] spills 9th f32x3 GP pointer
+    assert(test_find_insn(cb_sk, 0xF80083E9u32) < n_sk) // STUR X9, [SP, #8] spills u32x3 gid GP pointer
+    assert(test_find_insn(cb_sk, 0x4F00E41Du32) == n_sk) // No MOVI V29.16B, #0
+    assert(test_find_insn(cb_sk, 0x4E141D5Du32) == n_sk) // No INS V29.S[2], W10
     assert(test_find_insn(cb_sk, 0x3DC0013Du32) == n_sk) // No 16-byte LDR Q29, [X9]
 
     // Verify unsupported parallel pool call modes fail closed on AArch64.

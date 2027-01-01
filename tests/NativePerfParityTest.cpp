@@ -5020,12 +5020,12 @@ pub fn tiny_imported_add(a: u64, b: u64) -> u64 {
 
 pub fn contract_guard_check(x: u32) -> bool {
     let s = "LIVE_CONTRACT_FN_3344"
-    x < u32.trunc(Slice.len(s)) + 1000u32
+    x < u32.trunc(Slice.len(s)) + 1000u32 + u32.from(s[usize.from(x & 3u32)])
 }
 
 pub fn table_each_worker(x: u32) -> u32 {
     let s = "LIVE_TABLE_WORKER_5566"
-    x + u32.trunc(Slice.len(s))
+    x + u32.trunc(Slice.len(s)) + u32.from(s[usize.from(x & 3u32)])
 }
 )";
 

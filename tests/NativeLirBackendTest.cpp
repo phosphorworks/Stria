@@ -8965,6 +8965,193 @@ pub fn main() -> i32 {
     EXPECT_EQ(qSelf.stdoutText.find("\"OpaqueStmt\""), std::string::npos);
 }
 
+TEST(NativeLirBackendTest, GuardedDropMatchInoutAndTailcallAggParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const std::string stdDir = selfHost->stdDir.string();
+
+    const auto tmpDir = StriaTest::makeUniqueTempDir("stria_lir_guard_drop_tco_");
+    ASSERT_FALSE(tmpDir.empty());
+    const StriaTest::TempDirGuard guard(tmpDir);
+    const std::filesystem::path srcPath = tmpDir / "guard_drop_tco.stria";
+    const std::filesystem::path cBin = tmpDir / "guard_drop_tco_c";
+    const std::filesystem::path natBin = tmpDir / "guard_drop_tco_nat";
+
+    StriaTest::writeTextFile(srcPath, R"stria(module main
+
+import std/core as core
+import std/io as io
+import std/mem as mem
+
+struct CountingAlloc {
+    inner: mem.FixedBufferAllocator,
+    alloc_calls: usize,
+    free_calls: usize,
+    cur_live: usize,
+}
+
+impl CountingAlloc {
+    pub fn new(byte_cap: usize) -> CountingAlloc needs Alloc {
+        CountingAlloc.{
+            inner: mem.FixedBufferAllocator.new(byte_cap),
+            alloc_calls: 0usize,
+            free_calls: 0usize,
+            cur_live: 0usize,
+        }
+    }
+}
+
+impl mem.Allocator for CountingAlloc {
+    pub fn alloc(inout self: Self, size: usize, align: usize) -> mem.AllocBlock fails mem.AllocError {
+        self.alloc_calls = self.alloc_calls + 1usize
+        self.cur_live = self.cur_live + 1usize
+        mem.FixedBufferAllocator.alloc(inout self.inner, size, align)?
+    }
+
+    pub fn realloc(
+        inout self: Self,
+        block: mem.AllocBlock,
+        new_size: usize,
+        new_align: usize,
+    ) -> mem.AllocBlock fails mem.AllocError {
+        mem.FixedBufferAllocator.realloc(inout self.inner, block, new_size, new_align)?
+    }
+
+    pub fn free(inout self: Self, block: mem.AllocBlock) fails mem.AllocError {
+        self.free_calls = self.free_calls + 1usize
+        self.cur_live = self.cur_live - 1usize
+        mem.FixedBufferAllocator.free(inout self.inner, block)?
+    }
+
+    pub fn read_bytes(in self: Self, block: mem.AllocBlock, offset: usize, inout dst: view mut [u8]) fails mem.AllocError {
+        mem.FixedBufferAllocator.read_bytes(in self.inner, block, offset, inout dst)?
+    }
+
+    pub fn write_bytes(inout self: Self, block: mem.AllocBlock, offset: usize, src: view [u8]) fails mem.AllocError {
+        mem.FixedBufferAllocator.write_bytes(inout self.inner, block, offset, src)?
+    }
+}
+
+struct BigAcc {
+    a: i64,
+    b: i64,
+    c: i64,
+    d: i64,
+}
+
+struct TrackedWrap {
+    name: String,
+    cnt: Atomic[i64],
+}
+
+fn guarded_drop_capture(move opt: Option[String]) -> usize needs Alloc {
+    match move opt {
+        .Some(s) if String.len(s) >= 3usize => {
+            let f = || String.len(s)
+            f() + 100usize
+        },
+        .Some(s) => {
+            let f = || String.len(s)
+            f()
+        },
+        .None => 0usize,
+    }
+}
+
+fn guarded_drop_inout(move opt: Option[TrackedWrap]) -> i64 needs Alloc {
+    match move opt {
+        .Some(w) if String.len(w.name) >= 3usize => {
+            let f = || String.len(w.name)
+            let prev = Atomic.fetch_add(w.cnt, 10i64, .relaxed)
+            prev + i64.trunc(f()) + 100i64
+        },
+        .Some(w) => {
+            let f = || String.len(w.name)
+            let prev = Atomic.fetch_add(w.cnt, 1i64, .relaxed)
+            prev + i64.trunc(f())
+        },
+        .None => -1i64,
+    }
+}
+
+@tailcall
+fn tco_agg_sum(n: i64, in acc: BigAcc) -> i64 {
+    if n <= 0i64 {
+        return acc.a + acc.b + acc.c + acc.d
+    }
+    let next = BigAcc.{
+        a: acc.a + n,
+        b: acc.b + (n * 2i64),
+        c: acc.c + (n * 3i64),
+        d: acc.d + (n * 4i64),
+    }
+    tco_agg_sum(n - 1i64, next)
+}
+
+fn main() -> i32 needs Alloc {
+    var ca = CountingAlloc.new(65536usize)
+    var r1: usize = 0usize
+    var r2: usize = 0usize
+    var r3: i64 = 0i64
+    var r4: i64 = 0i64
+    with Alloc = ca {
+        r1 = guarded_drop_capture(Option.[String].Some(String.from_str("hello")))
+        r2 = guarded_drop_capture(Option.[String].Some(String.from_str("hi")))
+        r3 = guarded_drop_inout(Option.[TrackedWrap].Some(TrackedWrap.{
+            name: String.from_str("world"),
+            cnt: Atomic.new(7i64),
+        }))
+        r4 = guarded_drop_inout(Option.[TrackedWrap].Some(TrackedWrap.{
+            name: String.from_str("ok"),
+            cnt: Atomic.new(3i64),
+        }))
+        assert(r1 == 105usize)
+        assert(r2 == 2usize)
+        assert(r3 == 112i64)
+        assert(r4 == 5i64)
+    }
+    assert(ca.alloc_calls > 0usize)
+    assert(ca.cur_live == 0usize)
+    let tsum = tco_agg_sum(100i64, BigAcc.{ a: 1i64, b: 2i64, c: 3i64, d: 4i64 })
+    assert(tsum == 50510i64)
+    let line = String.fmt("ok {} {} {} {} {}", r1, r2, r3, r4, tsum)
+    io.println(String.as_str(line))
+    0
+}
+)stria");
+
+    const ProcResult bC = runCommandWithEnv({selfHost->native.string(), "build", srcPath.string(), "-o", cBin.string()},
+                                            {{"STRIA_STD_DIR", stdDir}});
+    ASSERT_EQ(bC.exitCode, 0) << bC.stderrText;
+    const ProcResult bNat = runCommandWithEnv(
+        {selfHost->native.string(), "build-native", "--no-cache", srcPath.string(), "-o", natBin.string()},
+        {{"STRIA_STD_DIR", stdDir}, {"PATH", std::string("")}});
+    ASSERT_EQ(bNat.exitCode, 0) << bNat.stderrText;
+    EXPECT_TRUE(bNat.stderrText.empty()) << bNat.stderrText;
+
+    const ProcResult rC = runCommand({cBin.string()});
+    const ProcResult rNat = runCommand({natBin.string()});
+    ASSERT_EQ(rC.exitCode, 0) << rC.stderrText;
+    ASSERT_EQ(rNat.exitCode, 0) << rNat.stderrText;
+    EXPECT_TRUE(rC.stderrText.empty()) << rC.stderrText;
+    EXPECT_TRUE(rNat.stderrText.empty()) << rNat.stderrText;
+    EXPECT_EQ(rNat.stdoutText, rC.stdoutText);
+    EXPECT_EQ(rNat.stdoutText, "ok 105 2 112 5 50510\n");
+
+    const ProcResult qBoot = runCommandWithEnv(
+        {STRIA_BIN_PATH, "query", "ir", srcPath.string(), "guarded_drop_inout", "--json"}, {{"STRIA_STD_DIR", stdDir}});
+    const ProcResult qSelf =
+        runCommandWithEnv({selfHost->native.string(), "query", "ir", srcPath.string(), "guarded_drop_inout", "--json"},
+                          {{"STRIA_STD_DIR", stdDir}, {"PATH", std::string("")}});
+    ASSERT_EQ(qBoot.exitCode, 0) << qBoot.stderrText;
+    ASSERT_EQ(qSelf.exitCode, 0) << qSelf.stderrText;
+    EXPECT_EQ(qSelf.stdoutText, qBoot.stdoutText);
+    EXPECT_EQ(qSelf.stdoutText.find("\"OpaqueExpr\""), std::string::npos);
+    EXPECT_EQ(qSelf.stdoutText.find("\"OpaqueStmt\""), std::string::npos);
+}
+
 #endif // defined(__linux__) && defined(__x86_64__)
 
 } // namespace NativeLirBackendDetail
