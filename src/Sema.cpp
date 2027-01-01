@@ -20465,7 +20465,10 @@ private:
                     cur = m_ast.a[m_ast.a[base]];
                     break;
                 }
-                const TypeId bt = m_out.nodeTypes[base];
+                TypeId bt = m_out.nodeTypes[base];
+                while (m_out.types.kindOf(bt) == TypeKind::Distinct) {
+                    bt = m_out.types.distinctInfo(bt).underlying;
+                }
                 if (m_out.types.kindOf(bt) == TypeKind::ViewSlice) {
                     return PlaceMutInfo{true, m_out.types.viewSliceInfo(bt).isMut, true, rootLocalOf(base)};
                 }

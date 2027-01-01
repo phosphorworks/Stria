@@ -5090,6 +5090,26 @@ private:
 
         if (tk == TargetKind::Fn) {
             const uint32_t calleeFnIdx = m_sema.nodeTargets[id];
+            for (uint32_t i = 0; i < c; ++i) {
+                const NodeId arg = listItem(s, i);
+                const NodeId argExpr = m_ast.a[arg];
+                const bool isInoutParam = (calleeFnIdx < m_sema.fns.size() && i < m_sema.fns[calleeFnIdx].params.size()
+                                           && m_sema.fns[calleeFnIdx].params[i].mode == ParamMode::Inout);
+                if (isInoutParam && argExpr != kInvalidNode && argExpr < m_sema.nodeTypes.size()
+                    && m_sema.types.needsDrop(m_sema.nodeTypes[argExpr])) {
+                    const bool isDirectLocal = m_ast.kinds[argExpr] == NodeKind::IdentExpr
+                        && m_sema.nodeTargetKinds[argExpr] == TargetKind::Local
+                        && m_sema.nodeTargets[argExpr] < m_sema.locals.size()
+                        && !m_sema.locals[m_sema.nodeTargets[argExpr]].isWorkgroup;
+                    const bool canRef = (!m_isKernel && isLowerablePlaceRef(argExpr)) || isDirectLocal;
+                    if (!canRef) {
+                        const RvsdgNodeId on =
+                            m_graph.addNode(region, RvsdgOp::OpaqueExpr, ty, sp, id, {m_state}, 0, 0, 0, 0);
+                        m_state = on;
+                        return on;
+                    }
+                }
+            }
             struct CopyBack
             {
                 NodeId lhsExpr = kInvalidNode;
@@ -5127,6 +5147,9 @@ private:
                         if (placeRef != kInvalidRvsdgNode) {
                             callInputs.push_back(placeRef);
                             continue;
+                        }
+                        if (m_graph.regionTerminates[region] != 0) {
+                            return kInvalidRvsdgNode;
                         }
                     }
                     if (argExpr != kInvalidNode && m_ast.kinds[argExpr] == NodeKind::IdentExpr

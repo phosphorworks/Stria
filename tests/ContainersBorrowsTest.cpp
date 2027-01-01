@@ -2614,4 +2614,477 @@ fn f() needs Alloc {
     }
 }
 
+TEST(ContainersBorrowsTest, InoutVecIndexAndRvalueProjectionDropSafetyParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+
+    constexpr std::string_view kSource = R"stria(
+module main
+
+import std/mem as mem
+
+struct AtlasUploadItem {
+    width: u32,
+    height: u32,
+    name: String,
+    pixels: Vec[u8],
+    nearest: bool,
+}
+
+struct CachedGpuTexture {
+    texture_id: u32,
+    width: u32,
+    height: u32,
+}
+
+struct AtlasQueue {
+    items: Vec[AtlasUploadItem],
+    names: Vec[String],
+}
+
+struct Renderer {
+    total: u32,
+}
+
+struct Device {
+    scale: u32,
+}
+
+struct ItemWithDims {
+    name: String,
+    dims: (u32, u32),
+}
+
+struct CountingAlloc {
+    inner: mem.FixedBufferAllocator,
+    alloc_calls: usize,
+    free_calls: usize,
+    cur_live: usize,
+}
+
+impl CountingAlloc {
+    pub fn new(byte_cap: usize) -> CountingAlloc needs Alloc {
+        CountingAlloc.{
+            inner: mem.FixedBufferAllocator.new(byte_cap),
+            alloc_calls: 0usize,
+            free_calls: 0usize,
+            cur_live: 0usize,
+        }
+    }
+}
+
+impl mem.Allocator for CountingAlloc {
+    pub fn alloc(inout self: Self, size: usize, align: usize) -> mem.AllocBlock fails mem.AllocError {
+        self.alloc_calls = self.alloc_calls + 1usize
+        self.cur_live = self.cur_live + 1usize
+        mem.FixedBufferAllocator.alloc(inout self.inner, size, align)?
+    }
+
+    pub fn realloc(
+        inout self: Self,
+        block: mem.AllocBlock,
+        new_size: usize,
+        new_align: usize,
+    ) -> mem.AllocBlock fails mem.AllocError {
+        mem.FixedBufferAllocator.realloc(inout self.inner, block, new_size, new_align)?
+    }
+
+    pub fn free(inout self: Self, block: mem.AllocBlock) fails mem.AllocError {
+        self.free_calls = self.free_calls + 1usize
+        self.cur_live = self.cur_live - 1usize
+        mem.FixedBufferAllocator.free(inout self.inner, block)?
+    }
+
+    pub fn read_bytes(in self: Self, block: mem.AllocBlock, offset: usize, inout dst: view mut [u8]) fails mem.AllocError {
+        mem.FixedBufferAllocator.read_bytes(in self.inner, block, offset, inout dst)?
+    }
+
+    pub fn write_bytes(inout self: Self, block: mem.AllocBlock, offset: usize, src: view [u8]) fails mem.AllocError {
+        mem.FixedBufferAllocator.write_bytes(inout self.inner, block, offset, src)?
+    }
+}
+
+fn make_item(w: u32, h: u32, label: Str) -> AtlasUploadItem needs Alloc {
+    var px = Vec.[u8].new()
+    Vec.push(inout px, 7u8)
+    Vec.push(inout px, 9u8)
+    AtlasUploadItem.{
+        width: w,
+        height: h,
+        name: String.from_str(label),
+        pixels: move px,
+        nearest: true,
+    }
+}
+
+fn make_vec() -> Vec[AtlasUploadItem] needs Alloc {
+    var out = Vec.[AtlasUploadItem].new()
+    Vec.push(inout out, make_item(16u32, 32u32, "alpha"))
+    out
+}
+
+fn make_item_dims(w: u32, h: u32, label: Str) -> ItemWithDims needs Alloc {
+    ItemWithDims.{
+        name: String.from_str(label),
+        dims: (w, h),
+    }
+}
+
+fn make_tuple_pair(tag: u32, label: Str) -> (AtlasUploadItem, u32) needs Alloc {
+    (make_item(tag, tag + 1u32, label), tag * 3u32)
+}
+
+fn upload_atlas_page(inout r: Renderer, in dev: Device, w: u32, h: u32, px: Str) -> u32 {
+    let contrib = (w + h) * dev.scale + u32.trunc(Slice.len(px))
+    r.total = r.total + contrib
+    contrib
+}
+
+fn take_in_str(in s: String) -> usize {
+    String.len(s)
+}
+
+fn flush_inout_vecs(
+    inout renderer: Renderer,
+    in dev: Device,
+    inout queue_items: Vec[AtlasUploadItem],
+    inout queue_names: Vec[String],
+) -> u32 needs Alloc {
+    var sum: u32 = 0u32
+    let n = Vec.len(queue_items)
+    for bi in 0usize..n {
+        let ps = String.as_str(queue_names[bi])
+        let tex = CachedGpuTexture.{
+            texture_id: u32.trunc(Slice.len(ps)),
+            width: queue_items[bi].width,
+            height: queue_items[bi].height,
+        }
+        sum = sum + tex.texture_id + tex.width + tex.height
+        let up = upload_atlas_page(
+            inout renderer,
+            in dev,
+            queue_items[bi].width,
+            queue_items[bi].height,
+            Vec.as_slice(queue_items[bi].pixels),
+        )
+        sum = sum + up + u32.trunc(take_in_str(in queue_items[bi].name))
+    }
+    let name_view = Vec.as_slice(queue_names)
+    for bi in 0usize..Vec.len(queue_names) {
+        sum = sum + u32.trunc(Slice.len(String.as_str(name_view[bi])))
+    }
+    Vec.clear(inout queue_items)
+    Vec.clear(inout queue_names)
+    sum
+}
+
+fn sum_in_vec(in items: Vec[AtlasUploadItem]) -> u32 {
+    var total: u32 = 0u32
+    for i in 0usize..Vec.len(items) {
+        let tex = CachedGpuTexture.{
+            texture_id: u32.trunc(String.len(items[i].name)),
+            width: items[i].width,
+            height: items[i].height,
+        }
+        total = total + tex.texture_id + tex.width + tex.height + u32.trunc(Slice.len(Vec.as_slice(items[i].pixels)))
+    }
+    total
+}
+
+fn sum_inout_slice(inout items: view mut [AtlasUploadItem]) -> u32 {
+    var total: u32 = 0u32
+    for i in 0usize..Slice.len(items) {
+        total = total + items[i].width + u32.trunc(String.len(items[i].name))
+    }
+    total
+}
+
+fn sum_inout_array(inout arr: [AtlasUploadItem; 2]) -> u32 {
+    arr[0usize].width + arr[1usize].height + u32.trunc(String.len(arr[0usize].name))
+}
+
+fn flush_queue_struct(inout r: Renderer, in dev: Device, inout q: AtlasQueue) -> u32 needs Alloc {
+    var sum: u32 = 0u32
+    for bi in 0usize..Vec.len(q.items) {
+        let ps = String.as_str(q.names[bi])
+        let tex = CachedGpuTexture.{
+            texture_id: u32.trunc(Slice.len(ps)),
+            width: q.items[bi].width,
+            height: q.items[bi].height,
+        }
+        sum = sum + tex.texture_id + tex.width + tex.height
+        sum = sum + upload_atlas_page(
+            inout r,
+            in dev,
+            q.items[bi].width,
+            q.items[bi].height,
+            Vec.as_slice(q.items[bi].pixels),
+        )
+    }
+    Vec.clear(inout q.items)
+    Vec.clear(inout q.names)
+    sum
+}
+
+fn run_places_lir() -> u32 needs Alloc {
+    var r = Renderer.{ total: 0u32 }
+    let dev = Device.{ scale: 2u32 }
+    var items = Vec.[AtlasUploadItem].new()
+    var names = Vec.[String].new()
+    var acc: u32 = 0u32
+    for cycle in 0u32..2u32 {
+        Vec.push(inout items, make_item(10u32 + cycle, 20u32, "tex_a"))
+        Vec.push(inout items, make_item(30u32, 40u32 + cycle, "tex_bb"))
+        Vec.push(inout names, String.from_str("page_one"))
+        Vec.push(inout names, String.from_str("page_two"))
+        acc = acc + sum_in_vec(in items)
+        var ms = Vec.as_mut_slice(inout items)
+        acc = acc + sum_inout_slice(inout ms)
+        acc = acc + flush_inout_vecs(inout r, in dev, inout items, inout names)
+    }
+    var arr: [AtlasUploadItem; 2] = [make_item(3u32, 4u32, "one"), make_item(5u32, 6u32, "two")]
+    acc = acc + sum_inout_array(inout arr)
+    var q = AtlasQueue.{ items: Vec.[AtlasUploadItem].new(), names: Vec.[String].new() }
+    Vec.push(inout q.items, make_item(7u32, 8u32, "q0"))
+    Vec.push(inout q.names, String.from_str("qn0"))
+    acc = acc + flush_queue_struct(inout r, in dev, inout q)
+    acc + r.total
+}
+
+fn run_places_ast(bias: u32) -> u32 needs Alloc {
+    let bump = |x: u32| -> u32 { x + bias }
+    var r = Renderer.{ total: 0u32 }
+    let dev = Device.{ scale: 2u32 }
+    var items = Vec.[AtlasUploadItem].new()
+    var names = Vec.[String].new()
+    var acc: u32 = 0u32
+    for cycle in 0u32..2u32 {
+        Vec.push(inout items, make_item(10u32 + cycle, 20u32, "tex_a"))
+        Vec.push(inout items, make_item(30u32, 40u32 + cycle, "tex_bb"))
+        Vec.push(inout names, String.from_str("page_one"))
+        Vec.push(inout names, String.from_str("page_two"))
+        acc = acc + sum_in_vec(in items)
+        var ms = Vec.as_mut_slice(inout items)
+        acc = acc + sum_inout_slice(inout ms)
+        acc = acc + flush_inout_vecs(inout r, in dev, inout items, inout names)
+    }
+    var arr: [AtlasUploadItem; 2] = [make_item(3u32, 4u32, "one"), make_item(5u32, 6u32, "two")]
+    acc = acc + sum_inout_array(inout arr)
+    var q = AtlasQueue.{ items: Vec.[AtlasUploadItem].new(), names: Vec.[String].new() }
+    Vec.push(inout q.items, make_item(7u32, 8u32, "q0"))
+    Vec.push(inout q.names, String.from_str("qn0"))
+    acc = acc + flush_queue_struct(inout r, in dev, inout q)
+    bump(acc + r.total)
+}
+
+fn run_rval_lir() -> u32 needs Alloc {
+    var acc: u32 = 0u32
+    acc = acc + make_vec()[0usize].width
+    acc = acc + u32.trunc(String.len(make_item(1u32, 2u32, "hello").name))
+    if !String.is_empty(make_item(1u32, 2u32, "nonempty").name) {
+        acc = acc + 1u32
+    }
+    if String.capacity(make_item(1u32, 2u32, "capcheck").name) >= 8usize {
+        acc = acc + 2u32
+    }
+    acc = acc + u32.trunc(Vec.len(make_item(1u32, 2u32, "px").pixels))
+    if !Vec.is_empty(make_item(1u32, 2u32, "px2").pixels) {
+        acc = acc + 3u32
+    }
+    let formatted = String.fmt("[{}]", make_item(1u32, 2u32, "fmt_me").name)
+    acc = acc + u32.trunc(String.len(formatted))
+    if make_item(1u32, 2u32, "same").name == make_item(3u32, 4u32, "same").name {
+        acc = acc + 5u32
+    }
+    if make_item(1u32, 2u32, "left").name != make_item(3u32, 4u32, "right").name {
+        acc = acc + 7u32
+    }
+    let copy_dims = make_item_dims(13u32, 17u32, "drop_owner").dims
+    acc = acc + copy_dims.0 + copy_dims.1
+    acc = acc + make_tuple_pair(14u32, "drop_tuple").1
+    let _ = make_item(1u32, 2u32, "discarded")
+    acc = acc + u32.trunc(take_in_str(in make_item(1u32, 2u32, "in_arg").name))
+    acc
+}
+
+fn run_rval_ast(bias: u32) -> u32 needs Alloc {
+    let bump = |x: u32| -> u32 { x + bias }
+    var acc: u32 = 0u32
+    acc = acc + make_vec()[0usize].width
+    acc = acc + u32.trunc(String.len(make_item(1u32, 2u32, "hello").name))
+    if !String.is_empty(make_item(1u32, 2u32, "nonempty").name) {
+        acc = acc + 1u32
+    }
+    if String.capacity(make_item(1u32, 2u32, "capcheck").name) >= 8usize {
+        acc = acc + 2u32
+    }
+    acc = acc + u32.trunc(Vec.len(make_item(1u32, 2u32, "px").pixels))
+    if !Vec.is_empty(make_item(1u32, 2u32, "px2").pixels) {
+        acc = acc + 3u32
+    }
+    let formatted = String.fmt("[{}]", make_item(1u32, 2u32, "fmt_me").name)
+    acc = acc + u32.trunc(String.len(formatted))
+    if make_item(1u32, 2u32, "same").name == make_item(3u32, 4u32, "same").name {
+        acc = acc + 5u32
+    }
+    if make_item(1u32, 2u32, "left").name != make_item(3u32, 4u32, "right").name {
+        acc = acc + 7u32
+    }
+    let copy_dims = make_item_dims(13u32, 17u32, "drop_owner").dims
+    acc = acc + copy_dims.0 + copy_dims.1
+    acc = acc + make_tuple_pair(14u32, "drop_tuple").1
+    let _ = make_item(1u32, 2u32, "discarded")
+    acc = acc + u32.trunc(take_in_str(in make_item(1u32, 2u32, "in_arg").name))
+    bump(acc)
+}
+
+fn measure_run(mode: u32) -> (u32, usize, usize, usize) needs Alloc {
+    var ca = CountingAlloc.new(131072usize)
+    var val: u32 = 0u32
+    with Alloc = ca {
+        if mode == 0u32 {
+            val = run_places_lir()
+        } else if mode == 1u32 {
+            val = run_places_ast(0u32)
+        } else if mode == 2u32 {
+            val = run_rval_lir()
+        } else {
+            val = run_rval_ast(0u32)
+        }
+    }
+    (val, ca.alloc_calls, ca.free_calls, ca.cur_live)
+}
+
+fn main() -> i32 needs Alloc {
+    let (v0, a0, f0, l0) = measure_run(0u32)
+    let (v1, a1, f1, l1) = measure_run(1u32)
+    let (v2, a2, f2, l2) = measure_run(2u32)
+    let (v3, a3, f3, l3) = measure_run(3u32)
+    if (v0 != v1) or (v2 != v3) { return 1 }
+    if (a0 == 0usize) or (a0 != f0) or (l0 != 0usize) { return 2 }
+    if (a1 == 0usize) or (a1 != f1) or (l1 != 0usize) { return 3 }
+    if (a2 == 0usize) or (a2 != f2) or (l2 != 0usize) { return 4 }
+    if (a3 == 0usize) or (a3 != f3) or (l3 != 0usize) { return 5 }
+    io.println(v0)
+    io.println(v2)
+    0
+}
+)stria";
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_inout_vec_drop_parity_");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+    const auto srcPath = guard.path() / "main.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kSource));
+
+    // Verify C++ bootstrap C11 emission, strict compilation, and zero leaks under CountingAlloc + ASan.
+    const std::string bootBin = STRIA_BOOTSTRAP_BIN_PATH;
+    const auto bootCPath = guard.path() / "boot.c";
+    const ProcResult bootEmit = runCommand({bootBin, "emit-c", srcPath.string(), "-o", bootCPath.string()});
+    ASSERT_EQ(bootEmit.exitCode, 0) << bootEmit.stderrText;
+
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty());
+    const auto bootExe = guard.path() / "boot_exe";
+    std::vector<std::string> ccArgs = {
+        compilers[0], "-std=c11",         "-Wall", "-Wextra",        "-Wpedantic", "-Werror",
+        "-O2",        bootCPath.string(), "-o",    bootExe.string(), "-lm",        "-pthread",
+    };
+    appendContainersBorrowsSanitizerFlags(ccArgs);
+    const ProcResult bootCc = runCommand(ccArgs);
+    ASSERT_EQ(bootCc.exitCode, 0) << bootCc.stderrText;
+
+    const ProcResult bootRun = runCommand({bootExe.string()});
+    ASSERT_EQ(bootRun.exitCode, 0) << bootRun.stderrText;
+    ASSERT_FALSE(bootRun.stdoutText.empty());
+    const std::string expectedStdout = bootRun.stdoutText;
+
+#if defined(__linux__) && defined(__x86_64__)
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    // Verify self-hosted C11 matches C++ bootstrap output with zero leaks.
+    const auto selfCPath = guard.path() / "self.c";
+    const ProcResult selfEmit =
+        runCommand({selfHost->native.string(), "emit-c", srcPath.string(), "-o", selfCPath.string()});
+    ASSERT_EQ(selfEmit.exitCode, 0) << selfEmit.stderrText;
+
+    const auto selfCExe = guard.path() / "self_c_exe";
+    std::vector<std::string> selfCcArgs = {
+        compilers[0], "-std=c11",         "-Wall", "-Wextra",         "-Wpedantic", "-Werror",
+        "-O2",        selfCPath.string(), "-o",    selfCExe.string(), "-lm",        "-pthread",
+    };
+    appendContainersBorrowsSanitizerFlags(selfCcArgs);
+    const ProcResult selfCc = runCommand(selfCcArgs);
+    ASSERT_EQ(selfCc.exitCode, 0) << selfCc.stderrText;
+
+    const ProcResult selfCRun = runCommand({selfCExe.string()});
+    ASSERT_EQ(selfCRun.exitCode, 0) << selfCRun.stderrText;
+    EXPECT_EQ(selfCRun.stdoutText, expectedStdout);
+
+    // Verify self-hosted native x86-64 (both LIR and AST capturing-closure paths) matches C11 with zero leaks.
+    const auto natBin = guard.path() / "self_nat_exe";
+    const ProcResult natBuild = StriaTest::runCommandWithEnv(
+        {selfHost->native.string(), "build-native", srcPath.string(), "-o", natBin.string()}, {{"PATH", ""}});
+    ASSERT_EQ(natBuild.exitCode, 0) << natBuild.stderrText;
+
+    const ProcResult natRun = runCommand({natBin.string()});
+    ASSERT_EQ(natRun.exitCode, 0) << natRun.stderrText;
+    EXPECT_EQ(natRun.stdoutText, expectedStdout);
+
+    // Verify RVSDG query ir parity between C++ bootstrap and self-hosted compiler.
+    const ProcResult bootIr = runCommand({bootBin, "query", "ir", srcPath.string(), "--json"});
+    const ProcResult selfIr = runCommand({selfHost->native.string(), "query", "ir", srcPath.string(), "--json"});
+    ASSERT_EQ(bootIr.exitCode, 0) << bootIr.stderrText;
+    ASSERT_EQ(selfIr.exitCode, 0) << selfIr.stderrText;
+    ASSERT_FALSE(bootIr.stdoutText.empty());
+    EXPECT_NE(bootIr.stdoutText.find("\"functions\""), std::string::npos);
+    std::string bootIrNorm = bootIr.stdoutText;
+    for (size_t pos = 0; (pos = bootIrNorm.find("\"type\":\"str\"", pos)) != std::string::npos; pos += 12U) {
+        bootIrNorm.replace(pos, 12U, "\"type\":\"Str\"");
+    }
+    for (size_t pos = 0; (pos = bootIrNorm.find("\"type\":\"!\"", pos)) != std::string::npos; pos += 14U) {
+        bootIrNorm.replace(pos, 10U, "\"type\":\"Never\"");
+    }
+    EXPECT_EQ(selfIr.stdoutText, bootIrNorm);
+
+    // Verify C++ and self-hosted RVSDG parity on a non-direct-place inout droppable call arg (zero copy-back drop).
+    constexpr std::string_view kInoutDropPlaceSource = R"stria(
+module inout_drop_place
+
+struct Item {
+    pixels: Vec[u8],
+}
+
+fn push_byte(inout b: Vec[u8], v: u8) needs Alloc {
+    Vec.push(inout b, v)
+}
+
+fn mutate_vec_elem_field(inout items: Vec[Item], idx: usize) needs Alloc {
+    push_byte(inout items[idx].pixels, 7u8)
+}
+
+fn main() -> i32 needs Alloc {
+    var items = Vec.[Item].new()
+    Vec.push(inout items, Item.{ pixels: Vec.[u8].new() })
+    mutate_vec_elem_field(inout items, 0usize)
+    if Vec.len(items[0usize].pixels) == 1usize { 0 } else { 1 }
+}
+)stria";
+    const auto inoutPlaceSrcPath = guard.path() / "inout_drop_place.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(inoutPlaceSrcPath, kInoutDropPlaceSource));
+    const ProcResult bootInoutIr =
+        runCommand({bootBin, "query", "ir", inoutPlaceSrcPath.string(), "mutate_vec_elem_field", "--json"});
+    const ProcResult selfInoutIr = runCommand(
+        {selfHost->native.string(), "query", "ir", inoutPlaceSrcPath.string(), "mutate_vec_elem_field", "--json"});
+    ASSERT_EQ(bootInoutIr.exitCode, 0) << bootInoutIr.stderrText;
+    ASSERT_EQ(selfInoutIr.exitCode, 0) << selfInoutIr.stderrText;
+    ASSERT_FALSE(bootInoutIr.stdoutText.empty());
+    EXPECT_NE(bootInoutIr.stdoutText.find("\"op\":\"IndexRef\""), std::string::npos) << bootInoutIr.stdoutText;
+    EXPECT_NE(bootInoutIr.stdoutText.find("\"op\":\"FieldRef\""), std::string::npos) << bootInoutIr.stdoutText;
+    EXPECT_EQ(bootInoutIr.stdoutText.find("\"op\":\"DropValue\""), std::string::npos) << bootInoutIr.stdoutText;
+    EXPECT_EQ(selfInoutIr.stdoutText, bootInoutIr.stdoutText);
+#endif
+}
+
 } // namespace

@@ -12929,10 +12929,14 @@ private:
                     cur = m_ast.a[base];
                     break;
                 }
-                if (m_sema.types.isMatrix(m_sema.nodeTypes[base])) {
+                TypeId baseTy = m_sema.nodeTypes[base];
+                while (m_sema.types.kindOf(baseTy) == TypeKind::Distinct) {
+                    baseTy = m_sema.types.distinctInfo(baseTy).underlying;
+                }
+                if (m_sema.types.isMatrix(baseTy)) {
                     return false;
                 }
-                if (m_sema.types.kindOf(m_sema.nodeTypes[base]) == TypeKind::ViewSlice) {
+                if (m_sema.types.kindOf(baseTy) == TypeKind::ViewSlice) {
                     // A view slice never owns its elements; indexing it always borrows a live place.
                     return true;
                 }
@@ -17433,11 +17437,24 @@ private:
         }
         if (tk == TargetKind::StringAsStr || tk == TargetKind::StringAsBytes) {
             const NodeId sNode = m_ast.a[listItem(s, 0)];
-            const std::string sp = emitPlace(sNode, out, ind, /*isReadOnly=*/true);
-            if (m_sema.nodeTypes[sNode] == kNeverType || sp.empty()) {
+            if (isPlaceExpr(sNode)) {
+                const std::string sp = emitPlace(sNode, out, ind, /*isReadOnly=*/true);
+                if (m_sema.nodeTypes[sNode] == kNeverType || sp.empty()) {
+                    return {};
+                }
+                return "stria_string_as_str(" + sp + ")";
+            }
+            const std::string sv = emitExpr(sNode, out, ind);
+            if (m_sema.nodeTypes[sNode] == kNeverType || sv.empty()) {
                 return {};
             }
-            return "stria_string_as_str(" + sp + ")";
+            const std::string sTmp = freshTmp();
+            indent(out, ind);
+            out << "stria_string " << sTmp << " = " << sv << ";\n";
+            if (!m_scopes.empty()) {
+                m_scopes.back().push_back(CleanupItem::makeDropTmp(sTmp, kStringType));
+            }
+            return "stria_string_as_str(" + sTmp + ")";
         }
         if (tk == TargetKind::StringLen || tk == TargetKind::StringIsEmpty) {
             const NodeId sNode = m_ast.a[listItem(s, 0)];
