@@ -12,11 +12,13 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cstddef>
 #include <cstdlib>
 #include <exception>
 #include <expected>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <mutex>
 #include <optional>
 #include <sstream>
@@ -301,10 +303,21 @@ inline void runInParallel(size_t count, Fn&& fn, size_t maxWorkers = 4U)
         }
     };
     {
-        std::vector<std::jthread> threads;
-        threads.reserve(workers - 1U);
+        struct ThreadJoinGuard
+        {
+            std::vector<std::thread> threads;
+            ~ThreadJoinGuard()
+            {
+                for (auto& t : threads) {
+                    if (t.joinable()) {
+                        t.join();
+                    }
+                }
+            }
+        } guard;
+        guard.threads.reserve(workers - 1U);
         for (size_t w = 1U; w < workers; ++w) {
-            threads.emplace_back(workerLoop);
+            guard.threads.emplace_back(workerLoop);
         }
         workerLoop();
     }
