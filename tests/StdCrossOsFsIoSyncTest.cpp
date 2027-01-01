@@ -68,6 +68,7 @@ fn main() -> i32 needs Alloc {
     let _ = buf_reader.BufReader.capacity(in br)
     let _ = buf_writer.BufWriter.capacity(in bw)
     let _ = fs.exists("probe")
+    let _ = (fs.write_file_atomic("", "x") catch |_| {})
     let _ = (fs.read_dir(".") catch |_| Vec.[String].new())
     let td = temp_dir.TempDir.new("probe") catch |_| temp_dir.TempDir.{ dir_path: String.new() }
     if String.len(td.dir_path) > 0usize {
@@ -249,6 +250,285 @@ TEST(StdCrossOsFsIoSyncTest, BootstrapFutexOnlyEmitsAtomicsWithoutSyscallHeaders
     const auto srcPath = guard.path() / "futex_only.stria";
     ASSERT_TRUE(StriaTest::writeTextFile(srcPath, futexOnlyProbeSource()));
     verifyFutexOnlyAtomicsWithoutSyscall(STRIA_BOOTSTRAP_BIN_PATH, guard.path(), srcPath);
+}
+
+TEST(StdCrossOsFsIoSyncTest, WriteFileAtomicRuntimeEndToEndBootstrapC11AndSelfHost)
+{
+    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", stdDirStr());
+    const auto dir = StriaTest::makeUniqueTempDir("stria_write_file_atomic_e2e");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    static constexpr std::string_view kAtomicSrc = R"(
+module write_file_atomic_e2e
+
+import std/fs as fs
+import std/testing/temp_dir as temp_dir
+
+fn run_atomic_checks(root: Str) -> i32 needs Alloc {
+    // Create a new file atomically and verify zero leftover sibling temp files.
+    let f1 = fs.join(root, "state.toml")
+    let f1_s = String.as_str(f1)
+    let _ = (fs.write_file_atomic(f1_s, "v=1\n") catch |_| {
+        return 2
+    })
+    let r1 = fs.read_to_string(f1_s) catch |_| {
+        return 3
+    }
+    if String.as_str(r1) != "v=1\n" {
+        return 4
+    }
+    let e1 = fs.read_dir(root) catch |_| {
+        return 5
+    }
+    if Vec.len(e1) != 1usize {
+        return 6
+    }
+
+    // Overwrite an existing file and verify POSIX 0600 permission preservation.
+    if target.os != .Windows {
+        let _ = (fs.chmod(f1_s, 384u32) catch |_| {
+            return 7
+        })
+    }
+    let _ = (fs.write_file_atomic(f1_s, "v=2\natomic=true\n") catch |_| {
+        return 8
+    })
+    let r2 = fs.read_to_string(f1_s) catch |_| {
+        return 9
+    }
+    if String.as_str(r2) != "v=2\natomic=true\n" {
+        return 10
+    }
+    if target.os != .Windows {
+        let m2 = fs.stat(f1_s) catch |_| {
+            return 11
+        }
+        if fs.Metadata.permissions(in m2) != 384u32 {
+            return 12
+        }
+    }
+
+    // Write empty bytes atomically onto an existing file and a brand-new file.
+    let _ = (fs.write_file_atomic(f1_s, "") catch |_| {
+        return 13
+    })
+    let empty_b = fs.read_file(f1_s) catch |_| {
+        return 14
+    }
+    if Vec.len(empty_b) != 0usize {
+        return 15
+    }
+    let f_empty = fs.join(root, "empty.bin")
+    let _ = (fs.write_file_atomic(String.as_str(f_empty), "") catch |_| {
+        return 16
+    })
+
+    // Write a 201-byte multi-byte UTF-8 filename straddling byte 180.
+    var long_utf8 = String.with_capacity(204usize)
+    String.push_str(inout long_utf8, "x")
+    for _ in 0usize..100usize {
+        String.push_str(inout long_utf8, "\xC3\xA9")
+    }
+    let long_p = fs.join(root, String.as_str(long_utf8))
+    let _ = (fs.write_file_atomic(String.as_str(long_p), "utf8-ok") catch |_| {
+        return 17
+    })
+    let long_r = fs.read_to_string(String.as_str(long_p)) catch |_| {
+        return 18
+    }
+    if String.as_str(long_r) != "utf8-ok" {
+        return 19
+    }
+    let _ = (fs.remove_file(String.as_str(long_p)) catch |_| {
+        return 20
+    })
+
+    // Replace a symlink atomically without mutating its original target file.
+    if target.os != .Windows {
+        let orig_tgt = fs.join(root, "orig_target.txt")
+        let _ = (fs.write_file(String.as_str(orig_tgt), "untouched") catch |_| {
+            return 21
+        })
+        let sym_p = fs.join(root, "sym.txt")
+        let _ = (fs.symlink(String.as_str(orig_tgt), String.as_str(sym_p)) catch |_| {
+            return 22
+        })
+        let _ = (fs.write_file_atomic(String.as_str(sym_p), "replaced") catch |_| {
+            return 23
+        })
+        let sym_m = fs.lstat(String.as_str(sym_p)) catch |_| {
+            return 24
+        }
+        match sym_m.kind {
+            .Regular => {},
+            _ => {
+                return 25
+            }
+        }
+        let orig_after = fs.read_to_string(String.as_str(orig_tgt)) catch |_| {
+            return 26
+        }
+        if String.as_str(orig_after) != "untouched" {
+            return 27
+        }
+    }
+
+    // Verify failure paths leave existing entries intact and emit no leftover temp files.
+    let sub_dir = fs.join(root, "sub_dir")
+    let _ = (fs.mkdir(String.as_str(sub_dir)) catch |_| {
+        return 28
+    })
+    let keep = fs.join(String.as_str(sub_dir), "keep.txt")
+    let _ = (fs.write_file(String.as_str(keep), "keep") catch |_| {
+        return 29
+    })
+    var saw_is_dir = false
+    let _ = (fs.write_file_atomic(String.as_str(sub_dir), "bad") catch |e| {
+        match e {
+            .IsADirectory => {
+                saw_is_dir = true
+            }
+            _ => {},
+        }
+    })
+    if !saw_is_dir {
+        return 30
+    }
+    let keep_after = fs.read_to_string(String.as_str(keep)) catch |_| {
+        return 31
+    }
+    if String.as_str(keep_after) != "keep" {
+        return 32
+    }
+
+    let missing_parent = fs.join(root, "missing_parent/file.txt")
+    var saw_not_found = false
+    let _ = (fs.write_file_atomic(String.as_str(missing_parent), "bad") catch |e| {
+        match e {
+            .NotFound => {
+                saw_not_found = true
+            }
+            _ => {},
+        }
+    })
+    if !saw_not_found {
+        return 33
+    }
+
+    let dir_slash = String.fmt("{}/", String.as_str(sub_dir))
+    var saw_slash_dir = false
+    let _ = (fs.write_file_atomic(String.as_str(dir_slash), "bad") catch |e| {
+        match e {
+            .IsADirectory => {
+                saw_slash_dir = true
+            }
+            _ => {},
+        }
+    })
+    if !saw_slash_dir {
+        return 34
+    }
+
+    let missing_slash = fs.join(root, "no_such_dir/")
+    var saw_missing_slash = false
+    let _ = (fs.write_file_atomic(String.as_str(missing_slash), "bad") catch |e| {
+        match e {
+            .InvalidInput => {
+                saw_missing_slash = true
+            }
+            _ => {},
+        }
+    })
+    if !saw_missing_slash {
+        return 35
+    }
+
+    var saw_empty = false
+    let _ = (fs.write_file_atomic("", "bad") catch |e| {
+        match e {
+            .InvalidInput => {
+                saw_empty = true
+            }
+            _ => {},
+        }
+    })
+    if !saw_empty {
+        return 36
+    }
+
+    let final_entries = fs.read_dir(root) catch |_| {
+        return 37
+    }
+    let expected_entries: usize = if target.os != .Windows { 5usize } else { 3usize }
+    if Vec.len(final_entries) != expected_entries {
+        return 38
+    }
+    0
+}
+
+fn main() -> i32 needs Alloc {
+    let td = temp_dir.TempDir.new("stria_atomic_rt") catch |_| {
+        return 1
+    }
+    let rc = run_atomic_checks(String.as_str(td.dir_path))
+    temp_dir.TempDir.cleanup(move td)
+    rc
+}
+)";
+
+    const auto srcPath = guard.path() / "write_file_atomic_e2e.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kAtomicSrc));
+
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty());
+    const StriaTest::ScopedSetEnv setTmp("TMPDIR", guard.path().string());
+
+    // Verify bootstrap C11 runtime execution portably across host OSes.
+    const auto bootCPath = guard.path() / "boot_atomic.c";
+    const auto bootBin = guard.path() / "boot_atomic_bin";
+    const ProcResult bootEmit =
+        runCommand({STRIA_BOOTSTRAP_BIN_PATH, "emit-c", srcPath.string(), "-o", bootCPath.string()});
+    ASSERT_EQ(bootEmit.exitCode, 0) << bootEmit.stderrText;
+    std::string ccErr;
+    ASSERT_TRUE(StriaSelfHost::buildStandaloneProgram(bootCPath, compilers[0], bootBin, ccErr)) << ccErr;
+    const ProcResult bootRun = runCommand({bootBin.string()});
+    EXPECT_EQ(bootRun.exitCode, 0) << bootRun.stderrText;
+    EXPECT_TRUE(bootRun.stderrText.empty()) << bootRun.stderrText;
+
+#if defined(__linux__) && defined(__x86_64__)
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    // Verify self-hosted C11 runtime execution.
+    const auto selfCPath = guard.path() / "self_atomic.c";
+    const auto selfCBin = guard.path() / "self_atomic_c11_bin";
+    const ProcResult selfEmit =
+        runCommand({selfHost->native.string(), "emit-c", srcPath.string(), "-o", selfCPath.string()});
+    ASSERT_EQ(selfEmit.exitCode, 0) << selfEmit.stderrText;
+    ASSERT_TRUE(StriaSelfHost::buildStandaloneProgram(selfCPath, compilers[0], selfCBin, ccErr)) << ccErr;
+    const ProcResult selfCRun = runCommand({selfCBin.string()});
+    EXPECT_EQ(selfCRun.exitCode, 0) << selfCRun.stderrText;
+    EXPECT_TRUE(selfCRun.stderrText.empty()) << selfCRun.stderrText;
+
+    // Verify self-hosted native x86-64 runtime execution with empty PATH.
+    const auto natBin = guard.path() / "self_atomic_native_bin";
+    {
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult natBuild = runCommand({
+            selfHost->native.string(),
+            "build-native",
+            "--no-cache",
+            srcPath.string(),
+            "-o",
+            natBin.string(),
+        });
+        ASSERT_EQ(natBuild.exitCode, 0) << natBuild.stderrText;
+    }
+    const ProcResult natRun = runCommand({natBin.string()});
+    EXPECT_EQ(natRun.exitCode, 0) << natRun.stderrText;
+    EXPECT_TRUE(natRun.stderrText.empty()) << natRun.stderrText;
+#endif
 }
 
 #if defined(__linux__) && defined(__x86_64__)

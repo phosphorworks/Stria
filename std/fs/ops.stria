@@ -76,6 +76,11 @@ struct SymTargetBuf {
     bytes: [u8; 4096],
 }
 
+@flat
+struct TempPathBuf {
+    bytes: [u8; 4096],
+}
+
 const DEFAULT_FILE_MODE: u32 = 420u32
 const DEFAULT_DIR_MODE: u32 = 493u32
 const MAX_REMOVE_DEPTH: usize = 256usize
@@ -84,6 +89,8 @@ const MAX_READ_INIT_CAP: usize = 16777216usize
 const INIT_LINK_CAP: usize = 256usize
 const MAX_LINK_CAP: usize = 65536usize
 const MAX_PATH_BYTES: usize = 4096usize
+const MAX_ATOMIC_BASE_PREFIX: usize = 180usize
+const MAX_ATOMIC_TMP_ATTEMPTS: usize = 64usize
 const MAX_I64_U64: u64 = 0x7FFF_FFFF_FFFF_FFFFu64
 
 const POSIX_S_IFMT: u32 = 0xF000u32
@@ -254,6 +261,62 @@ fn map_errno(rc: i32) -> FsError {
             FsError.Other(code)
         }
         .Wasi => FsError.Other(code),
+    }
+}
+
+fn is_eintr(rc: i32) -> bool {
+    let code = if rc < 0 { -rc } else { rc }
+    match target.os {
+        .Linux => code == linux.EINTR,
+        .FreeBSD => code == freebsd.EINTR,
+        .MacOS => code == macos.EINTR,
+        .Windows => false,
+        .Wasi => false,
+    }
+}
+
+fn sync_handle(fd: i32, handle: usize) fails FsError {
+    loop {
+        match target.os {
+            .Linux => {
+                let rc = linux.fsync(fd)
+                if rc == 0 {
+                    return
+                }
+                if is_eintr(rc) {
+                    continue
+                }
+                fail map_errno(rc)
+            }
+            .FreeBSD => {
+                let rc = freebsd.fsync(fd)
+                if rc == 0 {
+                    return
+                }
+                if is_eintr(rc) {
+                    continue
+                }
+                fail map_errno(rc)
+            }
+            .MacOS => {
+                let rc = macos.fsync(fd)
+                if rc == 0 {
+                    return
+                }
+                if is_eintr(rc) {
+                    continue
+                }
+                fail map_errno(rc)
+            }
+            .Windows => {
+                let rc = windows.flush_file_buffers(handle)
+                if rc != windows.ERROR_SUCCESS {
+                    fail map_errno(i32.trunc(rc))
+                }
+                return
+            }
+            .Wasi => fail FsError.Other(1),
+        }
     }
 }
 
@@ -667,33 +730,7 @@ impl File {
 
     // Synchronizes file data and metadata to storage.
     pub fn sync_all(in f: File) fails FsError {
-        match target.os {
-            .Linux => {
-                let rc = linux.fsync(f.fd)
-                if rc < 0 {
-                    fail map_errno(rc)
-                }
-            }
-            .FreeBSD => {
-                let rc = freebsd.fsync(f.fd)
-                if rc < 0 {
-                    fail map_errno(rc)
-                }
-            }
-            .MacOS => {
-                let rc = macos.fsync(f.fd)
-                if rc < 0 {
-                    fail map_errno(rc)
-                }
-            }
-            .Windows => {
-                let rc = windows.flush_file_buffers(f.handle)
-                if rc != windows.ERROR_SUCCESS {
-                    fail map_errno(i32.trunc(rc))
-                }
-            }
-            .Wasi => fail FsError.Other(1),
-        }
+        sync_handle(f.fd, f.handle)?
     }
 
     // Synchronizes file data to storage.
@@ -1261,13 +1298,460 @@ fn write_all_handle(fd: i32, handle: usize, data: view [u8]) fails FsError {
         }
         let nw = io_fd.os_write_handle(fd, handle, Slice.sub(data, off, total))
         if nw < 0i64 {
-            fail map_errno(i32.trunc(nw))
+            let rc = i32.trunc(nw)
+            if is_eintr(rc) {
+                continue
+            }
+            fail map_errno(rc)
         }
         if nw == 0i64 {
             fail FsError.Other(5)
         }
         off = off + usize.trunc(nw)
     }
+}
+
+fn buf_push_bytes(inout buf: TempPathBuf, inout pos: usize, src: view [u8]) -> bool {
+    let n = Slice.len(src)
+    if (pos >= MAX_PATH_BYTES) or (n >= (MAX_PATH_BYTES - pos)) {
+        return false
+    }
+    for i in 0usize..n {
+        buf.bytes[pos + i] = src[i]
+    }
+    pos = pos + n
+    true
+}
+
+fn buf_push_byte(inout buf: TempPathBuf, inout pos: usize, b: u8) -> bool {
+    if (pos + 1usize) >= MAX_PATH_BYTES {
+        return false
+    }
+    buf.bytes[pos] = b
+    pos = pos + 1usize
+    true
+}
+
+fn buf_push_u64_dec(inout buf: TempPathBuf, inout pos: usize, val: u64) -> bool {
+    var digits: [u8; 20] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    var count: usize = 0usize
+    var v = val
+    if v == 0u64 {
+        digits[0usize] = '0'
+        count = 1usize
+    } else {
+        loop {
+            if v == 0u64 {
+                break
+            }
+            let d = u8.trunc(v % 10u64)
+            digits[count] = '0' + d
+            count = count + 1usize
+            v = v / 10u64
+        }
+    }
+    if (pos >= MAX_PATH_BYTES) or (count >= (MAX_PATH_BYTES - pos)) {
+        return false
+    }
+    var i = count
+    loop {
+        if i == 0usize {
+            break
+        }
+        i = i - 1usize
+        buf.bytes[pos] = digits[i]
+        pos = pos + 1usize
+    }
+    true
+}
+
+fn buf_push_u64_hex16(inout buf: TempPathBuf, inout pos: usize, val: u64) -> bool {
+    if (pos >= MAX_PATH_BYTES) or (16usize >= (MAX_PATH_BYTES - pos)) {
+        return false
+    }
+    let hex: Str = "0123456789abcdef"
+    for i in 0usize..16usize {
+        let shift = u64.from(60usize - (i * 4usize))
+        let nib = usize.trunc((val >> shift) & 0xFu64)
+        buf.bytes[pos + i] = hex[nib]
+    }
+    pos = pos + 16usize
+    true
+}
+
+fn next_temp_entropy(attempt: u64) -> u64 {
+    var seed = RandSeedBuf.{ ..zeroed }
+    var sm = Slice.as_mut(inout seed.bytes)
+    let ok = entropy.fill(inout sm)
+    var r: u64 = 0u64
+    for i in 0usize..8usize {
+        r = (r << 8u64) | u64.from(seed.bytes[i])
+    }
+    if !ok {
+        r = r ^ bitcast.[u64](os.clock_monotonic_ns())
+    }
+    r ^ (attempt *% 0x9E37_79B9_7F4A_7C15u64)
+}
+
+fn format_atomic_temp_path(
+    inout buf: TempPathBuf,
+    dir_prefix: Str,
+    base_prefix: Str,
+    pid_u: u64,
+    salt: u64,
+) -> usize fails FsError {
+    var pos: usize = 0usize
+    if !buf_push_bytes(inout buf, inout pos, dir_prefix) {
+        fail FsError.NameTooLong
+    }
+    if !buf_push_byte(inout buf, inout pos, '.') {
+        fail FsError.NameTooLong
+    }
+    if !buf_push_bytes(inout buf, inout pos, base_prefix) {
+        fail FsError.NameTooLong
+    }
+    if !buf_push_bytes(inout buf, inout pos, ".stria_tmp.") {
+        fail FsError.NameTooLong
+    }
+    if !buf_push_u64_dec(inout buf, inout pos, pid_u) {
+        fail FsError.NameTooLong
+    }
+    if !buf_push_byte(inout buf, inout pos, '.') {
+        fail FsError.NameTooLong
+    }
+    if !buf_push_u64_hex16(inout buf, inout pos, salt) {
+        fail FsError.NameTooLong
+    }
+    pos
+}
+
+fn try_open_temp_excl(tmp_path: Str, mode: u32) -> (bool, i32, usize, FsError) {
+    loop {
+        match target.os {
+            .Linux => {
+                let flags = linux.O_WRONLY | linux.O_CREAT | linux.O_EXCL | linux.O_NOFOLLOW | linux.O_CLOEXEC
+                let fd = linux.openat(linux.AT_FDCWD, tmp_path, flags, mode)
+                if fd >= 0 {
+                    return (true, fd, 0usize, FsError.Other(0))
+                }
+                if is_eintr(fd) {
+                    continue
+                }
+                return (false, -1, 0usize, map_errno(fd))
+            }
+            .FreeBSD => {
+                let flags = freebsd.O_WRONLY | freebsd.O_CREAT | freebsd.O_EXCL | freebsd.O_NOFOLLOW | freebsd.O_CLOEXEC
+                let fd = freebsd.openat(freebsd.AT_FDCWD, tmp_path, flags, mode)
+                if fd >= 0 {
+                    return (true, fd, 0usize, FsError.Other(0))
+                }
+                if is_eintr(fd) {
+                    continue
+                }
+                return (false, -1, 0usize, map_errno(fd))
+            }
+            .MacOS => {
+                let flags = macos.O_WRONLY | macos.O_CREAT | macos.O_EXCL | macos.O_NOFOLLOW | macos.O_CLOEXEC
+                let fd = macos.open(tmp_path, flags, mode)
+                if fd >= 0 {
+                    return (true, fd, 0usize, FsError.Other(0))
+                }
+                if is_eintr(fd) {
+                    continue
+                }
+                return (false, -1, 0usize, map_errno(fd))
+            }
+            .Windows => {
+                let share = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
+                let (rc, h) = windows.create_file_stack(
+                    tmp_path,
+                    windows.GENERIC_WRITE,
+                    share,
+                    windows.CREATE_NEW,
+                    windows.FILE_ATTRIBUTE_NORMAL,
+                )
+                if rc == windows.ERROR_SUCCESS {
+                    return (true, 0, h, FsError.Other(0))
+                }
+                return (false, -1, 0usize, map_errno(i32.trunc(rc)))
+            }
+            .Wasi => {
+                return (false, -1, 0usize, FsError.Other(1))
+            }
+        }
+    }
+}
+
+fn fchmod_handle(fd: i32, mode: u32) fails FsError {
+    loop {
+        match target.os {
+            .Linux => {
+                let rc = linux.fchmod(fd, mode)
+                if rc == 0 {
+                    return
+                }
+                if is_eintr(rc) {
+                    continue
+                }
+                fail map_errno(rc)
+            }
+            .FreeBSD => {
+                let rc = freebsd.fchmod(fd, mode)
+                if rc == 0 {
+                    return
+                }
+                if is_eintr(rc) {
+                    continue
+                }
+                fail map_errno(rc)
+            }
+            .MacOS => {
+                let rc = macos.fchmod(fd, mode)
+                if rc == 0 {
+                    return
+                }
+                if is_eintr(rc) {
+                    continue
+                }
+                fail map_errno(rc)
+            }
+            .Windows => {
+                return
+            }
+            .Wasi => {
+                return
+            }
+        }
+    }
+}
+
+fn rename_atomic(tmp_path: Str, p: Str) fails FsError {
+    match target.os {
+        .Windows => {
+            let flags = windows.MOVEFILE_REPLACE_EXISTING | windows.MOVEFILE_WRITE_THROUGH
+            let rc = windows.move_file_ex(tmp_path, p, flags)
+            if rc != windows.ERROR_SUCCESS {
+                let rename_err = map_errno(i32.trunc(rc))
+                match rename_err {
+                    .PermissionDenied => {
+                        let dst_meta = lstat(p) catch |_| Metadata.{ kind: FileKind.Other, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+                        match dst_meta.kind {
+                            .Directory => {
+                                fail FsError.IsADirectory
+                            }
+                            _ => {
+                                fail rename_err
+                            }
+                        }
+                    }
+                    _ => {
+                        fail rename_err
+                    }
+                }
+            }
+        }
+        _ => {
+            rename(tmp_path, p)?
+        }
+    }
+}
+
+fn sync_parent_dir_best_effort(dir_prefix: Str) {
+    let dir_p: Str = if Slice.len(dir_prefix) == 0usize { "." } else { dir_prefix }
+    match target.os {
+        .Linux => {
+            var dfd: i32 = -1
+            loop {
+                dfd = linux.openat(linux.AT_FDCWD, dir_p, linux.O_RDONLY | linux.O_DIRECTORY | linux.O_CLOEXEC, 0u32)
+                if (dfd >= 0) or !is_eintr(dfd) {
+                    break
+                }
+            }
+            if dfd < 0 {
+                return
+            }
+            loop {
+                let rc = linux.fsync(dfd)
+                if (rc == 0) or !is_eintr(rc) {
+                    break
+                }
+            }
+            let _ = linux.close(dfd)
+        }
+        .FreeBSD => {
+            var dfd: i32 = -1
+            loop {
+                dfd = freebsd.openat(freebsd.AT_FDCWD, dir_p, freebsd.O_RDONLY | freebsd.O_DIRECTORY | freebsd.O_CLOEXEC, 0u32)
+                if (dfd >= 0) or !is_eintr(dfd) {
+                    break
+                }
+            }
+            if dfd < 0 {
+                return
+            }
+            loop {
+                let rc = freebsd.fsync(dfd)
+                if (rc == 0) or !is_eintr(rc) {
+                    break
+                }
+            }
+            let _ = freebsd.close(dfd)
+        }
+        .MacOS => {
+            var dfd: i32 = -1
+            loop {
+                dfd = macos.open(dir_p, macos.O_RDONLY | macos.O_DIRECTORY | macos.O_CLOEXEC, 0u32)
+                if (dfd >= 0) or !is_eintr(dfd) {
+                    break
+                }
+            }
+            if dfd < 0 {
+                return
+            }
+            loop {
+                let rc = macos.fsync(dfd)
+                if (rc == 0) or !is_eintr(rc) {
+                    break
+                }
+            }
+            let _ = macos.close(dfd)
+        }
+        .Windows => {},
+        .Wasi => {},
+    }
+}
+
+// Atomically writes all bytes of data to p via a sibling temporary file, fsync, and rename.
+// Syncs the temporary file before closing and performs a best-effort parent directory fsync on POSIX after rename.
+pub fn write_file_atomic(p: Str, data: view [u8]) fails FsError {
+    validate_fs_path(p)?
+    let n = Slice.len(p)
+    if is_path_sep(p[n - 1usize]) {
+        if is_dir(p) {
+            fail FsError.IsADirectory
+        }
+        fail FsError.InvalidInput
+    }
+    var dir_end: usize = 0usize
+    var found_sep = false
+    var i = n
+    loop {
+        if i == 0usize {
+            break
+        }
+        i = i - 1usize
+        if is_path_sep(p[i]) {
+            dir_end = i + 1usize
+            found_sep = true
+            break
+        }
+    }
+    if (!found_sep) and (target.os == .Windows) and (n >= 2usize) and (p[1usize] == ':') {
+        dir_end = 2usize
+    }
+    let dir_prefix = Slice.sub(p, 0usize, dir_end)
+    let base = Slice.sub(p, dir_end, n)
+    if (Slice.len(base) == 0usize) or (base == ".") or (base == "..") {
+        if is_dir(p) {
+            fail FsError.IsADirectory
+        }
+        fail FsError.InvalidInput
+    }
+    if target.os == .Wasi {
+        fail FsError.Other(1)
+    }
+
+    // Fail fast on existing directories and record POSIX regular file permissions to preserve after write.
+    var open_mode = DEFAULT_FILE_MODE
+    var target_mode = DEFAULT_FILE_MODE
+    var preserve_mode = false
+    let existing_meta = lstat(p) catch |_| Metadata.{ kind: FileKind.Other, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+    match existing_meta.kind {
+        .Directory => {
+            fail FsError.IsADirectory
+        }
+        .Regular => {
+            if target.os != .Windows {
+                target_mode = existing_meta.mode & 0x1FFu32
+                open_mode = 384u32
+                preserve_mode = true
+            }
+        }
+        _ => {},
+    }
+
+    // Clamp base prefix length to stay well below NAME_MAX and avoid splitting UTF-8 codepoints.
+    var base_len = Slice.len(base)
+    if base_len > MAX_ATOMIC_BASE_PREFIX {
+        base_len = MAX_ATOMIC_BASE_PREFIX
+        loop {
+            if (base_len == 0usize) or ((base[base_len] & 0xC0u8) != 0x80u8) {
+                break
+            }
+            base_len = base_len - 1usize
+        }
+    }
+    let base_prefix = Slice.sub(base, 0usize, base_len)
+    let pid_u = u64.from(u32.trunc(os.getpid()))
+
+    var tmp_buf = TempPathBuf.{ ..zeroed }
+    var tmp_len: usize = 0usize
+    var fd: i32 = -1
+    var handle: usize = 0usize
+    var created = false
+
+    for attempt in 0usize..MAX_ATOMIC_TMP_ATTEMPTS {
+        let salt = next_temp_entropy(u64.from(attempt))
+        tmp_len = format_atomic_temp_path(inout tmp_buf, dir_prefix, base_prefix, pid_u, salt)?
+        let cand_p = Slice.sub(Slice.as_view(tmp_buf.bytes), 0usize, tmp_len)
+        let (ok, ofd, oh, oerr) = try_open_temp_excl(cand_p, open_mode)
+        if ok {
+            fd = ofd
+            handle = oh
+            created = true
+            break
+        }
+        match oerr {
+            .AlreadyExists => {
+                continue
+            }
+            _ => {
+                fail oerr
+            }
+        }
+    }
+    if !created {
+        fail FsError.AlreadyExists
+    }
+
+    let tmp_path = Slice.sub(Slice.as_view(tmp_buf.bytes), 0usize, tmp_len)
+    var fd_open = true
+    var need_unlink = true
+    errdefer {
+        if fd_open {
+            let _ = io_fd.os_close_handle(fd, handle)
+        }
+        if need_unlink {
+            let _ = (remove_file(tmp_path) catch |_| {})
+        }
+    }
+
+    write_all_handle(fd, handle, data)?
+    if preserve_mode {
+        fchmod_handle(fd, target_mode)?
+    }
+    sync_handle(fd, handle)?
+    let crc = io_fd.os_close_handle(fd, handle)
+    fd_open = false
+    if crc < 0 {
+        fail map_errno(crc)
+    }
+
+    rename_atomic(tmp_path, p)?
+    need_unlink = false
+    sync_parent_dir_best_effort(dir_prefix)
 }
 
 // Creates or truncates file p and writes all bytes of data.
@@ -3233,4 +3717,166 @@ test "fs ops with_os_fs capability handler executes unified Fs operations" {
     let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
         assert(false)
     })
+}
+
+test "fs ops write_file_atomic creates overwrites preserves mode and cleans temp files on failure" {
+    let root = make_test_root()
+    let root_s = String.as_str(root)
+    let _ = (mkdir(root_s) catch |_| assert(false))
+    defer {
+        let _ = (remove_dir_all(root_s) catch |_| {})
+    }
+
+    // Create a new file atomically and confirm zero leftover sibling temporary files.
+    let f1 = path.join(root_s, "config.toml")
+    let f1_s = String.as_str(f1)
+    let _ = (write_file_atomic(f1_s, "version = 1\n") catch |_| assert(false))
+    let c1 = read_to_string(f1_s) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(c1) == "version = 1\n")
+    let entries1 = read_dir(root_s) catch |_| {
+        assert(false)
+        Vec.[String].new()
+    }
+    assert(Vec.len(entries1) == 1usize)
+    assert(String.as_str(entries1[0usize]) == "config.toml")
+
+    // Overwrite an existing file and confirm POSIX permission preservation when not on Windows.
+    if target.os != .Windows {
+        let _ = (chmod(f1_s, 384u32) catch |_| assert(false))
+    }
+    let _ = (write_file_atomic(f1_s, "version = 2\nupdated = true\n") catch |_| assert(false))
+    let c2 = read_to_string(f1_s) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(c2) == "version = 2\nupdated = true\n")
+    if target.os != .Windows {
+        let m2 = stat(f1_s) catch |_| {
+            assert(false)
+            Metadata.{ kind: FileKind.Other, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+        }
+        assert(Metadata.permissions(in m2) == 384u32)
+    }
+
+    // Write empty bytes atomically onto an existing file and a brand-new file.
+    let _ = (write_file_atomic(f1_s, "") catch |_| assert(false))
+    let c_empty = read_file(f1_s) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(Vec.len(c_empty) == 0usize)
+
+    let f_empty = path.join(root_s, "empty.bin")
+    let _ = (write_file_atomic(String.as_str(f_empty), "") catch |_| assert(false))
+    let m_empty = stat(String.as_str(f_empty)) catch |_| {
+        assert(false)
+        Metadata.{ kind: FileKind.Other, size: 99u64, mode: 0u32, mtime_ns: 0i64 }
+    }
+    assert(m_empty.size == 0u64)
+
+    // Write a 200-byte multi-byte UTF-8 filename straddling MAX_ATOMIC_BASE_PREFIX without splitting codepoints.
+    var long_utf8 = String.with_capacity(204usize)
+    String.push_str(inout long_utf8, "x")
+    for _ in 0usize..100usize {
+        String.push_str(inout long_utf8, "\xC3\xA9")
+    }
+    let long_path = path.join(root_s, String.as_str(long_utf8))
+    let _ = (write_file_atomic(String.as_str(long_path), "long-utf8-ok") catch |_| assert(false))
+    let long_read = read_to_string(String.as_str(long_path)) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(long_read) == "long-utf8-ok")
+    let _ = (remove_file(String.as_str(long_path)) catch |_| assert(false))
+
+    // Overwriting a symlink replaces the symlink atomically without mutating its original target.
+    if target.os != .Windows {
+        let orig_tgt = path.join(root_s, "orig_target.txt")
+        let _ = (write_file(String.as_str(orig_tgt), "untouched") catch |_| assert(false))
+        let sym_p = path.join(root_s, "link.txt")
+        let _ = (symlink(String.as_str(orig_tgt), String.as_str(sym_p)) catch |_| assert(false))
+        let _ = (write_file_atomic(String.as_str(sym_p), "replaced") catch |_| assert(false))
+        let sym_meta = lstat(String.as_str(sym_p)) catch |_| {
+            assert(false)
+            Metadata.{ kind: FileKind.Other, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+        }
+        match sym_meta.kind {
+            .Regular => {},
+            _ => assert(false),
+        }
+        let orig_after = read_to_string(String.as_str(orig_tgt)) catch |_| {
+            assert(false)
+            String.new()
+        }
+        assert(String.as_str(orig_after) == "untouched")
+    }
+
+    // Failing to overwrite an existing directory leaves the directory intact and cleans up the temp file.
+    let sub_dir = path.join(root_s, "existing_dir")
+    let _ = (mkdir(String.as_str(sub_dir)) catch |_| assert(false))
+    let keep_in_dir = path.join(String.as_str(sub_dir), "keep.txt")
+    let _ = (write_file(String.as_str(keep_in_dir), "safe") catch |_| assert(false))
+    var dir_failed = false
+    let _ = (write_file_atomic(String.as_str(sub_dir), "nope") catch |e| {
+        match e {
+            .IsADirectory => {
+                dir_failed = true
+            }
+            _ => assert(false),
+        }
+    })
+    assert(dir_failed)
+    assert(is_dir(String.as_str(sub_dir)))
+    let keep_check = read_to_string(String.as_str(keep_in_dir)) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(keep_check) == "safe")
+
+    // Failing on missing parent directory, trailing slash, and invalid paths leaves zero temp files.
+    let missing_parent = path.join(root_s, "does_not_exist/child.txt")
+    var missing_failed = false
+    let _ = (write_file_atomic(String.as_str(missing_parent), "nope") catch |e| {
+        match e {
+            .NotFound => {
+                missing_failed = true
+            }
+            _ => assert(false),
+        }
+    })
+    assert(missing_failed)
+
+    let dir_slash = String.fmt("{}/", String.as_str(sub_dir))
+    var slash_dir_failed = false
+    let _ = (write_file_atomic(String.as_str(dir_slash), "nope") catch |e| {
+        match e {
+            .IsADirectory => {
+                slash_dir_failed = true
+            }
+            _ => assert(false),
+        }
+    })
+    assert(slash_dir_failed)
+
+    var empty_path_failed = false
+    let _ = (write_file_atomic("", "nope") catch |e| {
+        match e {
+            .InvalidInput => {
+                empty_path_failed = true
+            }
+            _ => assert(false),
+        }
+    })
+    assert(empty_path_failed)
+
+    // Verify no leftover sibling temporary files remain after successes and failures.
+    let final_entries = read_dir(root_s) catch |_| {
+        assert(false)
+        Vec.[String].new()
+    }
+    let expected_entries: usize = if target.os != .Windows { 5usize } else { 3usize }
+    assert(Vec.len(final_entries) == expected_entries)
 }
