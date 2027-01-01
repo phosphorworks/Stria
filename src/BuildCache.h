@@ -73,6 +73,9 @@ std::optional<std::string> sha256RegularFileHexNoFollow(const std::filesystem::p
 // Compute the lowercase SHA-256 hex digest of a regular embedded asset file (bounded to 64 MiB, no symlink follow).
 std::optional<std::string> sha256EmbedFileHex(const std::filesystem::path& path);
 
+// Return the path to the running executable on Linux, macOS, FreeBSD, and Windows.
+std::optional<std::filesystem::path> currentExecutablePath();
+
 // Compute the lowercase SHA-256 hex digest of the running compiler executable.
 // Uses /proc/self/exe on Linux, _NSGetExecutablePath on macOS, sysctl on FreeBSD, and
 // GetModuleFileNameW on Windows. Returns nullopt if unreadable so callers fail closed.

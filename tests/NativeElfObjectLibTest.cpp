@@ -809,6 +809,7 @@ pub fn str_checksum() -> i32 {
 }
 )";
 
+#if defined(__linux__) && defined(__x86_64__)
 constexpr std::string_view kPureSharedSource = R"(module pure_so
 
 fn internal_triple(x: i32) -> i32 {
@@ -832,6 +833,7 @@ pub fn pure_banner_checksum() -> i32 {
     acc
 }
 )";
+#endif
 
 constexpr std::string_view kAarch64PruningSource = R"(module a64_prune
 

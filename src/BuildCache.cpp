@@ -14,6 +14,7 @@
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
 #elif defined(__FreeBSD__)
+#include <sys/types.h>
 #include <sys/sysctl.h>
 #elif defined(_WIN32)
 #include <process.h>
@@ -453,7 +454,12 @@ bool writeFileAtomicRaw(const std::filesystem::path& path, std::string_view cont
 std::optional<std::filesystem::path> currentExecutablePath()
 {
 #if defined(__linux__)
-    return std::filesystem::path("/proc/self/exe");
+    std::error_code ec;
+    const auto exePath = std::filesystem::read_symlink("/proc/self/exe", ec);
+    if (ec || exePath.empty()) {
+        return std::nullopt;
+    }
+    return exePath;
 #elif defined(__APPLE__)
     uint32_t size = 0;
     (void)_NSGetExecutablePath(nullptr, &size);
@@ -464,7 +470,11 @@ std::optional<std::filesystem::path> currentExecutablePath()
     if (_NSGetExecutablePath(buf.data(), &size) != 0) {
         return std::nullopt;
     }
-    return std::filesystem::path(buf.c_str());
+    const std::filesystem::path exePath(buf.c_str());
+    if (exePath.empty()) {
+        return std::nullopt;
+    }
+    return exePath;
 #elif defined(__FreeBSD__)
     int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, -1};
     size_t len = 0;
@@ -475,7 +485,11 @@ std::optional<std::filesystem::path> currentExecutablePath()
     if (::sysctl(mib, 4, buf.data(), &len, nullptr, 0) != 0) {
         return std::nullopt;
     }
-    return std::filesystem::path(buf.c_str());
+    const std::filesystem::path exePath(buf.c_str());
+    if (exePath.empty()) {
+        return std::nullopt;
+    }
+    return exePath;
 #elif defined(_WIN32)
     std::wstring buf(32768U, L'\0');
     const DWORD len = ::GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
@@ -483,7 +497,11 @@ std::optional<std::filesystem::path> currentExecutablePath()
         return std::nullopt;
     }
     buf.resize(len);
-    return std::filesystem::path(buf);
+    const std::filesystem::path exePath(buf);
+    if (exePath.empty()) {
+        return std::nullopt;
+    }
+    return exePath;
 #else
     return std::nullopt;
 #endif
@@ -784,13 +802,23 @@ std::optional<std::string> sha256EmbedFileHex(const std::filesystem::path& path)
                                                  /*noFollow=*/true);
 }
 
+std::optional<std::filesystem::path> currentExecutablePath()
+{
+    return BuildCacheDetail::currentExecutablePath();
+}
+
 std::optional<std::string> runningCompilerFingerprint(const std::filesystem::path& cacheDir)
 {
     static std::mutex s_fpMutex;
     static std::optional<std::string> s_cached;
     std::lock_guard<std::mutex> lock(s_fpMutex);
     if (!s_cached.has_value()) {
-        const auto exePath = BuildCacheDetail::currentExecutablePath();
+#if defined(__linux__)
+        // Open /proc/self/exe directly on Linux so unlinked binaries still hash their inode.
+        const std::optional<std::filesystem::path> exePath = std::filesystem::path("/proc/self/exe");
+#else
+        const auto exePath = currentExecutablePath();
+#endif
         if (!exePath) {
             return std::nullopt;
         }
