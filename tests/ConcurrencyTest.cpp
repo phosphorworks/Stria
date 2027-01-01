@@ -1577,4 +1577,434 @@ fn main() {
     }
 }
 
+TEST(ConcurrencyTest, RecursiveArcBoxWeakBoxAndWeakLockParityAndBounds)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+
+    // Verify cyclic and forward Send/Share/WeakLock rejection fires cleanly without stack overflow.
+    const auto badDeclArcSrc = R"stria(module m
+struct BadDeclArc {
+    next: Option[ArcBox[BadDeclArc]],
+    p: CPtr[u8],
+}
+fn main() -> i32 { 0 }
+)stria";
+    const auto badWeakBoxSrc = R"stria(module m
+struct BadWeakBox {
+    next: WeakBox[BadWeakBox],
+    arena: BumpArena,
+}
+fn main() -> i32 needs Alloc {
+    let _ = BadWeakBox.{ next: WeakBox.new(), arena: BumpArena.new(64usize) }
+    0
+}
+)stria";
+    const auto badFwdArcSrc = R"stria(module m
+fn takes_bad(in a: ArcBox[BadFwd]) {
+    let _ = ArcBox.strong_count(in a)
+}
+struct BadFwd {
+    p: CPtr[u8],
+}
+fn main() -> i32 { 0 }
+)stria";
+    const auto badCyclicLockSrc = R"stria(module m
+struct BadLock {
+    next: Option[WeakLock[BadLock]],
+    p: CPtr[u8],
+}
+fn main() -> i32 { 0 }
+)stria";
+
+    {
+        const auto badSend = checkConcurrencySource(R"(
+module m
+struct BadSendArc {
+    p: CPtr[u8],
+    next: Option[ArcBox[BadSendArc]],
+}
+fn main() -> i32 needs Alloc {
+    let _ = ArcBox.[BadSendArc].new(BadSendArc.{ p: CPtr.[u8].null(), next: Option.[ArcBox[BadSendArc]].None })
+    0
+}
+)");
+        EXPECT_TRUE(badSend.hasCode("E_SEMA_NOT_SEND")) << badSend.diags.renderHuman(badSend.sources);
+    }
+    {
+        const auto badShareNextFirst = checkConcurrencySource(R"(
+module m
+struct BadShareArc {
+    next: Option[ArcBox[BadShareArc]],
+    arena: BumpArena,
+}
+fn main() -> i32 needs Alloc {
+    let _ = ArcBox.[BadShareArc].new(BadShareArc.{ next: Option.[ArcBox[BadShareArc]].None, arena: BumpArena.new(64usize) })
+    0
+}
+)");
+        EXPECT_TRUE(badShareNextFirst.hasCode("E_SEMA_NOT_SEND"))
+            << badShareNextFirst.diags.renderHuman(badShareNextFirst.sources);
+    }
+    {
+        const auto badDecl = checkConcurrencySource(badDeclArcSrc);
+        EXPECT_TRUE(badDecl.hasCode("E_SEMA_NOT_SEND")) << badDecl.diags.renderHuman(badDecl.sources);
+    }
+    {
+        const auto badWeak = checkConcurrencySource(badWeakBoxSrc);
+        EXPECT_TRUE(badWeak.hasCode("E_SEMA_NOT_SEND")) << badWeak.diags.renderHuman(badWeak.sources);
+    }
+    {
+        const auto badFwd = checkConcurrencySource(badFwdArcSrc);
+        EXPECT_TRUE(badFwd.hasCode("E_SEMA_NOT_SEND")) << badFwd.diags.renderHuman(badFwd.sources);
+    }
+    {
+        const auto badLock = checkConcurrencySource(badCyclicLockSrc);
+        EXPECT_TRUE(badLock.hasCode("E_SEMA_WEAKLOCK_INVALID")) << badLock.diags.renderHuman(badLock.sources);
+    }
+    {
+        const auto badDirect = checkConcurrencySource(R"(
+module m
+struct BadDirect {
+    x: Option[BadDirect],
+}
+fn main() -> i32 { 0 }
+)");
+        EXPECT_TRUE(badDirect.hasCode("E_SEMA_CYCLIC_TYPE")) << badDirect.diags.renderHuman(badDirect.sources);
+    }
+
+    const auto tmpDir = StriaTest::makeUniqueTempDir("stria_rec_arc_weak_lock_");
+    ASSERT_FALSE(tmpDir.empty());
+    const StriaTest::TempDirGuard guard(tmpDir);
+    const std::string stdDir = (std::filesystem::path(STRIA_SOURCE_DIR) / "std").string();
+
+    const std::filesystem::path srcPath = tmpDir / "rec_arc_weak_lock.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, R"stria(module main
+
+import std/core as core
+import std/io as io
+import std/mem as mem
+
+struct CountingAlloc {
+    inner: mem.FixedBufferAllocator,
+    alloc_calls: usize,
+    free_calls: usize,
+    cur_live: usize,
+}
+
+impl CountingAlloc {
+    pub fn new(byte_cap: usize) -> CountingAlloc needs Alloc {
+        CountingAlloc.{
+            inner: mem.FixedBufferAllocator.new(byte_cap),
+            alloc_calls: 0usize,
+            free_calls: 0usize,
+            cur_live: 0usize,
+        }
+    }
+}
+
+impl mem.Allocator for CountingAlloc {
+    pub fn alloc(inout self: Self, size: usize, align: usize) -> mem.AllocBlock fails mem.AllocError {
+        self.alloc_calls = self.alloc_calls + 1usize
+        self.cur_live = self.cur_live + 1usize
+        mem.FixedBufferAllocator.alloc(inout self.inner, size, align)?
+    }
+
+    pub fn realloc(
+        inout self: Self,
+        block: mem.AllocBlock,
+        new_size: usize,
+        new_align: usize,
+    ) -> mem.AllocBlock fails mem.AllocError {
+        mem.FixedBufferAllocator.realloc(inout self.inner, block, new_size, new_align)?
+    }
+
+    pub fn free(inout self: Self, block: mem.AllocBlock) fails mem.AllocError {
+        self.free_calls = self.free_calls + 1usize
+        self.cur_live = self.cur_live - 1usize
+        mem.FixedBufferAllocator.free(inout self.inner, block)?
+    }
+
+    pub fn read_bytes(in self: Self, block: mem.AllocBlock, offset: usize, inout dst: view mut [u8]) fails mem.AllocError {
+        mem.FixedBufferAllocator.read_bytes(in self.inner, block, offset, inout dst)?
+    }
+
+    pub fn write_bytes(inout self: Self, block: mem.AllocBlock, offset: usize, src: view [u8]) fails mem.AllocError {
+        mem.FixedBufferAllocator.write_bytes(inout self.inner, block, offset, src)?
+    }
+}
+
+// Forward-referenced ArcBox[FwdNode] declared before FwdNode itself.
+fn peek_fwd(in a: ArcBox[FwdNode]) -> i64 {
+    ArcBox.with_ref(in a, |in n: FwdNode| -> i64 { n.val })
+}
+
+struct FwdNode {
+    val: i64,
+    next: Option[ArcBox[FwdNode]],
+}
+
+struct ArcNode {
+    val: i64,
+    next: Option[ArcBox[ArcNode]],
+}
+
+fn sum_and_drain_arc(inout a: ArcBox[ArcNode]) -> i64 {
+    let cur_val = ArcBox.with_ref(in a, |in n: ArcNode| -> i64 { n.val })
+    let opt_next = ArcBox.with_mut(inout a, |inout n: ArcNode| -> Option[ArcBox[ArcNode]] {
+        core.replace(inout n.next, Option.[ArcBox[ArcNode]].None)
+    })
+    match opt_next {
+        .Some(inner_opt) => {
+            match inner_opt {
+                .Some(nxt_in) => {
+                    var nxt = move nxt_in
+                    let rest = sum_and_drain_arc(inout nxt)
+                    cur_val + rest
+                }
+                .None => cur_val,
+            }
+        }
+        .None => cur_val,
+    }
+}
+
+struct WeakNode {
+    val: i64,
+    back: Option[WeakBox[WeakNode]],
+}
+
+struct LockNode {
+    val: i64,
+    next: Option[WeakLock[LockNode]],
+}
+
+struct OptArcNode {
+    val: i64,
+    next: ArcBox[Option[OptArcNode]],
+}
+
+struct MutA {
+    val: i64,
+    b: Option[ArcBox[MutB]],
+}
+
+struct MutB {
+    val: i64,
+    a: MutA,
+}
+
+struct OptVecNode {
+    val: i64,
+    kids: Vec[Option[OptVecNode]],
+}
+
+fn run_recursive_cases() -> (i64, i64, i64, i64, i64) needs Alloc {
+    let tail = ArcBox.[ArcNode].new(ArcNode.{ val: 100i64, next: Option.[ArcBox[ArcNode]].None })
+    let mid = ArcBox.[ArcNode].new(ArcNode.{ val: 20i64, next: Option.[ArcBox[ArcNode]].Some(move tail) })
+    var head = ArcBox.[ArcNode].new(ArcNode.{ val: 3i64, next: Option.[ArcBox[ArcNode]].Some(move mid) })
+    let arc_sum = sum_and_drain_arc(inout head)
+
+    // Drop a nested ArcBox chain without draining it first to exercise recursive drop glue.
+    let drop_tail = ArcBox.[ArcNode].new(ArcNode.{ val: 1i64, next: Option.[ArcBox[ArcNode]].None })
+    let _drop_head = ArcBox.[ArcNode].new(ArcNode.{ val: 2i64, next: Option.[ArcBox[ArcNode]].Some(move drop_tail) })
+
+    let root = ArcBox.[WeakNode].new(WeakNode.{ val: 7i64, back: Option.[WeakBox[WeakNode]].None })
+    let wk = ArcBox.downgrade(in root)
+    var child = WeakNode.{ val: 9i64, back: Option.[WeakBox[WeakNode]].Some(move wk) }
+    var weak_sum: i64 = 0i64
+    match core.replace(inout child.back, Option.[WeakBox[WeakNode]].None) {
+        .Some(w) => {
+            match WeakBox.upgrade(in w) {
+                .Some(up) => {
+                    weak_sum = child.val + ArcBox.with_ref(in up, |in r: WeakNode| -> i64 { r.val })
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+
+    let ltail = WeakLock.new(LockNode.{ val: 5i64, next: Option.[WeakLock[LockNode]].None })
+    var lhead = WeakLock.new(LockNode.{ val: 10i64, next: Option.[WeakLock[LockNode]].Some(move ltail) })
+    var lock_sum: i64 = 0i64
+    var lnext = Option.[WeakLock[LockNode]].None
+    weak_section (lhead) {} upgrade |inout lh| {
+        lock_sum = lh.val
+        lnext = core.replace(inout lh.next, Option.[WeakLock[LockNode]].None)
+    }
+    match lnext {
+        .Some(nl_in) => {
+            var nl = move nl_in
+            weak_section (nl) {} upgrade |inout nlv| {
+                lock_sum = lock_sum + nlv.val
+            }
+        }
+        .None => {}
+    }
+
+    // Drop a nested WeakLock chain without draining it first to exercise recursive drop glue.
+    let undrained_tail = WeakLock.new(LockNode.{ val: 1i64, next: Option.[WeakLock[LockNode]].None })
+    let _undrained_head = WeakLock.new(LockNode.{ val: 2i64, next: Option.[WeakLock[LockNode]].Some(move undrained_tail) })
+
+    // Exercise ArcBox[Option[Self]], mutual recursion MutA -> ArcBox[MutB] -> MutA, and Vec[Option[Self]].
+    let oa_empty = ArcBox.[Option[OptArcNode]].new(Option.[OptArcNode].None)
+    let oa_leaf = OptArcNode.{ val: 30i64, next: move oa_empty }
+    let oa_link = ArcBox.[Option[OptArcNode]].new(Option.[OptArcNode].Some(move oa_leaf))
+    var oa_head = OptArcNode.{ val: 12i64, next: move oa_link }
+    let oa_taken = ArcBox.with_mut(inout oa_head.next, |inout opt_n: Option[OptArcNode]| -> i64 {
+        match core.replace(inout opt_n, Option.[OptArcNode].None) {
+            .Some(n) => n.val,
+            .None => 0i64,
+        }
+    })
+    let oa_sum = oa_head.val + match oa_taken {
+        .Some(v) => v,
+        .None => 0i64,
+    }
+    let _oa_undrained = OptArcNode.{
+        val: 1i64,
+        next: ArcBox.[Option[OptArcNode]].new(Option.[OptArcNode].Some(OptArcNode.{
+            val: 2i64,
+            next: ArcBox.[Option[OptArcNode]].new(Option.[OptArcNode].None),
+        })),
+    }
+
+    let mut_leaf = MutA.{ val: 4i64, b: Option.[ArcBox[MutB]].None }
+    let mut_b = ArcBox.[MutB].new(MutB.{ val: 5i64, a: move mut_leaf })
+    var mut_a = MutA.{ val: 6i64, b: Option.[ArcBox[MutB]].Some(move mut_b) }
+    var mut_sum = mut_a.val
+    match core.replace(inout mut_a.b, Option.[ArcBox[MutB]].None) {
+        .Some(ref_b) => {
+            mut_sum = mut_sum + ArcBox.with_ref(in ref_b, |in mb: MutB| -> i64 { mb.val + mb.a.val })
+        }
+        .None => {}
+    }
+    let _mut_undrained = MutA.{
+        val: 1i64,
+        b: Option.[ArcBox[MutB]].Some(ArcBox.[MutB].new(MutB.{
+            val: 2i64,
+            a: MutA.{ val: 3i64, b: Option.[ArcBox[MutB]].None },
+        })),
+    }
+
+    var ov_kids = Vec.[Option[OptVecNode]].new()
+    Vec.push(inout ov_kids, Option.[OptVecNode].Some(OptVecNode.{ val: 99i64, kids: Vec.[Option[OptVecNode]].new() }))
+    Vec.push(inout ov_kids, Option.[OptVecNode].Some(OptVecNode.{ val: 11i64, kids: Vec.[Option[OptVecNode]].new() }))
+    var ov_root = OptVecNode.{ val: 2i64, kids: move ov_kids }
+    var ov_sum = ov_root.val
+    match Vec.pop(inout ov_root.kids) {
+        .Some(opt_k) => {
+            match opt_k {
+                .Some(k0) => { ov_sum = ov_sum + k0.val }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+
+    let fn0 = ArcBox.[FwdNode].new(FwdNode.{ val: 42i64, next: Option.[ArcBox[FwdNode]].None })
+    let fwd_val = peek_fwd(in fn0)
+    (arc_sum, weak_sum, lock_sum, fwd_val, oa_sum + mut_sum + ov_sum)
+}
+
+fn main() -> i32 needs Alloc {
+    var ca = CountingAlloc.new(131072usize)
+    var res = (0i64, 0i64, 0i64, 0i64, 0i64)
+    with Alloc = ca {
+        res = run_recursive_cases()
+    }
+    assert(ca.alloc_calls > 0usize)
+    assert(ca.cur_live == 0usize)
+    let out = String.fmt("ok {} {} {} {} {}", res.0, res.1, res.2, res.3, res.4)
+    io.println(String.as_str(out))
+    0
+}
+)stria"));
+
+    const std::filesystem::path bootCBin = tmpDir / "rec_boot_c";
+    const ProcResult bBootC = StriaTest::runCommandWithEnv(
+        {STRIA_BIN_PATH, "build", "--backend=c", srcPath.string(), "-o", bootCBin.string()},
+        {{"STRIA_STD_DIR", stdDir}});
+    ASSERT_EQ(bBootC.exitCode, 0) << bBootC.stderrText;
+    const ProcResult rBootC = runCommand({bootCBin.string()});
+    ASSERT_EQ(rBootC.exitCode, 0) << rBootC.stderrText;
+    EXPECT_TRUE(rBootC.stderrText.empty()) << rBootC.stderrText;
+    EXPECT_EQ(rBootC.stdoutText, "ok 123 16 15 42 70\n");
+
+#if defined(__linux__) && defined(__x86_64__)
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const std::string selfStdDir = selfHost->stdDir.string();
+
+    // Verify self-hosted frontend matches C++ bootstrap rejection on non-Send/non-Share, WeakLock, and direct cycles.
+    {
+        auto expectSelfCheckCode = [&](const char* fileName, const char* src, const char* code) {
+            const std::filesystem::path p = tmpDir / fileName;
+            ASSERT_TRUE(StriaTest::writeTextFile(p, src));
+            const ProcResult res = StriaTest::runCommandWithEnv({selfHost->native.string(), "check", p.string()},
+                                                                {{"STRIA_STD_DIR", selfStdDir}});
+            EXPECT_NE(res.exitCode, 0) << fileName;
+            EXPECT_NE(res.stderrText.find(code), std::string::npos) << fileName << ":\n" << res.stderrText;
+        };
+        expectSelfCheckCode("bad_share_arc.stria", R"stria(module main
+struct BadShareArc {
+    next: Option[ArcBox[BadShareArc]],
+    arena: BumpArena,
+}
+fn main() -> i32 needs Alloc {
+    let _ = ArcBox.[BadShareArc].new(BadShareArc.{ next: Option.[ArcBox[BadShareArc]].None, arena: BumpArena.new(64usize) })
+    0
+}
+)stria",
+                            "E_SEMA_NOT_SEND");
+        expectSelfCheckCode("bad_decl_arc.stria", badDeclArcSrc, "E_SEMA_NOT_SEND");
+        expectSelfCheckCode("bad_weak_box.stria", badWeakBoxSrc, "E_SEMA_NOT_SEND");
+        expectSelfCheckCode("bad_fwd_arc.stria", badFwdArcSrc, "E_SEMA_NOT_SEND");
+        expectSelfCheckCode("bad_cyclic_lock.stria", badCyclicLockSrc, "E_SEMA_WEAKLOCK_INVALID");
+        expectSelfCheckCode("bad_direct.stria", R"stria(module main
+struct BadDirect {
+    x: Option[BadDirect],
+}
+fn main() -> i32 { 0 }
+)stria",
+                            "E_SEMA_CYCLIC_TYPE");
+    }
+
+    const std::filesystem::path selfCBin = tmpDir / "rec_self_c";
+    const ProcResult bSelfC = StriaTest::runCommandWithEnv(
+        {selfHost->native.string(), "build", "--backend=c", srcPath.string(), "-o", selfCBin.string()},
+        {{"STRIA_STD_DIR", selfStdDir}});
+    ASSERT_EQ(bSelfC.exitCode, 0) << bSelfC.stderrText;
+    const ProcResult rSelfC = runCommand({selfCBin.string()});
+    ASSERT_EQ(rSelfC.exitCode, 0) << rSelfC.stderrText;
+    EXPECT_TRUE(rSelfC.stderrText.empty()) << rSelfC.stderrText;
+    EXPECT_EQ(rSelfC.stdoutText, rBootC.stdoutText);
+
+    const std::filesystem::path natBin = tmpDir / "rec_nat_x64";
+    const ProcResult bNat = StriaTest::runCommandWithEnv(
+        {selfHost->native.string(), "build-native", "--no-cache", srcPath.string(), "-o", natBin.string()},
+        {{"STRIA_STD_DIR", selfStdDir}, {"PATH", std::string("")}});
+    ASSERT_EQ(bNat.exitCode, 0) << bNat.stderrText;
+    EXPECT_TRUE(bNat.stderrText.empty()) << bNat.stderrText;
+    const ProcResult rNat = runCommand({natBin.string()});
+    ASSERT_EQ(rNat.exitCode, 0) << rNat.stderrText;
+    EXPECT_TRUE(rNat.stderrText.empty()) << rNat.stderrText;
+    EXPECT_EQ(rNat.stdoutText, rSelfC.stdoutText);
+
+    const std::filesystem::path a64Bin = tmpDir / "rec_nat_a64";
+    const ProcResult bA64 =
+        StriaTest::runCommandWithEnv({selfHost->native.string(), "build-native", "--no-cache", "--target",
+                                      "aarch64-linux-elf", srcPath.string(), "-o", a64Bin.string()},
+                                     {{"STRIA_STD_DIR", selfStdDir}, {"PATH", std::string("")}});
+    ASSERT_EQ(bA64.exitCode, 0) << bA64.stderrText;
+    EXPECT_TRUE(bA64.stderrText.empty()) << bA64.stderrText;
+    if (StriaTest::hasExecutableInPath("qemu-aarch64")) {
+        const ProcResult rA64 = runCommand({"qemu-aarch64", a64Bin.string()});
+        ASSERT_EQ(rA64.exitCode, 0) << rA64.stderrText;
+        EXPECT_TRUE(rA64.stderrText.empty()) << rA64.stderrText;
+        EXPECT_EQ(rA64.stdoutText, rSelfC.stdoutText);
+    }
+#endif
+}
+
 } // namespace

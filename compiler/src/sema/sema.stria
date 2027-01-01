@@ -3383,7 +3383,17 @@ fn check_expr_inner(
             }
             if (bname == "WeakLock") and (gcount == 1u32) {
                 let inner = sema_decls.resolve_type(inout ck, pool, prog, sema_model.list_item(pool, gstart, 0u32), inout strings, inout diags)
-                let tid = types.intern_weak_lock(inout ck.out[0usize].types, inner)
+                if (inner != types.TY_ERROR) and (types.is_view(ck.out[0usize].types, inner) or types.is_linear(ck.out[0usize].types, inner) or (!types.is_send(ck.out[0usize].types, inner))) {
+                    diag.error(inout diags, "E_SEMA_WEAKLOCK_INVALID", sp, "'WeakLock[T]' requires a non-view, non-linear Send type")
+                    sema_model.set_node_ty(inout ck, expr, types.TY_ERROR)
+                    return types.TY_ERROR
+                }
+                ck.out[0usize].uses_concurrency = true
+                let tid = if inner == types.TY_ERROR {
+                    types.TY_ERROR
+                } else {
+                    types.intern_weak_lock(inout ck.out[0usize].types, inner)
+                }
                 sema_model.set_node(inout ck, expr, tid, sema_model.TGT_TYPE_NAME, tid)
                 return tid
             }
@@ -3401,8 +3411,12 @@ fn check_expr_inner(
                 let inner = sema_decls.resolve_type(inout ck, pool, prog, sema_model.list_item(pool, gstart, 0u32), inout strings, inout diags)
                 if (inner != types.TY_ERROR) and (types.is_view(ck.out[0usize].types, inner) or types.is_linear(ck.out[0usize].types, inner) or (!types.is_send(ck.out[0usize].types, inner)) or (!types.is_share(ck.out[0usize].types, inner))) {
                     diag.error(inout diags, "E_SEMA_NOT_SEND", sp, "'ArcBox[T]'/'WeakBox[T]' requires a non-view, non-linear Send + Share type")
+                    sema_model.set_node_ty(inout ck, expr, types.TY_ERROR)
+                    return types.TY_ERROR
                 }
-                let tid = if is_arc_box {
+                let tid = if inner == types.TY_ERROR {
+                    types.TY_ERROR
+                } else if is_arc_box {
                     types.intern_arc_box(inout ck.out[0usize].types, inner)
                 } else {
                     types.intern_weak_box(inout ck.out[0usize].types, inner)
@@ -9594,6 +9608,8 @@ fn check_arc_box_op_call(
         }
         if (inner != types.TY_ERROR) and (types.is_view(ck.out[0usize].types, inner) or types.is_linear(ck.out[0usize].types, inner) or (!types.is_send(ck.out[0usize].types, inner)) or (!types.is_share(ck.out[0usize].types, inner))) {
             diag.error(inout diags, "E_SEMA_NOT_SEND", ast.span_of(pool, ae), "'ArcBox[T]' requires a non-view, non-linear Send + Share type")
+            sema_model.set_node_ty(inout ck, expr, types.TY_ERROR)
+            return types.TY_ERROR
         }
         sema_ownership.consume_value_if_affine(inout ck, pool, ae, strings, inout diags)
         let at = if inner == types.TY_ERROR { types.TY_ERROR } else { types.intern_arc_box(inout ck.out[0usize].types, inner) }
@@ -10924,7 +10940,22 @@ fn check_runtime_ns_builtin(
         return rty
     }
     if (bname == "WeakLock") and (mname == "new") and (arg_count == 1u32) {
-        let it = check_expr(inout ck, pool, prog, pool.a[usize.from(sema_model.list_item(pool, arg_start, 0u32))], types.TY_ERROR, inout strings, inout diags)
+        let val_expr = pool.a[usize.from(sema_model.list_item(pool, arg_start, 0u32))]
+        let it = check_expr(inout ck, pool, prog, val_expr, types.TY_ERROR, inout strings, inout diags)
+        if it == types.TY_NEVER {
+            sema_model.set_node_ty(inout ck, expr, types.TY_NEVER)
+            return types.TY_NEVER
+        }
+        if it == types.TY_ERROR {
+            sema_model.set_node_ty(inout ck, expr, types.TY_ERROR)
+            return types.TY_ERROR
+        }
+        if types.is_view(ck.out[0usize].types, it) or types.is_linear(ck.out[0usize].types, it) or (!types.is_send(ck.out[0usize].types, it)) {
+            diag.error(inout diags, "E_SEMA_WEAKLOCK_INVALID", ast.span_of(pool, val_expr), "'WeakLock[T]' requires a non-view, non-linear Send type")
+            sema_model.set_node_ty(inout ck, expr, types.TY_ERROR)
+            return types.TY_ERROR
+        }
+        sema_ownership.consume_value_if_affine(inout ck, pool, val_expr, strings, inout diags)
         let wt = types.intern_weak_lock(inout ck.out[0usize].types, it)
         sema_model.set_node(inout ck, expr, wt, sema_model.TGT_WEAK_LOCK_NEW, wt)
         return wt
@@ -18466,8 +18497,10 @@ pub fn check_program(
         }
     }
 
-    // Detect cyclic value types.
+    // Detect cyclic value types and re-validate sync box bounds after nominal types populate.
     sema_decls.check_cyclic_types(ck, pool, strings, inout diags)
+    sema_decls.validate_sync_box_bounds(inout ck, pool, 0u32, inout diags)
+    let types_after_resolution = types.count(ck.out[0usize].types)
 
     // Pre-evaluate target-dependent constants before in-place pruning mutates their initializers.
     let const_count = Vec.len(ck.out[0usize].consts)
@@ -18665,6 +18698,10 @@ pub fn check_program(
             let _ = Vec.pop(inout ck.gen_gp_mods)
         }
         gi = gi + 1usize
+    }
+
+    if types.count(ck.out[0usize].types) > types_after_resolution {
+        sema_decls.validate_sync_box_bounds(inout ck, pool, types_after_resolution, inout diags)
     }
 
     check_kernel_call_graph_and_helpers(inout ck, pool, strings, inout diags)

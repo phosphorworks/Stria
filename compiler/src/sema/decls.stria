@@ -792,7 +792,16 @@ pub fn resolve_type(
                 return types.TY_ERROR
             }
             let inner = resolve_type(inout ck, pool, prog, sema_model.list_item(pool, arg_start, 0u32), inout strings, inout diags)
-            let tid = types.intern_weak_lock(inout ck.out[0usize].types, inner)
+            if (inner != types.TY_ERROR) and (types.is_view(ck.out[0usize].types, inner) or types.is_linear(ck.out[0usize].types, inner) or (!types.is_send(ck.out[0usize].types, inner))) {
+                diag.error(inout diags, "E_SEMA_WEAKLOCK_INVALID", sp, "'WeakLock[T]' requires a non-view, non-linear Send type")
+                return types.TY_ERROR
+            }
+            ck.out[0usize].uses_concurrency = true
+            let tid = if inner == types.TY_ERROR {
+                types.TY_ERROR
+            } else {
+                types.intern_weak_lock(inout ck.out[0usize].types, inner)
+            }
             sema_model.set_node_ty(inout ck, node, tid)
             return tid
         }
@@ -828,8 +837,11 @@ pub fn resolve_type(
             let inner = resolve_type(inout ck, pool, prog, sema_model.list_item(pool, arg_start, 0u32), inout strings, inout diags)
             if (inner != types.TY_ERROR) and (types.is_view(ck.out[0usize].types, inner) or types.is_linear(ck.out[0usize].types, inner) or (!types.is_send(ck.out[0usize].types, inner)) or (!types.is_share(ck.out[0usize].types, inner))) {
                 diag.error(inout diags, "E_SEMA_NOT_SEND", sp, "'ArcBox[T]'/'WeakBox[T]' requires a non-view, non-linear Send + Share type")
+                return types.TY_ERROR
             }
-            let tid = if name_str == "ArcBox" {
+            let tid = if inner == types.TY_ERROR {
+                types.TY_ERROR
+            } else if name_str == "ArcBox" {
                 types.intern_arc_box(inout ck.out[0usize].types, inner)
             } else {
                 types.intern_weak_box(inout ck.out[0usize].types, inner)
@@ -5879,6 +5891,81 @@ pub fn check_cyclic_types(in ck: sema_model.Checker, in pool: ast.AstPool, in st
                 let msg = String.fmt("cyclic distinct type '{}' has infinite size", dname)
                 diag.error(inout diags, "E_SEMA_CYCLIC_TYPE", ast.span_of(pool, ck.out[0usize].types.distincts[p].decl_node), String.as_str(msg))
             }
+        }
+    }
+}
+
+fn sync_box_diag_span(in pool: ast.AstPool, in tp: types.TypePool, inner: u32, depth: u32) -> source.Span {
+    if (inner == types.TY_ERROR) or (depth > 16u32) {
+        return source.span_invalid()
+    }
+    let k = types.kind_of(tp, inner)
+    let p = usize.from(types.payload_of(tp, inner))
+    if k == types.TK_STRUCT {
+        return ast.span_of(pool, tp.structs[p].decl_node)
+    }
+    if k == types.TK_ENUM {
+        return ast.span_of(pool, tp.enums[p].decl_node)
+    }
+    if k == types.TK_TABLE {
+        return ast.span_of(pool, tp.tables[p].decl_node)
+    }
+    if k == types.TK_DISTINCT {
+        return ast.span_of(pool, tp.distincts[p].decl_node)
+    }
+    if k == types.TK_OPTION {
+        return sync_box_diag_span(pool, tp, tp.options[p], depth + 1u32)
+    }
+    if k == types.TK_ARRAY {
+        return sync_box_diag_span(pool, tp, tp.arrays[p].elem, depth + 1u32)
+    }
+    if k == types.TK_VEC {
+        return sync_box_diag_span(pool, tp, tp.vecs[p], depth + 1u32)
+    }
+    if k == types.TK_TEMP_VEC {
+        return sync_box_diag_span(pool, tp, tp.temp_vecs[p], depth + 1u32)
+    }
+    if k == types.TK_TUPLE {
+        for i in 0usize..Vec.len(tp.tuples[p].elems) {
+            let sp = sync_box_diag_span(pool, tp, tp.tuples[p].elems[i], depth + 1u32)
+            if sp.file_id != source.INVALID_FILE {
+                return sp
+            }
+        }
+    }
+    source.span_invalid()
+}
+
+// Re-validate ArcBox, WeakBox, and WeakLock bounds after all nominal type definitions populate.
+pub fn validate_sync_box_bounds(
+    inout ck: sema_model.Checker,
+    in pool: ast.AstPool,
+    min_type_id: u32,
+    inout diags: diag.DiagBag,
+) needs Alloc {
+    types.invalidate_property_cache(inout ck.out[0usize].types)
+    for i in 0usize..Vec.len(ck.out[0usize].types.arc_box_types) {
+        let tid = ck.out[0usize].types.arc_box_types[i]
+        if tid < min_type_id { continue }
+        let inner = ck.out[0usize].types.arc_boxes[usize.from(types.payload_of(ck.out[0usize].types, tid))]
+        if (inner != types.TY_ERROR) and (types.is_view(ck.out[0usize].types, inner) or types.is_linear(ck.out[0usize].types, inner) or (!types.is_send(ck.out[0usize].types, inner)) or (!types.is_share(ck.out[0usize].types, inner))) {
+            diag.error(inout diags, "E_SEMA_NOT_SEND", sync_box_diag_span(pool, ck.out[0usize].types, inner, 0u32), "'ArcBox[T]' requires a non-view, non-linear Send + Share type")
+        }
+    }
+    for i in 0usize..Vec.len(ck.out[0usize].types.weak_box_types) {
+        let tid = ck.out[0usize].types.weak_box_types[i]
+        if tid < min_type_id { continue }
+        let inner = ck.out[0usize].types.weak_boxes[usize.from(types.payload_of(ck.out[0usize].types, tid))]
+        if (inner != types.TY_ERROR) and (types.is_view(ck.out[0usize].types, inner) or types.is_linear(ck.out[0usize].types, inner) or (!types.is_send(ck.out[0usize].types, inner)) or (!types.is_share(ck.out[0usize].types, inner))) {
+            diag.error(inout diags, "E_SEMA_NOT_SEND", sync_box_diag_span(pool, ck.out[0usize].types, inner, 0u32), "'WeakBox[T]' requires a non-view, non-linear Send + Share type")
+        }
+    }
+    for i in 0usize..Vec.len(ck.out[0usize].types.weak_lock_types) {
+        let tid = ck.out[0usize].types.weak_lock_types[i]
+        if tid < min_type_id { continue }
+        let inner = ck.out[0usize].types.weak_locks[usize.from(types.payload_of(ck.out[0usize].types, tid))]
+        if (inner != types.TY_ERROR) and (types.is_view(ck.out[0usize].types, inner) or types.is_linear(ck.out[0usize].types, inner) or (!types.is_send(ck.out[0usize].types, inner))) {
+            diag.error(inout diags, "E_SEMA_WEAKLOCK_INVALID", sync_box_diag_span(pool, ck.out[0usize].types, inner, 0u32), "'WeakLock[T]' requires a non-view, non-linear Send type")
         }
     }
 }

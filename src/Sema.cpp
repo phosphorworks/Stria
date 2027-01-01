@@ -1563,9 +1563,10 @@ public:
             m_curGenParamBounds = std::move(prevBounds);
         }
 
-        // Re-check value-type cycles when body checking or monomorphization creates new nominal types.
+        // Re-check value-type cycles and sync box bounds when body checking creates new nominal types.
         if (m_out.types.count() > typesAfterResolution) {
             checkTypeCycles(typesAfterResolution);
+            validateSyncBoxBounds(typesAfterResolution);
         }
 
         // Verify no shader function reaches a recursive call cycle.
@@ -3126,6 +3127,97 @@ private:
                                           + "' cannot contain a non-escaping closure or CStr view");
                     }
                 }
+            }
+        }
+
+        validateSyncBoxBounds(0);
+    }
+
+    Span syncBoxDiagSpan(TypeId inner, uint32_t depth = 0) const
+    {
+        if (inner == kErrorType || depth > 16u) {
+            return Span{};
+        }
+        const TypeKind k = m_out.types.kindOf(inner);
+        if (k == TypeKind::Struct) {
+            const NodeId dn = m_out.types.structInfo(inner).declNode;
+            return (dn != kInvalidNode && dn < m_ast.spans.size()) ? m_ast.spans[dn] : Span{};
+        }
+        if (k == TypeKind::Enum) {
+            const NodeId dn = m_out.types.enumInfo(inner).declNode;
+            return (dn != kInvalidNode && dn < m_ast.spans.size()) ? m_ast.spans[dn] : Span{};
+        }
+        if (k == TypeKind::Table) {
+            const NodeId dn = m_out.types.tableInfo(inner).declNode;
+            return (dn != kInvalidNode && dn < m_ast.spans.size()) ? m_ast.spans[dn] : Span{};
+        }
+        if (k == TypeKind::Distinct) {
+            const NodeId dn = m_out.types.distinctInfo(inner).declNode;
+            return (dn != kInvalidNode && dn < m_ast.spans.size()) ? m_ast.spans[dn] : Span{};
+        }
+        if (k == TypeKind::Option) {
+            return syncBoxDiagSpan(m_out.types.optionInfo(inner).inner, depth + 1u);
+        }
+        if (k == TypeKind::Array) {
+            return syncBoxDiagSpan(m_out.types.arrayInfo(inner).elem, depth + 1u);
+        }
+        if (k == TypeKind::Vec) {
+            return syncBoxDiagSpan(m_out.types.vecInfo(inner).elem, depth + 1u);
+        }
+        if (k == TypeKind::TempVec) {
+            return syncBoxDiagSpan(m_out.types.tempVecInfo(inner).elem, depth + 1u);
+        }
+        if (k == TypeKind::Tuple) {
+            for (TypeId elem : m_out.types.tupleInfo(inner).elems) {
+                const Span sp = syncBoxDiagSpan(elem, depth + 1u);
+                if (sp.file != kInvalidFile) {
+                    return sp;
+                }
+            }
+        }
+        return Span{};
+    }
+
+    // Re-validate ArcBox, WeakBox, and WeakLock bounds after all nominal type definitions populate.
+    void validateSyncBoxBounds(uint32_t minTypeId)
+    {
+        m_out.types.invalidatePropertyCache();
+        for (TypeId tid : m_out.types.allArcBoxTypes()) {
+            if (tid < minTypeId) {
+                continue;
+            }
+            const TypeId inner = m_out.types.arcBoxInfo(tid).inner;
+            if (inner != kErrorType
+                && (m_out.types.isView(inner) || m_out.types.isLinear(inner) || !m_out.types.isSend(inner)
+                    || !m_out.types.isShare(inner))) {
+                m_diags.error("E_SEMA_NOT_SEND", syncBoxDiagSpan(inner),
+                              "'ArcBox[T]' requires a non-view, non-linear Send + Share type, got '"
+                                  + m_out.types.format(inner, m_strings) + "'");
+            }
+        }
+        for (TypeId tid : m_out.types.allWeakBoxTypes()) {
+            if (tid < minTypeId) {
+                continue;
+            }
+            const TypeId inner = m_out.types.weakBoxInfo(tid).inner;
+            if (inner != kErrorType
+                && (m_out.types.isView(inner) || m_out.types.isLinear(inner) || !m_out.types.isSend(inner)
+                    || !m_out.types.isShare(inner))) {
+                m_diags.error("E_SEMA_NOT_SEND", syncBoxDiagSpan(inner),
+                              "'WeakBox[T]' requires a non-view, non-linear Send + Share type, got '"
+                                  + m_out.types.format(inner, m_strings) + "'");
+            }
+        }
+        for (TypeId tid : m_out.types.allWeakLockTypes()) {
+            if (tid < minTypeId) {
+                continue;
+            }
+            const TypeId inner = m_out.types.weakLockInfo(tid).inner;
+            if (inner != kErrorType
+                && (m_out.types.isView(inner) || m_out.types.isLinear(inner) || !m_out.types.isSend(inner))) {
+                m_diags.error("E_SEMA_WEAKLOCK_INVALID", syncBoxDiagSpan(inner),
+                              "'WeakLock[T]' requires a non-view, non-linear Send type, got '"
+                                  + m_out.types.format(inner, m_strings) + "'");
             }
         }
     }
