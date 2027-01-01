@@ -3263,7 +3263,7 @@ fn call_mut_fn(inout f: fn mut(i64) -> i64, x: i64) -> i64 {
 }
 
 fn direct_closures_marked(a: i64, b: i64) -> i64 {
-    var mark: u64 = 0x49e2b5u64
+    let mark0: i64 = a ^ 0x49e2b5i64
     let f = |x: i64| -> i64 { (x *% 3i64) +% 5i64 }
     let r0 = f(a)
     let k: i64 = b +% 17i64
@@ -3282,8 +3282,7 @@ fn direct_closures_marked(a: i64, b: i64) -> i64 {
     let r7 = apply_with_unused(99i64, f, a)
     let wild_lam: fn(i64, i64) -> i64 = |_, y| { y +% 4i64 }
     let r8 = wild_lam(123i64, b) +% apply_pair(|_, y| { y +% 6i64 }, 456i64, a)
-    mark = mark ^ 0x49e2b5u64
-    r0 +% r1 +% r2 +% acc +% r3 +% r4 +% r5 +% r6 +% r7 +% r8 +% bitcast.[i64](mark)
+    (r0 +% r1 +% r2 +% acc +% r3 +% r4 +% r5 +% r6 +% r7 +% r8 +% mark0) ^ 0x49e2b5i64
 }
 
 fn dynamic_closure_fallback(flag: bool, x: i64) -> i64 {

@@ -17,6 +17,7 @@
 #include <fstream>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 #endif
@@ -7851,6 +7852,606 @@ ffi_modules = ["main"]
         const ProcResult rRes = runCommand({tBin.string()});
         EXPECT_NE(rRes.exitCode, 0) << name << " expected address validation trap";
         EXPECT_NE(rRes.stderrText.find("invalid raw address"), std::string::npos) << name << ": " << rRes.stderrText;
+    }
+}
+
+TEST(NativeLirBackendTest, LirClosuresCapabilitiesInt128AndDisasmParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_lir_clos_cap_i128");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    constexpr std::string_view kSrc = R"(module lir_clos_cap_i128
+
+import std/algo as algo
+
+enum CapErr {
+    Boom,
+}
+
+cap Accum {
+    fn add(delta: i64) -> i64
+}
+
+cap Bonus {
+    fn scale(x: i64) -> i64
+}
+
+@flat
+struct BigStack64K {
+    bytes: [u8; 65536],
+}
+
+const LABELS: [Str; 3] = ["alpha", "beta", "gamma"]
+const PAIRS: [(Str, i64); 2] = [("alpha", 11i64), ("beta", 29i64)]
+
+fn check_bias(ok: bool) -> i64 fails CapErr {
+    if !ok {
+        fail CapErr.Boom
+    }
+    50i64
+}
+
+fn with_cap_diverging_bind(ok: bool) -> i64 fails CapErr {
+    var bias: i64 = 0i64
+    with Accum = {
+        bias = check_bias(ok)?
+        Accum.{
+            add: |d: i64| -> i64 { d +% bias },
+        }
+    } {
+        return Accum.add(5i64)
+    }
+}
+
+fn with_cap_uncond_diverging_bind() -> i64 fails CapErr {
+    with Accum = { fail CapErr.Boom } {
+        return Accum.add(5i64)
+    }
+}
+
+fn rng_high_bit_f64_bits(raw_val: u64) -> u64 {
+    let fixed_rng = Rng.{
+        next_u64: || -> u64 { raw_val },
+    }
+    var bits: u64 = 0u64
+    with Rng = fixed_rng {
+        let f = Rng.next_f64()
+        assert((f >= 0.5) and (f < 1.0))
+        bits = f64.to_bits(f)
+    }
+    bits
+}
+
+fn zeroed_across_weak_and_branch(in wl: WeakLock[u64], pick: bool) -> u64 {
+    let z_imm = BigStack64K.{ ..zeroed }
+    var copy_z = z_imm
+    copy_z.bytes[1usize] = 5u8
+    var acc: u64 = 0u64
+    weak_section (wl) {
+        acc = 1u64
+    } upgrade |inout v| {
+        v = v +% 3u64
+        acc = v
+    }
+    let extra: u64 = if pick {
+        u64.from(copy_z.bytes[1usize]) +% u64.from(z_imm.bytes[1usize]) +% 10u64
+    } else {
+        u64.from(copy_z.bytes[65535usize]) +% u64.from(z_imm.bytes[65534usize]) +% 20u64
+    }
+    acc +% extra
+}
+
+fn double_val(x: i64) -> i64 {
+    x *% 2i64
+}
+
+fn apply_twice(f: fn(i64) -> i64, x: i64) -> i64 {
+    f(f(x))
+}
+
+fn fib_rec(n: u64) -> u64 {
+    if n <= 1u64 {
+        return n
+    }
+    fib_rec(n - 1u64) +% fib_rec(n - 2u64)
+}
+
+fn closures_and_hof(in words: Vec[String], seed: i64, pick: bool) -> i64 {
+    if seed == 0x7171_7171i64 {
+        return 0i64
+    }
+    var p: u32 = 0x1020_3040u32
+    let q: u32 = p ^ 0x0102_0304u32
+
+    var total: i64 = seed
+    var bump: fn mut(i64) -> i64 = |d: i64| -> i64 {
+        total = total +% d
+        total
+    }
+    let a0 = bump(5i64)
+    let a1 = bump(7i64)
+
+    let word_len: fn(usize) -> usize = |idx: usize| -> usize {
+        String.len(words[idx])
+    }
+    let wl = word_len(0usize) +% word_len(1usize)
+
+    let fv: fn(i64) -> i64 = double_val
+    let r_hof = apply_twice(|v: i64| -> i64 { v +% 3i64 }, seed) +% apply_twice(fv, 4i64)
+
+    let fall_clos: fn(i64) -> i64 fails CapErr = |v: i64| -> i64 fails CapErr {
+        if v < 0i64 {
+            fail CapErr.Boom
+        }
+        v +% 11i64
+    }
+    let ok_c = fall_clos(seed) catch |_| { -1i64 }
+    let err_c = fall_clos(-3i64) catch |_| { 99i64 }
+
+    let d0 = |v: i64| -> i64 { v +% 100i64 }
+    let d1 = |v: i64| -> i64 { v *% 3i64 }
+    let dyn_f = if pick { d0 } else { d1 }
+    let r_dyn = dyn_f(seed)
+
+    var arr: [i32; 5] = [50, 10, 40, 20, 30]
+    var sl = Slice.as_mut(inout arr)
+    algo.sort_by(inout sl, |in x: i32, in y: i32| -> i32 {
+        if x < y { -1 } else if x > y { 1 } else { 0 }
+    })
+    let sorted_sum = i64.from(arr[0usize]) *% 1000i64 +% i64.from(arr[4usize])
+
+    let out = a0 +% a1 +% i64.from(wl) +% r_hof +% ok_c +% err_c +% r_dyn +% sorted_sum +% i64.from(q)
+    if seed == 0x7272_7272i64 {
+        return 1i64
+    }
+    out
+}
+
+fn cap_early_exit(do_fail: bool) -> i64 needs Accum fails CapErr {
+    let inner = Accum.{
+        add: |d: i64| -> i64 { d *% 10i64 },
+    }
+    with Accum = inner {
+        let v = Accum.add(3i64)
+        if do_fail {
+            fail CapErr.Boom
+        }
+        return v +% 1i64
+    }
+}
+
+fn capabilities_and_rng(seed: u64) -> u64 needs Clock, Rng {
+    if seed == 0x7373_7373u64 {
+        return 0u64
+    }
+    var p: u32 = 0x1020_3040u32
+    let q: u32 = p ^ 0x0102_0304u32
+
+    let outer = Accum.{
+        add: |d: i64| -> i64 { d +% 100i64 },
+    }
+    let bonus = Bonus.{
+        scale: |x: i64| -> i64 { x *% 2i64 },
+    }
+    var cap_acc: i64 = 0i64
+    with Accum = outer, Bonus = bonus {
+        let before = Bonus.scale(Accum.add(2i64))
+        let early_ok = cap_early_exit(false) catch |_| { -1i64 }
+        let after_ok = Accum.add(2i64)
+        let early_err = cap_early_exit(true) catch |_| { 77i64 }
+        let after_err = Accum.add(2i64)
+        cap_acc = before +% early_ok +% after_ok +% early_err +% after_err
+    }
+
+    var rng_state: u64 = seed
+    let det_rng = Rng.{
+        next_u64: || -> u64 {
+            rng_state = (rng_state *% 6364136223846793005u64) +% 1442695040888963407u64
+            rng_state
+        },
+    }
+    var rng_sum: u64 = 0u64
+    with Rng = det_rng {
+        let r0 = Rng.next_u64()
+        let rb = Rng.next_bool()
+        let rf = Rng.next_f64()
+        let rr = Rng.range_u64(1000u64)
+        let ru = Rng.uniform_u64(10u64, 50u64)
+        let ri = Rng.uniform_i64(-20i64, 20i64)
+        var bytes: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        var bsl = Slice.as_mut(inout bytes)
+        Rng.fill_bytes(inout bsl)
+        let bsum = u64.from(bytes[0usize]) +% u64.from(bytes[7usize])
+        let rf_bits = if (rf >= 0.0) and (rf < 1.0) { 1u64 } else { 0u64 }
+        rng_sum = (r0 & 0xFFFFu64) +% (if rb { 1u64 } else { 0u64 }) +% rf_bits +% rr +% ru +% u64.trunc(ri +% 100i64) +% bsum
+    }
+
+    let t0 = Clock.now_ns()
+    let clock_ok: u64 = if t0 > 0u64 { 1u64 } else { 0u64 }
+
+    let out = u64.trunc(cap_acc) +% rng_sum +% clock_ok +% u64.from(q)
+    if seed == 0x7474_7474u64 {
+        return 1u64
+    }
+    out
+}
+
+fn int128_and_const_agg(a: u64, b: u64, idx: usize) -> u64 {
+    if a == 0x7575_7575u64 {
+        return 0u64
+    }
+    var p: u32 = 0x1020_3040u32
+    let q: u32 = p ^ 0x0102_0304u32
+
+    let pu: u128 = u64.mul_wide(a, b)
+    let pu_hi = u64.trunc(pu >> 64u128)
+    let pu_lo = u64.trunc(pu)
+    let ps: i128 = i64.mul_wide(i64.trunc(a), -7i64)
+    let ps_neg: i128 = -ps
+    let sum128: u128 = (pu +% u128.from(a)) -% u128.from(1u64)
+    let quot128: u128 = sum128 / u128.from(97u64)
+    let rem128: u128 = sum128 % u128.from(97u64)
+    let cmp_bits: u64 = (if pu > u128.from(a) { 1u64 } else { 0u64 }) +% (if ps_neg > 0i128 { 2u64 } else { 0u64 })
+    let shl128: u128 = (u128.from(a) << 70u128) ^ (~u128.from(b))
+
+    var big = BigStack64K.{ ..zeroed }
+    big.bytes[0usize] = 17u8
+    big.bytes[65535usize] = 29u8
+    let big_sum = u64.from(big.bytes[0usize]) +% u64.from(big.bytes[65535usize])
+
+    let lbl = LABELS[idx % 3usize]
+    let pair = PAIRS[idx % 2usize]
+    let pair_sum = u64.from(Slice.len(pair.0)) +% u64.trunc(pair.1)
+    let rec = fib_rec(12u64)
+
+    let out = pu_hi +% pu_lo +% u64.trunc(quot128) +% u64.trunc(rem128) +% u64.trunc(shl128 >> 64u128) +% cmp_bits +% big_sum +% u64.from(Slice.len(lbl)) +% pair_sum +% rec +% u64.from(q)
+    if a == 0x7676_7676u64 {
+        return 1u64
+    }
+    out
+}
+
+fn main() -> i32 needs Alloc, Clock, Rng {
+    var words = Vec.[String].new()
+    Vec.push(inout words, String.from_str("hello"))
+    Vec.push(inout words, String.from_str("world!"))
+    io.println(closures_and_hof(in words, 13i64, true))
+    io.println(closures_and_hof(in words, 13i64, false))
+    io.println(capabilities_and_rng(42u64))
+    io.println(int128_and_const_agg(0x1234_5678_9ABC_DEF0u64, 0x0FED_CBA9_8765_4321u64, 1usize))
+    io.println(rng_high_bit_f64_bits(0x8000_0000_0000_0000u64))
+    io.println(rng_high_bit_f64_bits(0xFFFF_FFFF_FFFF_FFFFu64))
+    io.println(with_cap_diverging_bind(true) catch |_| { -1i64 })
+    io.println(with_cap_diverging_bind(false) catch |_| { 91i64 })
+    io.println(with_cap_uncond_diverging_bind() catch |_| { 93i64 })
+    let wl = WeakLock.[u64].new(4u64)
+    io.println(zeroed_across_weak_and_branch(in wl, true))
+    io.println(zeroed_across_weak_and_branch(in wl, false))
+    0
+}
+)";
+
+    const auto srcPath = dir / "clos_cap_i128.stria";
+    const auto cBin = dir / "clos_cap_i128_c11";
+    const auto natBin = dir / "clos_cap_i128_nat";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kSrc));
+
+    const ProcResult buildC = runCommandWithEnv({STRIA_BIN_PATH, "build", srcPath.string(), "-o", cBin.string()},
+                                                {{"STRIA_STD_DIR", stdDirString()}});
+    ASSERT_EQ(buildC.exitCode, 0) << buildC.stderrText;
+    const ProcResult buildNat = runCommandWithEnv(
+        {selfHost->native.string(), "build-native", "--no-cache", srcPath.string(), "-o", natBin.string()},
+        {{"STRIA_STD_DIR", stdDirString()}, {"PATH", ""}});
+    ASSERT_EQ(buildNat.exitCode, 0) << buildNat.stderrText;
+
+    const ProcResult runC = runCommand({cBin.string()});
+    const ProcResult runNat = runCommand({natBin.string()});
+    ASSERT_EQ(runC.exitCode, 0) << runC.stderrText;
+    ASSERT_EQ(runNat.exitCode, 0) << runNat.stderrText;
+    EXPECT_TRUE(runC.stderrText.empty()) << runC.stderrText;
+    EXPECT_TRUE(runNat.stderrText.empty()) << runNat.stderrText;
+    EXPECT_FALSE(runC.stdoutText.empty());
+    EXPECT_EQ(runNat.stdoutText, runC.stdoutText);
+
+    if (StriaTest::hasExecutableInPath("objdump")) {
+        const std::string dis = disassembleNativeBinary(natBin);
+        ASSERT_FALSE(dis.empty());
+
+        auto checkWindow = [&](const char* loSent, const char* hiSent, const char* fnName) {
+            const std::string_view fnWin = extractWindowBetweenSentinels(dis, loSent, hiSent);
+            ASSERT_FALSE(fnWin.empty()) << "missing sentinel window " << loSent << ".." << hiSent << " for " << fnName;
+            expectLirMem2RegConstFold(fnWin, fnName);
+        };
+        checkWindow("0x71717171", "0x72727272", "closures_and_hof");
+        checkWindow("0x73737373", "0x74747474", "capabilities_and_rng");
+        checkWindow("0x75757575", "0x76767676", "int128_and_const_agg");
+    }
+}
+
+TEST(NativeLirBackendTest, LirFfiCAbiCPtrCFnCStrTrapsAndQueryIrParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto tmpDir = StriaTest::makeUniqueTempDir("stria_lir_ffi_cabi_ir");
+    ASSERT_FALSE(tmpDir.empty());
+    const StriaTest::TempDirGuard guard(tmpDir);
+
+    const auto pkgDir = tmpDir / "pkg";
+    ASSERT_TRUE(StriaTest::writeTextFile(pkgDir / "stria.toml", R"(
+[package]
+name = "lir_ffi_cabi_pkg"
+version = "0.1.0"
+entry = "src/main.stria"
+ffi_modules = ["main"]
+)"));
+
+    constexpr std::string_view kMainSrc = R"(module main
+
+@extern("C")
+fn abs(x: i32) -> i32
+
+@extern("C")
+fn strlen(s: CStr) -> usize
+
+@extern("C")
+fn memcmp(a: CPtr[()], b: CPtr[()], n: usize) -> i32
+
+@extern("C")
+fn qsort(base: CPtr[mut ()], nmemb: usize, size: usize, cmp: CFn[fn(CPtr[()], CPtr[()]) -> i32])
+
+cap Probe {
+    fn ping(v: i32) -> i32
+}
+
+fn cmp_i32_asc(a: CPtr[()], b: CPtr[()]) -> i32 {
+    trust("qsort comparator reads valid i32 elements") {
+        let va = CPtr.read(CPtr.cast.[i32](a))
+        let vb = CPtr.read(CPtr.cast.[i32](b))
+        if va < vb { -1 } else if va > vb { 1 } else { 0 }
+    }
+}
+
+fn add_ten(x: i32) -> i32 {
+    x +% 10
+}
+
+fn ffi_all_ops(v: i32) -> i64 {
+    if v == 0x7777_7777 {
+        return 0i64
+    }
+    var p: u32 = 0x1020_3040u32
+    let q: u32 = p ^ 0x0102_0304u32
+
+    let a_abs = trust("libc abs") { abs(v) }
+    let cs_ok: CStr = "stria_ffi"
+    let slen = trust("libc strlen") { strlen(cs_ok) }
+    let clen = CStr.len(cs_ok)
+    let b0 = CStr.as_bytes(cs_ok)
+    let b1 = CStr.as_bytes_with_nul(cs_ok)
+    let valid_ok: i64 = match CStr.to_str(cs_ok) {
+        .Some(s) => i64.from(Slice.len(s)),
+        .None => -1i64,
+    }
+
+    var bad_utf8: [u8; 3] = [0xFFu8, 0xFEu8, 0u8]
+    let bad_cstr = CPtr.as_cstr(CPtr.from_addr.[u8](u64.trunc(Sys.slice_ptr(Slice.as_view(bad_utf8)))))
+    let invalid_ok: i64 = match CStr.to_str(bad_cstr) {
+        .Some(_) => -1i64,
+        .None => 7i64,
+    }
+
+    var m_a: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    var m_b: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    let mc = trust("libc memcmp") {
+        memcmp(
+            CPtr.from_addr.[()](u64.trunc(Sys.slice_ptr(Slice.as_view(m_a)))),
+            CPtr.from_addr.[()](u64.trunc(Sys.slice_ptr(Slice.as_view(m_b)))),
+            4usize,
+        )
+    }
+    let n_fmt: i32 = if mc == 0 { 7 } else { -1 }
+
+    var nums: [i32; 4] = [30, -5, 12, 0]
+    var raw_bytes: [u8; 16] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    let ip = CPtr.from_addr_mut.[i32](u64.trunc(Sys.slice_ptr(Slice.as_view(raw_bytes))))
+    trust("write and sort CPtr buffer") {
+        for i in 0usize..4usize {
+            CPtr.write(CPtr.add(ip, i), nums[i])
+        }
+        qsort(CPtr.cast_mut.[()](ip), 4usize, 4usize, CFn.from_fn(cmp_i32_asc))
+    }
+    let s0 = trust("read sorted 0") { CPtr.read(CPtr.cast.[i32](ip)) }
+    let s3 = trust("read sorted 3") { CPtr.read(CPtr.cast.[i32](CPtr.add(ip, 3usize))) }
+    let null_ok: i64 = if CPtr.is_null(CPtr.null.[i32]()) and (!CPtr.is_null(CPtr.cast.[i32](ip))) {
+        1i64
+    } else {
+        0i64
+    }
+    let cb: CFn[fn(i32) -> i32] = CFn.from_fn(add_ten)
+    let cb_ok: i64 = if (!CFn.is_null(cb)) and CFn.is_null(CFn.null.[fn(i32) -> i32]()) {
+        i64.from(trust("indirect CFn call") { cb(a_abs) })
+    } else {
+        -1i64
+    }
+
+    let out = i64.from(a_abs) +% i64.from(slen) +% i64.from(clen) +% i64.from(Slice.len(b0)) +% i64.from(Slice.len(b1)) +%
+        valid_ok +% invalid_ok +% i64.from(n_fmt) +% i64.from(s0) +% i64.from(s3) +% null_ok +% cb_ok +% i64.from(q)
+    if v == 0x7878_7878 {
+        return 1i64
+    }
+    out
+}
+
+fn ping_probe(x: i32) -> i32 needs Probe {
+    Probe.ping(x)
+}
+
+fn all_clos_ffi_ir_ops(x: i32) -> i64 needs Rng {
+    let f: fn(i32) -> i32 = |v: i32| -> i32 { v +% x }
+    let r0 = f(2)
+    let h = Probe.{
+        ping: |v: i32| -> i32 { v +% 1 },
+    }
+    var fv: fn mut(i32) -> i32 needs Probe = ping_probe
+    var r2: i32 = 0
+    with Probe = h {
+        let r1 = fv(r0)
+        r2 = Probe.ping(r1)
+    }
+    let rn = Rng.range_u64(10u64)
+    let p_null = CPtr.null.[i32]()
+    let is_pn = CPtr.is_null(p_null)
+    let cf = CFn.from_fn(add_ten)
+    let is_cn = CFn.is_null(cf)
+    let cs: CStr = "ok"
+    let cl = CStr.len(cs)
+    let ca = trust("abs ir parity") { abs(r2) }
+    i64.from(ca) +% i64.trunc(rn) +% i64.from(cl) +% (if is_pn and (!is_cn) { 1i64 } else { 0i64 })
+}
+
+pub fn main() -> i32 needs Rng {
+    io.println(ffi_all_ops(-42))
+    let _ = all_clos_ffi_ir_ops(3)
+    0
+}
+)";
+    ASSERT_TRUE(StriaTest::writeTextFile(pkgDir / "src" / "main.stria", kMainSrc));
+
+    const auto cBin = tmpDir / "ffi_c11";
+    const auto natBin = tmpDir / "ffi_nat";
+    const ProcResult buildC = runCommandWithEnv({STRIA_BIN_PATH, "build", pkgDir.string(), "-o", cBin.string()},
+                                                {{"STRIA_STD_DIR", stdDirString()}});
+    ASSERT_EQ(buildC.exitCode, 0) << buildC.stderrText;
+    const ProcResult buildNat = runCommandWithEnv(
+        {selfHost->native.string(), "build-native", "--no-cache", pkgDir.string(), "-o", natBin.string()},
+        {{"STRIA_STD_DIR", stdDirString()}, {"PATH", ""}});
+    ASSERT_EQ(buildNat.exitCode, 0) << buildNat.stderrText;
+
+    const ProcResult runC = runCommand({cBin.string()});
+    const ProcResult runNat = runCommand({natBin.string()});
+    ASSERT_EQ(runC.exitCode, 0) << runC.stderrText;
+    ASSERT_EQ(runNat.exitCode, 0) << runNat.stderrText;
+    EXPECT_TRUE(runC.stderrText.empty()) << runC.stderrText;
+    EXPECT_TRUE(runNat.stderrText.empty()) << runNat.stderrText;
+    EXPECT_FALSE(runC.stdoutText.empty());
+    EXPECT_EQ(runNat.stdoutText, runC.stdoutText);
+
+    if (StriaTest::hasExecutableInPath("objdump")) {
+        const std::string dis = disassembleNativeBinary(natBin);
+        ASSERT_FALSE(dis.empty());
+        const std::string_view fnWin = extractWindowBetweenSentinels(dis, "0x77777777", "0x78787878");
+        ASSERT_FALSE(fnWin.empty()) << "missing sentinel window 0x77777777..0x78787878 in ffi_all_ops";
+        expectLirMem2RegConstFold(fnWin, "ffi_all_ops");
+    }
+
+    // Verify byte-for-byte C++ bootstrap vs self-hosted RVSDG JSON parity across all 11 new opcodes.
+    const ProcResult irBoot =
+        runCommandWithEnv({STRIA_BIN_PATH, "query", "ir", pkgDir.string(), "all_clos_ffi_ir_ops", "--json"},
+                          {{"STRIA_STD_DIR", stdDirString()}});
+    const ProcResult irSelf =
+        runCommandWithEnv({selfHost->native.string(), "query", "ir", pkgDir.string(), "all_clos_ffi_ir_ops", "--json"},
+                          {{"STRIA_STD_DIR", stdDirString()}});
+    ASSERT_EQ(irBoot.exitCode, 0) << irBoot.stderrText;
+    ASSERT_EQ(irSelf.exitCode, 0) << irSelf.stderrText;
+    EXPECT_EQ(irSelf.stdoutText, irBoot.stdoutText);
+    for (const char* tok : {"\"Lambda\"", "\"FnRef\"", "\"ClosureCall\"", "\"CapHandler\"", "\"CapCall\"", "\"RngOp\"",
+                            "\"WithCap\"", "\"CPtrOp\"", "\"CFnOp\"", "\"CStrOp\"", "\"CAbiCall\""}) {
+        EXPECT_NE(irSelf.stdoutText.find(tok), std::string::npos) << "missing " << tok;
+    }
+    EXPECT_EQ(irBoot.stdoutText.find("\"OpaqueExpr\""), std::string::npos) << irBoot.stdoutText;
+    EXPECT_EQ(irBoot.stdoutText.find("\"OpaqueStmt\""), std::string::npos) << irBoot.stdoutText;
+    EXPECT_EQ(irSelf.stdoutText.find("\"OpaqueExpr\""), std::string::npos) << irSelf.stdoutText;
+    EXPECT_EQ(irSelf.stdoutText.find("\"OpaqueStmt\""), std::string::npos) << irSelf.stdoutText;
+
+    // Verify variadic C-ABI f32 -> f64 promotion through native LIR snprintf.
+    const auto varPkg = tmpDir / "var_snprintf";
+    ASSERT_TRUE(StriaTest::writeTextFile(varPkg / "stria.toml", R"(
+[package]
+name = "var_snprintf_pkg"
+version = "0.1.0"
+entry = "src/main.stria"
+ffi_modules = ["main"]
+)"));
+    ASSERT_TRUE(StriaTest::writeTextFile(varPkg / "src" / "main.stria", R"(module main
+
+@extern("C", symbol = "snprintf", variadic_after = 3)
+fn c_snprintf_if(buf: CPtr[mut u8], n: usize, fmt_s: CStr, iv: i32, fv: f32) -> i32
+
+fn run_var(v: i32, f: f32) -> i32 {
+    var buf: [u8; 32] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    let p = CPtr.from_addr_mut.[u8](u64.trunc(Sys.slice_ptr(Slice.as_view(buf))))
+    let n = trust("variadic snprintf f32 promotion") { c_snprintf_if(p, 32usize, "%d:%.2f", v, f) }
+    assert(n == 7)
+    let cs = CPtr.as_cstr(CPtr.cast.[u8](p))
+    match CStr.to_str(cs) {
+        .Some(s) => {
+            assert(s == "42:3.25")
+            0
+        },
+        .None => 1,
+    }
+}
+
+pub fn main() -> i32 {
+    run_var(42, 3.25f32)
+}
+)"));
+    const auto varBin = tmpDir / "var_snprintf_nat";
+    const ProcResult bVar = runCommandWithEnv(
+        {selfHost->native.string(), "build-native", "--no-cache", varPkg.string(), "-o", varBin.string()},
+        {{"STRIA_STD_DIR", stdDirString()}, {"PATH", ""}});
+    ASSERT_EQ(bVar.exitCode, 0) << bVar.stderrText;
+    const ProcResult rVar = runCommand({varBin.string()});
+    ASSERT_EQ(rVar.exitCode, 0) << rVar.stderrText;
+    EXPECT_TRUE(rVar.stderrText.empty()) << rVar.stderrText;
+
+    // Verify null CPtr read, null CPtr write, and null CFn call trap cleanly.
+    const std::tuple<const char*, const char*, const char*> trapCases[] = {
+        {"cptr_null_read",
+         "module main\npub fn main() -> i32 { trust(\"null read\") { CPtr.read(CPtr.null.[i32]()) } }\n",
+         "invalid raw address"},
+        {"cptr_null_write",
+         "module main\npub fn main() -> i32 {\n    trust(\"null write\") { CPtr.write(CPtr.null_mut.[i32](), 1) }\n    "
+         "0\n}\n",
+         "invalid raw address"},
+        {"cfn_null_call",
+         "module main\npub fn main() -> i32 {\n    let f = CFn.null.[fn(i32) -> i32]()\n    trust(\"null cfn\") { f(1) "
+         "}\n}\n",
+         "null"},
+    };
+    for (const auto& [name, code, errSub] : trapCases) {
+        const auto tPkg = tmpDir / name;
+        ASSERT_TRUE(StriaTest::writeTextFile(tPkg / "stria.toml", R"(
+[package]
+name = "trap_ffi_lir"
+version = "0.1.0"
+entry = "src/main.stria"
+ffi_modules = ["main"]
+)"));
+        ASSERT_TRUE(StriaTest::writeTextFile(tPkg / "src" / "main.stria", code));
+        const auto tBin = tmpDir / (std::string(name) + "_nat");
+        const ProcResult bRes = runCommandWithEnv(
+            {selfHost->native.string(), "build-native", "--no-cache", tPkg.string(), "-o", tBin.string()},
+            {{"STRIA_STD_DIR", stdDirString()}, {"PATH", ""}});
+        ASSERT_EQ(bRes.exitCode, 0) << name << ": " << bRes.stderrText;
+        const ProcResult rRes = runCommand({tBin.string()});
+        EXPECT_NE(rRes.exitCode, 0) << name << " expected trap";
+        EXPECT_NE(rRes.stderrText.find(errSub), std::string::npos) << name << ": " << rRes.stderrText;
     }
 }
 

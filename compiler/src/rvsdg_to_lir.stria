@@ -39,9 +39,13 @@ pub view struct LirTargetContext {
     allow_sys_and_builtins: bool,
     allow_simd: bool,
     allow_sync_ops: bool,
+    allow_closures_and_ffi: bool,
     target_os: u8,
     has_with_alloc: bool,
     with_alloc_tramp_count: usize,
+    is_dynamic_elf: bool,
+    need_mt_tls: bool,
+    extern_got_index: view [u32],
 }
 
 fn x64_target_context(in em: emit_native_model.NativeEmitter) -> LirTargetContext {
@@ -60,9 +64,13 @@ fn x64_target_context(in em: emit_native_model.NativeEmitter) -> LirTargetContex
         allow_sys_and_builtins: true,
         allow_simd: true,
         allow_sync_ops: true,
+        allow_closures_and_ffi: true,
         target_os: em.target_os,
         has_with_alloc: em.has_with_alloc,
         with_alloc_tramp_count: Vec.len(em.with_alloc_tramp_alloc),
+        is_dynamic_elf: em.is_dynamic_elf,
+        need_mt_tls: em.need_mt_tls,
+        extern_got_index: Vec.as_slice(em.extern_got_index),
     }
 }
 
@@ -82,6 +90,7 @@ const VAL_PTR: u8 = 3u8
 const VAL_RESULT_GP: u8 = 4u8
 const VAL_RESULT_XMM: u8 = 5u8
 const VAL_RESULT_SRET: u8 = 6u8
+const VAL_ZERO: u8 = 7u8
 
 // Tracked mutable local storage kinds.
 const LSLOT_NONE: u8 = 0u8
@@ -101,7 +110,7 @@ fn is_lir_scalar_gp(in tp: types.TypePool, ty: u32) -> bool {
     if (k == types.TK_BOOL) or (k == types.TK_I8) or (k == types.TK_I16) or (k == types.TK_I32) or
         (k == types.TK_I64) or (k == types.TK_ISIZE) or (k == types.TK_U8) or (k == types.TK_U16) or
         (k == types.TK_U32) or (k == types.TK_U64) or (k == types.TK_USIZE) or (k == types.TK_CSTR) or
-        types.is_endian_int(tp, u) {
+        (k == types.TK_CPTR) or (k == types.TK_CFN) or types.is_endian_int(tp, u) {
         return true
     }
     if (k == types.TK_ENUM) and (!types.enum_has_payload(tp, u)) and (!emit_native_model.is_signed_open_enum(tp, u)) {
@@ -163,7 +172,7 @@ fn is_lir_type_layout_ok(in tp: types.TypePool, ty: u32, depth: u32) -> bool nee
     if k == types.TK_BIT_UINT { return false }
     if k == types.TK_STRUCT {
         let sp = usize.from(types.payload_of(tp, u))
-        if tp.structs[sp].is_union or tp.structs[sp].is_opaque or (tp.structs[sp].layout_kind == types.LAYOUT_PACKED) {
+        if tp.structs[sp].is_opaque or (tp.structs[sp].layout_kind == types.LAYOUT_PACKED) {
             return false
         }
         if types.struct_has_strided_std140_array(tp, u) { return false }
@@ -316,8 +325,18 @@ fn is_lir_agg_d(in tp: types.TypePool, ty: u32, depth: u32) -> bool needs Alloc 
     let u = emit_native_model.unwrap_distinct(tp, ty)
     if types.is_linear(tp, u) { return false }
     let k = types.kind_of(tp, u)
-    if (k == types.TK_STRING) or (k == types.TK_TEMP_STR) or (k == types.TK_BUMP_ARENA) or (k == types.TK_ID) {
+    if (k == types.TK_STRING) or (k == types.TK_TEMP_STR) or (k == types.TK_BUMP_ARENA) or (k == types.TK_ID) or
+        (k == types.TK_I128) or (k == types.TK_U128) {
         return true
+    }
+    if k == types.TK_FN_TYPE {
+        let fp = usize.from(types.payload_of(tp, u))
+        let ck = tp.fn_types[fp].kind
+        return (ck != types.CLOSURE_OWN_FN) and (ck != types.CLOSURE_OWN_FN_MUT) and (ck != types.CLOSURE_OWN_FN_ONCE)
+    }
+    if k == types.TK_CAP_HANDLER {
+        let sz = emit_native_model.type_size(tp, u)
+        return (sz > 0u64) and (sz <= 131072u64)
     }
     if k == types.TK_ATOMIC {
         let ety = emit_native_model.unwrap_distinct(tp, tp.atomics[usize.from(types.payload_of(tp, u))])
@@ -354,13 +373,13 @@ fn is_lir_agg_d(in tp: types.TypePool, ty: u32, depth: u32) -> bool needs Alloc 
             }
         }
         let sz = emit_native_model.type_size(tp, u)
-        return (sz > 0u64) and (sz <= 4096u64)
+        return (sz > 0u64) and (sz <= 131072u64)
     }
     if k == types.TK_TABLE_ROW {
         let tbl_ty = tp.table_row_targets[usize.from(types.payload_of(tp, u))]
         if !is_lir_agg_d(tp, tbl_ty, depth + 1u32) { return false }
         let sz = emit_native_model.type_size(tp, u)
-        return (sz > 0u64) and (sz <= 4096u64)
+        return (sz > 0u64) and (sz <= 131072u64)
     }
     if k == types.TK_STRUCT {
         if !is_lir_struct_layout_ok(tp, u) { return false }
@@ -372,7 +391,7 @@ fn is_lir_agg_d(in tp: types.TypePool, ty: u32, depth: u32) -> bool needs Alloc 
             }
         }
         let sz = emit_native_model.type_size(tp, u)
-        return (sz > 0u64) and (sz <= 4096u64)
+        return (sz > 0u64) and (sz <= 131072u64)
     }
     if k == types.TK_TUPLE {
         if !is_lir_type_layout_ok(tp, u, 0u32) { return false }
@@ -384,21 +403,21 @@ fn is_lir_agg_d(in tp: types.TypePool, ty: u32, depth: u32) -> bool needs Alloc 
             }
         }
         let sz = emit_native_model.type_size(tp, u)
-        return (sz > 0u64) and (sz <= 4096u64)
+        return (sz > 0u64) and (sz <= 131072u64)
     }
     if k == types.TK_ARRAY {
         if !is_lir_type_layout_ok(tp, u, 0u32) { return false }
         let ety = tp.arrays[usize.from(types.payload_of(tp, u))].elem
         if !is_lir_value_type_d(tp, ety, depth + 1u32) { return false }
         let sz = emit_native_model.type_size(tp, u)
-        return (sz > 0u64) and (sz <= 4096u64)
+        return (sz > 0u64) and (sz <= 131072u64)
     }
     if k == types.TK_OPTION {
         if !is_lir_type_layout_ok(tp, u, 0u32) { return false }
         let inner = tp.options[usize.from(types.payload_of(tp, u))]
         if !is_lir_value_type_d(tp, inner, depth + 1u32) { return false }
         let sz = emit_native_model.type_size(tp, u)
-        return (sz > 0u64) and (sz <= 4096u64)
+        return (sz > 0u64) and (sz <= 131072u64)
     }
     if (k == types.TK_ENUM) and types.enum_has_payload(tp, u) {
         if !is_lir_type_layout_ok(tp, u, 0u32) { return false }
@@ -413,7 +432,7 @@ fn is_lir_agg_d(in tp: types.TypePool, ty: u32, depth: u32) -> bool needs Alloc 
             }
         }
         let sz = emit_native_model.type_size(tp, u)
-        return (sz > 0u64) and (sz <= 4096u64)
+        return (sz > 0u64) and (sz <= 131072u64)
     }
     false
 }
@@ -534,7 +553,7 @@ fn is_lir_ret_pair_type(in tp: types.TypePool, ty: u32, ret_abi: u8) -> bool nee
     if k == types.TK_STRUCT {
         if !is_lir_struct_layout_ok(tp, u) { return false }
         let p = usize.from(types.payload_of(tp, u))
-        if Vec.len(tp.structs[p].fields) != 2usize { return false }
+        if tp.structs[p].is_union or (Vec.len(tp.structs[p].fields) != 2usize) { return false }
         let t0 = tp.structs[p].fields[0usize].ty
         let t1 = tp.structs[p].fields[1usize].ty
         if ret_abi == emit_native_model.RET_ABI_GP2 {
@@ -611,7 +630,9 @@ fn compute_field_path_offset(
             let sp = usize.from(types.payload_of(tp, u))
             if fidx >= Vec.len(tp.structs[sp].fields) { return (false, 0u64, types.TY_ERROR) }
             let sl = types.struct_layout_of(tp, u)
-            off = off + sl.fields[fidx].byte_offset
+            if !tp.structs[sp].is_union {
+                off = off + sl.fields[fidx].byte_offset
+            }
             cur_ty = tp.structs[sp].fields[fidx].ty
         } else if k == types.TK_TUPLE {
             let tpi = usize.from(types.payload_of(tp, u))
@@ -860,6 +881,205 @@ fn type_uses_sync_type(in tp: types.TypePool, ty: u32, depth: u32) -> bool {
     false
 }
 
+// Returns true when a type requires closure, capability handler, FFI, 128-bit int, union, or >4 KiB support.
+fn type_uses_closure_or_ffi_type(in tp: types.TypePool, ty: u32, depth: u32) -> bool needs Alloc {
+    if depth >= 16u32 { return true }
+    let u = emit_native_model.unwrap_distinct(tp, ty)
+    let k = types.kind_of(tp, u)
+    if (k == types.TK_FN_TYPE) or (k == types.TK_CAP_HANDLER) or (k == types.TK_CPTR) or
+        (k == types.TK_CFN) or (k == types.TK_I128) or (k == types.TK_U128) {
+        return true
+    }
+    if emit_native_model.type_size(tp, u) > 4096u64 {
+        return true
+    }
+    if k == types.TK_STRUCT {
+        let sp = usize.from(types.payload_of(tp, u))
+        if tp.structs[sp].is_union {
+            return true
+        }
+        for fi in 0usize..Vec.len(tp.structs[sp].fields) {
+            if type_uses_closure_or_ffi_type(tp, tp.structs[sp].fields[fi].ty, depth + 1u32) {
+                return true
+            }
+        }
+        return false
+    }
+    if k == types.TK_ARRAY {
+        return type_uses_closure_or_ffi_type(tp, tp.arrays[usize.from(types.payload_of(tp, u))].elem, depth + 1u32)
+    }
+    if k == types.TK_TUPLE {
+        let p = usize.from(types.payload_of(tp, u))
+        for i in 0usize..Vec.len(tp.tuples[p].elems) {
+            if type_uses_closure_or_ffi_type(tp, tp.tuples[p].elems[i], depth + 1u32) {
+                return true
+            }
+        }
+        return false
+    }
+    if k == types.TK_OPTION {
+        return type_uses_closure_or_ffi_type(tp, tp.options[usize.from(types.payload_of(tp, u))], depth + 1u32)
+    }
+    if k == types.TK_VIEW_SLICE {
+        return type_uses_closure_or_ffi_type(tp, tp.view_slices[usize.from(types.payload_of(tp, u))].elem, depth + 1u32)
+    }
+    if k == types.TK_VEC {
+        return type_uses_closure_or_ffi_type(tp, tp.vecs[usize.from(types.payload_of(tp, u))], depth + 1u32)
+    }
+    if k == types.TK_TEMP_VEC {
+        return type_uses_closure_or_ffi_type(tp, tp.temp_vecs[usize.from(types.payload_of(tp, u))], depth + 1u32)
+    }
+    if k == types.TK_TABLE {
+        let p = usize.from(types.payload_of(tp, u))
+        for ci in 0usize..Vec.len(tp.tables[p].cols) {
+            if type_uses_closure_or_ffi_type(tp, tp.tables[p].cols[ci].ty, depth + 1u32) {
+                return true
+            }
+        }
+        return false
+    }
+    if k == types.TK_TABLE_ROW {
+        let tbl_ty = tp.table_row_targets[usize.from(types.payload_of(tp, u))]
+        return type_uses_closure_or_ffi_type(tp, tbl_ty, depth + 1u32)
+    }
+    if k == types.TK_ARC_BOX {
+        return type_uses_closure_or_ffi_type(tp, tp.arc_boxes[usize.from(types.payload_of(tp, u))], depth + 1u32)
+    }
+    if k == types.TK_WEAK_BOX {
+        return type_uses_closure_or_ffi_type(tp, tp.weak_boxes[usize.from(types.payload_of(tp, u))], depth + 1u32)
+    }
+    if k == types.TK_WEAK_LOCK {
+        return type_uses_closure_or_ffi_type(tp, tp.weak_locks[usize.from(types.payload_of(tp, u))], depth + 1u32)
+    }
+    if (k == types.TK_ENUM) and types.enum_has_payload(tp, u) {
+        let ep = usize.from(types.payload_of(tp, u))
+        for vi in 0usize..Vec.len(tp.enums[ep].variants) {
+            for pi in 0usize..Vec.len(tp.enums[ep].variants[vi].payloads) {
+                if type_uses_closure_or_ffi_type(tp, tp.enums[ep].variants[vi].payloads[pi], depth + 1u32) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+fn root_has_local_alloc(in g: rvsdg.RvsdgGraph, root_reg: u32, lid: u32) -> bool {
+    var cur = g.region_first_node[usize.from(root_reg)]
+    loop {
+        if cur == rvsdg.INVALID_NODE { break }
+        let ci = usize.from(cur)
+        if (g.node_ops[ci] == rvsdg.OP_LOCAL_ALLOC) and (g.node_aux[ci] == lid) {
+            return true
+        }
+        cur = g.node_next_in_region[ci]
+    }
+    false
+}
+
+fn fallible_call_ok_err_types(in sr: sema.SemaResult, in g: rvsdg.RvsdgGraph, iv: u32) -> (bool, u32, u32) {
+    let ivi = usize.from(iv)
+    let op = g.node_ops[ivi]
+    if op == rvsdg.OP_CALL {
+        let cfi = usize.from(g.node_aux[ivi])
+        if (cfi < Vec.len(sr.fns)) and (sr.fns[cfi].error_type != types.TY_ERROR) {
+            return (true, sr.fns[cfi].return_type, sr.fns[cfi].error_type)
+        }
+        return (false, types.TY_ERROR, types.TY_ERROR)
+    }
+    if op == rvsdg.OP_CLOSURE_CALL {
+        let fn_ty = emit_native_model.unwrap_distinct(sr.types, g.node_aux[ivi])
+        if types.kind_of(sr.types, fn_ty) == types.TK_FN_TYPE {
+            let fp = usize.from(types.payload_of(sr.types, fn_ty))
+            let err_t = sr.types.fn_types[fp].error_type
+            if err_t != types.TY_ERROR {
+                return (true, sr.types.fn_types[fp].ret_type, err_t)
+            }
+        }
+        return (false, types.TY_ERROR, types.TY_ERROR)
+    }
+    if op == rvsdg.OP_CAP_CALL {
+        let cc_i = usize.from(g.node_aux[ivi])
+        if cc_i < Vec.len(sr.cap_calls) {
+            let cc = sr.cap_calls[cc_i]
+            let ci = usize.from(cc.cap_id)
+            let mi = usize.from(cc.method_idx)
+            if (ci < Vec.len(sr.caps)) and (mi < Vec.len(sr.caps[ci].methods)) {
+                let err_t = sr.caps[ci].methods[mi].error_type
+                if err_t != types.TY_ERROR {
+                    return (true, sr.caps[ci].methods[mi].return_type, err_t)
+                }
+            }
+        }
+        return (false, types.TY_ERROR, types.TY_ERROR)
+    }
+    (false, types.TY_ERROR, types.TY_ERROR)
+}
+
+fn is_const_val_materializable(in sr: sema.SemaResult, val_idx: u32, ty: u32, depth: u32) -> bool {
+    if depth >= 16u32 { return false }
+    if usize.from(val_idx) >= Vec.len(sr.const_vals) { return false }
+    let cv = sr.const_vals[usize.from(val_idx)]
+    let u = emit_native_model.unwrap_distinct(sr.types, ty)
+    let k = types.kind_of(sr.types, u)
+    if (cv.kind == sema.CV_ZEROED) or (cv.kind == sema.CV_BOOL) or (cv.kind == sema.CV_SIGNED) or
+        (cv.kind == sema.CV_UNSIGNED) or (cv.kind == sema.CV_FLOAT) or (cv.kind == sema.CV_ENUM) or
+        (cv.kind == sema.CV_STR) or (cv.kind == sema.CV_EMBED) {
+        return true
+    }
+    if (cv.kind == sema.CV_CAP_HANDLER) and (depth == 0u32) {
+        let mn = usize.from(cv.elem_count)
+        for mi in 0usize..mn {
+            let ev = usize.from(sr.const_elems[usize.from(cv.elem_start) + mi])
+            if ev >= Vec.len(sr.const_vals) { return false }
+            let mcv = sr.const_vals[ev]
+            if mcv.kind == sema.CV_FN_REF {
+                let fidx = usize.from(mcv.unsigned_val)
+                if (fidx >= Vec.len(sr.fns)) or sr.fns[fidx].is_extern_c or (!sr.fns[fidx].has_body) {
+                    return false
+                }
+            } else if mcv.kind == sema.CV_LAMBDA_REF {
+                if usize.from(mcv.unsigned_val) >= Vec.len(sr.lambdas) {
+                    return false
+                }
+            } else {
+                return false
+            }
+        }
+        return true
+    }
+    if (cv.kind == sema.CV_ARRAY) and (k == types.TK_ARRAY) {
+        let et = sr.types.arrays[usize.from(types.payload_of(sr.types, u))].elem
+        for i in 0u32..cv.elem_count {
+            let ev = sr.const_elems[usize.from(cv.elem_start + i)]
+            if !is_const_val_materializable(sr, ev, et, depth + 1u32) { return false }
+        }
+        return true
+    }
+    if (cv.kind == sema.CV_STRUCT) and (k == types.TK_STRUCT) {
+        let sp = usize.from(types.payload_of(sr.types, u))
+        if sr.types.structs[sp].is_union or (sr.types.structs[sp].layout_kind == types.LAYOUT_PACKED) { return false }
+        let fc = Vec.len(sr.types.structs[sp].fields)
+        if usize.from(cv.elem_count) > fc { return false }
+        for i in 0usize..usize.from(cv.elem_count) {
+            let ev = sr.const_elems[usize.from(cv.elem_start) + i]
+            if !is_const_val_materializable(sr, ev, sr.types.structs[sp].fields[i].ty, depth + 1u32) { return false }
+        }
+        return true
+    }
+    if (cv.kind == sema.CV_TUPLE) and (k == types.TK_TUPLE) {
+        let tp_i = usize.from(types.payload_of(sr.types, u))
+        let ec = Vec.len(sr.types.tuples[tp_i].elems)
+        if usize.from(cv.elem_count) > ec { return false }
+        for i in 0usize..usize.from(cv.elem_count) {
+            let ev = sr.const_elems[usize.from(cv.elem_start) + i]
+            if !is_const_val_materializable(sr, ev, sr.types.tuples[tp_i].elems[i], depth + 1u32) { return false }
+        }
+        return true
+    }
+    false
+}
+
 fn is_node_tail_pos(
     in g: rvsdg.RvsdgGraph,
     in tp: types.TypePool,
@@ -1076,6 +1296,7 @@ fn is_supported_fn_signature(in ctx: LirTargetContext, in sr: sema.SemaResult, f
     if (!ctx.allow_sys_and_builtins) and type_uses_sys_only_type(sr.types, rty, 0u32) { return false }
     if (!ctx.allow_simd) and type_uses_simd_type(sr.types, rty, 0u32) { return false }
     if (!ctx.allow_sync_ops) and type_uses_sync_type(sr.types, rty, 0u32) { return false }
+    if (!ctx.allow_closures_and_ffi) and type_uses_closure_or_ffi_type(sr.types, rty, 0u32) { return false }
     if (!ctx.allow_drop_and_rt_ops) and types.needs_drop(sr.types, rty) { return false }
     if (!ctx.allow_table_fmt_scratch) and type_uses_table_or_scratch(sr.types, rty, 0u32) { return false }
     if ety != types.TY_ERROR {
@@ -1084,6 +1305,7 @@ fn is_supported_fn_signature(in ctx: LirTargetContext, in sr: sema.SemaResult, f
         if (!ctx.allow_sys_and_builtins) and type_uses_sys_only_type(sr.types, eu, 0u32) { return false }
         if (!ctx.allow_simd) and type_uses_simd_type(sr.types, eu, 0u32) { return false }
         if (!ctx.allow_sync_ops) and type_uses_sync_type(sr.types, eu, 0u32) { return false }
+        if (!ctx.allow_closures_and_ffi) and type_uses_closure_or_ffi_type(sr.types, eu, 0u32) { return false }
         if (!ctx.allow_drop_and_rt_ops) and types.needs_drop(sr.types, eu) { return false }
         if (!ctx.allow_table_fmt_scratch) and type_uses_table_or_scratch(sr.types, eu, 0u32) { return false }
         let rabi = ctx_fn_ret_abi_of(ctx, fidx)
@@ -1099,6 +1321,7 @@ fn is_supported_fn_signature(in ctx: LirTargetContext, in sr: sema.SemaResult, f
         if (!ctx.allow_sys_and_builtins) and type_uses_sys_only_type(sr.types, pty, 0u32) { return false }
         if (!ctx.allow_simd) and type_uses_simd_type(sr.types, pty, 0u32) { return false }
         if (!ctx.allow_sync_ops) and type_uses_sync_type(sr.types, pty, 0u32) { return false }
+        if (!ctx.allow_closures_and_ffi) and type_uses_closure_or_ffi_type(sr.types, pty, 0u32) { return false }
         if (!ctx.allow_table_fmt_scratch) and type_uses_table_or_scratch(sr.types, pty, 0u32) { return false }
         if (p.mode == types.PARAM_INOUT) or ((p.mode != types.PARAM_MOVE) and types.is_interior_mut(sr.types, pty)) {
             if is_lir_scalar(sr.types, pty) or is_lir_slice(sr.types, pty) or is_lir_borrowed_agg_type(sr.types, pty) {
@@ -1164,7 +1387,8 @@ fn region_has_calls(in g: rvsdg.RvsdgGraph, reg: u32) -> bool {
         if cur == rvsdg.INVALID_NODE { break }
         let ci = usize.from(cur)
         let op = g.node_ops[ci]
-        if op == rvsdg.OP_CALL { return true }
+        if (op == rvsdg.OP_CALL) or (op == rvsdg.OP_CLOSURE_CALL) or (op == rvsdg.OP_CAP_CALL) or
+            (op == rvsdg.OP_CABI_CALL) or (op == rvsdg.OP_RNG_OP) or (op == rvsdg.OP_CSTR_OP) { return true }
         if (op == rvsdg.OP_GAMMA) or (op == rvsdg.OP_SWITCH) or (op == rvsdg.OP_WEAK_LOCK) {
             let greg = g.node_aux[ci]
             let ss = usize.from(g.region_sub_start[usize.from(greg)])
@@ -1174,7 +1398,7 @@ fn region_has_calls(in g: rvsdg.RvsdgGraph, reg: u32) -> bool {
             }
         } else if (op == rvsdg.OP_THETA) or (op == rvsdg.OP_CATCH) or (op == rvsdg.OP_SCOPE) or
             (op == rvsdg.OP_DEFER) or (op == rvsdg.OP_ERRDEFER) or (op == rvsdg.OP_WITH_ALLOC) or
-            (op == rvsdg.OP_WITH_SCRATCH) or (op == rvsdg.OP_ARC_WITH) {
+            (op == rvsdg.OP_WITH_SCRATCH) or (op == rvsdg.OP_WITH_CAP) or (op == rvsdg.OP_ARC_WITH) {
             if region_has_calls(g, g.node_aux[ci]) { return true }
         }
         cur = g.node_next_in_region[ci]
@@ -1199,7 +1423,8 @@ fn collect_tail_callees_in_region(in g: rvsdg.RvsdgGraph, reg: u32, in_tail: boo
         if op == rvsdg.OP_OPAQUE_STMT {
             return true
         }
-        if (op == rvsdg.OP_OPAQUE_EXPR) and in_tail and (cur == r_res) {
+        if ((op == rvsdg.OP_OPAQUE_EXPR) or (op == rvsdg.OP_CLOSURE_CALL) or (op == rvsdg.OP_CAP_CALL) or
+            (op == rvsdg.OP_CABI_CALL)) and in_tail and (cur == r_res) {
             return true
         }
         if (op == rvsdg.OP_CALL) and in_tail and (cur == r_res) {
@@ -1211,7 +1436,8 @@ fn collect_tail_callees_in_region(in g: rvsdg.RvsdgGraph, reg: u32, in_tail: boo
                 let rv_op = g.node_ops[rv_i]
                 if rv_op == rvsdg.OP_CALL {
                     Vec.push(inout out_callees, usize.from(g.node_aux[rv_i]))
-                } else if rv_op == rvsdg.OP_OPAQUE_EXPR {
+                } else if (rv_op == rvsdg.OP_OPAQUE_EXPR) or (rv_op == rvsdg.OP_CLOSURE_CALL) or
+                    (rv_op == rvsdg.OP_CAP_CALL) or (rv_op == rvsdg.OP_CABI_CALL) {
                     return true
                 } else if (rv_op == rvsdg.OP_GAMMA) or (rv_op == rvsdg.OP_SWITCH) {
                     let greg = g.node_aux[rv_i]
@@ -1223,7 +1449,7 @@ fn collect_tail_callees_in_region(in g: rvsdg.RvsdgGraph, reg: u32, in_tail: boo
                         }
                     }
                 } else if (rv_op == rvsdg.OP_CATCH) or (rv_op == rvsdg.OP_SCOPE) or (rv_op == rvsdg.OP_WITH_ALLOC) or
-                    (rv_op == rvsdg.OP_WITH_SCRATCH) {
+                    (rv_op == rvsdg.OP_WITH_SCRATCH) or (rv_op == rvsdg.OP_WITH_CAP) {
                     if collect_tail_callees_in_region(g, g.node_aux[rv_i], true, inout out_callees) {
                         return true
                     }
@@ -1249,7 +1475,7 @@ fn collect_tail_callees_in_region(in g: rvsdg.RvsdgGraph, reg: u32, in_tail: boo
                 }
             }
         } else if (op == rvsdg.OP_THETA) or (op == rvsdg.OP_DEFER) or (op == rvsdg.OP_ERRDEFER) or
-            (op == rvsdg.OP_ARC_WITH) {
+            (op == rvsdg.OP_ARC_WITH) or (op == rvsdg.OP_WITH_CAP) {
             let treg = g.node_aux[ci]
             if collect_tail_callees_in_region(g, treg, false, inout out_callees) {
                 return true
@@ -1385,6 +1611,10 @@ fn gate_check_region(
             gc.ok = false
             return
         }
+        if (!ctx.allow_closures_and_ffi) and type_uses_closure_or_ffi_type(sr.types, ty, 0u32) {
+            gc.ok = false
+            return
+        }
         if op == rvsdg.OP_LOCAL_REF {
             let lid = g.node_aux[ci]
             let fp_start = u32.trunc(g.node_imm_u64[ci])
@@ -1412,9 +1642,13 @@ fn gate_check_region(
         }
         if op == rvsdg.OP_CONST_ADDR {
             let cidx = usize.from(g.node_aux[ci])
-            if (cidx >= Slice.len(ctx.const_rodata_offs)) or (ctx.const_rodata_offs[cidx] == 0xFFFFFFFFu32) {
-                gc.ok = false
-                return
+            let in_rodata = (cidx < Slice.len(ctx.const_rodata_offs)) and (ctx.const_rodata_offs[cidx] != 0xFFFFFFFFu32)
+            if !in_rodata {
+                if (!ctx.allow_closures_and_ffi) or (cidx >= Vec.len(sr.consts)) or
+                    (!is_const_val_materializable(sr, sr.consts[cidx].val_idx, sr.consts[cidx].ty, 0u32)) {
+                    gc.ok = false
+                    return
+                }
             }
             if !is_lir_byval_agg(sr.types, ty) {
                 gc.ok = false
@@ -1424,7 +1658,8 @@ fn gate_check_region(
             continue
         }
         if (op == rvsdg.OP_CONST_INT) or (op == rvsdg.OP_CONST_BOOL) {
-            if !is_lir_scalar_gp(sr.types, ty) {
+            let ok_i128 = (op == rvsdg.OP_CONST_INT) and ctx.allow_closures_and_ffi and emit_native_model.is_int128(sr.types, u_ty)
+            if (!is_lir_scalar_gp(sr.types, ty)) and (!ok_i128) {
                 gc.ok = false
                 return
             }
@@ -1527,7 +1762,26 @@ fn gate_check_region(
             (op == rvsdg.OP_BIT_AND) or (op == rvsdg.OP_BIT_OR) or (op == rvsdg.OP_BIT_XOR) or
             (op == rvsdg.OP_LOG_AND) or (op == rvsdg.OP_LOG_OR) or
             (op == rvsdg.OP_SHL) or (op == rvsdg.OP_SHR) {
-            if (ic != 2u32) or (!is_lir_scalar(sr.types, ty)) {
+            if ic != 2u32 {
+                gc.ok = false
+                return
+            }
+            if ctx.allow_closures_and_ffi and emit_native_model.is_int128(sr.types, ty) {
+                if (op == rvsdg.OP_LOG_AND) or (op == rvsdg.OP_LOG_OR) {
+                    gc.ok = false
+                    return
+                }
+                let lt = emit_native_model.unwrap_distinct(sr.types, g.node_types[usize.from(g.input_pool[is_])])
+                let rt = emit_native_model.unwrap_distinct(sr.types, g.node_types[usize.from(g.input_pool[is_ + 1usize])])
+                let ok_rhs = (rt == u_ty) or (((op == rvsdg.OP_SHL) or (op == rvsdg.OP_SHR)) and is_lir_scalar_gp(sr.types, rt))
+                if (lt != u_ty) or (!ok_rhs) {
+                    gc.ok = false
+                    return
+                }
+                cur = g.node_next_in_region[ci]
+                continue
+            }
+            if !is_lir_scalar(sr.types, ty) {
                 gc.ok = false
                 return
             }
@@ -1587,12 +1841,13 @@ fn gate_check_region(
             let rk = types.kind_of(sr.types, rt)
             let is_str_or_id_eq = ctx.allow_table_fmt_scratch and ((op == rvsdg.OP_EQ) or (op == rvsdg.OP_NE)) and
                 (((lk == types.TK_STR) and (rk == types.TK_STR)) or ((lk == types.TK_ID) and (rk == types.TK_ID)))
+            let is_i128_cmp = ctx.allow_closures_and_ffi and emit_native_model.is_int128(sr.types, lt) and (lt == rt)
             if is_lir_simd_vec(sr.types, lt) {
                 if (!ctx.allow_simd) or ((op != rvsdg.OP_EQ) and (op != rvsdg.OP_NE)) or (lt != rt) {
                     gc.ok = false
                     return
                 }
-            } else if (!is_lir_scalar(sr.types, lt)) and (!is_str_or_id_eq) {
+            } else if (!is_lir_scalar(sr.types, lt)) and (!is_str_or_id_eq) and (!is_i128_cmp) {
                 gc.ok = false
                 return
             }
@@ -1600,7 +1855,19 @@ fn gate_check_region(
             continue
         }
         if (op == rvsdg.OP_NEG) or (op == rvsdg.OP_NOT) or (op == rvsdg.OP_BIT_NOT) {
-            if (ic != 1u32) or (!is_lir_scalar(sr.types, ty)) {
+            if ic != 1u32 {
+                gc.ok = false
+                return
+            }
+            if ctx.allow_closures_and_ffi and emit_native_model.is_int128(sr.types, ty) {
+                if (op != rvsdg.OP_NEG) and (op != rvsdg.OP_BIT_NOT) {
+                    gc.ok = false
+                    return
+                }
+                cur = g.node_next_in_region[ci]
+                continue
+            }
+            if !is_lir_scalar(sr.types, ty) {
                 gc.ok = false
                 return
             }
@@ -1653,9 +1920,21 @@ fn gate_check_region(
             let st = g.node_types[usize.from(g.input_pool[is_])]
             let dst_simd = is_lir_simd_vec(sr.types, ty)
             let src_simd = is_lir_simd_vec(sr.types, st)
+            let dst_i128 = emit_native_model.is_int128(sr.types, ty)
+            let src_i128 = emit_native_model.is_int128(sr.types, st)
             if dst_simd or src_simd {
                 if (op != rvsdg.OP_BITCAST) or (!ctx.allow_simd) or (!dst_simd) or (!src_simd) or
                     (is_lir_simd_128(sr.types, ty) != is_lir_simd_128(sr.types, st)) {
+                    gc.ok = false
+                    return
+                }
+            } else if dst_i128 or src_i128 {
+                let ok_c128 = ctx.allow_closures_and_ffi and (
+                    (src_i128 and dst_i128 and ((op == rvsdg.OP_CAST_TRUNC) or (op == rvsdg.OP_BITCAST))) or
+                        (src_i128 and is_lir_scalar_gp(sr.types, ty) and (op == rvsdg.OP_CAST_TRUNC)) or
+                        (is_lir_scalar_gp(sr.types, st) and dst_i128 and (op == rvsdg.OP_CAST_FROM))
+                )
+                if !ok_c128 {
                     gc.ok = false
                     return
                 }
@@ -2120,8 +2399,10 @@ fn gate_check_region(
         }
         if op == rvsdg.OP_INT_MUL_WIDE {
             let src_ty = emit_native_model.unwrap_distinct(sr.types, g.node_aux[ci])
-            if (!ctx.allow_sys_and_builtins) or (ic != 2u32) or
-                (!is_lir_scalar_gp(sr.types, src_ty)) or (!is_lir_scalar_gp(sr.types, ty)) {
+            let ok_dst = is_lir_scalar_gp(sr.types, ty) or
+                (ctx.allow_closures_and_ffi and emit_native_model.is_int128(sr.types, ty) and
+                    ((types.kind_of(sr.types, src_ty) == types.TK_U64) or (types.kind_of(sr.types, src_ty) == types.TK_I64)))
+            if (!ctx.allow_sys_and_builtins) or (ic != 2u32) or (!is_lir_scalar_gp(sr.types, src_ty)) or (!ok_dst) {
                 gc.ok = false
                 return
             }
@@ -2629,6 +2910,15 @@ fn gate_check_region(
                 gc.ok = false
                 return
             }
+            if (op == rvsdg.OP_STRUCT_CONSTRUCT) and (types.kind_of(sr.types, u_ty) == types.TK_STRUCT) {
+                let sp = usize.from(types.payload_of(sr.types, u_ty))
+                if sr.types.structs[sp].is_union {
+                    if (g.node_aux2[ci] != 0u32) and (usize.from(g.node_aux[ci]) >= Vec.len(sr.types.structs[sp].fields)) {
+                        gc.ok = false
+                        return
+                    }
+                }
+            }
             for ki in 0usize..usize.from(ic) {
                 let ft = g.node_types[usize.from(g.input_pool[is_ + ki])]
                 if !is_lir_value_type(sr.types, ft) {
@@ -2857,12 +3147,19 @@ fn gate_check_region(
             let is_cyclic_tail = call_in_tail and
                 (sr.fns[callee_fi].error_type == types.TY_ERROR) and
                 is_tail_call_in_cycle(ctx, g, rm, sr, callee_fi, gc.fn_idx)
-            if is_marked_tco or is_cyclic_tail {
+            if is_marked_tco {
                 if local_cleanups or (!call_in_tail) or (!can_lir_tailcall_call(ctx, g, gc, sr, cur, gc.fn_idx, callee_fi)) {
                     gc.ok = false
                     return
                 }
                 vec_add_unique_u32(inout gc.tailcall_nodes, cur)
+            } else if is_cyclic_tail {
+                if (!local_cleanups) and can_lir_tailcall_call(ctx, g, gc, sr, cur, gc.fn_idx, callee_fi) {
+                    vec_add_unique_u32(inout gc.tailcall_nodes, cur)
+                } else if !ctx.allow_closures_and_ffi {
+                    gc.ok = false
+                    return
+                }
             }
             let expected_args = Vec.len(sr.fns[callee_fi].params)
             if usize.from(ic) != (1usize + expected_args) {
@@ -2891,16 +3188,14 @@ fn gate_check_region(
                 return
             }
             let iv = g.input_pool[is_ + 1usize]
-            if g.node_ops[usize.from(iv)] != rvsdg.OP_CALL {
+            let iv_op = g.node_ops[usize.from(iv)]
+            if (iv_op != rvsdg.OP_CALL) and
+                ((!ctx.allow_closures_and_ffi) or ((iv_op != rvsdg.OP_CLOSURE_CALL) and (iv_op != rvsdg.OP_CAP_CALL))) {
                 gc.ok = false
                 return
             }
-            let cfi = usize.from(g.node_aux[usize.from(iv)])
-            if (cfi >= Vec.len(sr.fns)) or (sr.fns[cfi].error_type == types.TY_ERROR) {
-                gc.ok = false
-                return
-            }
-            if emit_native_model.unwrap_distinct(sr.types, sr.fns[cfi].error_type) != emit_native_model.unwrap_distinct(sr.types, gc.fn_err_ty) {
+            let (fok, _, c_err_ty) = fallible_call_ok_err_types(sr, g, iv)
+            if (!fok) or (emit_native_model.unwrap_distinct(sr.types, c_err_ty) != emit_native_model.unwrap_distinct(sr.types, gc.fn_err_ty)) {
                 gc.ok = false
                 return
             }
@@ -2913,12 +3208,14 @@ fn gate_check_region(
                 return
             }
             let iv = g.input_pool[is_ + 1usize]
-            if g.node_ops[usize.from(iv)] != rvsdg.OP_CALL {
+            let iv_op = g.node_ops[usize.from(iv)]
+            if (iv_op != rvsdg.OP_CALL) and
+                ((!ctx.allow_closures_and_ffi) or ((iv_op != rvsdg.OP_CLOSURE_CALL) and (iv_op != rvsdg.OP_CAP_CALL))) {
                 gc.ok = false
                 return
             }
-            let cfi = usize.from(g.node_aux[usize.from(iv)])
-            if (cfi >= Vec.len(sr.fns)) or (sr.fns[cfi].error_type == types.TY_ERROR) {
+            let (fok, _, _) = fallible_call_ok_err_types(sr, g, iv)
+            if !fok {
                 gc.ok = false
                 return
             }
@@ -2956,11 +3253,12 @@ fn gate_check_region(
                 let rv = g.input_pool[is_ + 1usize]
                 if (g.node_ops[usize.from(rv)] == rvsdg.OP_CALL) and (gc.fn_err_ty == types.TY_ERROR) and
                     is_tail_call_in_cycle(ctx, g, rm, sr, usize.from(g.node_aux[usize.from(rv)]), gc.fn_idx) {
-                    if local_cleanups or (!can_lir_tailcall_call(ctx, g, gc, sr, rv, gc.fn_idx, usize.from(g.node_aux[usize.from(rv)]))) {
+                    if (!local_cleanups) and can_lir_tailcall_call(ctx, g, gc, sr, rv, gc.fn_idx, usize.from(g.node_aux[usize.from(rv)])) {
+                        vec_add_unique_u32(inout gc.tailcall_nodes, rv)
+                    } else if !ctx.allow_closures_and_ffi {
                         gc.ok = false
                         return
                     }
-                    vec_add_unique_u32(inout gc.tailcall_nodes, rv)
                 }
             }
             cur = g.node_next_in_region[ci]
@@ -3280,6 +3578,355 @@ fn gate_check_region(
             cur = g.node_next_in_region[ci]
             continue
         }
+        if op == rvsdg.OP_FN_REF {
+            let fidx = usize.from(g.node_aux[ci])
+            if (!ctx.allow_closures_and_ffi) or (ic != 0u32) or (types.kind_of(sr.types, u_ty) != types.TK_FN_TYPE) or
+                (fidx >= Vec.len(sr.fns)) or sr.fns[fidx].is_extern_c or (!sr.fns[fidx].has_body) {
+                gc.ok = false
+                return
+            }
+            cur = g.node_next_in_region[ci]
+            continue
+        }
+        if op == rvsdg.OP_LAMBDA {
+            let lam_id = usize.from(g.node_aux[ci])
+            if (!ctx.allow_closures_and_ffi) or (ic != 1u32) or (types.kind_of(sr.types, u_ty) != types.TK_FN_TYPE) or
+                (lam_id >= Vec.len(sr.lambdas)) {
+                gc.ok = false
+                return
+            }
+            let fp = usize.from(types.payload_of(sr.types, u_ty))
+            let ck = sr.types.fn_types[fp].kind
+            if (ck == types.CLOSURE_OWN_FN) or (ck == types.CLOSURE_OWN_FN_MUT) or (ck == types.CLOSURE_OWN_FN_ONCE) {
+                gc.ok = false
+                return
+            }
+            let cap_lids = captures.collect_lambda_capture_locals(pool, sr, lam_id)
+            for ci_cap in 0usize..Vec.len(cap_lids) {
+                let clid = cap_lids[ci_cap]
+                let has_alloc = root_has_local_alloc(g, gc.root_region, clid)
+                let is_in_agg = vec_find_u32(gc.in_agg_lids, clid) < Vec.len(gc.in_agg_lids)
+                let is_iop = vec_find_u32(gc.inout_ptr_lids, clid) < Vec.len(gc.inout_ptr_lids)
+                let ios_idx = vec_find_u32(gc.inout_slice_lids, clid)
+                let is_ios = ios_idx < Vec.len(gc.inout_slice_lids)
+                if (!has_alloc) and (!is_in_agg) and (!is_iop) and (!is_ios) {
+                    gc.ok = false
+                    return
+                }
+                vec_add_unique_u32(inout gc.addr_taken_lids, clid)
+                if is_in_agg {
+                    vec_add_unique_u32(inout gc.inout_ptr_lids, clid)
+                }
+                if is_ios {
+                    gc.inout_slice_reassigned[ios_idx] = 1u8
+                }
+            }
+            cur = g.node_next_in_region[ci]
+            continue
+        }
+        if op == rvsdg.OP_CLOSURE_CALL {
+            let fn_ty = emit_native_model.unwrap_distinct(sr.types, g.node_aux[ci])
+            if (!ctx.allow_closures_and_ffi) or (ic < 2u32) or (types.kind_of(sr.types, fn_ty) != types.TK_FN_TYPE) {
+                gc.ok = false
+                return
+            }
+            let fp = usize.from(types.payload_of(sr.types, fn_ty))
+            let ck = sr.types.fn_types[fp].kind
+            if (ck == types.CLOSURE_OWN_FN) or (ck == types.CLOSURE_OWN_FN_MUT) or (ck == types.CLOSURE_OWN_FN_ONCE) {
+                gc.ok = false
+                return
+            }
+            let pcnt = Vec.len(sr.types.fn_types[fp].param_types)
+            if usize.from(ic) != (2usize + pcnt) {
+                gc.ok = false
+                return
+            }
+            let rty = emit_native_model.unwrap_distinct(sr.types, sr.types.fn_types[fp].ret_type)
+            let ferr = sr.types.fn_types[fp].error_type
+            if (!is_lir_value_type(sr.types, rty)) or
+                ((ferr != types.TY_ERROR) and (!is_lir_value_type(sr.types, ferr))) {
+                gc.ok = false
+                return
+            }
+            for pi in 0usize..pcnt {
+                let pty = emit_native_model.unwrap_distinct(sr.types, sr.types.fn_types[fp].param_types[pi])
+                let pmode = if pi < Vec.len(sr.types.fn_types[fp].param_modes) {
+                    sr.types.fn_types[fp].param_modes[pi]
+                } else {
+                    types.PARAM_IN
+                }
+                if emit_native_model.is_unit_or_never(sr.types, pty) { continue }
+                if (!is_lir_value_type(sr.types, pty)) and (!is_lir_borrowed_agg_type(sr.types, pty)) {
+                    gc.ok = false
+                    return
+                }
+                if (pmode != types.PARAM_INOUT) and (!emit_native_model.is_native_param_by_ptr(sr.types, pty, pmode)) and
+                    emit_native_model.is_aggregate(sr.types, pty) and (!is_lir_value_type(sr.types, pty)) {
+                    gc.ok = false
+                    return
+                }
+            }
+            cur = g.node_next_in_region[ci]
+            continue
+        }
+        if op == rvsdg.OP_CAP_HANDLER {
+            let cid = usize.from(g.node_aux[ci])
+            if (!ctx.allow_closures_and_ffi) or (cid >= Vec.len(sr.caps)) or
+                (types.kind_of(sr.types, u_ty) != types.TK_CAP_HANDLER) or
+                (usize.from(ic) != (1usize + Vec.len(sr.caps[cid].methods))) {
+                gc.ok = false
+                return
+            }
+            cur = g.node_next_in_region[ci]
+            continue
+        }
+        if op == rvsdg.OP_CAP_CALL {
+            let cc_i = usize.from(g.node_aux[ci])
+            if (!ctx.allow_closures_and_ffi) or (ic < 1u32) or (cc_i >= Vec.len(sr.cap_calls)) {
+                gc.ok = false
+                return
+            }
+            let cc = sr.cap_calls[cc_i]
+            let cid = usize.from(cc.cap_id)
+            let mi = usize.from(cc.method_idx)
+            if (cc.cap_id == sema.CAP_CLOCK) or (cc.cap_id == sema.CAP_RNG) {
+                if (ic != 1u32) or (!is_lir_scalar_gp(sr.types, ty)) {
+                    gc.ok = false
+                    return
+                }
+                cur = g.node_next_in_region[ci]
+                continue
+            }
+            if (cid >= Vec.len(sr.caps)) or sr.caps[cid].is_builtin or (mi >= Vec.len(sr.caps[cid].methods)) {
+                gc.ok = false
+                return
+            }
+            if sr.caps[cid].is_par and ctx.need_mt_tls {
+                gc.ok = false
+                return
+            }
+            let pcnt = Vec.len(sr.caps[cid].methods[mi].params)
+            if usize.from(ic) != (1usize + pcnt) {
+                gc.ok = false
+                return
+            }
+            let rty = emit_native_model.unwrap_distinct(sr.types, sr.caps[cid].methods[mi].return_type)
+            let ferr = sr.caps[cid].methods[mi].error_type
+            if (!is_lir_value_type(sr.types, rty)) or
+                ((ferr != types.TY_ERROR) and (!is_lir_value_type(sr.types, ferr))) {
+                gc.ok = false
+                return
+            }
+            for pi in 0usize..pcnt {
+                let pty = emit_native_model.unwrap_distinct(sr.types, sr.caps[cid].methods[mi].params[pi].ty)
+                if emit_native_model.is_unit_or_never(sr.types, pty) { continue }
+                if (!is_lir_value_type(sr.types, pty)) and (!is_lir_borrowed_agg_type(sr.types, pty)) {
+                    gc.ok = false
+                    return
+                }
+            }
+            cur = g.node_next_in_region[ci]
+            continue
+        }
+        if op == rvsdg.OP_RNG_OP {
+            let sub = g.node_aux[ci]
+            if (!ctx.allow_closures_and_ffi) or (sub > sema.RNG_OP_FILL_BYTES) {
+                gc.ok = false
+                return
+            }
+            if ((sub == sema.RNG_OP_NEXT_BOOL) or (sub == sema.RNG_OP_NEXT_F64)) and (ic != 1u32) {
+                gc.ok = false
+                return
+            }
+            if (sub == sema.RNG_OP_RANGE_U64) and ((ic != 2u32) or (!is_lir_scalar_gp(sr.types, g.node_types[usize.from(g.input_pool[is_ + 1usize])]))) {
+                gc.ok = false
+                return
+            }
+            if ((sub == sema.RNG_OP_UNIFORM_U64) or (sub == sema.RNG_OP_UNIFORM_I64)) and ((ic != 3u32) or
+                (!is_lir_scalar_gp(sr.types, g.node_types[usize.from(g.input_pool[is_ + 1usize])])) or
+                (!is_lir_scalar_gp(sr.types, g.node_types[usize.from(g.input_pool[is_ + 2usize])]))) {
+                gc.ok = false
+                return
+            }
+            if (sub == sema.RNG_OP_FILL_BYTES) and ((ic != 2u32) or
+                (!is_lir_slice(sr.types, g.node_types[usize.from(g.input_pool[is_ + 1usize])]) and
+                    !is_lir_array(sr.types, g.node_types[usize.from(g.input_pool[is_ + 1usize])]) and
+                    !is_lir_vec_or_temp(sr.types, g.node_types[usize.from(g.input_pool[is_ + 1usize])]))) {
+                gc.ok = false
+                return
+            }
+            cur = g.node_next_in_region[ci]
+            continue
+        }
+        if op == rvsdg.OP_WITH_CAP {
+            let cid = g.node_aux2[ci]
+            if (!ctx.allow_closures_and_ffi) or in_defer or (ic != 2u32) or (usize.from(cid) >= Vec.len(sr.caps)) {
+                gc.ok = false
+                return
+            }
+            if sr.caps[usize.from(cid)].is_builtin and (cid != sema.CAP_CLOCK) and (cid != sema.CAP_RNG) {
+                gc.ok = false
+                return
+            }
+            if sr.caps[usize.from(cid)].is_par and (cid != sema.CAP_CLOCK) and ctx.need_mt_tls {
+                gc.ok = false
+                return
+            }
+            let h_node = g.input_pool[is_ + 1usize]
+            let h_ast = g.node_ast_ids[usize.from(h_node)]
+            if (h_ast != ast.INVALID_NODE) and emit_native_model.node_uses_cap(pool, sr, h_ast, cid) {
+                gc.ok = false
+                return
+            }
+            let wreg = g.node_aux[ci]
+            let is_val = !emit_native_model.is_unit_or_never(sr.types, u_ty)
+            if is_val and ((!is_lir_value_type(sr.types, ty)) or
+                ((g.region_terminates[usize.from(wreg)] == 0u8) and (g.region_result_count[usize.from(wreg)] < 2u32))) {
+                gc.ok = false
+                return
+            }
+            gate_check_region(inout gc, ctx, g, rm, pool, strings, sr, wreg, false, false, true)
+            if !gc.ok { return }
+            cur = g.node_next_in_region[ci]
+            continue
+        }
+        if op == rvsdg.OP_CPTR_OP {
+            let sub = g.node_aux[ci]
+            let pty = emit_native_model.unwrap_distinct(sr.types, g.node_aux2[ci])
+            if (!ctx.allow_closures_and_ffi) or (sub > 6u32) {
+                gc.ok = false
+                return
+            }
+            if (sub == 0u32) and (ic != 1u32) {
+                gc.ok = false
+                return
+            }
+            if ((sub == 1u32) or (sub == 2u32)) and ((ic != 2u32) or (!is_lir_scalar_gp(sr.types, g.node_types[usize.from(g.input_pool[is_ + 1usize])]))) {
+                gc.ok = false
+                return
+            }
+            if ((sub == 3u32) or (sub == 4u32)) and ((ic != 3u32) or
+                (!is_lir_scalar_gp(sr.types, g.node_types[usize.from(g.input_pool[is_ + 1usize])])) or
+                (!is_lir_scalar_gp(sr.types, g.node_types[usize.from(g.input_pool[is_ + 2usize])])) or
+                (!is_lir_type_layout_ok(sr.types, pty, 0u32))) {
+                gc.ok = false
+                return
+            }
+            if (sub == 5u32) and ((ic != 2u32) or
+                (!is_lir_scalar_gp(sr.types, g.node_types[usize.from(g.input_pool[is_ + 1usize])])) or
+                (!is_lir_value_type(sr.types, ty)) or types.needs_drop(sr.types, ty)) {
+                gc.ok = false
+                return
+            }
+            if (sub == 6u32) and ((ic != 3u32) or
+                (!is_lir_scalar_gp(sr.types, g.node_types[usize.from(g.input_pool[is_ + 1usize])])) or
+                (!is_lir_value_type(sr.types, pty)) or types.needs_drop(sr.types, pty)) {
+                gc.ok = false
+                return
+            }
+            cur = g.node_next_in_region[ci]
+            continue
+        }
+        if op == rvsdg.OP_CFN_OP {
+            let sub = g.node_aux[ci]
+            if (!ctx.allow_closures_and_ffi) or (sub > 3u32) {
+                gc.ok = false
+                return
+            }
+            if (sub == 0u32) and ((ic != 1u32) or (usize.from(g.node_aux2[ci]) >= Vec.len(sr.fns))) {
+                gc.ok = false
+                return
+            }
+            if (sub == 1u32) and (ic != 1u32) {
+                gc.ok = false
+                return
+            }
+            if ((sub == 2u32) or (sub == 3u32)) and ((ic != 2u32) or (!is_lir_scalar_gp(sr.types, g.node_types[usize.from(g.input_pool[is_ + 1usize])]))) {
+                gc.ok = false
+                return
+            }
+            cur = g.node_next_in_region[ci]
+            continue
+        }
+        if op == rvsdg.OP_CSTR_OP {
+            let sub = g.node_aux[ci]
+            if (!ctx.allow_closures_and_ffi) or (sub > 3u32) or (ic != 2u32) or
+                (!is_lir_scalar_gp(sr.types, g.node_types[usize.from(g.input_pool[is_ + 1usize])])) or
+                (!is_lir_value_type(sr.types, ty)) {
+                gc.ok = false
+                return
+            }
+            cur = g.node_next_in_region[ci]
+            continue
+        }
+        if op == rvsdg.OP_CABI_CALL {
+            let is_ind = g.node_imm_u64[ci] != 0u64
+            if (!ctx.allow_closures_and_ffi) or (!is_lir_value_type(sr.types, ty)) or types.needs_drop(sr.types, ty) or
+                is_lir_simd_256(sr.types, ty) {
+                gc.ok = false
+                return
+            }
+            if !is_ind {
+                let fidx = usize.from(g.node_aux[ci])
+                if (fidx >= Vec.len(sr.fns)) or (!sr.fns[fidx].is_extern_c) or
+                    (fidx >= Slice.len(ctx.extern_got_index)) or (ctx.extern_got_index[fidx] == 0xFFFFFFFFu32) {
+                    gc.ok = false
+                    return
+                }
+                let pc = Vec.len(sr.fns[fidx].params)
+                let arg_cnt = if ic >= 1u32 { usize.from(ic) - 1usize } else { 0usize }
+                let is_variadic = sr.fns[fidx].extern_variadic_after > 0u32
+                if (ic < 1u32) or (arg_cnt < pc) or ((!is_variadic) and (arg_cnt != pc)) {
+                    gc.ok = false
+                    return
+                }
+                for ai in 0usize..arg_cnt {
+                    let an = g.input_pool[is_ + 1usize + ai]
+                    let aty = emit_native_model.unwrap_distinct(sr.types, g.node_types[usize.from(an)])
+                    if ai < pc {
+                        let pty = emit_native_model.unwrap_distinct(sr.types, sr.fns[fidx].params[ai].ty)
+                        let pm = sr.fns[fidx].params[ai].mode
+                        if types.is_param_passed_by_ptr(sr.types, pty, pm) {
+                            continue
+                        }
+                        if (!is_lir_value_type(sr.types, pty)) or types.needs_drop(sr.types, pty) or
+                            is_lir_simd_256(sr.types, pty) {
+                            gc.ok = false
+                            return
+                        }
+                    } else {
+                        if (!is_lir_scalar_gp(sr.types, aty)) and (!is_lir_scalar_float(sr.types, aty)) and
+                            (!is_lir_simd_128(sr.types, aty)) {
+                            gc.ok = false
+                            return
+                        }
+                    }
+                }
+            } else {
+                let cfn_ty = emit_native_model.unwrap_distinct(sr.types, g.node_aux[ci])
+                if (ic < 2u32) or (types.kind_of(sr.types, cfn_ty) != types.TK_CFN) {
+                    gc.ok = false
+                    return
+                }
+                let inner_fn = sr.types.c_fns[usize.from(types.payload_of(sr.types, cfn_ty))]
+                let fp = usize.from(types.payload_of(sr.types, inner_fn))
+                let pn = Vec.len(sr.types.fn_types[fp].param_types)
+                if usize.from(ic) != (2usize + pn) {
+                    gc.ok = false
+                    return
+                }
+                for pi in 0usize..pn {
+                    let pty = emit_native_model.unwrap_distinct(sr.types, sr.types.fn_types[fp].param_types[pi])
+                    if (!is_lir_value_type(sr.types, pty)) or types.needs_drop(sr.types, pty) or
+                        is_lir_simd_256(sr.types, pty) {
+                        gc.ok = false
+                        return
+                    }
+                }
+            }
+            cur = g.node_next_in_region[ci]
+            continue
+        }
         if (op == rvsdg.OP_GAMMA) or (op == rvsdg.OP_SWITCH) {
             let ast_id = g.node_ast_ids[ci]
             if (ast_id != ast.INVALID_NODE) and (pool.kinds[usize.from(ast_id)] == ast.NODE_MATCH_EXPR) {
@@ -3538,6 +4185,7 @@ const CLEANUP_ERRDEFER: u8 = 4u8
 const CLEANUP_WITH_ALLOC: u8 = 5u8
 const CLEANUP_WITH_SCRATCH: u8 = 6u8
 const CLEANUP_UNLOCK_WEAK: u8 = 7u8
+const CLEANUP_WITH_CAP: u8 = 8u8
 
 @flat
 struct CleanupEntry {
@@ -3761,6 +4409,8 @@ fn emit_cleanups_down_to(
             let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_WITH_SCRATCH_EXIT, lir.INVALID_VREG, c.ptr_v, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
         } else if c.kind == CLEANUP_UNLOCK_WEAK {
             let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_WEAK_LOCK_OP, lir.INVALID_VREG, c.ptr_v, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, lir.WLOP_UNLOCK, 0u8)
+        } else if c.kind == CLEANUP_WITH_CAP {
+            let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_CAP_OP, lir.INVALID_VREG, c.ptr_v, lir.INVALID_VREG, lir.INVALID_VREG, u64.from(c.ty), lir.CAPOP_POP, 0u8)
         } else if (c.kind == CLEANUP_DEFER) or ((c.kind == CLEANUP_ERRDEFER) and is_error) {
             let dfloor = Vec.len(lo.cleanups)
             let saved_bf = lo.cur_branch_floor
@@ -3957,7 +4607,7 @@ fn collect_written_scalar_slots(
             }
         } else if (op == rvsdg.OP_THETA) or (op == rvsdg.OP_CATCH) or (op == rvsdg.OP_SCOPE) or
             (op == rvsdg.OP_DEFER) or (op == rvsdg.OP_ERRDEFER) or (op == rvsdg.OP_WITH_ALLOC) or
-            (op == rvsdg.OP_WITH_SCRATCH) or (op == rvsdg.OP_ARC_WITH) {
+            (op == rvsdg.OP_WITH_SCRATCH) or (op == rvsdg.OP_WITH_CAP) or (op == rvsdg.OP_ARC_WITH) {
             collect_written_scalar_slots(lo, g, g.node_aux[ci], inout out_slots)
         }
         cur = g.node_next_in_region[ci]
@@ -4074,10 +4724,12 @@ fn count_flat_agg_leaves(in tp: types.TypePool, ty: u32, limit: u32) -> u32 need
     if types.is_interior_mut(tp, u) { return limit + 1u32 }
     if is_lir_scalar(tp, u) { return 1u32 }
     let k = types.kind_of(tp, u)
-    if (k == types.TK_STR) or (k == types.TK_VIEW_SLICE) { return 2u32 }
+    if (k == types.TK_STR) or (k == types.TK_VIEW_SLICE) or (k == types.TK_I128) or
+        (k == types.TK_U128) or (k == types.TK_FN_TYPE) { return 2u32 }
     if k == types.TK_STRUCT {
         if !is_lir_struct_layout_ok(tp, u) { return limit + 1u32 }
         let sp = usize.from(types.payload_of(tp, u))
+        if tp.structs[sp].is_union { return limit + 1u32 }
         var total: u32 = 0u32
         for i in 0usize..Vec.len(tp.structs[sp].fields) {
             total = total + count_flat_agg_leaves(tp, tp.structs[sp].fields[i].ty, limit)
@@ -4135,7 +4787,8 @@ fn emit_copy_flat_agg_leaves(
         return
     }
     let k = types.kind_of(tp, u)
-    if (k == types.TK_STR) or (k == types.TK_VIEW_SLICE) {
+    if (k == types.TK_STR) or (k == types.TK_VIEW_SLICE) or (k == types.TK_I128) or
+        (k == types.TK_U128) or (k == types.TK_FN_TYPE) {
         let p_tmp = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
         let l_tmp = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
         let _ = lir.append_inst(inout f, blk, lir.LI_LOAD, p_tmp, src_ptr, lir.INVALID_VREG, lir.INVALID_VREG, src_off, 8u32, 0u8)
@@ -4215,6 +4868,14 @@ fn emit_store_val_to_mem(
         let (_, w1, _) = scalar_type_meta(tp, t1)
         let _ = lir.append_inst(inout f, blk, lir.LI_STORE, lir.INVALID_VREG, dst_ptr, v0, lir.INVALID_VREG, dst_off + u64.from(o0), lir.vreg_byte_size(w0), 0u8)
         let _ = lir.append_inst(inout f, blk, lir.LI_STORE, lir.INVALID_VREG, dst_ptr, v1, lir.INVALID_VREG, dst_off + u64.from(o1), lir.vreg_byte_size(w1), 0u8)
+        return
+    }
+    if vk == VAL_ZERO {
+        let sz = emit_native_model.type_size(tp, u)
+        if sz > 0u64 {
+            let dp = emit_ptr_add_const(inout f, blk, dst_ptr, dst_off)
+            let _ = lir.append_inst(inout f, blk, lir.LI_MEMZERO, lir.INVALID_VREG, dp, lir.INVALID_VREG, lir.INVALID_VREG, sz, 0u32, 0u8)
+        }
         return
     }
     // VAL_PTR: copy scalar leaves directly for small structs and Options so SROA promotes them.
@@ -4387,7 +5048,7 @@ fn region_tree_uses_node(in g: rvsdg.RvsdgGraph, reg: u32, target: u32) -> bool 
             }
         } else if (op == rvsdg.OP_THETA) or (op == rvsdg.OP_CATCH) or (op == rvsdg.OP_SCOPE) or
             (op == rvsdg.OP_DEFER) or (op == rvsdg.OP_ERRDEFER) or (op == rvsdg.OP_WITH_ALLOC) or
-            (op == rvsdg.OP_WITH_SCRATCH) or (op == rvsdg.OP_ARC_WITH) {
+            (op == rvsdg.OP_WITH_SCRATCH) or (op == rvsdg.OP_WITH_CAP) or (op == rvsdg.OP_ARC_WITH) {
             if region_tree_uses_node(g, g.node_aux[ci], target) { return true }
         }
         cur = g.node_next_in_region[ci]
@@ -4439,7 +5100,7 @@ fn can_borrow_live_sub_ptr(in g: rvsdg.RvsdgGraph, in sr: sema.SemaResult, reg: 
         }
         if (op == rvsdg.OP_THETA) or (op == rvsdg.OP_CATCH) or (op == rvsdg.OP_SCOPE) or
             (op == rvsdg.OP_DEFER) or (op == rvsdg.OP_ERRDEFER) or (op == rvsdg.OP_WITH_ALLOC) or
-            (op == rvsdg.OP_WITH_SCRATCH) or (op == rvsdg.OP_ARC_WITH) {
+            (op == rvsdg.OP_WITH_SCRATCH) or (op == rvsdg.OP_WITH_CAP) or (op == rvsdg.OP_ARC_WITH) {
             if used or region_tree_uses_node(g, g.node_aux[ci], target) { return false }
             saw_write = true
             cur = g.node_next_in_region[ci]
@@ -4514,7 +5175,10 @@ fn can_borrow_live_sub_ptr(in g: rvsdg.RvsdgGraph, in sr: sema.SemaResult, reg: 
             (op == rvsdg.OP_MEM_OP) or (op == rvsdg.OP_SYS_SYSCALL) or (op == rvsdg.OP_SYS_OP) or
             (op == rvsdg.OP_IO_PRINT) or (op == rvsdg.OP_SIMD_STORE) or
             (op == rvsdg.OP_TABLE_REMOVE) or (op == rvsdg.OP_ATOMIC_OP) or
-            (op == rvsdg.OP_SYS_ATOMIC_OP) or (op == rvsdg.OP_ARC_OP) {
+            (op == rvsdg.OP_SYS_ATOMIC_OP) or (op == rvsdg.OP_ARC_OP) or
+            (op == rvsdg.OP_LAMBDA) or (op == rvsdg.OP_CLOSURE_CALL) or (op == rvsdg.OP_CAP_CALL) or
+            (op == rvsdg.OP_RNG_OP) or (op == rvsdg.OP_CPTR_OP) or (op == rvsdg.OP_CFN_OP) or
+            (op == rvsdg.OP_CSTR_OP) or (op == rvsdg.OP_CABI_CALL) {
             saw_write = true
         }
         cur = g.node_next_in_region[ci]
@@ -4654,7 +5318,10 @@ fn collect_versionable_counted_vecs(
             (op == rvsdg.OP_SYS_SYSCALL) or (op == rvsdg.OP_SYS_OP) or (op == rvsdg.OP_IO_PRINT) or
             (op == rvsdg.OP_INT_BIT_OP) or (op == rvsdg.OP_INT_DIV_OP) or (op == rvsdg.OP_ATOMIC_OP) or
             (op == rvsdg.OP_SYS_ATOMIC_OP) or (op == rvsdg.OP_ARC_OP) or (op == rvsdg.OP_ARC_WITH) or
-            (op == rvsdg.OP_WEAK_LOCK) {
+            (op == rvsdg.OP_WEAK_LOCK) or (op == rvsdg.OP_LAMBDA) or (op == rvsdg.OP_FN_REF) or
+            (op == rvsdg.OP_CLOSURE_CALL) or (op == rvsdg.OP_CAP_HANDLER) or (op == rvsdg.OP_CAP_CALL) or
+            (op == rvsdg.OP_RNG_OP) or (op == rvsdg.OP_WITH_CAP) or (op == rvsdg.OP_CPTR_OP) or
+            (op == rvsdg.OP_CFN_OP) or (op == rvsdg.OP_CSTR_OP) or (op == rvsdg.OP_CABI_CALL) {
             return false
         }
         if op == rvsdg.OP_LOCAL_STORE {
@@ -4755,6 +5422,51 @@ fn compute_const_array_elem_ub(
 }
 
 // Returns true when construct node cur is consumed exclusively by a following OP_LOCAL_STORE without aliasing.
+// Returns true when cur is only consumed directly by struct, tuple, or local-store writes in reg.
+fn is_only_used_by_direct_mem_store(in g: rvsdg.RvsdgGraph, reg: u32, cur: u32) -> bool {
+    let ri = usize.from(reg)
+    let rs = usize.from(g.region_result_start[ri])
+    let rc = usize.from(g.region_result_count[ri])
+    for k in 0usize..rc {
+        if g.port_pool[rs + k] == cur { return false }
+    }
+    var scan = g.node_next_in_region[usize.from(cur)]
+    var saw_use = false
+    loop {
+        if scan == rvsdg.INVALID_NODE { break }
+        let si = usize.from(scan)
+        let sop = g.node_ops[si]
+        let sis = usize.from(g.node_input_start[si])
+        let sic = usize.from(g.node_input_count[si])
+        var used_here = false
+        for k in 0usize..sic {
+            if g.input_pool[sis + k] == cur {
+                used_here = true
+                if sop == rvsdg.OP_LOCAL_STORE {
+                    if k != 1usize { return false }
+                } else if (sop != rvsdg.OP_STRUCT_CONSTRUCT) and (sop != rvsdg.OP_TUPLE_CONSTRUCT) {
+                    return false
+                }
+            }
+        }
+        if used_here { saw_use = true }
+        if (sop == rvsdg.OP_GAMMA) or (sop == rvsdg.OP_SWITCH) or (sop == rvsdg.OP_WEAK_LOCK) {
+            let greg = g.node_aux[si]
+            let ss = usize.from(g.region_sub_start[usize.from(greg)])
+            let sc = usize.from(g.region_sub_count[usize.from(greg)])
+            for k in 0usize..sc {
+                if region_tree_uses_node(g, g.subregion_pool[ss + k], cur) { return false }
+            }
+        } else if (sop == rvsdg.OP_THETA) or (sop == rvsdg.OP_CATCH) or (sop == rvsdg.OP_SCOPE) or
+            (sop == rvsdg.OP_DEFER) or (sop == rvsdg.OP_ERRDEFER) or (sop == rvsdg.OP_WITH_ALLOC) or
+            (sop == rvsdg.OP_WITH_SCRATCH) or (sop == rvsdg.OP_ARC_WITH) or (sop == rvsdg.OP_WITH_CAP) {
+            if region_tree_uses_node(g, g.node_aux[si], cur) { return false }
+        }
+        scan = g.node_next_in_region[si]
+    }
+    saw_use
+}
+
 fn can_direct_init_into_next_store(
     in lo: Lowerer,
     in g: rvsdg.RvsdgGraph,
@@ -4771,7 +5483,8 @@ fn can_direct_init_into_next_store(
         if nop == rvsdg.OP_LOCAL_STORE { break }
         // Only skip pure non-writing nodes that do not consume cur.
         if (nop != rvsdg.OP_CONST_INT) and (nop != rvsdg.OP_CONST_FLOAT) and (nop != rvsdg.OP_CONST_BOOL) and
-            (nop != rvsdg.OP_CONST_ADDR) and (nop != rvsdg.OP_LOCAL_LOAD) and (nop != rvsdg.OP_STATE_TOKEN) {
+            (nop != rvsdg.OP_CONST_ADDR) and (nop != rvsdg.OP_CONST_ZERO) and (nop != rvsdg.OP_LOCAL_LOAD) and
+            (nop != rvsdg.OP_STATE_TOKEN) {
             return false
         }
         let nis0 = usize.from(g.node_input_start[ni])
@@ -4823,7 +5536,7 @@ fn can_direct_init_into_next_store(
             }
         } else if (sop == rvsdg.OP_THETA) or (sop == rvsdg.OP_CATCH) or (sop == rvsdg.OP_SCOPE) or
             (sop == rvsdg.OP_DEFER) or (sop == rvsdg.OP_ERRDEFER) or (sop == rvsdg.OP_WITH_ALLOC) or
-            (sop == rvsdg.OP_WITH_SCRATCH) or (sop == rvsdg.OP_ARC_WITH) {
+            (sop == rvsdg.OP_WITH_SCRATCH) or (sop == rvsdg.OP_WITH_CAP) or (sop == rvsdg.OP_ARC_WITH) {
             if region_tree_uses_node(g, g.node_aux[sci], cur) { return false }
         }
         scan = g.node_next_in_region[sci]
@@ -4923,6 +5636,19 @@ fn emit_construct_into_mem(
         }
         let sl = types.struct_layout_of(tp, u_ty)
         let sp = usize.from(types.payload_of(tp, u_ty))
+        if tp.structs[sp].is_union {
+            let usz = emit_native_model.type_size(tp, u_ty)
+            if usz > 0u64 {
+                let zp = emit_ptr_add_const(inout f, lo.cur_blk, dst_ptr, off)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_MEMZERO, lir.INVALID_VREG, zp, lir.INVALID_VREG, lir.INVALID_VREG, usz, 0u32, 0u8)
+            }
+            if (g.node_aux2[ci] != 0u32) and (ic >= 1u32) {
+                let fidx = usize.from(g.node_aux[ci])
+                let (fk, fv0, fv1) = get_node_val(lo, g.input_pool[is_])
+                emit_store_val_to_mem(inout f, lo.cur_blk, tp, tp.structs[sp].fields[fidx].ty, dst_ptr, off, fk, fv0, fv1)
+            }
+            return
+        }
         for k in 0usize..usize.from(ic) {
             let (fk, fv0, fv1) = get_node_val(lo, g.input_pool[is_ + k])
             emit_store_val_to_mem(inout f, lo.cur_blk, tp, tp.structs[sp].fields[k].ty, dst_ptr, off + sl.fields[k].byte_offset, fk, fv0, fv1)
@@ -5337,8 +6063,14 @@ fn lower_region(
         if op == rvsdg.OP_CONST_ADDR {
             let dst = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
             let cidx = g.node_aux[ci]
-            let (elem_ub, elem_ew) = compute_const_array_elem_ub(ctx, sr.types, ty, cidx)
-            let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_RODATA_ADDR, dst, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, elem_ub, cidx, elem_ew)
+            let in_rodata = (usize.from(cidx) < Slice.len(ctx.const_rodata_offs)) and
+                (ctx.const_rodata_offs[usize.from(cidx)] != 0xFFFFFFFFu32)
+            if in_rodata {
+                let (elem_ub, elem_ew) = compute_const_array_elem_ub(ctx, sr.types, ty, cidx)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_RODATA_ADDR, dst, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, elem_ub, cidx, elem_ew)
+            } else {
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_CONST_MATERIALIZE, dst, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, cidx, 0u8)
+            }
             set_node_val(inout lo, cur, VAL_PTR, dst, lir.INVALID_VREG)
             cur = g.node_next_in_region[ci]
             continue
@@ -5424,7 +6156,8 @@ fn lower_region(
             let fidx = usize.from(g.node_aux[ci])
             let bk = types.kind_of(sr.types, bty)
             let foff = if bk == types.TK_STRUCT {
-                types.struct_layout_of(sr.types, bty).fields[fidx].byte_offset
+                let sp = usize.from(types.payload_of(sr.types, bty))
+                if sr.types.structs[sp].is_union { 0u64 } else { types.struct_layout_of(sr.types, bty).fields[fidx].byte_offset }
             } else if bk == types.TK_TUPLE {
                 emit_native_model.tuple_elem_offset(sr.types, bty, fidx)
             } else {
@@ -5437,6 +6170,21 @@ fn lower_region(
         }
 
         if (op == rvsdg.OP_CONST_INT) or (op == rvsdg.OP_CONST_BOOL) {
+            if (op == rvsdg.OP_CONST_INT) and emit_native_model.is_int128(sr.types, ty) {
+                let aid = lir.add_stack_alloc(inout f, 16u32, 16u32)
+                let ptr_v = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                let lo_v = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                let hi_v = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                let hi_val = u64.from(g.node_aux[ci]) | (u64.from(g.node_aux2[ci]) << 32u64)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_STACK_ADDR, ptr_v, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, aid, 0u8)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_CONST_I, lo_v, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, g.node_imm_u64[ci], 0u32, 0u8)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_CONST_I, hi_v, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, hi_val, 0u32, 0u8)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_STORE, lir.INVALID_VREG, ptr_v, lo_v, lir.INVALID_VREG, 0u64, 8u32, 0u8)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_STORE, lir.INVALID_VREG, ptr_v, hi_v, lir.INVALID_VREG, 8u64, 8u32, 0u8)
+                set_node_val(inout lo, cur, VAL_PTR, ptr_v, lir.INVALID_VREG)
+                cur = g.node_next_in_region[ci]
+                continue
+            }
             let (vc, w, sgn) = scalar_type_meta(sr.types, ty)
             let norm_v = emit_native_model.normalize_const_gp_u64(sr.types, ty, g.node_imm_u64[ci])
             let dst = lir.new_vreg(inout f, vc, w, sgn)
@@ -5470,6 +6218,8 @@ fn lower_region(
                 let z0 = emit_const_zero_vreg(inout f, lo.cur_blk, sr.types, types.TY_U64)
                 let z1 = emit_const_zero_vreg(inout f, lo.cur_blk, sr.types, types.TY_USIZE)
                 set_node_val(inout lo, cur, VAL_PAIR, z0, z1)
+            } else if (!types.needs_drop(sr.types, u_ty)) and is_only_used_by_direct_mem_store(g, reg, cur) {
+                set_node_val(inout lo, cur, VAL_ZERO, lir.INVALID_VREG, lir.INVALID_VREG)
             } else {
                 let sz = u32.trunc(emit_native_model.type_size(sr.types, u_ty))
                 let al = u32.trunc(emit_native_model.type_align(sr.types, u_ty))
@@ -5532,9 +6282,21 @@ fn lower_region(
             continue
         }
 
-        // Unary ops (including negated INT_MIN literal handling and 128-bit SIMD unary ops).
+        // Unary ops (including negated INT_MIN literal handling, 128-bit ints, and SIMD unary ops).
         if (op == rvsdg.OP_NEG) or (op == rvsdg.OP_NOT) or (op == rvsdg.OP_BIT_NOT) {
             let (_, s0, _) = get_node_val(lo, g.input_pool[is_])
+            if emit_native_model.is_int128(sr.types, ty) {
+                let aid = lir.add_stack_alloc(inout f, 16u32, 16u32)
+                let out_ptr = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_STACK_ADDR, out_ptr, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, aid, 0u8)
+                let sgn = types.is_signed_int(sr.types, emit_native_model.unwrap_distinct(sr.types, ty))
+                let tok_op = if op == rvsdg.OP_NEG { token.TOK_MINUS } else { token.TOK_TILDE }
+                let fl = if sgn { lir.IFLAG_SIGNED } else { 0u8 }
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_INT128_OP, lir.INVALID_VREG, s0, out_ptr, lir.INVALID_VREG, u64.from(tok_op), lir.I128_UNARY, fl)
+                set_node_val(inout lo, cur, VAL_PTR, out_ptr, lir.INVALID_VREG)
+                cur = g.node_next_in_region[ci]
+                continue
+            }
             let (vc, w, sgn) = scalar_type_meta(sr.types, ty)
             let dst = lir.new_vreg(inout f, vc, w, sgn)
             if is_lir_simd_vec(sr.types, ty) {
@@ -5579,8 +6341,89 @@ fn lower_region(
             (op == rvsdg.OP_BIT_AND) or (op == rvsdg.OP_BIT_OR) or (op == rvsdg.OP_BIT_XOR) or
             (op == rvsdg.OP_LOG_AND) or (op == rvsdg.OP_LOG_OR) or
             (op == rvsdg.OP_SHL) or (op == rvsdg.OP_SHR) {
-            let (_, s0, _) = get_node_val(lo, g.input_pool[is_])
-            let (_, s1, _) = get_node_val(lo, g.input_pool[is_ + 1usize])
+            let lhs_n = g.input_pool[is_]
+            let rhs_n = g.input_pool[is_ + 1usize]
+            let (_, s0, _) = get_node_val(lo, lhs_n)
+            let (rk_b, s1, _) = get_node_val(lo, rhs_n)
+            if emit_native_model.is_int128(sr.types, ty) {
+                let u_ty = emit_native_model.unwrap_distinct(sr.types, ty)
+                let sgn = types.is_signed_int(sr.types, u_ty)
+                let aid = lir.add_stack_alloc(inout f, 16u32, 16u32)
+                let out_ptr = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_STACK_ADDR, out_ptr, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, aid, 0u8)
+                // Fast inline path for constant 64-bit right shift so wyhash promotes to registers.
+                let is_shr_64 = (op == rvsdg.OP_SHR) and (g.node_ops[usize.from(rhs_n)] == rvsdg.OP_CONST_INT) and
+                    (g.node_imm_u64[usize.from(rhs_n)] == 64u64) and (g.node_aux[usize.from(rhs_n)] == 0u32) and
+                    (g.node_aux2[usize.from(rhs_n)] == 0u32)
+                if is_shr_64 {
+                    let hi_v = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, sgn)
+                    let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_LOAD, hi_v, s0, lir.INVALID_VREG, lir.INVALID_VREG, 8u64, 8u32, if sgn { lir.IFLAG_SIGNED } else { 0u8 })
+                    let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_STORE, lir.INVALID_VREG, out_ptr, hi_v, lir.INVALID_VREG, 0u64, 8u32, 0u8)
+                    if sgn {
+                        let c63 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                        let sign_v = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, true)
+                        let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_CONST_I, c63, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 63u64, 0u32, 0u8)
+                        let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_SHR, sign_v, hi_v, c63, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+                        let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_STORE, lir.INVALID_VREG, out_ptr, sign_v, lir.INVALID_VREG, 8u64, 8u32, 0u8)
+                    } else {
+                        let zv = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                        let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_CONST_I, zv, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+                        let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_STORE, lir.INVALID_VREG, out_ptr, zv, lir.INVALID_VREG, 8u64, 8u32, 0u8)
+                    }
+                    set_node_val(inout lo, cur, VAL_PTR, out_ptr, lir.INVALID_VREG)
+                    cur = g.node_next_in_region[ci]
+                    continue
+                }
+                if (op == rvsdg.OP_BIT_AND) or (op == rvsdg.OP_BIT_OR) or (op == rvsdg.OP_BIT_XOR) {
+                    let bop = if op == rvsdg.OP_BIT_AND { lir.LI_BIT_AND } else if op == rvsdg.OP_BIT_OR { lir.LI_BIT_OR } else { lir.LI_BIT_XOR }
+                    let a0 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                    let a1 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                    let b0 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                    let b1 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                    let r0 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                    let r1 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                    let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_LOAD, a0, s0, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 8u32, 0u8)
+                    let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_LOAD, a1, s0, lir.INVALID_VREG, lir.INVALID_VREG, 8u64, 8u32, 0u8)
+                    let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_LOAD, b0, s1, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 8u32, 0u8)
+                    let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_LOAD, b1, s1, lir.INVALID_VREG, lir.INVALID_VREG, 8u64, 8u32, 0u8)
+                    let _ = lir.append_inst(inout f, lo.cur_blk, bop, r0, a0, b0, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+                    let _ = lir.append_inst(inout f, lo.cur_blk, bop, r1, a1, b1, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+                    let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_STORE, lir.INVALID_VREG, out_ptr, r0, lir.INVALID_VREG, 0u64, 8u32, 0u8)
+                    let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_STORE, lir.INVALID_VREG, out_ptr, r1, lir.INVALID_VREG, 8u64, 8u32, 0u8)
+                    set_node_val(inout lo, cur, VAL_PTR, out_ptr, lir.INVALID_VREG)
+                    cur = g.node_next_in_region[ci]
+                    continue
+                }
+                var rhs_ptr = s1
+                if rk_b == VAL_SCALAR {
+                    let r_aid = lir.add_stack_alloc(inout f, 16u32, 16u32)
+                    rhs_ptr = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                    let lo_r = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                    let zv_r = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                    let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_STACK_ADDR, rhs_ptr, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, r_aid, 0u8)
+                    let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_EXTEND, lo_r, s1, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+                    let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_CONST_I, zv_r, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+                    let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_STORE, lir.INVALID_VREG, rhs_ptr, lo_r, lir.INVALID_VREG, 0u64, 8u32, 0u8)
+                    let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_STORE, lir.INVALID_VREG, rhs_ptr, zv_r, lir.INVALID_VREG, 8u64, 8u32, 0u8)
+                }
+                let tok_op: u8 = if op == rvsdg.OP_ADD { token.TOK_PLUS }
+                else if op == rvsdg.OP_SUB { token.TOK_MINUS }
+                else if op == rvsdg.OP_MUL { token.TOK_STAR }
+                else if op == rvsdg.OP_DIV { token.TOK_SLASH }
+                else if op == rvsdg.OP_REM { token.TOK_PERCENT }
+                else if op == rvsdg.OP_WRAP_ADD { token.TOK_PLUS_PERCENT }
+                else if op == rvsdg.OP_WRAP_SUB { token.TOK_MINUS_PERCENT }
+                else if op == rvsdg.OP_WRAP_MUL { token.TOK_STAR_PERCENT }
+                else if op == rvsdg.OP_SAT_ADD { token.TOK_PLUS_PIPE }
+                else if op == rvsdg.OP_SAT_SUB { token.TOK_MINUS_PIPE }
+                else if op == rvsdg.OP_SHL { token.TOK_SHL }
+                else { token.TOK_SHR }
+                let fl = if sgn { lir.IFLAG_SIGNED } else { 0u8 }
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_INT128_OP, lir.INVALID_VREG, s0, rhs_ptr, out_ptr, u64.from(tok_op), lir.I128_BINOP, fl)
+                set_node_val(inout lo, cur, VAL_PTR, out_ptr, lir.INVALID_VREG)
+                cur = g.node_next_in_region[ci]
+                continue
+            }
             let (vc, w, sgn) = scalar_type_meta(sr.types, ty)
             let dst = lir.new_vreg(inout f, vc, w, sgn)
             if is_lir_simd_vec(sr.types, ty) {
@@ -5701,6 +6544,23 @@ fn lower_region(
                 cur = g.node_next_in_region[ci]
                 continue
             }
+            if emit_native_model.is_int128(sr.types, lt) {
+                let (_, lp, _) = get_node_val(lo, lhs_n)
+                let (_, rp, _) = get_node_val(lo, rhs_n)
+                let tok_c: u8 = if op == rvsdg.OP_EQ { token.TOK_EQ_EQ }
+                else if op == rvsdg.OP_NE { token.TOK_BANG_EQ }
+                else if op == rvsdg.OP_LT { token.TOK_LT }
+                else if op == rvsdg.OP_LE { token.TOK_LT_EQ }
+                else if op == rvsdg.OP_GT { token.TOK_GT }
+                else { token.TOK_GT_EQ }
+                let sgn = types.is_signed_int(sr.types, lt)
+                let fl = if sgn { lir.IFLAG_SIGNED } else { 0u8 }
+                let dst = lir.new_vreg(inout f, lir.VCLASS_GP, 8u8, false)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_INT128_OP, dst, lp, rp, lir.INVALID_VREG, u64.from(tok_c), lir.I128_CMP, fl)
+                set_node_val(inout lo, cur, VAL_SCALAR, dst, lir.INVALID_VREG)
+                cur = g.node_next_in_region[ci]
+                continue
+            }
             let (_, s0, _) = get_node_val(lo, lhs_n)
             let (_, s1, _) = get_node_val(lo, rhs_n)
             let cc = if op == rvsdg.OP_EQ { lir.CMP_EQ }
@@ -5785,6 +6645,45 @@ fn lower_region(
         if (op == rvsdg.OP_CAST_FROM) or (op == rvsdg.OP_CAST_TRUNC) or (op == rvsdg.OP_CAST_SAT) or (op == rvsdg.OP_BITCAST) {
             let src_n = g.input_pool[is_]
             let (_, s0, _) = get_node_val(lo, src_n)
+            let src_ty_u = emit_native_model.unwrap_distinct(sr.types, g.node_types[usize.from(src_n)])
+            let dst_ty_u = emit_native_model.unwrap_distinct(sr.types, ty)
+            let src_128 = emit_native_model.is_int128(sr.types, src_ty_u)
+            let dst_128 = emit_native_model.is_int128(sr.types, dst_ty_u)
+            if src_128 or dst_128 {
+                if src_128 and dst_128 {
+                    let cp = emit_copy_agg_to_fresh_slot(inout f, lo.cur_blk, sr.types, dst_ty_u, s0)
+                    set_node_val(inout lo, cur, VAL_PTR, cp, lir.INVALID_VREG)
+                } else if src_128 {
+                    let lo64 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                    let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_LOAD, lo64, s0, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 8u32, 0u8)
+                    let (dvc, dw, dsgn) = scalar_type_meta(sr.types, dst_ty_u)
+                    let dst = lir.new_vreg(inout f, dvc, dw, dsgn)
+                    let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_TRUNC, dst, lo64, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+                    set_node_val(inout lo, cur, VAL_SCALAR, dst, lir.INVALID_VREG)
+                } else {
+                    let (_, _, ssgn) = scalar_type_meta(sr.types, src_ty_u)
+                    let aid = lir.add_stack_alloc(inout f, 16u32, 16u32)
+                    let out_ptr = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                    let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_STACK_ADDR, out_ptr, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, aid, 0u8)
+                    let lo64 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, ssgn)
+                    let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_EXTEND, lo64, s0, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+                    let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_STORE, lir.INVALID_VREG, out_ptr, lo64, lir.INVALID_VREG, 0u64, 8u32, 0u8)
+                    if ssgn {
+                        let c63 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                        let hi64 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, true)
+                        let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_CONST_I, c63, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 63u64, 0u32, 0u8)
+                        let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_SHR, hi64, lo64, c63, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+                        let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_STORE, lir.INVALID_VREG, out_ptr, hi64, lir.INVALID_VREG, 8u64, 8u32, 0u8)
+                    } else {
+                        let zv = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                        let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_CONST_I, zv, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+                        let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_STORE, lir.INVALID_VREG, out_ptr, zv, lir.INVALID_VREG, 8u64, 8u32, 0u8)
+                    }
+                    set_node_val(inout lo, cur, VAL_PTR, out_ptr, lir.INVALID_VREG)
+                }
+                cur = g.node_next_in_region[ci]
+                continue
+            }
             let (svc, sw, ssgn) = scalar_type_meta(sr.types, g.node_types[usize.from(src_n)])
             let (dvc, dw, dsgn) = scalar_type_meta(sr.types, ty)
             let dst = lir.new_vreg(inout f, dvc, dw, dsgn)
@@ -6477,6 +7376,16 @@ fn lower_region(
             let u_wt = emit_native_model.unwrap_distinct(sr.types, ty)
             let (_, av, _) = get_node_val(lo, g.input_pool[is_])
             let (_, bv, _) = get_node_val(lo, g.input_pool[is_ + 1usize])
+            if emit_native_model.is_int128(sr.types, u_wt) {
+                let aid = lir.add_stack_alloc(inout f, 16u32, 16u32)
+                let out_ptr = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_STACK_ADDR, out_ptr, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, aid, 0u8)
+                let sub = if types.is_signed_int(sr.types, src_ty) { lir.I128_MUL_WIDE_S } else { lir.I128_MUL_WIDE_U }
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_INT128_OP, lir.INVALID_VREG, av, bv, out_ptr, 0u64, sub, 0u8)
+                set_node_val(inout lo, cur, VAL_PTR, out_ptr, lir.INVALID_VREG)
+                cur = g.node_next_in_region[ci]
+                continue
+            }
             let (vc, w, sgn) = scalar_type_meta(sr.types, u_wt)
             let dst = lir.new_vreg(inout f, vc, w, sgn)
             let imm = u64.from(src_ty) | (u64.from(u_wt) << 32u64)
@@ -7450,7 +8359,8 @@ fn lower_region(
                     if types.kind_of(sr.types, bty) == types.TK_TABLE_ROW {
                         emit_native_model.table_row_col_offset(sr.types, bty, fidx)
                     } else {
-                        types.struct_layout_of(sr.types, bty).fields[fidx].byte_offset
+                        let sp = usize.from(types.payload_of(sr.types, bty))
+                        if sr.types.structs[sp].is_union { 0u64 } else { types.struct_layout_of(sr.types, bty).fields[fidx].byte_offset }
                     }
                 } else {
                     emit_native_model.tuple_elem_offset(sr.types, bty, fidx)
@@ -8249,8 +9159,8 @@ fn lower_region(
                 lir.set_block_params(inout f, merge_blk, Vec.as_slice(mparams))
             }
 
-            let cfi = usize.from(g.node_aux[usize.from(iv)])
-            let callee_ok_ty = emit_native_model.unwrap_distinct(sr.types, sr.fns[cfi].return_type)
+            let (_, raw_ok_ty, _) = fallible_call_ok_err_types(sr, g, iv)
+            let callee_ok_ty = emit_native_model.unwrap_distinct(sr.types, raw_ok_ty)
             let callee_ok_never = types.kind_of(sr.types, callee_ok_ty) == types.TK_NEVER
             var is_err_v = iv1
             var res_poff: u64 = 0u64
@@ -9177,6 +10087,677 @@ fn lower_region(
                 disarm_temp_drop(inout lo, inout f, sr.types, lock_n)
             }
             set_node_val(inout lo, cur, VAL_NONE, lir.INVALID_VREG, lir.INVALID_VREG)
+            cur = g.node_next_in_region[ci]
+            continue
+        }
+
+        // Closures, function values, capabilities, and C FFI operations.
+        if op == rvsdg.OP_FN_REF {
+            let aid = lir.add_stack_alloc(inout f, 16u32, 8u32)
+            let clos_ptr = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+            let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_STACK_ADDR, clos_ptr, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, aid, 0u8)
+            let empty_v = Vec.[u32].new()
+            let empty_k = Vec.[u8].new()
+            let cdi = lir.add_call_desc(inout f, g.node_aux[ci], 0u8, Vec.as_slice(empty_v), Vec.as_slice(empty_k))
+            let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_CLOSURE_MAKE, lir.INVALID_VREG, clos_ptr, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, cdi, 0u8)
+            set_node_val(inout lo, cur, VAL_PTR, clos_ptr, lir.INVALID_VREG)
+            cur = g.node_next_in_region[ci]
+            continue
+        }
+        if op == rvsdg.OP_LAMBDA {
+            let lam_id = g.node_aux[ci]
+            let cap_lids = captures.collect_lambda_capture_locals(pool, sr, usize.from(lam_id))
+            let cap_n = Vec.len(cap_lids)
+            let clos_aid = lir.add_stack_alloc(inout f, 16u32, 8u32)
+            let clos_ptr = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+            let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_STACK_ADDR, clos_ptr, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, clos_aid, 0u8)
+            var env_ptr = lir.INVALID_VREG
+            if cap_n > 0usize {
+                let env_aid = lir.add_stack_alloc(inout f, u32.trunc(cap_n * 8usize), 8u32)
+                env_ptr = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_STACK_ADDR, env_ptr, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, env_aid, 0u8)
+                for ci_cap in 0usize..cap_n {
+                    let clid = cap_lids[ci_cap]
+                    let csi = find_slot(lo, clid)
+                    var cptr = lir.INVALID_VREG
+                    if csi < Vec.len(lo.slot_cur_v0) {
+                        cptr = lo.slot_cur_v0[csi]
+                    } else {
+                        let ras = usize.from(g.region_arg_start[usize.from(lo.root_region)])
+                        let rac = usize.from(g.region_arg_count[usize.from(lo.root_region)])
+                        for ai in 1usize..rac {
+                            let an = g.port_pool[ras + ai]
+                            if g.node_aux[usize.from(an)] == clid {
+                                let (_, pv, _) = get_node_val(lo, an)
+                                cptr = pv
+                                break
+                            }
+                        }
+                    }
+                    let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_STORE, lir.INVALID_VREG, env_ptr, cptr, lir.INVALID_VREG, u64.from(ci_cap) * 8u64, 8u32, 0u8)
+                }
+            }
+            let empty_v = Vec.[u32].new()
+            let empty_k = Vec.[u8].new()
+            let cdi = lir.add_call_desc(inout f, lam_id, 1u8, Vec.as_slice(empty_v), Vec.as_slice(empty_k))
+            let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_CLOSURE_MAKE, lir.INVALID_VREG, clos_ptr, env_ptr, lir.INVALID_VREG, 0u64, cdi, 1u8)
+            set_node_val(inout lo, cur, VAL_PTR, clos_ptr, lir.INVALID_VREG)
+            cur = g.node_next_in_region[ci]
+            continue
+        }
+        if op == rvsdg.OP_CLOSURE_CALL {
+            let fn_ty = emit_native_model.unwrap_distinct(sr.types, g.node_aux[ci])
+            let fp = usize.from(types.payload_of(sr.types, fn_ty))
+            let rty = emit_native_model.unwrap_distinct(sr.types, sr.types.fn_types[fp].ret_type)
+            let ferr = sr.types.fn_types[fp].error_type
+            let (_, clos_ptr, _) = get_node_val(lo, g.input_pool[is_ + 1usize])
+            let needs_sret = (ferr != types.TY_ERROR) or emit_native_model.is_aggregate(sr.types, rty)
+            let pc = Vec.len(sr.types.fn_types[fp].param_types)
+            var arg_vregs = Vec.[u32].with_capacity(1usize + pc * 2usize)
+            var arg_kinds = Vec.[u8].with_capacity(1usize + pc * 2usize)
+            var call_sret_ptr = lir.INVALID_VREG
+            if needs_sret {
+                let ssz = if ferr != types.TY_ERROR {
+                    u32.trunc(emit_native_model.result_layout_size(sr.types, rty, ferr))
+                } else {
+                    u32.trunc(emit_native_model.type_size(sr.types, rty))
+                }
+                let sal = if ferr != types.TY_ERROR {
+                    u32.trunc(emit_native_model.result_layout_align(sr.types, rty, ferr))
+                } else {
+                    u32.trunc(emit_native_model.type_align(sr.types, rty))
+                }
+                let aid = lir.add_stack_alloc(inout f, if ssz == 0u32 { 8u32 } else { ssz }, if sal == 0u32 { 8u32 } else { sal })
+                call_sret_ptr = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_STACK_ADDR, call_sret_ptr, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, aid, 0u8)
+                Vec.push(inout arg_vregs, call_sret_ptr)
+                Vec.push(inout arg_kinds, if ctx.sret_in_gp0 { lir.CARG_GP } else { lir.CARG_SRET })
+            }
+            var owned_disarm_nodes = Vec.[u32].new()
+            var post_drop_nodes = Vec.[u32].new()
+            var post_drop_ptrs = Vec.[u32].new()
+            var post_drop_tys = Vec.[u32].new()
+            for pi in 0usize..pc {
+                let pty = emit_native_model.unwrap_distinct(sr.types, sr.types.fn_types[fp].param_types[pi])
+                let pmode = if pi < Vec.len(sr.types.fn_types[fp].param_modes) {
+                    sr.types.fn_types[fp].param_modes[pi]
+                } else {
+                    types.PARAM_IN
+                }
+                if emit_native_model.is_unit_or_never(sr.types, pty) { continue }
+                let arg_n = g.input_pool[is_ + 2usize + pi]
+                let (ak, av0, av1) = get_node_val(lo, arg_n)
+                if pmode == types.PARAM_INOUT {
+                    Vec.push(inout arg_vregs, av0)
+                    Vec.push(inout arg_kinds, lir.CARG_GP)
+                } else if is_lir_slice(sr.types, pty) {
+                    if ak == VAL_PAIR {
+                        Vec.push(inout arg_vregs, av0)
+                        Vec.push(inout arg_kinds, lir.CARG_SLICE_PTR)
+                        Vec.push(inout arg_vregs, av1)
+                        Vec.push(inout arg_kinds, lir.CARG_SLICE_LEN)
+                    } else {
+                        Vec.push(inout arg_vregs, av0)
+                        Vec.push(inout arg_kinds, lir.CARG_GP)
+                    }
+                } else if is_lir_simd_128(sr.types, pty) {
+                    Vec.push(inout arg_vregs, av0)
+                    Vec.push(inout arg_kinds, lir.CARG_SIMD128)
+                } else if is_lir_scalar_float(sr.types, pty) {
+                    Vec.push(inout arg_vregs, av0)
+                    Vec.push(inout arg_kinds, if types.kind_of(sr.types, pty) == types.TK_F32 { lir.CARG_F32 } else { lir.CARG_F64 })
+                } else if is_lir_scalar_gp(sr.types, pty) {
+                    Vec.push(inout arg_vregs, av0)
+                    Vec.push(inout arg_kinds, lir.CARG_GP)
+                } else {
+                    let by_ptr = emit_native_model.is_native_param_by_ptr(sr.types, pty, pmode)
+                    var ptr_arg = materialize_val_to_ptr(inout f, lo.cur_blk, sr.types, pty, ak, av0, av1)
+                    if (!by_ptr) and (ak == VAL_PTR) and (!types.needs_drop(sr.types, pty)) {
+                        ptr_arg = emit_copy_agg_to_fresh_slot(inout f, lo.cur_blk, sr.types, pty, ptr_arg)
+                    }
+                    if types.needs_drop(sr.types, pty) {
+                        if by_ptr {
+                            if has_active_temp_drop(lo, arg_n) {
+                                Vec.push(inout post_drop_nodes, arg_n)
+                                Vec.push(inout post_drop_ptrs, ptr_arg)
+                                Vec.push(inout post_drop_tys, pty)
+                            }
+                        } else {
+                            Vec.push(inout owned_disarm_nodes, arg_n)
+                        }
+                    }
+                    Vec.push(inout arg_vregs, ptr_arg)
+                    Vec.push(inout arg_kinds, lir.CARG_GP)
+                }
+            }
+            let cdi = lir.add_call_desc(inout f, fn_ty, lir.LIR_RET_DEFAULT, Vec.as_slice(arg_vregs), Vec.as_slice(arg_kinds))
+            if ferr != types.TY_ERROR {
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_CALL_INDIRECT, lir.INVALID_VREG, clos_ptr, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, cdi, 0u8)
+                set_node_val3(inout lo, cur, VAL_RESULT_SRET, call_sret_ptr, lir.INVALID_VREG, lir.INVALID_VREG)
+            } else if needs_sret {
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_CALL_INDIRECT, lir.INVALID_VREG, clos_ptr, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, cdi, 0u8)
+                if is_lir_simd_256(sr.types, rty) {
+                    let dst = lir.new_vreg(inout f, lir.VCLASS_XMM, lir.VWIDTH_256, false)
+                    let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_LOAD, dst, call_sret_ptr, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 32u32, 0u8)
+                    set_node_val(inout lo, cur, VAL_SCALAR, dst, lir.INVALID_VREG)
+                } else if is_lir_slice(sr.types, rty) {
+                    let pv = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                    let lv = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                    let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_LOAD, pv, call_sret_ptr, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 8u32, 0u8)
+                    let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_LOAD, lv, call_sret_ptr, lir.INVALID_VREG, lir.INVALID_VREG, 8u64, 8u32, 0u8)
+                    set_node_val(inout lo, cur, VAL_PAIR, pv, lv)
+                } else {
+                    set_node_val(inout lo, cur, VAL_PTR, call_sret_ptr, lir.INVALID_VREG)
+                    push_temp_drop(inout lo, sr.types, cur, call_sret_ptr, rty)
+                }
+            } else if emit_native_model.is_unit_or_never(sr.types, rty) {
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_CALL_INDIRECT, lir.INVALID_VREG, clos_ptr, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, cdi, 0u8)
+                set_node_val(inout lo, cur, VAL_NONE, lir.INVALID_VREG, lir.INVALID_VREG)
+            } else {
+                let (vc, w, sgn) = scalar_type_meta(sr.types, rty)
+                let dst = lir.new_vreg(inout f, vc, w, sgn)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_CALL_INDIRECT, dst, clos_ptr, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, cdi, 0u8)
+                set_node_val(inout lo, cur, VAL_SCALAR, dst, lir.INVALID_VREG)
+            }
+            for od_i in 0usize..Vec.len(owned_disarm_nodes) {
+                disarm_temp_drop(inout lo, inout f, sr.types, owned_disarm_nodes[od_i])
+            }
+            var pd_i = Vec.len(post_drop_nodes)
+            loop {
+                if pd_i == 0usize { break }
+                pd_i = pd_i - 1usize
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_DROP_SLOT, lir.INVALID_VREG, post_drop_ptrs[pd_i], lir.INVALID_VREG, lir.INVALID_VREG, 0u64, post_drop_tys[pd_i], 0u8)
+                disarm_temp_drop(inout lo, inout f, sr.types, post_drop_nodes[pd_i])
+            }
+            cur = g.node_next_in_region[ci]
+            continue
+        }
+        if op == rvsdg.OP_CAP_HANDLER {
+            let cid = usize.from(g.node_aux[ci])
+            let mn = Vec.len(sr.caps[cid].methods)
+            let hsz = if mn == 0usize { 8u64 } else { u64.from(mn) * 16u64 }
+            let aid = lir.add_stack_alloc(inout f, u32.trunc(hsz), 8u32)
+            let out_ptr = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+            let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_STACK_ADDR, out_ptr, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, aid, 0u8)
+            let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_MEMZERO, lir.INVALID_VREG, out_ptr, lir.INVALID_VREG, lir.INVALID_VREG, hsz, 0u32, 0u8)
+            for mi in 0usize..mn {
+                let (_, m_ptr, _) = get_node_val(lo, g.input_pool[is_ + 1usize + mi])
+                let f0 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                let f1 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_LOAD, f0, m_ptr, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 8u32, 0u8)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_LOAD, f1, m_ptr, lir.INVALID_VREG, lir.INVALID_VREG, 8u64, 8u32, 0u8)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_STORE, lir.INVALID_VREG, out_ptr, f0, lir.INVALID_VREG, u64.from(mi) * 16u64, 8u32, 0u8)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_STORE, lir.INVALID_VREG, out_ptr, f1, lir.INVALID_VREG, (u64.from(mi) * 16u64) + 8u64, 8u32, 0u8)
+            }
+            set_node_val(inout lo, cur, VAL_PTR, out_ptr, lir.INVALID_VREG)
+            cur = g.node_next_in_region[ci]
+            continue
+        }
+        if op == rvsdg.OP_CAP_CALL {
+            let cc = sr.cap_calls[usize.from(g.node_aux[ci])]
+            if (cc.cap_id == sema.CAP_CLOCK) or (cc.cap_id == sema.CAP_RNG) {
+                let dst = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                let sub = if cc.cap_id == sema.CAP_CLOCK { lir.CAPOP_CLOCK_NOW } else { lir.CAPOP_RNG_NEXT }
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_CAP_OP, dst, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, sub, 0u8)
+                set_node_val(inout lo, cur, VAL_SCALAR, dst, lir.INVALID_VREG)
+                cur = g.node_next_in_region[ci]
+                continue
+            }
+            let cid = usize.from(cc.cap_id)
+            let mi = usize.from(cc.method_idx)
+            let rty = emit_native_model.unwrap_distinct(sr.types, sr.caps[cid].methods[mi].return_type)
+            let ferr = sr.caps[cid].methods[mi].error_type
+            let needs_sret = (ferr != types.TY_ERROR) or emit_native_model.is_aggregate(sr.types, rty)
+            let pc = Vec.len(sr.caps[cid].methods[mi].params)
+            var arg_vregs = Vec.[u32].with_capacity(1usize + pc * 2usize)
+            var arg_kinds = Vec.[u8].with_capacity(1usize + pc * 2usize)
+            var call_sret_ptr = lir.INVALID_VREG
+            if needs_sret {
+                let ssz = if ferr != types.TY_ERROR {
+                    u32.trunc(emit_native_model.result_layout_size(sr.types, rty, ferr))
+                } else {
+                    u32.trunc(emit_native_model.type_size(sr.types, rty))
+                }
+                let sal = if ferr != types.TY_ERROR {
+                    u32.trunc(emit_native_model.result_layout_align(sr.types, rty, ferr))
+                } else {
+                    u32.trunc(emit_native_model.type_align(sr.types, rty))
+                }
+                let aid = lir.add_stack_alloc(inout f, if ssz == 0u32 { 8u32 } else { ssz }, if sal == 0u32 { 8u32 } else { sal })
+                call_sret_ptr = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_STACK_ADDR, call_sret_ptr, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, aid, 0u8)
+                Vec.push(inout arg_vregs, call_sret_ptr)
+                Vec.push(inout arg_kinds, if ctx.sret_in_gp0 { lir.CARG_GP } else { lir.CARG_SRET })
+            }
+            var owned_disarm_nodes = Vec.[u32].new()
+            var post_drop_nodes = Vec.[u32].new()
+            var post_drop_ptrs = Vec.[u32].new()
+            var post_drop_tys = Vec.[u32].new()
+            for pi in 0usize..pc {
+                let pty = emit_native_model.unwrap_distinct(sr.types, sr.caps[cid].methods[mi].params[pi].ty)
+                let pmode = sr.caps[cid].methods[mi].params[pi].mode
+                if emit_native_model.is_unit_or_never(sr.types, pty) { continue }
+                let arg_n = g.input_pool[is_ + 1usize + pi]
+                let (ak, av0, av1) = get_node_val(lo, arg_n)
+                if pmode == types.PARAM_INOUT {
+                    Vec.push(inout arg_vregs, av0)
+                    Vec.push(inout arg_kinds, lir.CARG_GP)
+                } else if is_lir_slice(sr.types, pty) {
+                    if ak == VAL_PAIR {
+                        Vec.push(inout arg_vregs, av0)
+                        Vec.push(inout arg_kinds, lir.CARG_SLICE_PTR)
+                        Vec.push(inout arg_vregs, av1)
+                        Vec.push(inout arg_kinds, lir.CARG_SLICE_LEN)
+                    } else {
+                        Vec.push(inout arg_vregs, av0)
+                        Vec.push(inout arg_kinds, lir.CARG_GP)
+                    }
+                } else if is_lir_simd_128(sr.types, pty) {
+                    Vec.push(inout arg_vregs, av0)
+                    Vec.push(inout arg_kinds, lir.CARG_SIMD128)
+                } else if is_lir_scalar_float(sr.types, pty) {
+                    Vec.push(inout arg_vregs, av0)
+                    Vec.push(inout arg_kinds, if types.kind_of(sr.types, pty) == types.TK_F32 { lir.CARG_F32 } else { lir.CARG_F64 })
+                } else if is_lir_scalar_gp(sr.types, pty) {
+                    Vec.push(inout arg_vregs, av0)
+                    Vec.push(inout arg_kinds, lir.CARG_GP)
+                } else {
+                    let by_ptr = emit_native_model.is_native_param_by_ptr(sr.types, pty, pmode)
+                    var ptr_arg = materialize_val_to_ptr(inout f, lo.cur_blk, sr.types, pty, ak, av0, av1)
+                    if (!by_ptr) and (ak == VAL_PTR) and (!types.needs_drop(sr.types, pty)) {
+                        ptr_arg = emit_copy_agg_to_fresh_slot(inout f, lo.cur_blk, sr.types, pty, ptr_arg)
+                    }
+                    if types.needs_drop(sr.types, pty) {
+                        if by_ptr {
+                            if has_active_temp_drop(lo, arg_n) {
+                                Vec.push(inout post_drop_nodes, arg_n)
+                                Vec.push(inout post_drop_ptrs, ptr_arg)
+                                Vec.push(inout post_drop_tys, pty)
+                            }
+                        } else {
+                            Vec.push(inout owned_disarm_nodes, arg_n)
+                        }
+                    }
+                    Vec.push(inout arg_vregs, ptr_arg)
+                    Vec.push(inout arg_kinds, lir.CARG_GP)
+                }
+            }
+            let cdi = lir.add_call_desc(inout f, g.node_aux[ci], lir.LIR_RET_DEFAULT, Vec.as_slice(arg_vregs), Vec.as_slice(arg_kinds))
+            let cap_imm = (u64.from(cc.cap_id) << 32u64) | u64.from(cc.method_idx)
+            if ferr != types.TY_ERROR {
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_CALL_INDIRECT, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, cap_imm, cdi, 1u8)
+                set_node_val3(inout lo, cur, VAL_RESULT_SRET, call_sret_ptr, lir.INVALID_VREG, lir.INVALID_VREG)
+            } else if needs_sret {
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_CALL_INDIRECT, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, cap_imm, cdi, 1u8)
+                if is_lir_simd_256(sr.types, rty) {
+                    let dst = lir.new_vreg(inout f, lir.VCLASS_XMM, lir.VWIDTH_256, false)
+                    let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_LOAD, dst, call_sret_ptr, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 32u32, 0u8)
+                    set_node_val(inout lo, cur, VAL_SCALAR, dst, lir.INVALID_VREG)
+                } else if is_lir_slice(sr.types, rty) {
+                    let pv = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                    let lv = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                    let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_LOAD, pv, call_sret_ptr, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 8u32, 0u8)
+                    let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_LOAD, lv, call_sret_ptr, lir.INVALID_VREG, lir.INVALID_VREG, 8u64, 8u32, 0u8)
+                    set_node_val(inout lo, cur, VAL_PAIR, pv, lv)
+                } else {
+                    set_node_val(inout lo, cur, VAL_PTR, call_sret_ptr, lir.INVALID_VREG)
+                    push_temp_drop(inout lo, sr.types, cur, call_sret_ptr, rty)
+                }
+            } else if emit_native_model.is_unit_or_never(sr.types, rty) {
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_CALL_INDIRECT, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, cap_imm, cdi, 1u8)
+                set_node_val(inout lo, cur, VAL_NONE, lir.INVALID_VREG, lir.INVALID_VREG)
+            } else {
+                let (vc, w, sgn) = scalar_type_meta(sr.types, rty)
+                let dst = lir.new_vreg(inout f, vc, w, sgn)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_CALL_INDIRECT, dst, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, cap_imm, cdi, 1u8)
+                set_node_val(inout lo, cur, VAL_SCALAR, dst, lir.INVALID_VREG)
+            }
+            for od_i in 0usize..Vec.len(owned_disarm_nodes) {
+                disarm_temp_drop(inout lo, inout f, sr.types, owned_disarm_nodes[od_i])
+            }
+            var pd_i = Vec.len(post_drop_nodes)
+            loop {
+                if pd_i == 0usize { break }
+                pd_i = pd_i - 1usize
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_DROP_SLOT, lir.INVALID_VREG, post_drop_ptrs[pd_i], lir.INVALID_VREG, lir.INVALID_VREG, 0u64, post_drop_tys[pd_i], 0u8)
+                disarm_temp_drop(inout lo, inout f, sr.types, post_drop_nodes[pd_i])
+            }
+            cur = g.node_next_in_region[ci]
+            continue
+        }
+        if op == rvsdg.OP_RNG_OP {
+            let sub = g.node_aux[ci]
+            if sub == sema.RNG_OP_NEXT_BOOL {
+                let raw_v = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                let c63 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                let sh_v = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                let dst = lir.new_vreg(inout f, lir.VCLASS_GP, 8u8, false)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_CAP_OP, raw_v, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, lir.CAPOP_RNG_NEXT, 0u8)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_CONST_I, c63, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 63u64, 0u32, 0u8)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_SHR, sh_v, raw_v, c63, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_TRUNC, dst, sh_v, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+                set_node_val(inout lo, cur, VAL_SCALAR, dst, lir.INVALID_VREG)
+            } else if sub == sema.RNG_OP_NEXT_F64 {
+                let raw_v = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                let c11 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                let sh_v = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                let fv = lir.new_vreg(inout f, lir.VCLASS_XMM, 64u8, false)
+                let sc_v = lir.new_vreg(inout f, lir.VCLASS_XMM, 64u8, false)
+                let dst = lir.new_vreg(inout f, lir.VCLASS_XMM, 64u8, false)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_CAP_OP, raw_v, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, lir.CAPOP_RNG_NEXT, 0u8)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_CONST_I, c11, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 11u64, 0u32, 0u8)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_SHR, sh_v, raw_v, c11, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_INT_TO_FLOAT, fv, sh_v, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 64u32, lir.IFLAG_SRC_SIGNED)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_CONST_F64, sc_v, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0x3CA0000000000000u64, 0u32, 0u8)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_FMUL, dst, fv, sc_v, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+                set_node_val(inout lo, cur, VAL_SCALAR, dst, lir.INVALID_VREG)
+            } else if sub == sema.RNG_OP_RANGE_U64 {
+                let (_, uv, _) = get_node_val(lo, g.input_pool[is_ + 1usize])
+                let dst = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_CAP_OP, dst, uv, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, lir.CAPOP_RNG_RANGE, 0u8)
+                set_node_val(inout lo, cur, VAL_SCALAR, dst, lir.INVALID_VREG)
+            } else if (sub == sema.RNG_OP_UNIFORM_U64) or (sub == sema.RNG_OP_UNIFORM_I64) {
+                let (_, lo_v, _) = get_node_val(lo, g.input_pool[is_ + 1usize])
+                let (_, hi_v, _) = get_node_val(lo, g.input_pool[is_ + 2usize])
+                let dst = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, sub == sema.RNG_OP_UNIFORM_I64)
+                let csub = if sub == sema.RNG_OP_UNIFORM_U64 { lir.CAPOP_RNG_UNIFORM_U } else { lir.CAPOP_RNG_UNIFORM_I }
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_CAP_OP, dst, lo_v, hi_v, lir.INVALID_VREG, 0u64, csub, 0u8)
+                set_node_val(inout lo, cur, VAL_SCALAR, dst, lir.INVALID_VREG)
+            } else {
+                let (sp, sl) = extract_slice_ptr_len(inout f, lo, sr.types, g, g.input_pool[is_ + 1usize])
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_CAP_OP, lir.INVALID_VREG, sp, sl, lir.INVALID_VREG, 0u64, lir.CAPOP_RNG_FILL, 0u8)
+                set_node_val(inout lo, cur, VAL_NONE, lir.INVALID_VREG, lir.INVALID_VREG)
+            }
+            cur = g.node_next_in_region[ci]
+            continue
+        }
+        if op == rvsdg.OP_WITH_CAP {
+            let wreg = g.node_aux[ci]
+            let cid = g.node_aux2[ci]
+            let (_, h_src, _) = get_node_val(lo, g.input_pool[is_ + 1usize])
+            let mn = Vec.len(sr.caps[usize.from(cid)].methods)
+            let hsz = if mn == 0usize { 8u64 } else { u64.from(mn) * 16u64 }
+            let h_aid = lir.add_stack_alloc(inout f, u32.trunc(hsz), 8u32)
+            let h_ptr = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+            let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_STACK_ADDR, h_ptr, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, h_aid, 0u8)
+            let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_MEMCPY, lir.INVALID_VREG, h_ptr, h_src, lir.INVALID_VREG, hsz, 0u32, 0u8)
+            let sv_aid = lir.add_stack_alloc(inout f, 8u32, 8u32)
+            let sv_ptr = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+            let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_STACK_ADDR, sv_ptr, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, sv_aid, 0u8)
+            let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_CAP_OP, lir.INVALID_VREG, h_ptr, sv_ptr, lir.INVALID_VREG, u64.from(cid), lir.CAPOP_PUSH, 0u8)
+            let wc_floor = Vec.len(lo.cleanups)
+            Vec.push(
+                inout lo.cleanups,
+                CleanupEntry.{
+                    kind: CLEANUP_WITH_CAP,
+                    node_id: cur,
+                    ptr_v: sv_ptr,
+                    ty: cid,
+                    region_id: rvsdg.INVALID_REGION,
+                    buf_aid: 0xFFFF_FFFFu32,
+                    active: 1u8,
+                },
+            )
+            lower_region(inout f, inout lo, ctx, g, pool, strings, sr, wreg, false)
+            if lo.cur_terminated {
+                Vec.truncate(inout lo.cleanups, wc_floor)
+                return
+            }
+            let u_ty = emit_native_model.unwrap_distinct(sr.types, ty)
+            if !emit_native_model.is_unit_or_never(sr.types, u_ty) {
+                let rs = usize.from(g.region_result_start[usize.from(wreg)])
+                let rn = g.port_pool[rs + 1usize]
+                let (rk, rv0, rv1) = get_node_val(lo, rn)
+                if types.needs_drop(sr.types, u_ty) or (rk == VAL_PTR) {
+                    let sz = u32.trunc(emit_native_model.type_size(sr.types, u_ty))
+                    let al = u32.trunc(emit_native_model.type_align(sr.types, u_ty))
+                    let aid = lir.add_stack_alloc(inout f, if sz == 0u32 { 8u32 } else { sz }, if al == 0u32 { 8u32 } else { al })
+                    let out_p = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                    let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_STACK_ADDR, out_p, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, aid, 0u8)
+                    emit_store_val_to_mem(inout f, lo.cur_blk, sr.types, u_ty, out_p, 0u64, rk, rv0, rv1)
+                    disarm_temp_drop(inout lo, inout f, sr.types, rn)
+                    emit_cleanups_down_to(inout f, inout lo, ctx, g, pool, strings, sr, wc_floor, false, 0u32)
+                    Vec.truncate(inout lo.cleanups, wc_floor)
+                    set_node_val(inout lo, cur, VAL_PTR, out_p, lir.INVALID_VREG)
+                    push_temp_drop(inout lo, sr.types, cur, out_p, u_ty)
+                } else {
+                    emit_cleanups_down_to(inout f, inout lo, ctx, g, pool, strings, sr, wc_floor, false, 0u32)
+                    Vec.truncate(inout lo.cleanups, wc_floor)
+                    set_node_val(inout lo, cur, rk, rv0, rv1)
+                }
+            } else {
+                emit_cleanups_down_to(inout f, inout lo, ctx, g, pool, strings, sr, wc_floor, false, 0u32)
+                Vec.truncate(inout lo.cleanups, wc_floor)
+                set_node_val(inout lo, cur, VAL_NONE, lir.INVALID_VREG, lir.INVALID_VREG)
+            }
+            cur = g.node_next_in_region[ci]
+            continue
+        }
+        if op == rvsdg.OP_CPTR_OP {
+            let sub = g.node_aux[ci]
+            let pty = emit_native_model.unwrap_distinct(sr.types, g.node_aux2[ci])
+            if sub == 0u32 {
+                let dst = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_CONST_I, dst, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+                set_node_val(inout lo, cur, VAL_SCALAR, dst, lir.INVALID_VREG)
+            } else if sub == 1u32 {
+                let (_, av, _) = get_node_val(lo, g.input_pool[is_ + 1usize])
+                set_node_val(inout lo, cur, VAL_SCALAR, av, lir.INVALID_VREG)
+            } else if sub == 2u32 {
+                let (_, av, _) = get_node_val(lo, g.input_pool[is_ + 1usize])
+                let zv = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                let dst = lir.new_vreg(inout f, lir.VCLASS_GP, 8u8, false)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_CONST_I, zv, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_CMP, dst, av, zv, lir.INVALID_VREG, 0u64, u32.from(lir.CMP_EQ), 0u8)
+                set_node_val(inout lo, cur, VAL_SCALAR, dst, lir.INVALID_VREG)
+            } else if (sub == 3u32) or (sub == 4u32) {
+                let (_, pv, _) = get_node_val(lo, g.input_pool[is_ + 1usize])
+                let (_, dv, _) = get_node_val(lo, g.input_pool[is_ + 2usize])
+                let psz = emit_native_model.type_size(sr.types, pty)
+                var delta = dv
+                if psz != 1u64 {
+                    let sv = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                    delta = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                    let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_CONST_I, sv, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, psz, 0u32, 0u8)
+                    let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_WRAP_MUL, delta, dv, sv, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+                }
+                let dst = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                let aop = if sub == 4u32 { lir.LI_WRAP_SUB } else { lir.LI_WRAP_ADD }
+                let _ = lir.append_inst(inout f, lo.cur_blk, aop, dst, pv, delta, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+                set_node_val(inout lo, cur, VAL_SCALAR, dst, lir.INVALID_VREG)
+            } else if sub == 5u32 {
+                let (_, pv, _) = get_node_val(lo, g.input_pool[is_ + 1usize])
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_FFI_OP, lir.INVALID_VREG, pv, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, lir.FFIOP_CHECK_NONNULL, 0u8)
+                let u_ty = emit_native_model.unwrap_distinct(sr.types, ty)
+                if emit_native_model.is_unit_or_never(sr.types, u_ty) {
+                    set_node_val(inout lo, cur, VAL_NONE, lir.INVALID_VREG, lir.INVALID_VREG)
+                } else if is_lir_scalar(sr.types, u_ty) {
+                    let (vc, w, sgn) = scalar_type_meta(sr.types, u_ty)
+                    let ew = lir.vreg_byte_size(w)
+                    let fl = if sgn { lir.IFLAG_SIGNED } else { 0u8 }
+                    let dst = lir.new_vreg(inout f, vc, w, sgn)
+                    let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_LOAD, dst, pv, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, ew, fl)
+                    set_node_val(inout lo, cur, VAL_SCALAR, dst, lir.INVALID_VREG)
+                } else if is_lir_slice(sr.types, u_ty) {
+                    let p0 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                    let p1 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                    let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_LOAD, p0, pv, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 8u32, 0u8)
+                    let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_LOAD, p1, pv, lir.INVALID_VREG, lir.INVALID_VREG, 8u64, 8u32, 0u8)
+                    set_node_val(inout lo, cur, VAL_PAIR, p0, p1)
+                } else {
+                    let cp = emit_copy_agg_to_fresh_slot(inout f, lo.cur_blk, sr.types, u_ty, pv)
+                    set_node_val(inout lo, cur, VAL_PTR, cp, lir.INVALID_VREG)
+                }
+            } else {
+                let (_, pv, _) = get_node_val(lo, g.input_pool[is_ + 1usize])
+                let (vk, vv0, vv1) = get_node_val(lo, g.input_pool[is_ + 2usize])
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_FFI_OP, lir.INVALID_VREG, pv, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, lir.FFIOP_CHECK_NONNULL, 0u8)
+                emit_store_val_to_mem(inout f, lo.cur_blk, sr.types, pty, pv, 0u64, vk, vv0, vv1)
+                set_node_val(inout lo, cur, VAL_NONE, lir.INVALID_VREG, lir.INVALID_VREG)
+            }
+            cur = g.node_next_in_region[ci]
+            continue
+        }
+        if op == rvsdg.OP_CFN_OP {
+            let sub = g.node_aux[ci]
+            if sub == 0u32 {
+                let dst = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_FFI_OP, dst, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, u64.from(g.node_aux2[ci]), lir.FFIOP_CFN_FROM_FN, 0u8)
+                set_node_val(inout lo, cur, VAL_SCALAR, dst, lir.INVALID_VREG)
+            } else if sub == 1u32 {
+                let dst = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_CONST_I, dst, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+                set_node_val(inout lo, cur, VAL_SCALAR, dst, lir.INVALID_VREG)
+            } else if sub == 2u32 {
+                let (_, av, _) = get_node_val(lo, g.input_pool[is_ + 1usize])
+                let zv = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                let dst = lir.new_vreg(inout f, lir.VCLASS_GP, 8u8, false)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_CONST_I, zv, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_CMP, dst, av, zv, lir.INVALID_VREG, 0u64, u32.from(lir.CMP_EQ), 0u8)
+                set_node_val(inout lo, cur, VAL_SCALAR, dst, lir.INVALID_VREG)
+            } else {
+                let (_, av, _) = get_node_val(lo, g.input_pool[is_ + 1usize])
+                set_node_val(inout lo, cur, VAL_SCALAR, av, lir.INVALID_VREG)
+            }
+            cur = g.node_next_in_region[ci]
+            continue
+        }
+        if op == rvsdg.OP_CSTR_OP {
+            let sub = g.node_aux[ci]
+            let (_, pv, _) = get_node_val(lo, g.input_pool[is_ + 1usize])
+            if sub == 0u32 {
+                let dst = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_FFI_OP, dst, pv, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, lir.FFIOP_CSTR_LEN, 0u8)
+                set_node_val(inout lo, cur, VAL_SCALAR, dst, lir.INVALID_VREG)
+            } else if (sub == 1u32) or (sub == 2u32) {
+                let aid = lir.add_stack_alloc(inout f, 16u32, 8u32)
+                let out_ptr = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_STACK_ADDR, out_ptr, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, aid, 0u8)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_FFI_OP, lir.INVALID_VREG, pv, out_ptr, lir.INVALID_VREG, if sub == 2u32 { 1u64 } else { 0u64 }, lir.FFIOP_CSTR_AS_BYTES, 0u8)
+                let bp = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                let bl = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_LOAD, bp, out_ptr, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 8u32, 0u8)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_LOAD, bl, out_ptr, lir.INVALID_VREG, lir.INVALID_VREG, 8u64, 8u32, 0u8)
+                set_node_val(inout lo, cur, VAL_PAIR, bp, bl)
+            } else {
+                let u_ty = emit_native_model.unwrap_distinct(sr.types, ty)
+                let osz = u32.trunc(emit_native_model.type_size(sr.types, u_ty))
+                let oal = u32.trunc(emit_native_model.type_align(sr.types, u_ty))
+                let aid = lir.add_stack_alloc(inout f, if osz == 0u32 { 8u32 } else { osz }, if oal == 0u32 { 8u32 } else { oal })
+                let out_ptr = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_STACK_ADDR, out_ptr, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, aid, 0u8)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_FFI_OP, lir.INVALID_VREG, pv, out_ptr, lir.INVALID_VREG, u64.from(u_ty), lir.FFIOP_CSTR_TO_STR, 0u8)
+                set_node_val(inout lo, cur, VAL_PTR, out_ptr, lir.INVALID_VREG)
+            }
+            cur = g.node_next_in_region[ci]
+            continue
+        }
+        if op == rvsdg.OP_CABI_CALL {
+            let is_ind = g.node_imm_u64[ci] != 0u64
+            let target_id = g.node_aux[ci]
+            let fn_ptr_v = if is_ind {
+                let (_, fpv, _) = get_node_val(lo, g.input_pool[is_ + 1usize])
+                fpv
+            } else {
+                lir.INVALID_VREG
+            }
+            let arg_base: usize = if is_ind { 2usize } else { 1usize }
+            let arg_cnt = usize.from(ic) - arg_base
+            var arg_vregs = Vec.[u32].with_capacity(arg_cnt)
+            var arg_kinds = Vec.[u8].with_capacity(arg_cnt)
+            let fixed_cnt = if is_ind {
+                let cfn_u = emit_native_model.unwrap_distinct(sr.types, target_id)
+                let inner_fn = sr.types.c_fns[usize.from(types.payload_of(sr.types, cfn_u))]
+                Vec.len(sr.types.fn_types[usize.from(types.payload_of(sr.types, inner_fn))].param_types)
+            } else {
+                Vec.len(sr.fns[usize.from(target_id)].params)
+            }
+            for ai in 0usize..arg_cnt {
+                let an = g.input_pool[is_ + arg_base + ai]
+                let (ak, av0, av1) = get_node_val(lo, an)
+                let pmode: u8 = if (!is_ind) and (ai < fixed_cnt) {
+                    sr.fns[usize.from(target_id)].params[ai].mode
+                } else {
+                    types.PARAM_IN
+                }
+                let pty_raw = if ai < fixed_cnt {
+                    if is_ind {
+                        let cfn_u = emit_native_model.unwrap_distinct(sr.types, target_id)
+                        let inner_fn = sr.types.c_fns[usize.from(types.payload_of(sr.types, cfn_u))]
+                        sr.types.fn_types[usize.from(types.payload_of(sr.types, inner_fn))].param_types[ai]
+                    } else {
+                        sr.fns[usize.from(target_id)].params[ai].ty
+                    }
+                } else {
+                    g.node_types[usize.from(an)]
+                }
+                let pty = emit_native_model.unwrap_distinct(sr.types, pty_raw)
+                let va = if is_ind { 0u32 } else { sr.fns[usize.from(target_id)].extern_variadic_after }
+                let is_var = (va > 0u32) and (ai >= usize.from(va))
+                if types.is_param_passed_by_ptr(sr.types, pty, pmode) {
+                    Vec.push(inout arg_vregs, av0)
+                    Vec.push(inout arg_kinds, lir.CARG_GP)
+                } else if emit_native_model.is_unit_or_never(sr.types, pty) {
+                    // Unit arguments occupy no C-ABI slot.
+                } else if is_lir_scalar_gp(sr.types, pty) {
+                    let (_, pw, psgn) = scalar_type_meta(sr.types, pty)
+                    var gv = av0
+                    if pw < 64u8 {
+                        gv = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, psgn)
+                        let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_EXTEND, gv, av0, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+                    }
+                    Vec.push(inout arg_vregs, gv)
+                    Vec.push(inout arg_kinds, lir.CARG_GP)
+                } else if is_lir_scalar_float(sr.types, pty) {
+                    let is_f32 = types.kind_of(sr.types, pty) == types.TK_F32
+                    if is_f32 and is_var {
+                        let dv = lir.new_vreg(inout f, lir.VCLASS_XMM, 64u8, false)
+                        let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_FLOAT_TO_FLOAT, dv, av0, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+                        Vec.push(inout arg_vregs, dv)
+                        Vec.push(inout arg_kinds, lir.CARG_F64)
+                    } else {
+                        Vec.push(inout arg_vregs, av0)
+                        Vec.push(inout arg_kinds, if is_f32 { lir.CARG_F32 } else { lir.CARG_F64 })
+                    }
+                } else if is_lir_simd_128(sr.types, pty) {
+                    Vec.push(inout arg_vregs, av0)
+                    Vec.push(inout arg_kinds, lir.CARG_SIMD128)
+                } else {
+                    let ptr_a = materialize_val_to_ptr(inout f, lo.cur_blk, sr.types, pty, ak, av0, av1)
+                    Vec.push(inout arg_vregs, ptr_a)
+                    Vec.push(inout arg_kinds, lir.CARG_SRET)
+                }
+            }
+            let rty = emit_native_model.unwrap_distinct(sr.types, ty)
+            let cdi = lir.add_call_desc(inout f, target_id, lir.LIR_RET_DEFAULT, Vec.as_slice(arg_vregs), Vec.as_slice(arg_kinds))
+            let fl: u8 = if is_ind { 1u8 } else { 0u8 }
+            if emit_native_model.is_unit_or_never(sr.types, rty) {
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_CABI_CALL, lir.INVALID_VREG, fn_ptr_v, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, cdi, fl)
+                set_node_val(inout lo, cur, VAL_NONE, lir.INVALID_VREG, lir.INVALID_VREG)
+            } else if is_lir_scalar(sr.types, rty) {
+                let (vc, w, sgn) = scalar_type_meta(sr.types, rty)
+                let dst = lir.new_vreg(inout f, vc, w, sgn)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_CABI_CALL, dst, fn_ptr_v, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, cdi, fl)
+                set_node_val(inout lo, cur, VAL_SCALAR, dst, lir.INVALID_VREG)
+            } else {
+                let rsz_raw = emit_native_model.align_up_u64(emit_native_model.type_size(sr.types, rty), 8u64)
+                let rsz = if rsz_raw < 8u64 { 8u32 } else { u32.trunc(rsz_raw) }
+                let ral_raw = emit_native_model.type_align(sr.types, rty)
+                let ral = if ral_raw > 8u64 { u32.trunc(ral_raw) } else { 8u32 }
+                let r_aid = lir.add_stack_alloc(inout f, rsz, ral)
+                let out_ptr = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_STACK_ADDR, out_ptr, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, r_aid, 0u8)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_CABI_CALL, lir.INVALID_VREG, fn_ptr_v, out_ptr, lir.INVALID_VREG, 0u64, cdi, fl)
+                if is_lir_slice(sr.types, rty) {
+                    let pv = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                    let lv = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+                    let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_LOAD, pv, out_ptr, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 8u32, 0u8)
+                    let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_LOAD, lv, out_ptr, lir.INVALID_VREG, lir.INVALID_VREG, 8u64, 8u32, 0u8)
+                    set_node_val(inout lo, cur, VAL_PAIR, pv, lv)
+                } else {
+                    set_node_val(inout lo, cur, VAL_PTR, out_ptr, lir.INVALID_VREG)
+                }
+            }
             cur = g.node_next_in_region[ci]
             continue
         }
@@ -10434,7 +12015,7 @@ fn scan_region_node_bounds(in g: rvsdg.RvsdgGraph, reg: u32, inout min_n: usize,
             }
         } else if (op == rvsdg.OP_THETA) or (op == rvsdg.OP_CATCH) or (op == rvsdg.OP_SCOPE) or
             (op == rvsdg.OP_DEFER) or (op == rvsdg.OP_ERRDEFER) or (op == rvsdg.OP_WITH_ALLOC) or
-            (op == rvsdg.OP_WITH_SCRATCH) or (op == rvsdg.OP_ARC_WITH) {
+            (op == rvsdg.OP_WITH_SCRATCH) or (op == rvsdg.OP_WITH_CAP) or (op == rvsdg.OP_ARC_WITH) {
             scan_region_node_bounds(g, g.node_aux[ci], inout min_n, inout max_n)
         }
         cur = g.node_next_in_region[ci]
@@ -10656,7 +12237,7 @@ fn lower_rvsdg_to_lir_with_gate(
                 Vec.push(inout lo.slot_promo_buf_aid, 0xFFFF_FFFFu32)
                 Vec.push(inout lo.slot_promo_init_cap, 0u64)
             }
-        } else if pk == 3u8 {
+        } else if (pk == 3u8) or ((pk == 4u8) and (vec_find_u32(gc.inout_ptr_lids, p.local_id) < Vec.len(gc.inout_ptr_lids))) {
             Vec.push(inout lo.slot_lids, p.local_id)
             Vec.push(inout lo.slot_kinds, LSLOT_INOUT_PTR)
             Vec.push(inout lo.slot_types, p.ty)
@@ -11263,7 +12844,11 @@ fn rvsdg_callee_quick_reject(in g: rvsdg.RvsdgGraph, reg: u32, max_nodes: u32, i
             (op == rvsdg.OP_IO_PRINT) or (op == rvsdg.OP_SLICE_OP) or (op == rvsdg.OP_CONT_EXT_OP) or
             (op == rvsdg.OP_MEM_OP) or (op == rvsdg.OP_SYS_SYSCALL) or (op == rvsdg.OP_SYS_OP) or
             (op == rvsdg.OP_KERNEL_SPIRV) or (op == rvsdg.OP_SYS_ATOMIC_OP) or (op == rvsdg.OP_ARC_OP) or
-            (op == rvsdg.OP_ARC_WITH) or (op == rvsdg.OP_WEAK_LOCK) {
+            (op == rvsdg.OP_ARC_WITH) or (op == rvsdg.OP_WEAK_LOCK) or (op == rvsdg.OP_LAMBDA) or
+            (op == rvsdg.OP_FN_REF) or (op == rvsdg.OP_CAP_HANDLER) or
+            (op == rvsdg.OP_CAP_CALL) or (op == rvsdg.OP_RNG_OP) or (op == rvsdg.OP_WITH_CAP) or
+            (op == rvsdg.OP_CPTR_OP) or (op == rvsdg.OP_CFN_OP) or (op == rvsdg.OP_CSTR_OP) or
+            (op == rvsdg.OP_CABI_CALL) {
             return true
         }
         if (op == rvsdg.OP_GAMMA) or (op == rvsdg.OP_SWITCH) {
