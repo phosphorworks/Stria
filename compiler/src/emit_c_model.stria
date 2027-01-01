@@ -574,6 +574,162 @@ pub fn push_indent(inout out: String, level: u32) needs Alloc {
     }
 }
 
+fn needs_memset_zero_init_d(in tp: types.TypePool, tid: u32, depth: u32) -> bool {
+    if (tid == types.TY_ERROR) or (tid == types.TY_UNIT) or (tid == types.TY_NEVER) or (depth > 64u32) {
+        return false
+    }
+    let k = types.kind_of(tp, tid)
+    let p = usize.from(types.payload_of(tp, tid))
+    if k == types.TK_STRUCT {
+        if tp.structs[p].is_opaque {
+            return false
+        }
+        if tp.structs[p].is_union or tp.structs[p].is_extern_c {
+            return true
+        }
+        for i in 0usize..Vec.len(tp.structs[p].fields) {
+            if needs_memset_zero_init_d(tp, tp.structs[p].fields[i].ty, depth + 1u32) {
+                return true
+            }
+        }
+        return false
+    }
+    if k == types.TK_ARRAY {
+        return needs_memset_zero_init_d(tp, tp.arrays[p].elem, depth + 1u32)
+    }
+    if k == types.TK_TUPLE {
+        for i in 0usize..Vec.len(tp.tuples[p].elems) {
+            if needs_memset_zero_init_d(tp, tp.tuples[p].elems[i], depth + 1u32) {
+                return true
+            }
+        }
+        return false
+    }
+    if k == types.TK_OPTION {
+        return needs_memset_zero_init_d(tp, tp.options[p], depth + 1u32)
+    }
+    if k == types.TK_DISTINCT {
+        return needs_memset_zero_init_d(tp, tp.distincts[p].underlying, depth + 1u32)
+    }
+    if k == types.TK_ENUM {
+        if tp.enums[p].is_open_extern_c {
+            return false
+        }
+        for vi in 0usize..Vec.len(tp.enums[p].variants) {
+            for pi in 0usize..Vec.len(tp.enums[p].variants[vi].payloads) {
+                if needs_memset_zero_init_d(tp, tp.enums[p].variants[vi].payloads[pi], depth + 1u32) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    if k == types.TK_ERROR_UNION {
+        for i in 0usize..Vec.len(tp.error_unions[p].variants) {
+            if needs_memset_zero_init_d(tp, tp.error_unions[p].variants[i], depth + 1u32) {
+                return true
+            }
+        }
+        return false
+    }
+    if k == types.TK_TABLE_ROW {
+        let tbl_ty = tp.table_row_targets[p]
+        if types.kind_of(tp, tbl_ty) == types.TK_TABLE {
+            let tpi = usize.from(types.payload_of(tp, tbl_ty))
+            for i in 0usize..Vec.len(tp.tables[tpi].cols) {
+                if needs_memset_zero_init_d(tp, tp.tables[tpi].cols[i].ty, depth + 1u32) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    false
+}
+
+// Check whether C11 {0} leaves union or extern C tail bytes indeterminate.
+pub fn needs_memset_zero_init(in tp: types.TypePool, tid: u32) -> bool {
+    needs_memset_zero_init_d(tp, tid, 0u32)
+}
+
+// Zero-initialize a local or temp with memset when C11 {0} cannot clear union bytes.
+pub fn emit_zero_init_decl(
+    inout dst: String,
+    in tp: types.TypePool,
+    in strings: intern.StringInterner,
+    ind: u32,
+    tid: u32,
+    name: Str,
+    maybe_unused: bool,
+) needs Alloc {
+    push_indent(inout dst, ind)
+    if maybe_unused {
+        String.push_str(inout dst, "STRIA_MAYBE_UNUSED ")
+    }
+    write_c_type(inout dst, tp, strings, tid)
+    String.push_str(inout dst, " ")
+    String.push_str(inout dst, name)
+    if needs_memset_zero_init(tp, tid) {
+        String.push_str(inout dst, ";\n")
+        push_indent(inout dst, ind)
+        String.push_str(inout dst, "memset(&")
+        String.push_str(inout dst, name)
+        String.push_str(inout dst, ", 0, sizeof(")
+        String.push_str(inout dst, name)
+        String.push_str(inout dst, "));\n")
+    } else {
+        String.push_str(inout dst, " = {0};\n")
+    }
+}
+
+pub fn emit_zero_init_result_decl(
+    inout dst: String,
+    in tp: types.TypePool,
+    ind: u32,
+    ok_ty: u32,
+    err_ty: u32,
+    name: Str,
+) needs Alloc {
+    push_indent(inout dst, ind)
+    write_result_c_type(inout dst, ok_ty, err_ty)
+    String.push_str(inout dst, " ")
+    String.push_str(inout dst, name)
+    if needs_memset_zero_init(tp, ok_ty) or needs_memset_zero_init(tp, err_ty) {
+        String.push_str(inout dst, ";\n")
+        push_indent(inout dst, ind)
+        String.push_str(inout dst, "memset(&")
+        String.push_str(inout dst, name)
+        String.push_str(inout dst, ", 0, sizeof(")
+        String.push_str(inout dst, name)
+        String.push_str(inout dst, "));\n")
+    } else {
+        String.push_str(inout dst, " = {0};\n")
+    }
+}
+
+pub fn emit_zero_assign(
+    inout dst: String,
+    in tp: types.TypePool,
+    in strings: intern.StringInterner,
+    ind: u32,
+    tid: u32,
+    lval: Str,
+) needs Alloc {
+    push_indent(inout dst, ind)
+    if needs_memset_zero_init(tp, tid) {
+        String.push_str(inout dst, "memset(&(")
+        String.push_str(inout dst, lval)
+        String.push_str(inout dst, "), 0, sizeof(")
+        String.push_str(inout dst, lval)
+        String.push_str(inout dst, "));\n")
+    } else {
+        String.push_str(inout dst, lval)
+        String.push_str(inout dst, " = (")
+        write_c_type(inout dst, tp, strings, tid)
+        String.push_str(inout dst, "){0};\n")
+    }
+}
+
 pub fn copy_vec_u32(in src: Vec[u32]) -> Vec[u32] needs Alloc {
     var out = Vec.[u32].with_capacity(Vec.len(src))
     for i in 0usize..Vec.len(src) {
@@ -2410,9 +2566,7 @@ pub fn emit_widen_error(
     }
     let dp = usize.from(types.payload_of(tp, dst_ty))
     let dst_tmp = fresh_tmp(inout em)
-    let dct = c_type(tp, strings, dst_ty)
-    push_indent(inout dst, ind)
-    push_owned(inout dst, String.fmt("{} {} = {{0}};\n", String.as_str(dct), String.as_str(dst_tmp)))
+    emit_zero_init_decl(inout dst, tp, strings, ind, dst_ty, String.as_str(dst_tmp), false)
     if types.kind_of(tp, src_ty) == types.TK_ERROR_UNION {
         let sp = usize.from(types.payload_of(tp, src_ty))
         let src_tmp = fresh_tmp(inout em)
@@ -2679,4 +2833,117 @@ test "format_float_const_literal emits exact IEEE-754 C11 hex floats" {
     assert_float_const_lit(max64, types.TY_F32, "((float)INFINITY)")
     assert(!is_float_finite_for_type(max64, types.TY_F32))
     assert(is_float_finite_for_type(max64, types.TY_F64))
+}
+
+test "needs_memset_zero_init and emit_zero_init_decl handle C unions and wrappers" {
+    var strings = intern.new()
+    var tp = types.new()
+    let sym_u = intern.intern(inout strings, "WideUnion")
+    let sym_e = intern.intern(inout strings, "ExternRec")
+    let sym_o = intern.intern(inout strings, "OpaqueRec")
+    let sym_p = intern.intern(inout strings, "PlainRec")
+    let sym_w = intern.intern(inout strings, "WrapRec")
+    let sym_f = intern.intern(inout strings, "val")
+
+    var u_info = types.make_struct_info(sym_u, ast.INVALID_NODE, 0u32, true)
+    u_info.is_extern_c = true
+    u_info.is_union = true
+    u_info.extern_c_name = String.from_str("union WideUnion")
+    let u_ty = types.add_struct(inout tp, move u_info)
+
+    var e_info = types.make_struct_info(sym_e, ast.INVALID_NODE, 0u32, true)
+    e_info.is_extern_c = true
+    e_info.extern_c_name = String.from_str("struct ExternRec")
+    let e_ty = types.add_struct(inout tp, move e_info)
+
+    var o_info = types.make_struct_info(sym_o, ast.INVALID_NODE, 0u32, true)
+    o_info.is_extern_c = true
+    o_info.is_opaque = true
+    o_info.extern_c_name = String.from_str("OpaqueRec")
+    let o_ty = types.add_struct(inout tp, move o_info)
+
+    var p_info = types.make_struct_info(sym_p, ast.INVALID_NODE, 0u32, true)
+    Vec.push(inout p_info.fields, types.FieldInfo.{ name: sym_f, ty: types.TY_U64, is_cold: false })
+    let p_ty = types.add_struct(inout tp, move p_info)
+
+    var w_info = types.make_struct_info(sym_w, ast.INVALID_NODE, 0u32, true)
+    Vec.push(inout w_info.fields, types.FieldInfo.{ name: sym_f, ty: u_ty, is_cold: false })
+    let w_ty = types.add_struct(inout tp, move w_info)
+
+    let arr_ty = types.intern_array(inout tp, u_ty, 2u64)
+    let opt_ty = types.intern_option(inout tp, u_ty)
+    let tup_elems: [u32; 2] = [types.TY_U8, u_ty]
+    let tup_ty = types.intern_tuple(inout tp, Slice.as_view(tup_elems))
+    let sym_d = intern.intern(inout strings, "DistUnion")
+    let dist_ty = types.add_distinct(
+        inout tp,
+        types.DistinctInfo.{
+            name: sym_d,
+            decl_node: ast.INVALID_NODE,
+            module_id: 0u32,
+            is_pub: true,
+            is_generic_inst: false,
+            generic_args: Vec.[types.GenericArgDisplay].new(),
+            underlying: u_ty,
+        },
+    )
+    let sym_en = intern.intern(inout strings, "UnionEnum")
+    var en_info = types.make_enum_info(sym_en, ast.INVALID_NODE, 0u32, true)
+    var payloads = Vec.[u32].new()
+    Vec.push(inout payloads, u_ty)
+    Vec.push(
+        inout en_info.variants,
+        types.VariantInfo.{ name: sym_f, payloads: move payloads, value: 0i64, has_explicit_value: false },
+    )
+    let en_ty = types.add_enum(inout tp, move en_info)
+    let eu_vars: [u32; 2] = [types.TY_I32, u_ty]
+    let eu_ty = types.intern_error_union(inout tp, Slice.as_view(eu_vars))
+
+    assert(needs_memset_zero_init(tp, u_ty))
+    assert(needs_memset_zero_init(tp, e_ty))
+    assert(needs_memset_zero_init(tp, w_ty))
+    assert(needs_memset_zero_init(tp, arr_ty))
+    assert(needs_memset_zero_init(tp, opt_ty))
+    assert(needs_memset_zero_init(tp, tup_ty))
+    assert(needs_memset_zero_init(tp, dist_ty))
+    assert(needs_memset_zero_init(tp, en_ty))
+    assert(needs_memset_zero_init(tp, eu_ty))
+    assert(!needs_memset_zero_init(tp, o_ty))
+    assert(!needs_memset_zero_init(tp, p_ty))
+    assert(!needs_memset_zero_init(tp, types.TY_U64))
+
+    var out = String.new()
+    emit_zero_init_decl(inout out, tp, strings, 1u32, u_ty, "_t1", false)
+    assert(String.as_str(out) == "    union WideUnion _t1;\n    memset(&_t1, 0, sizeof(_t1));\n")
+
+    String.clear(inout out)
+    emit_zero_init_decl(inout out, tp, strings, 1u32, u_ty, "_tu", true)
+    assert(String.as_str(out) == "    STRIA_MAYBE_UNUSED union WideUnion _tu;\n    memset(&_tu, 0, sizeof(_tu));\n")
+
+    String.clear(inout out)
+    emit_zero_init_decl(inout out, tp, strings, 1u32, p_ty, "_t2", false)
+    let p_ct = c_type(tp, strings, p_ty)
+    let expected_p = String.fmt("    {} _t2 = {{0}};\n", String.as_str(p_ct))
+    assert(String.as_str(out) == String.as_str(expected_p))
+
+    String.clear(inout out)
+    emit_zero_init_result_decl(inout out, tp, 1u32, u_ty, types.TY_I32, "_r1")
+    let r_ct = result_c_type(u_ty, types.TY_I32)
+    let expected_r = String.fmt("    {} _r1;\n    memset(&_r1, 0, sizeof(_r1));\n", String.as_str(r_ct))
+    assert(String.as_str(out) == String.as_str(expected_r))
+
+    String.clear(inout out)
+    emit_zero_init_result_decl(inout out, tp, 1u32, p_ty, types.TY_I32, "_r2")
+    let r2_ct = result_c_type(p_ty, types.TY_I32)
+    let expected_r2 = String.fmt("    {} _r2 = {{0}};\n", String.as_str(r2_ct))
+    assert(String.as_str(out) == String.as_str(expected_r2))
+
+    String.clear(inout out)
+    emit_zero_assign(inout out, tp, strings, 1u32, u_ty, "s.u")
+    assert(String.as_str(out) == "    memset(&(s.u), 0, sizeof(s.u));\n")
+
+    String.clear(inout out)
+    emit_zero_assign(inout out, tp, strings, 1u32, p_ty, "s.p")
+    let expected_pa = String.fmt("    s.p = ({}){{0}};\n", String.as_str(p_ct))
+    assert(String.as_str(out) == String.as_str(expected_pa))
 }

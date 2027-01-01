@@ -15,7 +15,10 @@
 
 #include <gtest/gtest.h>
 
+#include <cstddef>
 #include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -1943,6 +1946,300 @@ overlay c "neg.h" {
 fn main() {}
 )",
               "E_SEMA_OVERLAY_INVALID");
+}
+
+TEST(CImportOverlayTest, ZeroedUnionClearsTailBytesAfterDirtyStack)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto tmpDir = StriaTest::makeUniqueTempDir("stria_zeroed_union_");
+    ASSERT_FALSE(tmpDir.empty());
+    const StriaTest::TempDirGuard guard(tmpDir);
+    const auto projDir = guard.path() / "proj";
+
+    ASSERT_TRUE(StriaTest::writeTextFile(projDir / "third_party/wide_u.h", R"(
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+
+struct WideQuad {
+    uint64_t q0;
+    uint64_t q1;
+    uint64_t q2;
+    uint64_t q3;
+};
+
+union WideUnion {
+    uint8_t b;
+    int32_t i;
+    uint64_t u;
+    struct WideQuad q;
+};
+
+struct ExternHolder {
+    uint8_t tag;
+    union WideUnion inner;
+};
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static uint64_t poison_stack_impl(uint8_t seed) {
+    volatile uint8_t buf[4096];
+    uint64_t acc = 0u;
+    for (size_t i = 0u; i < sizeof(buf); ++i) {
+        uint8_t v = (uint8_t)(seed ^ (uint8_t)i);
+        buf[i] = v;
+        acc += (uint64_t)buf[i];
+    }
+    return acc;
+}
+
+static inline uint64_t poison_stack_c(uint8_t seed) {
+    return poison_stack_impl(seed);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static int inspect_union_bytes_impl(union WideUnion* p, uint8_t expected_b, size_t zero_from) {
+    const unsigned char* raw = (const unsigned char*)p;
+    if (zero_from > 0u && raw[0] != expected_b) {
+        return 1;
+    }
+    for (size_t i = zero_from; i < sizeof(union WideUnion); ++i) {
+        if (raw[i] != 0u) {
+            return (int)(i + 2u);
+        }
+    }
+    return 0;
+}
+
+static inline int inspect_union_bytes(union WideUnion* p, uint8_t expected_b, size_t zero_from) {
+    return inspect_union_bytes_impl(p, expected_b, zero_from);
+}
+
+static inline int write_out_union(union WideUnion* out) {
+    out->b = 11u;
+    return 0;
+}
+)"));
+
+    ASSERT_TRUE(StriaTest::writeTextFile(projDir / "stria.toml", R"(
+[package]
+name = "zeroed_union_reg"
+ffi_modules = ["main"]
+
+[[c_headers]]
+module = "main"
+header = "wide_u.h"
+include_dirs = ["third_party"]
+)"));
+
+    ASSERT_TRUE(StriaTest::writeTextFile(projDir / "src/main.stria", R"(
+module main
+cimport "wide_u.h" as c
+
+overlay c "wide_u.h" {
+    fn poison_stack_c as poison_stack(in seed);
+    fn inspect_union_bytes as check_union_bytes(inout p, in expected_b, in zero_from);
+    fn write_out_union as call_out_union(out res) error(nonzero);
+}
+
+struct StriaHolder {
+    tag: u8,
+    u: c.WideUnion,
+    arr: [c.WideUnion; 2],
+}
+
+fn check_union_zeroed(runtime_b: u8) -> u64 {
+    static_assert(size_of.[c.WideUnion]() == 32usize)
+
+    var u0 = c.WideUnion.{ ..zeroed }
+    assert(u0.b == 0u8)
+    assert(u0.i == 0)
+    assert(u0.u == 0u64)
+    assert(u0.q.q0 == 0u64 and u0.q.q1 == 0u64 and u0.q.q2 == 0u64 and u0.q.q3 == 0u64)
+    assert(check_union_bytes(inout u0, 0u8, 0usize) == 0)
+
+    var u1 = c.WideUnion.{ b: runtime_b, ..zeroed }
+    assert(u1.b == runtime_b)
+    assert(u1.u == u64.from(runtime_b))
+    assert(u1.q.q0 == u64.from(runtime_b) and u1.q.q1 == 0u64 and u1.q.q2 == 0u64 and u1.q.q3 == 0u64)
+    assert(check_union_bytes(inout u1, runtime_b, 1usize) == 0)
+
+    var u2 = c.WideUnion.{ i: 42, ..zeroed }
+    assert(u2.i == 42)
+    assert(u2.u == 42u64)
+    assert(u2.q.q0 == 42u64 and u2.q.q1 == 0u64 and u2.q.q2 == 0u64 and u2.q.q3 == 0u64)
+    assert(check_union_bytes(inout u2, 42u8, 4usize) == 0)
+
+    var sh = StriaHolder.{ tag: 9u8, ..zeroed }
+    assert(sh.tag == 9u8)
+    assert(sh.u.u == 0u64)
+    assert(check_union_bytes(inout sh.u, 0u8, 0usize) == 0)
+    assert(check_union_bytes(inout sh.arr[0usize], 0u8, 0usize) == 0)
+    assert(check_union_bytes(inout sh.arr[1usize], 0u8, 0usize) == 0)
+
+    var eh = c.ExternHolder.{ tag: 5u8, ..zeroed }
+    assert(eh.tag == 5u8)
+    assert(eh.inner.u == 0u64)
+    assert(check_union_bytes(inout eh.inner, 0u8, 0usize) == 0)
+
+    let opt_none: Option[c.WideUnion] = .None
+    match opt_none {
+        .None => {}
+        .Some(_) => { assert(false) }
+    }
+
+    let opt_some: Option[c.WideUnion] = .Some(c.WideUnion.{ b: 3u8, ..zeroed })
+    match opt_some {
+        .None => { assert(false) }
+        .Some(v) => {
+            var mv = v
+            assert(mv.b == 3u8)
+            assert(mv.u == 3u64)
+            assert(check_union_bytes(inout mv, 3u8, 1usize) == 0)
+        }
+    }
+
+    var tup: (u8, c.WideUnion) = (1u8, c.WideUnion.{ b: 4u8, ..zeroed })
+    assert(tup.0 == 1u8)
+    assert(tup.1.b == 4u8)
+    assert(check_union_bytes(inout tup.1, 4u8, 1usize) == 0)
+
+    var out_u = call_out_union() catch |_| {
+        assert(false)
+        c.WideUnion.{ ..zeroed }
+    }
+    assert(out_u.b == 11u8)
+    assert(out_u.u == 11u64)
+    assert(check_union_bytes(inout out_u, 11u8, 1usize) == 0)
+
+    u0.u +% u1.u +% u2.u +% out_u.u
+}
+
+fn main() {
+    let seeds: [u8; 4] = [0xA5u8, 0x5Au8, 0xFFu8, 0x7Eu8]
+    var total: u64 = 0u64
+    for s in 0usize..4usize {
+        total = total +% poison_stack(seeds[s])
+        total = total +% check_union_zeroed(seeds[s])
+    }
+    assert(total != 0u64)
+}
+)"));
+
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty());
+
+    const auto cPath = guard.path() / "zeroed_union_bootstrap.c";
+    const ProcResult emitRes = runCommand({STRIA_BIN_PATH, "emit-c", projDir.string(), "-o", cPath.string()});
+    ASSERT_EQ(emitRes.exitCode, 0) << emitRes.stderrText;
+    EXPECT_TRUE(emitRes.stderrText.empty()) << emitRes.stderrText;
+
+    std::ifstream ifs(cPath);
+    ASSERT_TRUE(ifs.is_open()) << cPath;
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    const std::string cCode = ss.str();
+    EXPECT_NE(cCode.find("memset(&"), std::string::npos) << "C11 output must zero C unions with memset";
+
+    for (size_t ci = 0; ci < compilers.size(); ++ci) {
+        for (const char* optFlag : {"-O0", "-O2"}) {
+            const auto outBin = guard.path() / ("zeroed_union_" + std::to_string(ci) + optFlag);
+            const ProcResult ccRes = runCommand({
+                compilers[ci],
+                "-std=c11",
+                "-Wall",
+                "-Wextra",
+                "-Wpedantic",
+                "-Werror",
+                optFlag,
+                "-I" + (projDir / "third_party").string(),
+                cPath.string(),
+                "-o",
+                outBin.string(),
+                "-lm",
+            });
+            ASSERT_EQ(ccRes.exitCode, 0) << compilers[ci] << " " << optFlag << ": " << ccRes.stderrText;
+            const ProcResult runRes = runCommand({outBin.string()});
+            ASSERT_EQ(runRes.exitCode, 0) << compilers[ci] << " " << optFlag << ": " << runRes.stderrText;
+            EXPECT_TRUE(runRes.stderrText.empty()) << compilers[ci] << " " << optFlag << ": " << runRes.stderrText;
+        }
+    }
+
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
+    // Verify native x86-64 codegen also clears all union tail bytes after dirtying the stack.
+    const auto natDir = guard.path() / "proj_native";
+    ASSERT_TRUE(StriaTest::writeTextFile(natDir / "third_party/wide_u.h", R"(
+#pragma once
+#include <stdint.h>
+
+struct WideQuad {
+    uint64_t q0;
+    uint64_t q1;
+    uint64_t q2;
+    uint64_t q3;
+};
+
+union WideUnion {
+    uint8_t b;
+    int32_t i;
+    uint64_t u;
+    struct WideQuad q;
+};
+)"));
+    ASSERT_TRUE(StriaTest::writeTextFile(natDir / "stria.toml", R"(
+[package]
+name = "zeroed_union_native"
+ffi_modules = ["main"]
+
+[[c_headers]]
+module = "main"
+header = "wide_u.h"
+include_dirs = ["third_party"]
+)"));
+    ASSERT_TRUE(StriaTest::writeTextFile(natDir / "src/main.stria", R"(
+module main
+cimport "wide_u.h" as c
+
+struct StackBuf {
+    data: [u8; 4096],
+}
+
+fn dirty_stack(seed: u8) -> u64 {
+    var buf = StackBuf.{ ..zeroed }
+    var acc: u64 = 0u64
+    for i in 0usize..4096usize {
+        buf.data[i] = seed ^ u8.trunc(i)
+        acc = acc +% u64.from(buf.data[i])
+    }
+    acc
+}
+
+fn check_native_union() -> u64 {
+    let u0 = c.WideUnion.{ ..zeroed }
+    assert(u0.b == 0u8 and u0.u == 0u64)
+    assert(u0.q.q0 == 0u64 and u0.q.q1 == 0u64 and u0.q.q2 == 0u64 and u0.q.q3 == 0u64)
+    let u1 = c.WideUnion.{ b: 7u8, ..zeroed }
+    assert(u1.b == 7u8 and u1.u == 7u64)
+    assert(u1.q.q0 == 7u64 and u1.q.q1 == 0u64 and u1.q.q2 == 0u64 and u1.q.q3 == 0u64)
+    u0.u +% u1.u
+}
+
+fn main() {
+    let _ = dirty_stack(0xA5u8)
+    let r = check_native_union()
+    assert(r == 7u64)
+}
+)"));
+    const auto natBin = guard.path() / "zeroed_union_nat";
+    const ProcResult natBuild = runCommand({STRIA_BIN_PATH, "build-native", natDir.string(), "-o", natBin.string()});
+    ASSERT_EQ(natBuild.exitCode, 0) << natBuild.stderrText;
+    const ProcResult natRun = runCommand({natBin.string()});
+    ASSERT_EQ(natRun.exitCode, 0) << natRun.stderrText;
+    EXPECT_TRUE(natRun.stderrText.empty()) << natRun.stderrText;
+#endif
 }
 
 } // namespace

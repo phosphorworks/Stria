@@ -7517,11 +7517,11 @@ private:
             if (retIsOpaque) {
                 m_out << "    void* _raw_ret = NULL;\n";
             } else {
-                m_out << "    " << cType(bf.returnType) << " _raw_ret = {0};\n";
+                emitZeroInitDecl(m_out, 1, bf.returnType, "_raw_ret");
             }
         }
-        m_out << "    " << cType(bf.cppErrorType) << " _err = {0};\n"
-              << "    const bool _ok = " << bf.bridgeSymbol << "(";
+        emitZeroInitDecl(m_out, 1, bf.cppErrorType, "_err");
+        m_out << "    const bool _ok = " << bf.bridgeSymbol << "(";
         bool wrote = false;
         auto comma = [&]() {
             if (wrote) {
@@ -7624,7 +7624,7 @@ private:
                   << "    memset(&_res, 0, sizeof(_res));\n";
         }
         for (size_t oi = 0; oi < winfo.outTypes.size(); ++oi) {
-            m_out << "    " << cType(winfo.outTypes[oi]) << " _out_" << oi << " = {0};\n";
+            emitZeroInitDecl(m_out, 1, winfo.outTypes[oi], "_out_" + std::to_string(oi));
         }
 
         std::vector<std::string> callArgs;
@@ -7804,7 +7804,7 @@ private:
         if (outVals.size() == 1) {
             finalVal = outVals[0];
         } else if (outVals.size() > 1) {
-            m_out << "    " << cType(fn.returnType) << " _tup = {0};\n";
+            emitZeroInitDecl(m_out, 1, fn.returnType, "_tup");
             for (size_t i = 0; i < outVals.size(); ++i) {
                 m_out << "    _tup.f" << i << " = " << outVals[i] << ";\n";
             }
@@ -8023,8 +8023,8 @@ private:
         if (fn.errorType != kErrorType) {
             if (m_sema.nodeTypes[body] != kNeverType && (!returnsVal || !tail.empty())) {
                 const std::string resTmp = freshTmp();
-                bodyCode << "    " << resultCType(fn.returnType, fn.errorType) << " " << resTmp << " = {0};\n"
-                         << "    " << resTmp << ".is_err = false;\n";
+                emitZeroInitResultDecl(bodyCode, 1, fn.returnType, fn.errorType, resTmp);
+                bodyCode << "    " << resTmp << ".is_err = false;\n";
                 if (returnsVal) {
                     bodyCode << "    " << resTmp << ".u.ok = " << tail << ";\n";
                     emitFnEnsures(fnIdx, blockTailExpr(body), resTmp + ".u.ok", true, bodyCode, 1);
@@ -8160,8 +8160,8 @@ private:
             if (lam.errorType != kErrorType) {
                 if (m_sema.nodeTypes[body] != kNeverType) {
                     const std::string resTmp = freshTmp();
-                    bodyCode << "    " << resultCType(lam.returnType, lam.errorType) << " " << resTmp << " = {0};\n"
-                             << "    " << resTmp << ".is_err = false;\n";
+                    emitZeroInitResultDecl(bodyCode, 1, lam.returnType, lam.errorType, resTmp);
+                    bodyCode << "    " << resTmp << ".is_err = false;\n";
                     if (returnsVal) {
                         bodyCode << "    " << resTmp << ".u.ok = " << tail << ";\n";
                     } else {
@@ -10515,6 +10515,120 @@ private:
         }
     }
 
+    // Check whether C11 {0} leaves union or extern C tail bytes indeterminate.
+    [[nodiscard]] bool needsMemsetZeroInit(TypeId tid, uint32_t depth = 0U) const
+    {
+        if (tid == kErrorType || tid == kUnitType || tid == kNeverType || depth > 64U) {
+            return false;
+        }
+        switch (m_sema.types.kindOf(tid)) {
+        case TypeKind::Struct: {
+            const auto& si = m_sema.types.structInfo(tid);
+            if (si.isOpaque || si.isCppOpaque) {
+                return false;
+            }
+            if (si.isUnion || si.isExternC) {
+                return true;
+            }
+            for (const auto& f : si.fields) {
+                if (needsMemsetZeroInit(f.type, depth + 1U)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        case TypeKind::Array:
+            return needsMemsetZeroInit(m_sema.types.arrayInfo(tid).elem, depth + 1U);
+        case TypeKind::Tuple: {
+            for (TypeId elem : m_sema.types.tupleInfo(tid).elems) {
+                if (needsMemsetZeroInit(elem, depth + 1U)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        case TypeKind::Option:
+            return needsMemsetZeroInit(m_sema.types.optionInfo(tid).inner, depth + 1U);
+        case TypeKind::Distinct:
+            return needsMemsetZeroInit(m_sema.types.distinctInfo(tid).underlying, depth + 1U);
+        case TypeKind::Enum: {
+            const auto& ei = m_sema.types.enumInfo(tid);
+            if (ei.isOpenExternC) {
+                return false;
+            }
+            for (const auto& v : ei.variants) {
+                for (TypeId pt : v.payloads) {
+                    if (needsMemsetZeroInit(pt, depth + 1U)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        case TypeKind::ErrorUnion: {
+            for (TypeId vt : m_sema.types.errorUnionInfo(tid).variants) {
+                if (needsMemsetZeroInit(vt, depth + 1U)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        case TypeKind::TableRow: {
+            const TypeId tblTy = m_sema.types.tableRowTarget(tid);
+            if (m_sema.types.kindOf(tblTy) == TypeKind::Table) {
+                for (const auto& col : m_sema.types.tableInfo(tblTy).cols) {
+                    if (needsMemsetZeroInit(col.type, depth + 1U)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        default:
+            return false;
+        }
+    }
+
+    // Zero-initialize a local or temp with memset when C11 {0} cannot clear union bytes.
+    void emitZeroInitDecl(std::ostringstream& out, uint32_t ind, TypeId tid, const std::string& name,
+                          bool maybeUnused = false) const
+    {
+        indent(out, ind);
+        if (maybeUnused) {
+            out << "STRIA_MAYBE_UNUSED ";
+        }
+        if (needsMemsetZeroInit(tid)) {
+            out << cType(tid) << " " << name << ";\n";
+            indent(out, ind);
+            out << "memset(&" << name << ", 0, sizeof(" << name << "));\n";
+        } else {
+            out << cType(tid) << " " << name << " = {0};\n";
+        }
+    }
+
+    void emitZeroInitResultDecl(std::ostringstream& out, uint32_t ind, TypeId okTy, TypeId errTy,
+                                const std::string& name) const
+    {
+        indent(out, ind);
+        if (needsMemsetZeroInit(okTy) || needsMemsetZeroInit(errTy)) {
+            out << resultCType(okTy, errTy) << " " << name << ";\n";
+            indent(out, ind);
+            out << "memset(&" << name << ", 0, sizeof(" << name << "));\n";
+        } else {
+            out << resultCType(okTy, errTy) << " " << name << " = {0};\n";
+        }
+    }
+
+    void emitZeroAssign(std::ostringstream& out, uint32_t ind, TypeId tid, const std::string& lval) const
+    {
+        indent(out, ind);
+        if (needsMemsetZeroInit(tid)) {
+            out << "memset(&(" << lval << "), 0, sizeof(" << lval << "));\n";
+        } else {
+            out << lval << " = (" << cType(tid) << "){0};\n";
+        }
+    }
+
     void emitDropCall(std::ostringstream& out, const std::string& lval, TypeId tid, uint32_t ind)
     {
         if (m_sema.types.needsDrop(tid)) {
@@ -11108,16 +11222,15 @@ private:
         case NodeKind::ReturnStmt: {
             const NodeId valNode = m_ast.a[st];
             if (m_curErrorType != kErrorType) {
-                const std::string resTy = resultCType(m_curReturnType, m_curErrorType);
                 const std::string rt = freshTmp();
                 if (valNode != kInvalidNode && m_curReturnType != kUnitType && m_curReturnType != kNeverType) {
                     const std::string v = emitMoveOrExpr(valNode, out, ind);
                     if (m_sema.nodeTypes[valNode] == kNeverType || v.empty()) {
                         return {};
                     }
+                    emitZeroInitResultDecl(out, ind, m_curReturnType, m_curErrorType, rt);
                     indent(out, ind);
-                    out << resTy << " " << rt << " = {0}; " << rt << ".is_err = false; " << rt << ".u.ok = " << v
-                        << ";\n";
+                    out << rt << ".is_err = false; " << rt << ".u.ok = " << v << ";\n";
                     if (m_curFnIdx != std::numeric_limits<uint32_t>::max()) {
                         emitFnEnsures(m_curFnIdx, valNode, rt + ".u.ok", true, out, ind);
                     }
@@ -11129,9 +11242,9 @@ private:
                         }
                         emitDiscardValue(out, v, m_sema.nodeTypes[valNode], ind);
                     }
+                    emitZeroInitResultDecl(out, ind, m_curReturnType, m_curErrorType, rt);
                     indent(out, ind);
-                    out << resTy << " " << rt << " = {0}; " << rt << ".is_err = false; " << rt
-                        << ".u.ok = ((stria_unit){0});\n";
+                    out << rt << ".is_err = false; " << rt << ".u.ok = ((stria_unit){0});\n";
                     if (m_curFnIdx != std::numeric_limits<uint32_t>::max()) {
                         emitFnEnsures(m_curFnIdx, kInvalidNode, "", false, out, ind);
                     }
@@ -13418,8 +13531,7 @@ private:
                     const std::string pTmp = freshTmp();
                     indent(out, ind);
                     out << "size_t " << iTmp << " = (size_t)(" << idx << ");\n";
-                    indent(out, ind);
-                    out << cType(elemTy) << " " << oobTmp << " = {0};\n";
+                    emitZeroInitDecl(out, ind, elemTy, oobTmp);
                     indent(out, ind);
                     out << (isReadOnly ? "const " : "") << cType(elemTy) << "* " << pTmp << " = (" << iTmp << " < "
                         << sTmp << ".len) ? &" << sTmp << ".data[" << iTmp << "] : &" << oobTmp << ";\n";
@@ -13498,8 +13610,7 @@ private:
                 const std::string pTmp = freshTmp();
                 indent(out, ind);
                 out << "size_t " << iTmp << " = (size_t)(" << idx << ");\n";
-                indent(out, ind);
-                out << cType(elemTy) << " " << oobTmp << " = {0};\n";
+                emitZeroInitDecl(out, ind, elemTy, oobTmp);
                 indent(out, ind);
                 out << (useConst ? "const " : "") << cType(elemTy) << "* " << pTmp << " = (" << iTmp << " < " << len
                     << "u) ? &" << aPtr << "->data[" << iTmp << "] : &" << oobTmp << ";\n";
@@ -13748,8 +13859,7 @@ private:
             const TargetKind tk = m_sema.nodeTargetKinds[id];
             if (tk == TargetKind::OptionNone) {
                 const std::string tmp = freshTmp();
-                indent(out, ind);
-                out << cType(ty) << " " << tmp << " = {0};\n";
+                emitZeroInitDecl(out, ind, ty, tmp);
                 return tmp;
             }
             if (tk == TargetKind::IdNull) {
@@ -13766,8 +13876,9 @@ private:
                     return "((" + cType(ty) + ")(" + std::to_string(val) + "LL))";
                 }
                 const std::string tmp = freshTmp();
+                emitZeroInitDecl(out, ind, ty, tmp);
                 indent(out, ind);
-                out << cType(ty) << " " << tmp << " = {0}; " << tmp << ".tag = " << tag << "u;\n";
+                out << tmp << ".tag = " << tag << "u;\n";
                 return tmp;
             }
             return "((stria_unit){0})";
@@ -13832,9 +13943,9 @@ private:
             emitTracePush(m_ast.spans[id], out, ind);
             const std::string dstErr = emitWidenError(ev, srcErrTy, m_curErrorType, out, ind);
             const std::string rt = freshTmp();
+            emitZeroInitResultDecl(out, ind, m_curReturnType, m_curErrorType, rt);
             indent(out, ind);
-            out << resultCType(m_curReturnType, m_curErrorType) << " " << rt << " = {0}; " << rt << ".is_err = true; "
-                << rt << ".u.err = " << dstErr << ";\n";
+            out << rt << ".is_err = true; " << rt << ".u.err = " << dstErr << ";\n";
             emitCleanupsRange(out, 0, ind, /*isErrorExit=*/true);
             indent(out, ind);
             out << "return " << rt << ";\n";
@@ -13858,9 +13969,9 @@ private:
             emitTracePush(m_ast.spans[id], out, ind + 1);
             const std::string dstErr = emitWidenError(resTmp + ".u.err", calleeErrTy, m_curErrorType, out, ind + 1);
             const std::string outRes = freshTmp();
+            emitZeroInitResultDecl(out, ind + 1, m_curReturnType, m_curErrorType, outRes);
             indent(out, ind + 1);
-            out << resultCType(m_curReturnType, m_curErrorType) << " " << outRes << " = {0}; " << outRes
-                << ".is_err = true; " << outRes << ".u.err = " << dstErr << ";\n";
+            out << outRes << ".is_err = true; " << outRes << ".u.err = " << dstErr << ";\n";
             RangeState savedTryRange = m_range.cloneCompact();
             emitCleanupsRange(out, 0, ind + 1, /*isErrorExit=*/true);
             m_range = std::move(savedTryRange);
@@ -13899,8 +14010,7 @@ private:
             std::string outVal;
             if (hasVal) {
                 outVal = freshTmp();
-                indent(out, ind);
-                out << cType(ty) << " " << outVal << " = {0};\n";
+                emitZeroInitDecl(out, ind, ty, outVal);
             }
             indent(out, ind);
             out << "if (!" << resTmp << ".is_err) {\n";
@@ -14006,8 +14116,7 @@ private:
             std::string resTmp;
             if (hasValue) {
                 resTmp = freshTmp();
-                indent(out, ind);
-                out << "STRIA_MAYBE_UNUSED " << cType(ty) << " " << resTmp << " = {0};\n";
+                emitZeroInitDecl(out, ind, ty, resTmp, /*maybeUnused=*/true);
             }
             const std::string condTmp = freshTmp();
             indent(out, ind);
@@ -14141,8 +14250,7 @@ private:
                 return {};
             }
             const std::string tmp = freshTmp();
-            indent(out, ind);
-            out << cType(ty) << " " << tmp << " = {0};\n";
+            emitZeroInitDecl(out, ind, ty, tmp);
             for (uint32_t i = 0; i < c; ++i) {
                 indent(out, ind);
                 out << tmp << ".f" << i << " = " << vals[i] << ";\n";
@@ -14183,8 +14291,7 @@ private:
                 return {};
             }
             const std::string tmp = freshTmp();
-            indent(out, ind);
-            out << cType(ty) << " " << tmp << " = {0};\n";
+            emitZeroInitDecl(out, ind, ty, tmp);
             for (uint32_t i = 0; i < c; ++i) {
                 indent(out, ind);
                 out << tmp << ".data[" << i << "] = " << vals[i] << ";\n";
@@ -14282,8 +14389,7 @@ private:
                                    && m_sema.types.structInfo(ty).layoutKind == StructLayoutKind::Packed);
             const std::string prefix = isTableRow ? "c_" : structFieldPrefix(ty);
             const std::string tmp = freshTmp();
-            indent(out, ind);
-            out << cType(ty) << " " << tmp << " = {0};\n";
+            emitZeroInitDecl(out, ind, ty, tmp);
             for (uint32_t i = 0; i < c; ++i) {
                 const NodeId fi = listItem(s, i);
                 indent(out, ind);
@@ -14306,8 +14412,7 @@ private:
             }
             if (tk == TargetKind::OptionNone) {
                 const std::string tmp = freshTmp();
-                indent(out, ind);
-                out << cType(ty) << " " << tmp << " = {0};\n";
+                emitZeroInitDecl(out, ind, ty, tmp);
                 return tmp;
             }
             if (tk == TargetKind::IdNull) {
@@ -14324,8 +14429,9 @@ private:
                     return "((" + cType(ty) + ")(" + std::to_string(val) + "LL))";
                 }
                 const std::string tmp = freshTmp();
+                emitZeroInitDecl(out, ind, ty, tmp);
                 indent(out, ind);
-                out << cType(ty) << " " << tmp << " = {0}; " << tmp << ".tag = " << tag << "u;\n";
+                out << tmp << ".tag = " << tag << "u;\n";
                 return tmp;
             }
             if (tk == TargetKind::TableColField) {
@@ -14399,8 +14505,7 @@ private:
                 indent(out, ind);
                 out << cType(ty) << " " << resTmp << " = " << cTmp << "." << field << ";\n";
                 if (m_sema.types.needsDrop(ty)) {
-                    indent(out, ind);
-                    out << cTmp << "." << field << " = (" << cType(ty) << "){0};\n";
+                    emitZeroAssign(out, ind, ty, cTmp + "." + field);
                 }
                 emitDropCall(out, cTmp, bt, ind);
                 return resTmp;
@@ -14423,8 +14528,7 @@ private:
                 indent(out, ind);
                 out << cType(ty) << " " << resTmp << " = " << cTmp << "." << field << ";\n";
                 if (m_sema.types.needsDrop(ty)) {
-                    indent(out, ind);
-                    out << cTmp << "." << field << " = (" << cType(ty) << "){0};\n";
+                    emitZeroAssign(out, ind, ty, cTmp + "." + field);
                 }
                 emitDropCall(out, cTmp, bt, ind);
                 return resTmp;
@@ -14466,8 +14570,7 @@ private:
                     indent(out, ind);
                     out << cType(ty) << " " << resTmp << " = " << cTmp << "." << colName << "[" << iTmp << "];\n";
                     if (m_sema.types.needsDrop(ty)) {
-                        indent(out, ind);
-                        out << cTmp << "." << colName << "[" << iTmp << "] = (" << cType(ty) << "){0};\n";
+                        emitZeroAssign(out, ind, ty, cTmp + "." + colName + "[" + iTmp + "]");
                     }
                     emitDropCall(out, cTmp, tblTy, ind);
                     return resTmp;
@@ -14581,8 +14684,7 @@ private:
                     indent(out, ind);
                     out << cType(ty) << " " << resTmp << " = " << cTmp << ".data[" << iTmp << "];\n";
                     if (m_sema.types.needsDrop(ty)) {
-                        indent(out, ind);
-                        out << cTmp << ".data[" << iTmp << "] = (" << cType(ty) << "){0};\n";
+                        emitZeroAssign(out, ind, ty, cTmp + ".data[" + iTmp + "]");
                     }
                     emitDropCall(out, cTmp, bt, ind);
                     return resTmp;
@@ -14735,8 +14837,7 @@ private:
                     indent(out, ind);
                     out << cType(ty) << " " << resTmp << " = " << cTmp << ".data[" << iTmp << "];\n";
                     if (m_sema.types.needsDrop(ty)) {
-                        indent(out, ind);
-                        out << cTmp << ".data[" << iTmp << "] = (" << cType(ty) << "){0};\n";
+                        emitZeroAssign(out, ind, ty, cTmp + ".data[" + iTmp + "]");
                     }
                     emitDropCall(out, cTmp, bt, ind);
                     return resTmp;
@@ -14833,7 +14934,20 @@ private:
             const auto& lam = m_sema.lambdas[lamIdx];
             const bool hasDropMove = lambdaHasDropMove(lam);
             const std::string envVar = freshTmp();
-            m_fnEnvDecls << "    stria_env_" << lamIdx << " " << envVar << " = {0};\n";
+            bool envNeedsMemset = false;
+            for (const auto& cap : lam.captures) {
+                if (cap.mode != CaptureMode::In && cap.mode != CaptureMode::Inout
+                    && needsMemsetZeroInit(m_sema.locals[cap.localId].type)) {
+                    envNeedsMemset = true;
+                    break;
+                }
+            }
+            if (envNeedsMemset) {
+                m_fnEnvDecls << "    stria_env_" << lamIdx << " " << envVar << ";\n"
+                             << "    memset(&" << envVar << ", 0, sizeof(" << envVar << "));\n";
+            } else {
+                m_fnEnvDecls << "    stria_env_" << lamIdx << " " << envVar << " = {0};\n";
+            }
             if (hasDropMove) {
                 m_fnEnvDecls << "    " << envVar << "._consumed = true;\n";
                 indent(out, ind);
@@ -16795,9 +16909,9 @@ private:
                 return {};
             }
             const std::string tmp = freshTmp();
+            emitZeroInitDecl(out, ind, ty, tmp);
             indent(out, ind);
-            out << cType(ty) << " " << tmp << " = {0}; " << tmp << ".has_value = true; " << tmp << ".value = " << val
-                << ";\n";
+            out << tmp << ".has_value = true; " << tmp << ".value = " << val << ";\n";
             return tmp;
         }
         if (tk == TargetKind::EnumVariant) {
@@ -16832,8 +16946,9 @@ private:
                 return {};
             }
             const std::string tmp = freshTmp();
+            emitZeroInitDecl(out, ind, ty, tmp);
             indent(out, ind);
-            out << cType(ty) << " " << tmp << " = {0}; " << tmp << ".tag = " << target << "u;\n";
+            out << tmp << ".tag = " << target << "u;\n";
             for (uint32_t i = 0; i < c; ++i) {
                 indent(out, ind);
                 out << tmp << ".u.v" << target << ".p" << i << " = " << vals[i] << ";\n";
@@ -17142,8 +17257,7 @@ private:
                 lenExpr = dropTmp + ".len";
             }
             const std::string resTmp = freshTmp();
-            indent(out, ind);
-            out << cType(ty) << " " << resTmp << " = {0};\n";
+            emitZeroInitDecl(out, ind, ty, resTmp);
             if (tk == TargetKind::VecGet) {
                 const NodeId iNode = m_ast.a[listItem(s, 1)];
                 const std::string iv = emitExpr(iNode, out, ind);
@@ -17839,8 +17953,7 @@ private:
                 }
             }
             const std::string resTmp = freshTmp();
-            indent(out, ind);
-            out << cType(ty) << " " << resTmp << " = {0};\n";
+            emitZeroInitDecl(out, ind, ty, resTmp);
             if (tk == TargetKind::TempVecFirst) {
                 indent(out, ind);
                 out << "if (" << vTmp << ".len > 0u) { " << resTmp << ".has_value = true; " << resTmp
@@ -19930,8 +20043,7 @@ private:
             const std::string resTmp = freshTmp();
             indent(out, ind);
             out << "size_t " << sLenTmp << " = " << src.lenExpr << ";\n";
-            indent(out, ind);
-            out << cType(ty) << " " << resTmp << " = {0};\n";
+            emitZeroInitDecl(out, ind, ty, resTmp);
             if (tk == TargetKind::SliceGet) {
                 const NodeId iExpr = m_ast.a[listItem(s, 1)];
                 const std::string iv = emitExpr(iExpr, out, ind);
@@ -20802,8 +20914,7 @@ private:
         std::string resTmp;
         if (hasValue) {
             resTmp = freshTmp();
-            indent(out, ind);
-            out << "STRIA_MAYBE_UNUSED " << cType(resTy) << " " << resTmp << " = {0};\n";
+            emitZeroInitDecl(out, ind, resTy, resTmp, /*maybeUnused=*/true);
         }
         const std::string endLbl = freshLabel("mend");
         bool usedEnd = false;
@@ -20826,8 +20937,7 @@ private:
             indent(out, ind);
             out << "{\n";
             for (const auto& [lid, lty] : armLocals) {
-                indent(out, ind + 1);
-                out << cType(lty) << " " << localCName(lid) << " = {0};\n";
+                emitZeroInitDecl(out, ind + 1, lty, localCName(lid));
                 indent(out, ind + 1);
                 out << "(void)" << localCName(lid) << ";\n";
             }
@@ -20849,8 +20959,7 @@ private:
                 }
                 if (scrutNeedsDrop) {
                     emitDropDiscardedInMatchedPattern(pat, scrutTmp, st, out, commitInd);
-                    indent(out, commitInd);
-                    out << scrutTmp << " = (" << cType(st) << "){0};\n";
+                    emitZeroAssign(out, commitInd, st, scrutTmp);
                 }
                 const std::string bv = emitMoveOrExpr(body, out, commitInd);
                 if (m_sema.nodeTypes[body] != kNeverType && !bv.empty()) {
@@ -20940,8 +21049,7 @@ private:
             return 0;
         };
         const std::string dstTmp = freshTmp();
-        indent(out, ind);
-        out << cType(dstTy) << " " << dstTmp << " = {0};\n";
+        emitZeroInitDecl(out, ind, dstTy, dstTmp);
         if (m_sema.types.kindOf(srcTy) == TypeKind::ErrorUnion) {
             const auto& srcVars = m_sema.types.errorUnionInfo(srcTy).variants;
             const std::string srcTmp = freshTmp();
