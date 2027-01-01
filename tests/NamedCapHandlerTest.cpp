@@ -1269,14 +1269,27 @@ fn main() -> i32 {
         ASSERT_GE(wasmBytes.size(), 8U);
         EXPECT_EQ(wasmBytes.substr(0, 4), std::string("\0asm", 4));
 
-        // Record capability dispatch reports clean backend diagnostics on AArch64 and Wasm32.
+        // Self-hosted AArch64 LIR lowers record capability dispatch. Bootstrap AArch64 and Wasm32 reject it.
         const auto unusedOut = tmp.path() / ("cap_call_" + std::to_string(bi) + ".out");
         for (const auto& callSrc : {targetNamedCallPath, targetConstCallPath}) {
             const ProcResult a64Call = runCommand({bin, "build-native", "--no-cache", "--target", "aarch64-linux-elf",
                                                    callSrc.string(), "-o", unusedOut.string()});
-            EXPECT_NE(a64Call.exitCode, 0);
-            EXPECT_NE((a64Call.stderrText + a64Call.stdoutText).find("E_EMIT_AARCH64"), std::string::npos)
-                << a64Call.stderrText << a64Call.stdoutText;
+            if (bi == 0U) {
+                EXPECT_NE(a64Call.exitCode, 0);
+                EXPECT_NE((a64Call.stderrText + a64Call.stdoutText).find("E_EMIT_AARCH64"), std::string::npos)
+                    << a64Call.stderrText << a64Call.stdoutText;
+            } else {
+                ASSERT_EQ(a64Call.exitCode, 0) << a64Call.stderrText << a64Call.stdoutText;
+                const std::string callBytes = readFileBytes(unusedOut);
+                ASSERT_GE(callBytes.size(), 64U);
+                EXPECT_EQ(callBytes.substr(0, 4),
+                          std::string("\x7f"
+                                      "ELF",
+                                      4));
+                const uint16_t callMachine = static_cast<uint16_t>(static_cast<unsigned char>(callBytes[18]))
+                    | static_cast<uint16_t>(static_cast<uint16_t>(static_cast<unsigned char>(callBytes[19])) << 8U);
+                EXPECT_EQ(callMachine, 183U);
+            }
 
             const ProcResult wasmCall = runCommand(
                 {bin, "build-native", "--no-cache", "--target", "wasm32", callSrc.string(), "-o", unusedOut.string()});
