@@ -37,6 +37,7 @@ const MASK_XMM012: u32 = (1u32 << 0u32) | (1u32 << 1u32) | (1u32 << 2u32)
 // Register bitmasks for AArch64 AAPCS64 (X0..X14 caller-saved, X19..X28 callee-saved, V0..V7/V16..V28 caller-saved, V8..V15 callee-saved).
 const MASK_A64_CALLER_GP: u32 = 0x00007FFFu32
 const MASK_A64_CALLEE_GP: u32 = 0x1FF80000u32
+const MASK_A64_X28: u32 = 1u32 << 28u32
 const MASK_A64_CALLER_FP: u32 = 0x1FFF00FFu32
 const MASK_A64_CALLEE_FP: u32 = 0x0000FF00u32
 
@@ -706,7 +707,11 @@ pub fn allocate_registers_for_arch(inout f: lir.LirFunc, arch: u8) needs Alloc {
         var e = iv_end[vi]
         if e <= s { e = s + 1u32 }
         let is_gp = f.vreg_class[vi] == lir.VCLASS_GP
-        var forbid: u32 = if is_gp and (arch == ARCH_X64) and f.uses_scratch { MASK_R15 } else { 0u32 }
+        var forbid: u32 = if is_gp and f.uses_scratch {
+            if arch == ARCH_X64 { MASK_R15 } else { MASK_A64_X28 }
+        } else {
+            0u32
+        }
         var crosses_call = false
         let call_gp_m = if arch == ARCH_A64 { MASK_A64_CALLER_GP } else { MASK_CALLER_GP }
         let call_fp_m = if arch == ARCH_A64 { MASK_A64_CALLER_FP } else { MASK_ALL_XMM }
@@ -1146,4 +1151,42 @@ test "linear scan regalloc supports AArch64 callee-saved GP and FP pools and pre
     assert((f.used_callee_fp_mask & (1u32 << u32.from(fp0_r))) != 0u32)
     assert(f.used_callee_gp_mask != 0u32)
     assert(f.spill_frame_bytes > 0u32)
+}
+
+test "linear scan regalloc reserves X28 on AArch64 when uses_scratch is true" {
+    var f = lir.new_func(0u32, lir.LIR_RET_DEFAULT)
+    f.uses_scratch = true
+    let entry = lir.new_block(inout f, 0u32)
+
+    let p0 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let _ = lir.append_inst(inout f, entry, lir.LI_PARAM_GP, p0, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let c1 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let _ = lir.append_inst(inout f, entry, lir.LI_CONST_I, c1, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 5u64, 0u32, 0u8)
+
+    var live_gp = Vec.[u32].with_capacity(28usize)
+    var prev = p0
+    for _ in 0usize..28usize {
+        let vk = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+        let _ = lir.append_inst(inout f, entry, lir.LI_WRAP_ADD, vk, prev, c1, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+        Vec.push(inout live_gp, vk)
+        prev = vk
+    }
+    var acc = live_gp[0usize]
+    for k in 1usize..Vec.len(live_gp) {
+        let nxt = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+        let _ = lir.append_inst(inout f, entry, lir.LI_WRAP_ADD, nxt, acc, live_gp[k], lir.INVALID_VREG, 0u64, 0u32, 0u8)
+        acc = nxt
+    }
+    let _ = lir.append_inst(inout f, entry, lir.LI_RET, lir.INVALID_VREG, acc, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+
+    let _ = lir_opt.compute_cfg_and_doms(inout f)
+    allocate_registers_for_arch(inout f, ARCH_A64)
+
+    let nv = lir.vreg_count(f)
+    for vi in 1usize..nv {
+        assert(f.vreg_phys[vi] != 28u8)
+        assert(f.vreg_phys[vi] != 18u8)
+    }
+    assert((f.used_callee_gp_mask & MASK_A64_X28) == 0u32)
+    assert(f.used_callee_gp_mask != 0u32)
 }

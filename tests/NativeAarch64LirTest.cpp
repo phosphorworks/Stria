@@ -717,6 +717,216 @@ fn main() -> i32 needs Alloc {
 }
 )";
 
+// Exercises Table SoA, String.fmt, fmt.to, Scratch, BumpArena, TempVec, and TempStr on AArch64 LIR.
+// Also covers Vec container ops, assert, and Str equality across all three targets.
+constexpr std::string_view kTableFmtScratchVecProgram = R"(module a64_lir_table_fmt_scratch
+
+table Dummy {
+    pad: i32,
+}
+
+table Entity {
+    hp: i64,
+    label: String,
+}
+
+table Metric {
+    score: i64,
+    tag: String,
+}
+
+@flat
+struct Pair {
+    a: i64,
+    b: i64,
+}
+
+pub fn sum_scores(scores: view [i64]) -> i64 {
+    var total: i64 = 0i64
+    for i in 0usize..Slice.len(scores) {
+        total = total +% scores[i]
+    }
+    total
+}
+
+pub fn table_ops() -> i64 needs Alloc {
+    var t = Table.[Entity].new(2usize)
+    assert(Table.is_empty(t))
+    assert(Table.capacity(t) >= 2usize)
+    Table.reserve(inout t, 6usize)
+    assert(Table.capacity(t) >= 6usize)
+
+    let id0 = Table.insert(inout t, Entity.{ hp: 100i64, label: String.from_str("alpha") })
+    let id1 = Table.insert(inout t, Entity.{ hp: 250i64, label: String.from_str("beta") })
+    let id2 = Table.insert(inout t, Entity.{ hp: 400i64, label: String.from_str("gamma") })
+    assert(Table.len(t) == 3usize)
+    assert((id0 == id0) and (id0 != id1))
+    assert(Table.is_alive(t, id0) and Table.is_alive(t, id1) and Table.is_alive(t, id2))
+
+    var acc: i64 = 0i64
+    match Table.get(t, id1) {
+        .Some(row) => {
+            acc = acc +% row.hp +% i64.from(String.len(row.label))
+        }
+        .None => {
+            assert(false)
+        }
+    }
+
+    assert(Table.remove(inout t, id1))
+    assert(!Table.remove(inout t, id1))
+    assert(!Table.is_alive(t, id1))
+    assert(Table.len(t) == 2usize)
+    match Table.get(t, id1) {
+        .Some(_) => { assert(false) }
+        .None => { acc = acc +% 7i64 }
+    }
+
+    // Re-insert reuses the freed slot with a bumped generation so stale id1 remains dead.
+    let sparse_hp = t.col.hp[0usize]
+    acc = acc +% sparse_hp
+    let id3 = Table.insert(inout t, Entity.{ hp: 999i64, label: String.from_str("delta") })
+    assert((id3 != id1) and (!Table.is_alive(t, id1)) and Table.is_alive(t, id3))
+    match Table.get(t, id3) {
+        .Some(row) => { acc = acc +% row.hp +% i64.from(String.len(row.label)) }
+        .None => { assert(false) }
+    }
+
+    // Standalone TableRow drop with mismatched table_row_targets vs tables index.
+    let standalone = Entity.{ hp: 11i64, label: String.from_str("owned_row") }
+    acc = acc +% standalone.hp +% i64.from(String.len(standalone.label))
+
+    Table.clear(inout t)
+    assert(Table.is_empty(t))
+    assert(!Table.is_alive(t, id0))
+    assert(!Table.is_alive(t, id3))
+
+    // Dense push + column slice projection.
+    var m = Table.[Metric].new(2usize)
+    let r0 = Table.push(inout m, Metric.{ score: 15i64, tag: String.from_str("m0") })
+    let r1 = Table.push(inout m, Metric.{ score: 25i64, tag: String.from_str("m1") })
+    let r2 = Table.push(inout m, Metric.{ score: 35i64, tag: String.from_str("m2") })
+    assert((r0 == 0usize) and (r1 == 1usize) and (r2 == 2usize))
+    acc = acc +% sum_scores(m.col.score)
+    acc
+}
+
+pub fn fmt_and_str_eq(neg_i: i64, pos_u: u64, f_val: f64, f_small: f64, f_big: f64, f_32: f32) -> i64 needs Alloc {
+    let s1 = String.fmt("i={} u={} f={} b={}", neg_i, pos_u, f_val, true)
+    assert(String.as_str(s1) == "i=-42 u=123456789 f=-3.25 b=true")
+    assert(String.as_str(s1) != "i=-42 u=123456789 f=-3.25 b=false")
+
+    let s2 = String.fmt("s={} big={} z={} f32={}", f_small, f_big, 0.0, f_32)
+    assert(String.as_str(s2) == "s=0.00125 big=1.25e+20 z=0 f32=1.5")
+
+    var buf: [u8; 16] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    var dst = Slice.as_mut(inout buf)
+    let ok_len = fmt.to(inout dst, "n={}!", 42i32) ?? 999usize
+    assert((ok_len == 5usize) and (Slice.sub(Slice.as_view(buf), 0usize, ok_len) == "n=42!"))
+    var dst2 = Slice.as_mut(inout buf)
+    let ovf_len = fmt.to(inout dst2, "overflow_beyond_16_bytes_{}", 12345i32) ?? 777usize
+    assert(ovf_len == 777usize)
+
+    let opt_some: Option[i64] = .Some(19i64)
+    let opt_none: Option[i64] = .None
+    let v1 = opt_some ?? 1i64
+    let v2 = opt_none ?? 23i64
+    v1 +% v2 +% i64.from(String.len(s1)) +% i64.from(String.len(s2)) +% i64.from(ok_len) +% i64.from(ovf_len)
+}
+
+pub fn scratch_and_temp(base_n: i64) -> i64 needs Alloc {
+    var outer = BumpArena.new(4096usize)
+    var inner = BumpArena.new(2048usize)
+    var acc: i64 = 0i64
+    with Scratch = inout outer {
+        var tv = TempVec.[i32].new()
+        TempVec.reserve(inout tv, 8usize)
+        TempVec.push(inout tv, 10)
+        TempVec.push(inout tv, 30)
+        TempVec.insert(inout tv, 1usize, 20)
+        let extra: [i32; 2] = [40, 50]
+        TempVec.extend_from_slice(inout tv, Slice.as_view(extra))
+        let rem0 = TempVec.remove(inout tv, 1usize)
+        let swp = TempVec.swap_remove(inout tv, 0usize)
+        TempVec.resize(inout tv, 5usize, 7)
+
+        var pv = TempVec.[Pair].new()
+        TempVec.push(inout pv, Pair.{ a: base_n, b: base_n +% 5i64 })
+        TempVec.push(inout pv, Pair.{ a: 3i64, b: 4i64 })
+
+        with Scratch = inout inner {
+            var ts_in = TempStr.fmt("in={}", base_n)
+            TempStr.push_char(inout ts_in, 0x1F600u32)
+            assert(TempStr.len(ts_in) == 9usize)
+            acc = acc +% i64.from(TempStr.len(ts_in))
+        }
+
+        // Outer Scratch arena remains active after nested scope restores X28.
+        var ts = TempStr.fmt("tv={}:{}:{}", rem0, swp, TempVec.len(tv))
+        TempStr.push_char(inout ts, 33u32)
+        assert(TempStr.as_str(ts) == "tv=20:10:5!")
+        acc = acc +% i64.from(rem0) +% i64.from(swp) +% pv[0usize].b +% i64.from(TempStr.len(ts))
+        for i in 0usize..TempVec.len(tv) {
+            acc = acc +% i64.from(tv[i])
+        }
+    }
+    acc
+}
+
+pub fn vec_container_ops() -> i64 needs Alloc {
+    var acc: i64 = 0i64
+
+    // Scalar 1B, 2B, 4B, 8B, and f64 resize (including stack-buf overflow past 256B and shrink).
+    var vb = Vec.[u8].with_capacity(4usize)
+    Vec.resize(inout vb, 300usize, 0x11u8)
+    Vec.resize(inout vb, 10usize, 0u8)
+    acc = acc +% i64.from(vb[9usize]) +% i64.from(Vec.len(vb))
+
+    var vh = Vec.[u16].new()
+    Vec.resize(inout vh, 6usize, 300u16)
+    acc = acc +% i64.from(vh[5usize])
+
+    var vi = Vec.[i32].new()
+    Vec.resize(inout vi, 4usize, 5)
+    Vec.insert(inout vi, 0usize, 1)
+    Vec.insert(inout vi, 2usize, 9)
+    Vec.insert(inout vi, Vec.len(vi), 13)
+    let r_mid = Vec.remove(inout vi, 2usize)
+    let r_swp = Vec.swap_remove(inout vi, 0usize)
+    let tail: [i32; 3] = [20, 30, 40]
+    Vec.extend_from_slice(inout vi, Slice.as_view(tail))
+    acc = acc +% i64.from(r_mid) +% i64.from(r_swp)
+    for i in 0usize..Vec.len(vi) {
+        acc = acc +% i64.from(vi[i])
+    }
+
+    var vf = Vec.[f64].new()
+    Vec.resize(inout vf, 40usize, 2.5)
+    acc = acc +% i64.trunc(vf[39usize] * 10.0)
+
+    // Exercise droppable Vec push, insert, remove, and swap_remove.
+    var vs = Vec.[String].new()
+    Vec.push(inout vs, String.from_str("aa"))
+    Vec.push(inout vs, String.from_str("bbb"))
+    Vec.insert(inout vs, 1usize, String.from_str("cccc"))
+    let s_rem = Vec.remove(inout vs, 0usize)
+    let s_swp = Vec.swap_remove(inout vs, 0usize)
+    acc = acc +% i64.from(String.len(s_rem)) +% i64.from(String.len(s_swp)) +% i64.from(Vec.len(vs))
+    acc
+}
+
+fn main() -> i32 needs Alloc {
+    let a = table_ops()
+    let b = fmt_and_str_eq(-42i64, 123456789u64, -3.25, 0.00125, 1.25e20, 1.5f32)
+    let c = scratch_and_temp(17i64)
+    let d = vec_container_ops()
+    i32.trunc((a +% b +% c +% d) & 0x7Fi64)
+}
+)";
+
 #endif // defined(__linux__) && defined(__x86_64__)
 
 } // namespace NativeAarch64LirDetail
@@ -1046,6 +1256,88 @@ ffi_modules = ["a64_lir_drop_rt"]
 
     ASSERT_NO_FATAL_FAILURE(
         NativeAarch64LirDetail::verifyGuardedQemuParity(projDir, linuxBin, guard.path(), "a64_lir_drop_rt"));
+}
+
+TEST(NativeAarch64LirTest, TableFmtScratchVecContainerAssertAndStrEqAcrossAarch64Targets)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_a64_lir_tbl_fmt_scr");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto srcPath = guard.path() / "a64_lir_tbl_fmt_scr.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, NativeAarch64LirDetail::kTableFmtScratchVecProgram));
+
+    // Verify object emission and disassembly across Linux ELF64, FreeBSD ELF64, and Apple Silicon Mach-O64.
+    std::string linuxObjDisasm;
+    for (const std::string_view target : {"aarch64-linux-elf", "aarch64-freebsd-elf", "aarch64-macos-macho"}) {
+        const auto objPath = guard.path() / ("a64_lir_tbl_fmt_scr_" + std::string(target) + ".o");
+        ASSERT_NO_FATAL_FAILURE(
+            NativeAarch64LirDetail::compileAarch64(selfHost->native, srcPath, target, objPath, true));
+        std::string objBytes;
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyAarch64Container(objPath, target, true, objBytes));
+        std::string dis;
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyDisasmClean(objPath, std::string(target) + " obj", dis));
+        if (target == "aarch64-linux-elf") {
+            linuxObjDisasm = dis;
+        }
+    }
+
+    if (!linuxObjDisasm.empty()) {
+        // Prove LIR lowers all four feature functions without AST patchable-frame fallback.
+        const std::string_view tblWin = NativeAarch64LirDetail::extractFunctionDisasm(linuxObjDisasm, "table_ops");
+        ASSERT_FALSE(tblWin.empty()) << linuxObjDisasm;
+        EXPECT_EQ(tblWin.find("sub\tsp, sp, x17"), std::string_view::npos) << tblWin;
+        EXPECT_NE(tblWin.find("bl\t"), std::string_view::npos) << tblWin;
+        EXPECT_NE(tblWin.find("brk\t#0"), std::string_view::npos) << tblWin;
+
+        const std::string_view fmtWin = NativeAarch64LirDetail::extractFunctionDisasm(linuxObjDisasm, "fmt_and_str_eq");
+        ASSERT_FALSE(fmtWin.empty()) << linuxObjDisasm;
+        EXPECT_EQ(fmtWin.find("sub\tsp, sp, x17"), std::string_view::npos) << fmtWin;
+        EXPECT_NE(fmtWin.find("adrp\t"), std::string_view::npos) << fmtWin;
+        EXPECT_NE(fmtWin.find("fcvt\td0, s"), std::string_view::npos) << fmtWin;
+        EXPECT_NE(fmtWin.find("bl\t"), std::string_view::npos) << fmtWin;
+
+        // Prove Scratch saves and restores dedicated callee-saved X28 without touching X18.
+        const std::string_view scrWin =
+            NativeAarch64LirDetail::extractFunctionDisasm(linuxObjDisasm, "scratch_and_temp");
+        ASSERT_FALSE(scrWin.empty()) << linuxObjDisasm;
+        EXPECT_EQ(scrWin.find("sub\tsp, sp, x17"), std::string_view::npos) << scrWin;
+        EXPECT_NE(scrWin.find("x28"), std::string_view::npos) << scrWin;
+        EXPECT_NE(scrWin.find("bl\t"), std::string_view::npos) << scrWin;
+
+        const std::string_view vecWin =
+            NativeAarch64LirDetail::extractFunctionDisasm(linuxObjDisasm, "vec_container_ops");
+        ASSERT_FALSE(vecWin.empty()) << linuxObjDisasm;
+        EXPECT_EQ(vecWin.find("sub\tsp, sp, x17"), std::string_view::npos) << vecWin;
+        EXPECT_NE(vecWin.find("bl\t"), std::string_view::npos) << vecWin;
+    }
+
+    // Verify executable emission, clean disassembly, and byte-for-byte determinism across all three AArch64 targets.
+    std::filesystem::path linuxBin;
+    for (const std::string_view target : {"aarch64-linux-elf", "aarch64-freebsd-elf", "aarch64-macos-macho"}) {
+        const auto bin1 = guard.path() / ("a64_lir_tbl_fmt_scr_" + std::string(target));
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::compileAarch64(selfHost->native, srcPath, target, bin1, false));
+        std::string bytes1;
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyAarch64Container(bin1, target, false, bytes1));
+        std::string binDis;
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyDisasmClean(bin1, target, binDis));
+
+        const auto bin2 = guard.path() / ("a64_lir_tbl_fmt_scr_" + std::string(target) + "_2");
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::compileAarch64(selfHost->native, srcPath, target, bin2, false));
+        std::string bytes2;
+        ASSERT_TRUE(NativeAarch64LirDetail::readBinaryFile(bin2, bytes2));
+        EXPECT_EQ(bytes1, bytes2) << target;
+        if (target == "aarch64-linux-elf") {
+            linuxBin = bin1;
+        }
+    }
+
+    ASSERT_NO_FATAL_FAILURE(
+        NativeAarch64LirDetail::verifyGuardedQemuParity(srcPath, linuxBin, guard.path(), "a64_lir_tbl_fmt_scr"));
 }
 
 #endif // defined(__linux__) && defined(__x86_64__)
