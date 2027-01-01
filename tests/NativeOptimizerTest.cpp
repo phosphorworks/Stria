@@ -4429,10 +4429,12 @@ pub fn main() -> i32 needs Alloc {
     var ta = mem.TestingAllocator.with_capacity(524288usize, 4096usize)
     var out_proj_len: usize = 0usize
     with Alloc = ta {
+        let c2 = make_composite(12u32, 3u32, "slice-tag")
+        let c3 = make_composite(13u32, 4u32, "sub-tag")
         out_proj_len = str_len_in(in make_composite(10u32, 1u32, "proj-label").label) +
             str_len_in(in make_composite(11u32, 2u32, "proj-tag").tags[0usize]) +
-            str_len_in(in Vec.as_slice(make_composite(12u32, 3u32, "slice-tag").tags)[1usize]) +
-            str_len_in(in Slice.sub(Vec.as_slice(make_composite(13u32, 4u32, "sub-tag").tags), 1usize, 2usize)[0usize])
+            str_len_in(in Vec.as_slice(c2.tags)[1usize]) +
+            str_len_in(in Slice.sub(Vec.as_slice(c3.tags), 1usize, 2usize)[0usize])
     }
     let st = mem.TestingAllocator.stats(in ta)
     assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
