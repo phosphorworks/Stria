@@ -338,10 +338,7 @@ impl Read for Cursor {
         let avail = total - self.pos
         let take = if avail < want { avail } else { want }
         let base = self.pos
-        let src = Vec.as_slice(self.data)
-        for i in 0usize..take {
-            dst[i] = src[base + i]
-        }
+        let _ = Slice.copy(inout dst, Slice.sub(Vec.as_slice(self.data), base, base + take))
         self.pos = base + take
         take
     }
@@ -363,10 +360,8 @@ impl Write for Cursor {
             Vec.resize(inout self.data, end_pos, 0u8)
         }
         {
-            let dst = Vec.as_mut_slice(inout self.data)
-            for i in 0usize..n {
-                dst[base + i] = src[i]
-            }
+            var dst = Vec.as_mut_slice(inout self.data)
+            Slice.copy_at(inout dst, base, src, 0usize, n)
         }
         self.pos = end_pos
         n
@@ -536,9 +531,7 @@ impl[R: Read] Read for Take[R] {
         var tmp = CopyScratch.{ ..zeroed }
         var sub = Slice.sub(Slice.as_mut(inout tmp.bytes), 0usize, step)
         let n = R.read(inout self.inner, inout sub)?
-        for i in 0usize..n {
-            dst[i] = tmp.bytes[i]
-        }
+        let _ = Slice.copy(inout dst, Slice.sub(Slice.as_view(tmp.bytes), 0usize, n))
         self.limit = self.limit - u64.from(n)
         n
     }
@@ -640,10 +633,8 @@ impl[R: Read] BufRead for BufStreamReader[R] {
             var sub = Slice.sub(Slice.as_mut(inout tmp.bytes), 0usize, step)
             let nr = R.read(inout self.inner, inout sub)?
             {
-                let dst = Vec.as_mut_slice(inout self.buf)
-                for i in 0usize..nr {
-                    dst[i] = tmp.bytes[i]
-                }
+                var dst = Vec.as_mut_slice(inout self.buf)
+                let _ = Slice.copy(inout dst, Slice.sub(Slice.as_view(tmp.bytes), 0usize, nr))
             }
             self.filled = nr
         }
@@ -674,9 +665,7 @@ impl[R: Read] Read for BufStreamReader[R] {
                 return 0usize
             }
             take = if n < want { n } else { want }
-            for i in 0usize..take {
-                dst[i] = avail[i]
-            }
+            let _ = Slice.copy(inout dst, Slice.sub(avail, 0usize, take))
         }
         Self.consume(inout self, take)
         take
@@ -742,10 +731,8 @@ fn flush_buf_writer_inner[W: Write](inout self: BufStreamWriter[W]) needs Alloc 
         let rem_len = total - written
         let step = if rem_len < COPY_BUF_SIZE { rem_len } else { COPY_BUF_SIZE }
         {
-            let src_view = Vec.as_slice(self.buf)
-            for i in 0usize..step {
-                tmp.bytes[i] = src_view[written + i]
-            }
+            var tmp_mut = Slice.as_mut(inout tmp.bytes)
+            let _ = Slice.copy(inout tmp_mut, Slice.sub(Vec.as_slice(self.buf), written, written + step))
         }
         let chunk = Slice.sub(Slice.as_view(tmp.bytes), 0usize, step)
         var interrupted = false
@@ -900,9 +887,7 @@ pub fn read_exact[R: Read](inout reader: R, inout dst: view mut [u8]) fails IoEr
         if nr == 0usize {
             fail IoError.UnexpectedEof
         }
-        for i in 0usize..nr {
-            dst[done + i] = tmp.bytes[i]
-        }
+        Slice.copy_at(inout dst, done, Slice.as_view(tmp.bytes), 0usize, nr)
         done = done + nr
     }
 }
@@ -969,20 +954,16 @@ pub fn read_until[R: BufRead](inout reader: R, delim: u8, inout out: Vec[u8]) ->
                 if n == 0usize {
                     eof = true
                 } else {
-                    var scan: usize = 0usize
-                    loop {
-                        if scan >= n {
-                            break
-                        }
-                        if avail[scan] == delim {
-                            scan = scan + 1usize
+                    match mem.find_byte(avail, delim) {
+                        .Some(idx) => {
+                            step = idx + 1usize
                             found = true
-                            break
                         }
-                        scan = scan + 1usize
+                        .None => {
+                            step = n
+                        }
                     }
-                    Vec.extend_from_slice(inout out, Slice.sub(avail, 0usize, scan))
-                    step = scan
+                    Vec.extend_from_slice(inout out, Slice.sub(avail, 0usize, step))
                 }
             }
         }
@@ -1002,17 +983,72 @@ pub fn read_until[R: BufRead](inout reader: R, delim: u8, inout out: Vec[u8]) ->
 
 // Reads a single UTF-8 line up to and including '\n' (or EOF) into out, returning bytes appended (0 at EOF).
 pub fn read_line[R: BufRead](inout reader: R, inout out: String) -> usize needs Alloc fails IoError {
-    var raw = Vec.[u8].new()
-    let n = read_until(inout reader, '\n', inout raw)?
-    if n == 0usize {
-        return 0usize
+    var first_chunk = Vec.[u8].new()
+    var first_len: usize = 0usize
+    loop {
+        var step: usize = 0usize
+        var done_fast = false
+        var fast_valid = true
+        var eof = false
+        var interrupted = false
+        {
+            let avail = R.fill_buf(inout reader) catch |e| {
+                match e {
+                    .Interrupted => {
+                        interrupted = true
+                        ""
+                    }
+                    _ => fail e,
+                }
+            }
+            if !interrupted {
+                let n = Slice.len(avail)
+                if n == 0usize {
+                    eof = true
+                } else {
+                    match mem.find_byte(avail, '\n') {
+                        .Some(idx) => {
+                            step = idx + 1usize
+                            done_fast = true
+                            let line_view = Slice.sub(avail, 0usize, step)
+                            if utf8.is_valid_utf8(line_view) {
+                                String.push_str(inout out, line_view)
+                            } else {
+                                fast_valid = false
+                            }
+                        }
+                        .None => {
+                            step = n
+                            Vec.extend_from_slice(inout first_chunk, avail)
+                            first_len = n
+                        }
+                    }
+                }
+            }
+        }
+        if interrupted {
+            continue
+        }
+        if eof {
+            return 0usize
+        }
+        R.consume(inout reader, step)
+        if done_fast {
+            if !fast_valid {
+                fail IoError.InvalidData
+            }
+            return step
+        }
+        break
     }
-    let bytes = Vec.as_slice(raw)
+    let rest_n = read_until(inout reader, '\n', inout first_chunk)?
+    let total = first_len + rest_n
+    let bytes = Vec.as_slice(first_chunk)
     if !utf8.is_valid_utf8(bytes) {
         fail IoError.InvalidData
     }
     String.push_str(inout out, bytes)
-    n
+    total
 }
 
 // Returns the current stream position via SeekFrom.Current(0).

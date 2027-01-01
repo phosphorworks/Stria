@@ -8,6 +8,7 @@ module std/io/buf_reader
 
 import std/io/fd as io_fd
 import std/io/stream as stream
+import std/mem as mem
 
 const DEFAULT_BUF_CAP: usize = 8192usize
 
@@ -109,6 +110,22 @@ impl BufReader {
             if done >= total {
                 return
             }
+            let rem = total - done
+            if (done == 0usize) and (r.pos >= r.filled) and (total >= r.capacity) {
+                let nr = io_fd.os_read_handle(r.fd, r.handle, inout dst)
+                if nr < 0i64 {
+                    let code = i32.trunc(-nr)
+                    if io_fd.is_eintr(code) {
+                        continue
+                    }
+                    fail code
+                }
+                if nr == 0i64 {
+                    fail io_fd.os_eio()
+                }
+                done = usize.trunc(nr)
+                continue
+            }
             var interrupted = false
             let avail = fill_buf(inout r) catch |code| {
                 if io_fd.is_eintr(code) {
@@ -124,14 +141,9 @@ impl BufReader {
             if avail == 0usize {
                 fail io_fd.os_eio()
             }
-            let rem = total - done
             let take = if avail < rem { avail } else { rem }
-            let src = Vec.as_slice(r.buf)
-            let base = r.pos
-            for i in 0usize..take {
-                dst[done + i] = src[base + i]
-            }
-            r.pos = base + take
+            Slice.copy_at(inout dst, done, Vec.as_slice(r.buf), r.pos, take)
+            r.pos = r.pos + take
             done = done + take
         }
     }
@@ -155,24 +167,18 @@ impl BufReader {
             if avail == 0usize {
                 break
             }
-            let view_buf = Vec.as_slice(r.buf)
-            var scan = r.pos
-            var found = false
-            loop {
-                if scan >= r.filled {
+            let unread = Slice.sub(Vec.as_slice(r.buf), r.pos, r.filled)
+            match mem.find_byte(unread, delim) {
+                .Some(idx) => {
+                    let take = idx + 1usize
+                    Vec.extend_from_slice(inout out, Slice.sub(unread, 0usize, take))
+                    r.pos = r.pos + take
                     break
                 }
-                if view_buf[scan] == delim {
-                    scan = scan + 1usize
-                    found = true
-                    break
+                .None => {
+                    Vec.extend_from_slice(inout out, unread)
+                    r.pos = r.filled
                 }
-                scan = scan + 1usize
-            }
-            Vec.extend_from_slice(inout out, Slice.sub(view_buf, r.pos, scan))
-            r.pos = scan
-            if found {
-                break
             }
         }
         move out
@@ -184,15 +190,19 @@ impl BufReader {
         if want == 0usize {
             return 0usize
         }
+        if (r.pos >= r.filled) and (want >= r.capacity) {
+            let nr = io_fd.os_read_handle(r.fd, r.handle, inout dst)
+            if nr < 0i64 {
+                fail i32.trunc(-nr)
+            }
+            return usize.trunc(nr)
+        }
         let avail = fill_buf(inout r)?
         if avail == 0usize {
             return 0usize
         }
         let take = if avail < want { avail } else { want }
-        let src = Slice.sub(Vec.as_slice(r.buf), r.pos, r.pos + take)
-        for i in 0usize..take {
-            dst[i] = src[i]
-        }
+        let _ = Slice.copy(inout dst, Slice.sub(Vec.as_slice(r.buf), r.pos, r.pos + take))
         r.pos = r.pos + take
         take
     }
@@ -200,33 +210,27 @@ impl BufReader {
     // Reads bytes up to and including the next newline or EOF. Returns None at EOF.
     // Line length is unbounded up to available memory. Callers handling untrusted input should bound reads with read().
     pub fn read_line(inout r: BufReader) -> Option[String] needs Alloc fails i32 {
-        var line = Vec.[u8].new()
+        var line = String.new()
         loop {
             let avail = fill_buf(inout r)?
             if avail == 0usize {
-                if Vec.len(line) == 0usize {
+                if String.len(line) == 0usize {
                     return Option.[String].None
                 }
-                return Option.[String].Some(String.from_str(Vec.as_slice(line)))
+                return Option.[String].Some(move line)
             }
-            let view_buf = Vec.as_slice(r.buf)
-            var scan = r.pos
-            var found_nl = false
-            loop {
-                if scan >= r.filled {
-                    break
+            let unread = Slice.sub(Vec.as_slice(r.buf), r.pos, r.filled)
+            match mem.find_byte(unread, '\n') {
+                .Some(idx) => {
+                    let take = idx + 1usize
+                    String.push_str(inout line, Slice.sub(unread, 0usize, take))
+                    r.pos = r.pos + take
+                    return Option.[String].Some(move line)
                 }
-                if view_buf[scan] == '\n' {
-                    scan = scan + 1usize
-                    found_nl = true
-                    break
+                .None => {
+                    String.push_str(inout line, unread)
+                    r.pos = r.filled
                 }
-                scan = scan + 1usize
-            }
-            Vec.extend_from_slice(inout line, Slice.sub(view_buf, r.pos, scan))
-            r.pos = scan
-            if found_nl {
-                return Option.[String].Some(String.from_str(Vec.as_slice(line)))
             }
         }
     }
@@ -336,5 +340,50 @@ test "buf_reader implements stream Read and BufRead over a pipe" {
     let copied = stream.copy(inout r, inout sink) catch |_| 0u64
     assert(copied == 9u64)
     assert(stream.Cursor.as_str(in sink) == "row2\nrest")
+    assert(io_fd.os_close_handle(rfd, rh) == 0)
+}
+
+test "buf_reader read_exact direct bypass and simd read_until over a pipe" {
+    let (rc, rfd, rh, wfd, wh) = io_fd.os_pipe_handles()
+    assert(rc == 0)
+    let payload: Str = "0123456789abcdef0123456789abcdef|tail-after-pipe\nlast-chunk-0123456789"
+    assert(io_fd.os_write_handle(wfd, wh, payload) == i64.trunc(Slice.len(payload)))
+    assert(io_fd.os_close_handle(wfd, wh) == 0)
+
+    var r = if target.os == .Windows {
+        BufReader.from_handle_with_capacity(rh, 8usize)
+    } else {
+        BufReader.with_capacity(rfd, 8usize)
+    }
+    var exact_buf = TestBuf16.{ ..zeroed }
+    var exact_dst = Slice.as_mut(inout exact_buf.bytes)
+    let _ = (BufReader.read_exact(inout r, inout exact_dst) catch |_| assert(false))
+    assert(Slice.as_view(exact_buf.bytes) == "0123456789abcdef")
+
+    let until_pipe = BufReader.read_until(inout r, '|') catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(Vec.as_slice(until_pipe) == "0123456789abcdef|")
+
+    let line2 = BufReader.read_line(inout r) catch |_| {
+        assert(false)
+        Option.[String].None
+    }
+    match move line2 {
+        .Some(s) => assert(String.as_str(s) == "tail-after-pipe\n"),
+        .None => assert(false),
+    }
+
+    var direct_buf = TestBuf16.{ ..zeroed }
+    var direct_dst = Slice.as_mut(inout direct_buf.bytes)
+    let _ = (BufReader.read_exact(inout r, inout direct_dst) catch |_| assert(false))
+    assert(Slice.as_view(direct_buf.bytes) == "last-chunk-01234")
+
+    let rest = BufReader.read_to_end(inout r) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(Vec.as_slice(rest) == "56789")
     assert(io_fd.os_close_handle(rfd, rh) == 0)
 }

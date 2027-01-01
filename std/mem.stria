@@ -46,6 +46,33 @@ pub fn eq_bytes(a: view [u8], b: view [u8]) -> bool {
     if n != Slice.len(b) {
         return false
     }
+    if n >= 16usize {
+        let lim32 = n & (~31usize)
+        var i: usize = 0usize
+        loop {
+            if i >= lim32 {
+                break
+            }
+            if (u8x16.load(a, i) != u8x16.load(b, i)) or
+                (u8x16.load(a, i +% 16usize) != u8x16.load(b, i +% 16usize)) {
+                return false
+            }
+            i = i +% 32usize
+        }
+        if (n - i) >= 16usize {
+            if u8x16.load(a, i) != u8x16.load(b, i) {
+                return false
+            }
+            i = i +% 16usize
+        }
+        if i < n {
+            let tail = n - 16usize
+            if u8x16.load(a, tail) != u8x16.load(b, tail) {
+                return false
+            }
+        }
+        return true
+    }
     for i in 0usize..n {
         if a[i] != b[i] {
             return false
@@ -76,6 +103,35 @@ pub fn compare_bytes(a: view [u8], b: view [u8]) -> i32 {
     let al = Slice.len(a)
     let bl = Slice.len(b)
     let n = if al < bl { al } else { bl }
+    if n >= 16usize {
+        let bias = u8x16.splat(0x7Fu8)
+        let lim = n & (~15usize)
+        var i: usize = 0usize
+        loop {
+            if i >= lim {
+                break
+            }
+            let va = u8x16.load(a, i)
+            let vb = u8x16.load(b, i)
+            if va != vb {
+                let dm = vec.bitmask((va ^ vb) +| bias)
+                let k = i +% usize.from(u32.ctz(dm))
+                return if a[k] < b[k] { -1 } else { 1 }
+            }
+            i = i +% 16usize
+        }
+        if lim < n {
+            let tail = n - 16usize
+            let va = u8x16.load(a, tail)
+            let vb = u8x16.load(b, tail)
+            if va != vb {
+                let dm = vec.bitmask((va ^ vb) +| bias)
+                let k = tail +% usize.from(u32.ctz(dm))
+                return if a[k] < b[k] { -1 } else { 1 }
+            }
+        }
+        return if al < bl { -1 } else if al > bl { 1 } else { 0 }
+    }
     for i in 0usize..n {
         if a[i] < b[i] {
             return -1
@@ -90,6 +146,32 @@ pub fn compare_bytes(a: view [u8], b: view [u8]) -> i32 {
 // Returns the index of the first occurrence of needle in haystack, or None when absent.
 pub fn find_byte(haystack: view [u8], needle: u8) -> Option[usize] {
     let n = Slice.len(haystack)
+    if n >= 16usize {
+        let vn = u8x16.splat(needle)
+        let bias = u8x16.splat(0x7Fu8)
+        let lim = n & (~15usize)
+        var i: usize = 0usize
+        loop {
+            if i >= lim {
+                break
+            }
+            let dm = vec.bitmask((u8x16.load(haystack, i) ^ vn) +| bias)
+            if dm != 0xFFFFu32 {
+                let hit = dm ^ 0xFFFFu32
+                return Option.[usize].Some(i +% usize.from(u32.ctz(hit)))
+            }
+            i = i +% 16usize
+        }
+        if lim < n {
+            let tail = n - 16usize
+            let dm = vec.bitmask((u8x16.load(haystack, tail) ^ vn) +| bias)
+            if dm != 0xFFFFu32 {
+                let hit = dm ^ 0xFFFFu32
+                return Option.[usize].Some(tail +% usize.from(u32.ctz(hit)))
+            }
+        }
+        return Option.[usize].None
+    }
     for i in 0usize..n {
         if haystack[i] == needle {
             return Option.[usize].Some(i)
@@ -100,7 +182,32 @@ pub fn find_byte(haystack: view [u8], needle: u8) -> Option[usize] {
 
 // Returns the index of the last occurrence of needle in haystack, or None when absent.
 pub fn rfind_byte(haystack: view [u8], needle: u8) -> Option[usize] {
-    var i = Slice.len(haystack)
+    let n = Slice.len(haystack)
+    if n >= 16usize {
+        let vn = u8x16.splat(needle)
+        let bias = u8x16.splat(0x7Fu8)
+        var pos = n
+        loop {
+            if pos < 16usize {
+                break
+            }
+            pos = pos - 16usize
+            let dm = vec.bitmask((u8x16.load(haystack, pos) ^ vn) +| bias)
+            if dm != 0xFFFFu32 {
+                let hit = dm ^ 0xFFFFu32
+                return Option.[usize].Some(pos +% usize.from(31u32 - u32.clz(hit)))
+            }
+        }
+        if pos > 0usize {
+            let dm = vec.bitmask((u8x16.load(haystack, 0usize) ^ vn) +| bias)
+            if dm != 0xFFFFu32 {
+                let hit = dm ^ 0xFFFFu32
+                return Option.[usize].Some(usize.from(31u32 - u32.clz(hit)))
+            }
+        }
+        return Option.[usize].None
+    }
+    var i = n
     loop {
         if i == 0usize {
             break
@@ -3770,4 +3877,60 @@ test "as_bytes from_bytes endian helpers and ThreadSafeAllocator" {
     }
     let leak_free = ThreadSafeAllocator.with_backing.[bool](in tsa, |inout ta| !TestingAllocator.has_leaks(in ta))
     assert(leak_free)
+}
+
+test "simd eq_bytes compare_bytes find_byte and rfind_byte cover all lengths and byte boundaries" {
+    var a = Vec.[u8].with_capacity(128usize)
+    var b = Vec.[u8].with_capacity(128usize)
+    for len in 0usize..68usize {
+        Vec.clear(inout a)
+        Vec.clear(inout b)
+        for i in 0usize..len {
+            let v = u8.trunc((i *% 7usize +% 3usize) & 0x7Fusize)
+            Vec.push(inout a, v)
+            Vec.push(inout b, v)
+        }
+        assert(eq_bytes(Vec.as_slice(a), Vec.as_slice(b)))
+        assert(compare_bytes(Vec.as_slice(a), Vec.as_slice(b)) == 0)
+        assert((find_byte(Vec.as_slice(a), 0xFEu8) ?? 9999usize) == 9999usize)
+        assert((rfind_byte(Vec.as_slice(a), 0xFEu8) ?? 9999usize) == 9999usize)
+
+        for pos in 0usize..len {
+            let orig = b[pos]
+            b[pos] = 0xFEu8
+            assert(!eq_bytes(Vec.as_slice(a), Vec.as_slice(b)))
+            assert(compare_bytes(Vec.as_slice(a), Vec.as_slice(b)) == -1)
+            assert(compare_bytes(Vec.as_slice(b), Vec.as_slice(a)) == 1)
+            assert((find_byte(Vec.as_slice(b), 0xFEu8) ?? 9999usize) == pos)
+            assert((rfind_byte(Vec.as_slice(b), 0xFEu8) ?? 9999usize) == pos)
+            b[pos] = orig
+        }
+    }
+
+    // Verify multiple matches select the earliest for find_byte and latest for rfind_byte across 1024 bytes.
+    var big = Vec.[u8].with_capacity(1024usize)
+    for _ in 0usize..1024usize {
+        Vec.push(inout big, 0x11u8)
+    }
+    big[17usize] = 0xFFu8
+    big[513usize] = 0xFFu8
+    big[1022usize] = 0xFFu8
+    assert((find_byte(Vec.as_slice(big), 0xFFu8) ?? 9999usize) == 17usize)
+    assert((rfind_byte(Vec.as_slice(big), 0xFFu8) ?? 9999usize) == 1022usize)
+    assert((find_byte(Slice.sub(Vec.as_slice(big), 18usize, 1024usize), 0xFFu8) ?? 9999usize) == (513usize - 18usize))
+    assert((rfind_byte(Slice.sub(Vec.as_slice(big), 0usize, 1022usize), 0xFFu8) ?? 9999usize) == 513usize)
+
+    // Verify unsigned byte ordering (0x7F < 0x80 < 0xFF) in compare_bytes across 32 bytes.
+    var lo = Vec.[u8].with_capacity(33usize)
+    var hi = Vec.[u8].with_capacity(33usize)
+    for _ in 0usize..33usize {
+        Vec.push(inout lo, 0x7Fu8)
+        Vec.push(inout hi, 0x7Fu8)
+    }
+    hi[32usize] = 0x80u8
+    assert(compare_bytes(Vec.as_slice(lo), Vec.as_slice(hi)) == -1)
+    assert(compare_bytes(Vec.as_slice(hi), Vec.as_slice(lo)) == 1)
+    lo[32usize] = 0xFFu8
+    assert(compare_bytes(Vec.as_slice(lo), Vec.as_slice(hi)) == 1)
+    assert(compare_bytes(Vec.as_slice(hi), Vec.as_slice(lo)) == -1)
 }
