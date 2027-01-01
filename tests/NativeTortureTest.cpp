@@ -627,7 +627,7 @@ fn main() -> i32 {
     EXPECT_LT(probeBytes.size(), 65536U) << "fixed native probe exceeded 64 KiB code-size budget";
     EXPECT_EQ(runCommand({probeBin.string()}).exitCode, 0);
 
-    // 4. Verify self-host emit_c.stria NODE_TRY_EXPR ('?') forwarding and TGT_ATOMIC_OP parity.
+    // 4. Verify self-host backend/c/emit.stria NODE_TRY_EXPR ('?') forwarding and TGT_ATOMIC_OP parity.
     constexpr std::string_view kEmitCTryAtomicSrc = R"(
 module try_atomic_test
 

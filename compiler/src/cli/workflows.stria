@@ -1,0 +1,2739 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module cli/workflows
+
+import backend/c/emit as emit_c
+import backend/native/aarch64 as emit_aarch64
+import backend/native/cx as emit_native_cx
+import backend/native/dce as emit_native_dce
+import backend/native/emit as emit_native
+import backend/native/obj_formats
+import backend/wasm32 as emit_wasm32
+import cli/build_cache
+import cli/lockfile
+import cli/manifest
+import cli/testing as cli_test
+import frontend/ast
+import frontend/diag
+import frontend/intern
+import frontend/lexer
+import frontend/module_cache
+import frontend/modules
+import frontend/source
+import frontend/token
+import ir/rvsdg/rvsdg
+import sema/sema
+import std/collections/stable_vec as stable_vec
+import sys/os as os
+import target_info
+
+const EMIT_EXE: u8 = 0u8
+const EMIT_STATICLIB: u8 = 1u8
+const EMIT_CDYLIB: u8 = 2u8
+
+pub fn supported_native_targets_str() -> Str {
+    "x86_64-linux-elf, aarch64-linux-elf, x86_64-freebsd-elf, aarch64-freebsd-elf, wasm32, wasm64, x86_64-windows-pe, x86_64-windows-coff, aarch64-macos-macho, x86_64-macos-macho"
+}
+
+pub fn is_valid_native_target(t: Str) -> bool {
+    (t == "x86_64-linux-elf") or (t == "aarch64-linux-elf") or
+        (t == "x86_64-freebsd-elf") or (t == "aarch64-freebsd-elf") or
+        (t == "wasm32") or (t == "wasm32-unknown-unknown") or (t == "wasm32-wasi") or
+        (t == "wasm32-wasip1") or (t == "wasm32-wasip2") or
+        (t == "wasm64") or (t == "wasm64-unknown-unknown") or (t == "wasm64-wasi") or
+        (t == "x86_64-windows-pe") or (t == "x86_64-windows-coff") or
+        (t == "aarch64-macos-macho") or (t == "x86_64-macos-macho")
+}
+
+pub fn target_supports_emit_obj(t: Str) -> bool {
+    (t == "x86_64-linux-elf") or (t == "aarch64-linux-elf") or
+        (t == "x86_64-freebsd-elf") or (t == "aarch64-freebsd-elf") or
+        (t == "x86_64-windows-pe") or (t == "x86_64-windows-coff") or
+        (t == "aarch64-macos-macho") or (t == "x86_64-macos-macho")
+}
+
+pub fn target_supports_emit_staticlib(t: Str) -> bool {
+    (t == "x86_64-linux-elf") or (t == "aarch64-linux-elf") or
+        (t == "x86_64-freebsd-elf") or (t == "aarch64-freebsd-elf")
+}
+
+pub fn target_supports_emit_sharedlib(t: Str) -> bool {
+    (t == "x86_64-linux-elf") or (t == "aarch64-linux-elf") or
+        (t == "x86_64-freebsd-elf") or (t == "aarch64-freebsd-elf")
+}
+
+pub fn target_is_executable(t: Str, emit_obj: bool) -> bool {
+    if emit_obj {
+        return false
+    }
+    (t == "x86_64-linux-elf") or (t == "aarch64-linux-elf") or
+        (t == "x86_64-freebsd-elf") or (t == "aarch64-freebsd-elf") or
+        (t == "x86_64-windows-pe") or (t == "aarch64-macos-macho") or (t == "x86_64-macos-macho")
+}
+
+fn is_safe_output_stem(name: Str) -> bool {
+    let n = Slice.len(name)
+    if (n == 0usize) or (name == ".") or (name == "..") or (name[0usize] == '-') {
+        return false
+    }
+    for i in 0usize..n {
+        if (name[i] == '/') or (name[i] == '\\') {
+            return false
+        }
+    }
+    true
+}
+
+fn is_single_ident(candidate: Str) -> bool needs Alloc {
+    var sm = source.new()
+    var strings = intern.new()
+    var diags = diag.new()
+    let fid = source.add_file_str(inout sm, "<mod>", candidate)
+    let toks = lexer.lex_file(fid, sm, inout strings, inout diags)
+    if diag.has_errors(diags) {
+        return false
+    }
+    (Vec.len(toks.kinds) == 3usize) and (toks.kinds[1usize] == token.TOK_IDENT) and (toks.kinds[2usize] == token.TOK_EOF)
+}
+
+fn sanitize_module_ident(pkg_name: Str) -> String needs Alloc {
+    let n = Slice.len(pkg_name)
+    var out = String.with_capacity(n + 4usize)
+    for i in 0usize..n {
+        let c = pkg_name[i]
+        let ok = ((c >= 'a') and (c <= 'z')) or ((c >= 'A') and (c <= 'Z')) or
+            ((c >= '0') and (c <= '9')) or (c == '_')
+        if ok {
+            String.push_str(inout out, Slice.sub(pkg_name, i, i + 1usize))
+        } else {
+            String.push_str(inout out, "_")
+        }
+    }
+    var needs_prefix = String.is_empty(out)
+    if !needs_prefix {
+        let first = String.as_str(out)[0usize]
+        if (first >= '0') and (first <= '9') {
+            needs_prefix = true
+        }
+    }
+    if needs_prefix {
+        let prefixed = String.fmt("pkg_{}", String.as_str(out))
+        out = move prefixed
+    }
+    if !is_single_ident(String.as_str(out)) {
+        let prefixed = String.fmt("pkg_{}", String.as_str(out))
+        out = move prefixed
+    }
+    out
+}
+
+pub fn derive_export_prefix(in prog: modules.Program) -> String needs Alloc {
+    if prog.has_manifest and (!String.is_empty(prog.manifest_data.package_name)) {
+        return String.from_str(String.as_str(prog.manifest_data.package_name))
+    }
+    let eid = usize.from(prog.entry_module_id)
+    if eid < Vec.len(prog.modules) {
+        if !String.is_empty(prog.modules[eid].path_str) {
+            return String.from_str(String.as_str(prog.modules[eid].path_str))
+        }
+        let stem = manifest.path_stem(String.as_str(prog.modules[eid].file_path))
+        if Slice.len(stem) > 0usize {
+            return String.from_str(stem)
+        }
+    }
+    String.from_str("stria_lib")
+}
+
+fn derive_default_out_stem(in prog: modules.Program, input_path: Str) -> String needs Alloc {
+    if prog.has_manifest and is_safe_output_stem(String.as_str(prog.manifest_data.package_name)) {
+        return String.from_str(String.as_str(prog.manifest_data.package_name))
+    }
+    let eid = usize.from(prog.entry_module_id)
+    if eid < Vec.len(prog.modules) {
+        let estem = manifest.path_stem(String.as_str(prog.modules[eid].file_path))
+        if is_safe_output_stem(estem) {
+            return String.from_str(estem)
+        }
+    }
+    let istem = manifest.path_stem(input_path)
+    if is_safe_output_stem(istem) {
+        return String.from_str(istem)
+    }
+    String.from_str("a.out")
+}
+
+pub fn derive_archive_member_name(in prog: modules.Program, input_path: Str) -> String needs Alloc {
+    let stem = derive_default_out_stem(prog, input_path)
+    let stem_s = String.as_str(stem)
+    let n = Slice.len(stem_s)
+    if (n == 0usize) or (n > 253usize) or (stem_s == "a.out") {
+        return String.from_str("stria_lib.o")
+    }
+    for i in 0usize..n {
+        let ch = stem_s[i]
+        if (ch < 0x20u8) or (ch == 0x7Fu8) {
+            return String.from_str("stria_lib.o")
+        }
+    }
+    String.fmt("{}.o", stem_s)
+}
+
+fn program_uses_ffi(
+    in prog: modules.Program,
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+) -> bool {
+    if build_cache.program_has_external_ffi(prog, pool, strings) {
+        return true
+    }
+    if (Vec.len(sr.c_include_headers) > 0usize) or (stable_vec.StableVec.len(sr.c_overlay_infos) > 0usize) {
+        return true
+    }
+    let is_native_std_os = (prog.target.os == target_info.TARGET_OS_LINUX) or
+        (prog.target.os == target_info.TARGET_OS_FREEBSD)
+    let fn_cnt = Vec.len(sr.fns)
+    for fi in 0usize..fn_cnt {
+        if sr.fns[fi].is_extern_c or sr.fns[fi].is_from_header or sr.fns[fi].is_overlay_wrapper {
+            let mid = usize.from(sr.fns[fi].module_id)
+            if is_native_std_os and (mid < Vec.len(prog.modules)) and prog.modules[mid].is_std {
+                continue
+            }
+            return true
+        }
+    }
+    false
+}
+
+fn program_uses_c_only_caps(in sr: sema.SemaResult) -> bool {
+    let cc_cnt = Vec.len(sr.cap_calls)
+    for i in 0usize..cc_cnt {
+        let cc = sr.cap_calls[i]
+        if (cc.cap_id == sema.CAP_CLOCK) or (cc.cap_id == sema.CAP_RNG) {
+            continue
+        }
+        let ci = usize.from(cc.cap_id)
+        if (ci >= Vec.len(sr.caps)) or sr.caps[ci].is_builtin or sr.caps[ci].is_par {
+            return true
+        }
+    }
+    false
+}
+
+fn program_uses_host_c_only_features(in pool: ast.AstPool, in sr: sema.SemaResult) -> bool needs Alloc {
+    if target.os == .FreeBSD {
+        if (Vec.len(sr.thread_spawns) > 0usize) or (Vec.len(sr.types.join_handle_types) > 0usize) or
+            (Vec.len(sr.types.weak_lock_types) > 0usize) {
+            let dce = emit_native_dce.compute_dce_reachability(pool, sr, emit_native_dce.DCE_MODE_EXECUTABLE)
+            return dce.has_thread_or_weak_lock
+        }
+    }
+    false
+}
+
+pub fn collect_manifest_native_link_libs(in prog: modules.Program, inout dst: Vec[String]) needs Alloc {
+    if !prog.has_manifest {
+        return
+    }
+    let ch_n = Vec.len(prog.manifest_data.c_headers)
+    for ci in 0usize..ch_n {
+        let lib_n = Vec.len(prog.manifest_data.c_headers[ci].link_libs)
+        for j in 0usize..lib_n {
+            Vec.push(inout dst, String.from_str(String.as_str(prog.manifest_data.c_headers[ci].link_libs[j])))
+        }
+    }
+    let cpph_n = Vec.len(prog.manifest_data.cpp_headers)
+    for ci in 0usize..cpph_n {
+        let lib_n = Vec.len(prog.manifest_data.cpp_headers[ci].link_libs)
+        for j in 0usize..lib_n {
+            Vec.push(inout dst, String.from_str(String.as_str(prog.manifest_data.cpp_headers[ci].link_libs[j])))
+        }
+    }
+}
+
+pub fn emit_native_bytes_with_options_sm(
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    in sm: source.SourceMap,
+    target_triple: Str,
+    emit_obj: bool,
+    in link_opts: emit_native.NativeLinkOptions,
+    inout diags: diag.DiagBag,
+) -> Vec[u8] needs Alloc {
+    var out_bytes = Vec.[u8].new()
+    let has_dyn_link_opts = link_opts.force_dynamic or (Vec.len(link_opts.rpaths) > 0usize) or (!String.is_empty(link_opts.dynamic_linker))
+    if has_dyn_link_opts and (!target_is_executable(target_triple, emit_obj)) {
+        diag.error(
+            inout diags,
+            "E_TARGET_UNSUPPORTED",
+            source.span_invalid(),
+            "'--link', '--rpath', and '--dynamic-linker' require an executable output target",
+        )
+        return move out_bytes
+    }
+    if emit_obj and (!target_supports_emit_obj(target_triple)) {
+        let msg = String.fmt("target '{}' does not support '--emit-obj'", target_triple)
+        diag.error(inout diags, "E_TARGET_UNSUPPORTED", source.span_invalid(), String.as_str(msg))
+        return move out_bytes
+    }
+    let is_dwarf5_target = (target_triple == "x86_64-linux-elf") or (target_triple == "x86_64-freebsd-elf")
+    if link_opts.emit_debug_info and (emit_obj or (!is_dwarf5_target)) {
+        diag.error(
+            inout diags,
+            "E_TARGET_UNSUPPORTED",
+            source.span_invalid(),
+            "'-g' / '--debug-info' is only supported for 'x86_64-linux-elf' and 'x86_64-freebsd-elf' native executables",
+        )
+        return move out_bytes
+    }
+    if link_opts.emit_symbols and (!emit_obj) and (!is_dwarf5_target) {
+        diag.error(
+            inout diags,
+            "E_TARGET_UNSUPPORTED",
+            source.span_invalid(),
+            "'--symbols' is only supported for 'x86_64-linux-elf' and 'x86_64-freebsd-elf' native executables or object/library outputs",
+        )
+        return move out_bytes
+    }
+    if target_triple == "x86_64-linux-elf" {
+        if emit_obj {
+            match emit_native_cx.emit_program_x86_64_object_payload(pool, strings, sr, inout diags) {
+                .Some(payload) => {
+                    match obj_formats.build_elf64_object(payload, obj_formats.ELF_EM_X86_64, obj_formats.ELF_OSABI_SYSV) {
+                        .Some(b) => { out_bytes = move b }
+                        .None => {
+                            diag.error(inout diags, "E_EMIT_NATIVE", source.span_invalid(), "cannot encode Linux x86-64 ELF64 object")
+                        }
+                    }
+                }
+                .None => {}
+            }
+        } else {
+            out_bytes = emit_native.emit_program_native_elf64_with_options_sm_filtered(pool, strings, sr, sm, link_opts, inout diags)
+        }
+    } else if target_triple == "aarch64-linux-elf" {
+        if emit_obj {
+            match emit_aarch64.emit_program_aarch64_object_payload(pool, strings, sr, emit_aarch64.TARGET_OS_LINUX, inout diags) {
+                .Some(payload) => {
+                    match obj_formats.build_elf64_object(payload, obj_formats.ELF_EM_AARCH64, obj_formats.ELF_OSABI_SYSV) {
+                        .Some(b) => { out_bytes = move b }
+                        .None => {
+                            diag.error(inout diags, "E_EMIT_AARCH64", source.span_invalid(), "cannot encode Linux AArch64 ELF64 object")
+                        }
+                    }
+                }
+                .None => {}
+            }
+        } else {
+            out_bytes = emit_aarch64.emit_program_aarch64_elf64_with_options(
+                pool,
+                strings,
+                sr,
+                link_opts.extra_link_libs,
+                link_opts.rpaths,
+                String.as_str(link_opts.dynamic_linker),
+                inout diags,
+            )
+        }
+    } else if target_triple == "aarch64-freebsd-elf" {
+        if emit_obj {
+            match emit_aarch64.emit_program_aarch64_object_payload(pool, strings, sr, emit_aarch64.TARGET_OS_FREEBSD, inout diags) {
+                .Some(payload) => {
+                    match obj_formats.build_elf64_object(payload, obj_formats.ELF_EM_AARCH64, obj_formats.ELF_OSABI_FREEBSD) {
+                        .Some(b) => { out_bytes = move b }
+                        .None => {
+                            diag.error(inout diags, "E_EMIT_AARCH64", source.span_invalid(), "cannot encode FreeBSD AArch64 ELF64 object")
+                        }
+                    }
+                }
+                .None => {}
+            }
+        } else {
+            out_bytes = emit_aarch64.emit_program_aarch64_freebsd_elf64_with_options(
+                pool,
+                strings,
+                sr,
+                link_opts.extra_link_libs,
+                link_opts.rpaths,
+                String.as_str(link_opts.dynamic_linker),
+                inout diags,
+            )
+        }
+    } else if target_triple == "x86_64-freebsd-elf" {
+        if emit_obj {
+            match emit_native_cx.emit_program_x86_64_object_payload(pool, strings, sr, inout diags) {
+                .Some(payload) => {
+                    match obj_formats.build_elf64_object(payload, obj_formats.ELF_EM_X86_64, obj_formats.ELF_OSABI_FREEBSD) {
+                        .Some(b) => { out_bytes = move b }
+                        .None => {
+                            diag.error(inout diags, "E_EMIT_NATIVE", source.span_invalid(), "cannot encode FreeBSD x86-64 ELF64 object")
+                        }
+                    }
+                }
+                .None => {}
+            }
+        } else {
+            out_bytes = emit_native.emit_program_native_freebsd_elf64_with_options_sm_filtered(pool, strings, sr, sm, link_opts, inout diags)
+        }
+    } else if (target_triple == "wasm32") or (target_triple == "wasm32-unknown-unknown") or
+        (target_triple == "wasm32-wasi") or (target_triple == "wasm32-wasip1") or (target_triple == "wasm32-wasip2") {
+        out_bytes = emit_wasm32.emit_program_wasm32(pool, strings, sr, inout diags)
+    } else if (target_triple == "wasm64") or (target_triple == "wasm64-unknown-unknown") or (target_triple == "wasm64-wasi") {
+        out_bytes = emit_wasm32.emit_program_wasm64(pool, strings, sr, inout diags)
+    } else if target_triple == "aarch64-macos-macho" {
+        match emit_aarch64.emit_program_aarch64_payload_with_options(
+            pool,
+            strings,
+            sr,
+            emit_aarch64.TARGET_OS_MACOS,
+            emit_obj,
+            link_opts.extra_link_libs,
+            link_opts.rpaths,
+            String.as_str(link_opts.dynamic_linker),
+            inout diags,
+        ) {
+            .Some(payload) => {
+                let built = if emit_obj {
+                    obj_formats.build_macho64_object(payload)
+                } else {
+                    obj_formats.build_macho64_executable(payload)
+                }
+                match move built {
+                    .Some(b) => { out_bytes = move b }
+                    .None => {
+                        diag.error(inout diags, "E_EMIT_NATIVE", source.span_invalid(), "cannot encode Mach-O 64 ARM64 image")
+                    }
+                }
+            }
+            .None => {}
+        }
+    } else if (target_triple == "x86_64-windows-pe") or (target_triple == "x86_64-windows-coff") or (target_triple == "x86_64-macos-macho") {
+        let want_obj = emit_obj or (target_triple == "x86_64-windows-coff")
+        let is_win64 = (target_triple == "x86_64-windows-pe") or (target_triple == "x86_64-windows-coff")
+        let win_entry = (target_triple == "x86_64-windows-pe") and (!want_obj)
+        match emit_native.emit_program_x86_64_container_payload_with_options(
+            pool,
+            strings,
+            sr,
+            is_win64,
+            win_entry,
+            link_opts.extra_link_libs,
+            link_opts.rpaths,
+            String.as_str(link_opts.dynamic_linker),
+            inout diags,
+        ) {
+            .Some(payload) => {
+                let built = if target_triple == "x86_64-macos-macho" {
+                    if want_obj { obj_formats.build_macho64_object(payload) } else { obj_formats.build_macho64_executable(payload) }
+                } else if want_obj {
+                    obj_formats.build_coff_object(payload)
+                } else {
+                    obj_formats.build_pe32plus_executable(payload)
+                }
+                match move built {
+                    .Some(b) => { out_bytes = move b }
+                    .None => {
+                        diag.error(inout diags, "E_EMIT_NATIVE", source.span_invalid(), "cannot encode target binary image")
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    move out_bytes
+}
+
+pub fn emit_native_bytes_with_options(
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    target_triple: Str,
+    emit_obj: bool,
+    in link_opts: emit_native.NativeLinkOptions,
+    inout diags: diag.DiagBag,
+) -> Vec[u8] needs Alloc {
+    let empty_sm = source.new()
+    emit_native_bytes_with_options_sm(pool, strings, sr, empty_sm, target_triple, emit_obj, link_opts, inout diags)
+}
+
+pub fn emit_native_bytes(
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    target_triple: Str,
+    emit_obj: bool,
+    inout diags: diag.DiagBag,
+) -> Vec[u8] needs Alloc {
+    let default_opts = emit_native.default_native_link_options()
+    emit_native_bytes_with_options(pool, strings, sr, target_triple, emit_obj, default_opts, inout diags)
+}
+
+// Emits native output using parallel DCE-filtered RVSDG bounded by jobs (0 auto, 1 serial).
+pub fn emit_native_bytes_with_options_sm_parallel_with_jobs(
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    in sm: source.SourceMap,
+    target_triple: Str,
+    emit_obj: bool,
+    in link_opts: emit_native.NativeLinkOptions,
+    jobs: u32,
+    inout diags: diag.DiagBag,
+) -> Vec[u8] needs Alloc, Tasks {
+    if jobs == 1u32 {
+        return emit_native_bytes_with_options_sm(pool, strings, sr, sm, target_triple, emit_obj, link_opts, inout diags)
+    }
+    if (!emit_obj) and (target_triple == "x86_64-linux-elf") {
+        return emit_native.emit_program_native_elf64_with_options_sm_filtered_parallel_with_jobs(pool, strings, sr, sm, link_opts, jobs, inout diags)
+    }
+    if (!emit_obj) and (target_triple == "x86_64-freebsd-elf") {
+        return emit_native.emit_program_native_freebsd_elf64_with_options_sm_filtered_parallel_with_jobs(pool, strings, sr, sm, link_opts, jobs, inout diags)
+    }
+    emit_native_bytes_with_options_sm(pool, strings, sr, sm, target_triple, emit_obj, link_opts, inout diags)
+}
+
+// Emits native output using parallel DCE-filtered RVSDG for x86-64 ELF64 executables.
+pub fn emit_native_bytes_with_options_sm_parallel(
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    in sm: source.SourceMap,
+    target_triple: Str,
+    emit_obj: bool,
+    in link_opts: emit_native.NativeLinkOptions,
+    inout diags: diag.DiagBag,
+) -> Vec[u8] needs Alloc, Tasks {
+    emit_native_bytes_with_options_sm_parallel_with_jobs(pool, strings, sr, sm, target_triple, emit_obj, link_opts, 0u32, inout diags)
+}
+
+pub fn emit_native_staticlib_bytes(
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    target_triple: Str,
+    member_name: Str,
+    inout diags: diag.DiagBag,
+) -> Vec[u8] needs Alloc {
+    var out_bytes = Vec.[u8].new()
+    if !target_supports_emit_staticlib(target_triple) {
+        let msg = String.fmt("target '{}' does not support '--emit-staticlib'", target_triple)
+        diag.error(inout diags, "E_TARGET_UNSUPPORTED", source.span_invalid(), String.as_str(msg))
+        return move out_bytes
+    }
+
+    let is_arm64 = (target_triple == "aarch64-linux-elf") or (target_triple == "aarch64-freebsd-elf")
+    let is_freebsd = (target_triple == "x86_64-freebsd-elf") or (target_triple == "aarch64-freebsd-elf")
+    let machine = if is_arm64 { obj_formats.ELF_EM_AARCH64 } else { obj_formats.ELF_EM_X86_64 }
+    let osabi = if is_freebsd { obj_formats.ELF_OSABI_FREEBSD } else { obj_formats.ELF_OSABI_SYSV }
+
+    let maybe_payload = if is_arm64 {
+        let arm_os = if is_freebsd { emit_aarch64.TARGET_OS_FREEBSD } else { emit_aarch64.TARGET_OS_LINUX }
+        emit_aarch64.emit_program_aarch64_object_payload(pool, strings, sr, arm_os, inout diags)
+    } else {
+        emit_native_cx.emit_program_x86_64_object_payload(pool, strings, sr, inout diags)
+    }
+
+    match move maybe_payload {
+        .Some(payload) => {
+            let exported = obj_formats.collect_exported_symbols(payload)
+            match obj_formats.build_elf64_object(payload, machine, osabi) {
+                .Some(obj_bytes) => {
+                    match obj_formats.build_ar_archive(member_name, obj_bytes, exported) {
+                        .Some(ar_bytes) => { out_bytes = move ar_bytes }
+                        .None => {
+                            diag.error(inout diags, "E_EMIT_NATIVE", source.span_invalid(), "cannot encode POSIX ar static archive")
+                        }
+                    }
+                }
+                .None => {
+                    diag.error(inout diags, "E_EMIT_NATIVE", source.span_invalid(), "cannot encode ELF64 object for static archive")
+                }
+            }
+        }
+        .None => {}
+    }
+    move out_bytes
+}
+
+pub fn emit_native_sharedlib_bytes(
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    target_triple: Str,
+    inout diags: diag.DiagBag,
+) -> Vec[u8] needs Alloc {
+    var out_bytes = Vec.[u8].new()
+    if !target_supports_emit_sharedlib(target_triple) {
+        let msg = String.fmt("target '{}' does not support '--emit-sharedlib'", target_triple)
+        diag.error(inout diags, "E_TARGET_UNSUPPORTED", source.span_invalid(), String.as_str(msg))
+        return move out_bytes
+    }
+
+    let is_arm64 = (target_triple == "aarch64-linux-elf") or (target_triple == "aarch64-freebsd-elf")
+    let is_freebsd = (target_triple == "x86_64-freebsd-elf") or (target_triple == "aarch64-freebsd-elf")
+    let machine = if is_arm64 { obj_formats.ELF_EM_AARCH64 } else { obj_formats.ELF_EM_X86_64 }
+    let osabi = if is_freebsd { obj_formats.ELF_OSABI_FREEBSD } else { obj_formats.ELF_OSABI_SYSV }
+
+    let maybe_payload = if is_arm64 {
+        let arm_os = if is_freebsd { emit_aarch64.TARGET_OS_FREEBSD } else { emit_aarch64.TARGET_OS_LINUX }
+        emit_aarch64.emit_program_aarch64_object_payload(pool, strings, sr, arm_os, inout diags)
+    } else {
+        emit_native_cx.emit_program_x86_64_object_payload(pool, strings, sr, inout diags)
+    }
+
+    match move maybe_payload {
+        .Some(payload) => {
+            match obj_formats.build_elf64_shared_library(payload, machine, osabi, "") {
+                .Some(so_bytes) => { out_bytes = move so_bytes }
+                .None => {
+                    diag.error(inout diags, "E_EMIT_NATIVE", source.span_invalid(), "cannot encode ELF64 shared library")
+                }
+            }
+        }
+        .None => {}
+    }
+    move out_bytes
+}
+
+fn push_arg(inout args: Vec[String], s: Str) needs Alloc {
+    Vec.push(inout args, String.from_str(s))
+}
+
+fn ascii_lower(b: u8) -> u8 {
+    if (b >= 'A') and (b <= 'Z') {
+        return b + 32u8
+    }
+    b
+}
+
+fn str_contains_ci(hay: Str, needle: Str) -> bool {
+    let hn = Slice.len(hay)
+    let nn = Slice.len(needle)
+    if (nn == 0usize) or (nn > hn) {
+        return false
+    }
+    let last = hn - nn
+    var i: usize = 0usize
+    loop {
+        var matched = true
+        for j in 0usize..nn {
+            if ascii_lower(hay[i + j]) != ascii_lower(needle[j]) {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return true
+        }
+        if i == last {
+            break
+        }
+        i = i + 1usize
+    }
+    false
+}
+
+fn detect_dead_strip_flag(cc_bin: Str) -> Str needs Alloc {
+    var probe_args = Vec.[String].new()
+    push_arg(inout probe_args, "-dumpmachine")
+    let res = os.spawn_capture_strings(cc_bin, probe_args)
+    if res.ok and (res.exit_code == 0) {
+        let triple = String.as_str(res.stdout)
+        if str_contains_ci(triple, "apple") or str_contains_ci(triple, "darwin") {
+            return "-Wl,-dead_strip"
+        }
+        if str_contains_ci(triple, "msvc") {
+            return "-Wl,/OPT:REF"
+        }
+    }
+    "-Wl,--gc-sections"
+}
+
+fn compile_c11_output(
+    in prog: modules.Program,
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    in sm: source.SourceMap,
+    out_path: Str,
+    emit_kind: u8,
+    header_path: Str,
+    has_header: bool,
+    cpp_header_path: Str,
+    has_cpp_header: bool,
+    cc_arg: Str,
+    release_mode: bool,
+    keep_c: bool,
+    symbols: bool,
+    jobs: u32,
+    inout diags: diag.DiagBag,
+    inout err_out: String,
+) -> bool needs Alloc, Tasks {
+    let rm = rvsdg.build_and_optimize_parallel_with_jobs(pool, strings, sr, jobs)
+    let prefix = derive_export_prefix(prog)
+    let lib_mode = emit_kind != EMIT_EXE
+    let c_code = if lib_mode {
+        emit_c.emit_program_c11_lib_parallel_with_jobs(pool, strings, sr, rm, sm, String.as_str(prefix), jobs, inout diags)
+    } else {
+        emit_c.emit_program_c11_parallel_with_jobs(pool, strings, sr, rm, sm, jobs, inout diags)
+    }
+    var header_code = String.new()
+    if has_header and (!diag.has_errors(diags)) {
+        header_code = emit_c.emit_program_c_header(strings, sr, String.as_str(prefix))
+    }
+    var cpp_header_code = String.new()
+    if has_cpp_header and (!diag.has_errors(diags)) {
+        cpp_header_code = emit_c.emit_program_cpp_header(strings, sr, String.as_str(prefix))
+    }
+    if diag.has_errors(diags) {
+        return false
+    }
+
+    let cc_bin = match build_cache.resolve_c_compiler(cc_arg) {
+        .Some(p) => move p,
+        .None => {
+            err_out = String.fmt("cannot find C compiler '{}'", cc_arg)
+            return false
+        }
+    }
+
+    let tmp_dir = match os.make_temp_dir("stria_build") {
+        .Some(d) => move d,
+        .None => {
+            err_out = String.from_str("failed to create temporary build directory")
+            return false
+        }
+    }
+    let tmp_s = String.as_str(tmp_dir)
+
+    if !os.ensure_parent_dirs(out_path) {
+        let _ = os.remove_dir_all(tmp_s)
+        err_out = String.fmt("failed to create output directory for '{}'", out_path)
+        return false
+    }
+
+    let c_path = if keep_c {
+        String.fmt("{}.c", out_path)
+    } else {
+        manifest.path_join(tmp_s, "out.c")
+    }
+    if !os.write_file(String.as_str(c_path), String.as_str(c_code)) {
+        let _ = os.remove_dir_all(tmp_s)
+        err_out = String.fmt("failed to write '{}'", String.as_str(c_path))
+        return false
+    }
+
+    let opt_flag = if release_mode { "-O2" } else { "-O1" }
+    let needs_pic = emit_kind != EMIT_EXE
+    let hide_internal = emit_kind == EMIT_CDYLIB
+
+    // Collect manifest C include dirs, defines, and link libs.
+    var c_inc_dirs = Vec.[String].new()
+    var c_defines = Vec.[String].new()
+    var c_link_libs = Vec.[String].new()
+    var obj_files = Vec.[String].new()
+
+    if prog.has_manifest {
+        let root_dir = String.as_str(prog.manifest_data.root_dir)
+        let ch_n = Vec.len(prog.manifest_data.c_headers)
+        for ci in 0usize..ch_n {
+            let id_n = Vec.len(prog.manifest_data.c_headers[ci].include_dirs)
+            for j in 0usize..id_n {
+                let d = manifest.path_join(root_dir, String.as_str(prog.manifest_data.c_headers[ci].include_dirs[j]))
+                Vec.push(inout c_inc_dirs, move d)
+            }
+            let def_n = Vec.len(prog.manifest_data.c_headers[ci].defines)
+            for j in 0usize..def_n {
+                Vec.push(inout c_defines, String.from_str(String.as_str(prog.manifest_data.c_headers[ci].defines[j])))
+            }
+            let lib_n = Vec.len(prog.manifest_data.c_headers[ci].link_libs)
+            for j in 0usize..lib_n {
+                Vec.push(inout c_link_libs, String.from_str(String.as_str(prog.manifest_data.c_headers[ci].link_libs[j])))
+            }
+        }
+
+        // Compile any [[c_sources]] C translation units.
+        let cs_n = Vec.len(prog.manifest_data.c_sources)
+        var csrc_idx: u64 = 0u64
+        for si in 0usize..cs_n {
+            let f_n = Vec.len(prog.manifest_data.c_sources[si].files)
+            for fi in 0usize..f_n {
+                let src_file = manifest.path_join(root_dir, String.as_str(prog.manifest_data.c_sources[si].files[fi]))
+                let obj_name = String.fmt("csrc_{}.o", csrc_idx)
+                csrc_idx = csrc_idx + 1u64
+                let obj_path = manifest.path_join(tmp_s, String.as_str(obj_name))
+                var args = Vec.[String].new()
+                push_arg(inout args, "-std=c11")
+                push_arg(inout args, opt_flag)
+                push_arg(inout args, "-Wall")
+                push_arg(inout args, "-Wextra")
+                if symbols { push_arg(inout args, "-g") }
+                if needs_pic { push_arg(inout args, "-fPIC") }
+                if hide_internal { push_arg(inout args, "-fvisibility=hidden") }
+                push_arg(inout args, "-pthread")
+                push_arg(inout args, "-c")
+                Vec.push(inout args, move src_file)
+                let local_inc_n = Vec.len(prog.manifest_data.c_sources[si].include_dirs)
+                for j in 0usize..local_inc_n {
+                    let d = manifest.path_join(root_dir, String.as_str(prog.manifest_data.c_sources[si].include_dirs[j]))
+                    Vec.push(inout args, String.fmt("-I{}", String.as_str(d)))
+                }
+                for j in 0usize..Vec.len(c_inc_dirs) {
+                    Vec.push(inout args, String.fmt("-I{}", String.as_str(c_inc_dirs[j])))
+                }
+                for j in 0usize..Vec.len(c_defines) {
+                    Vec.push(inout args, String.fmt("-D{}", String.as_str(c_defines[j])))
+                }
+                let local_def_n = Vec.len(prog.manifest_data.c_sources[si].defines)
+                for j in 0usize..local_def_n {
+                    Vec.push(inout args, String.fmt("-D{}", String.as_str(prog.manifest_data.c_sources[si].defines[j])))
+                }
+                push_arg(inout args, "-o")
+                push_arg(inout args, String.as_str(obj_path))
+                let (ok_spawn, rc) = os.spawn_wait_strings(String.as_str(cc_bin), args)
+                if (!ok_spawn) or (rc != 0) {
+                    let _ = os.remove_dir_all(tmp_s)
+                    err_out = String.from_str("C compilation of c_sources failed")
+                    return false
+                }
+                Vec.push(inout obj_files, move obj_path)
+            }
+        }
+    }
+
+    let dead_strip_flag = if emit_kind == EMIT_EXE {
+        detect_dead_strip_flag(String.as_str(cc_bin))
+    } else {
+        ""
+    }
+    var compile_ok = true
+    if (emit_kind == EMIT_EXE) and (Vec.len(obj_files) == 0usize) {
+        var cc_args = Vec.[String].new()
+        push_arg(inout cc_args, "-std=c11")
+        push_arg(inout cc_args, "-ffp-contract=off")
+        push_arg(inout cc_args, opt_flag)
+        push_arg(inout cc_args, "-ffunction-sections")
+        push_arg(inout cc_args, "-Wall")
+        push_arg(inout cc_args, "-Wextra")
+        push_arg(inout cc_args, "-Wno-psabi")
+        push_arg(inout cc_args, "-Werror=implicit-function-declaration")
+        if symbols { push_arg(inout cc_args, "-g") }
+        push_arg(inout cc_args, "-pthread")
+        for j in 0usize..Vec.len(c_inc_dirs) {
+            Vec.push(inout cc_args, String.fmt("-I{}", String.as_str(c_inc_dirs[j])))
+        }
+        for j in 0usize..Vec.len(c_defines) {
+            Vec.push(inout cc_args, String.fmt("-D{}", String.as_str(c_defines[j])))
+        }
+        push_arg(inout cc_args, String.as_str(c_path))
+        push_arg(inout cc_args, "-o")
+        push_arg(inout cc_args, out_path)
+        if Slice.len(dead_strip_flag) > 0usize {
+            push_arg(inout cc_args, dead_strip_flag)
+        }
+        for j in 0usize..Vec.len(c_link_libs) {
+            let lib = String.as_str(c_link_libs[j])
+            if (lib != "m") and manifest.is_safe_ffi_identifier(lib) {
+                Vec.push(inout cc_args, String.fmt("-l{}", lib))
+            }
+        }
+        push_arg(inout cc_args, "-lm")
+        let (ok_spawn, rc) = os.spawn_wait_strings(String.as_str(cc_bin), cc_args)
+        compile_ok = ok_spawn and (rc == 0)
+    } else {
+        let main_obj = manifest.path_join(tmp_s, "stria_main.o")
+        var cc_args = Vec.[String].new()
+        push_arg(inout cc_args, "-std=c11")
+        push_arg(inout cc_args, "-ffp-contract=off")
+        push_arg(inout cc_args, opt_flag)
+        if emit_kind == EMIT_EXE { push_arg(inout cc_args, "-ffunction-sections") }
+        push_arg(inout cc_args, "-Wall")
+        push_arg(inout cc_args, "-Wextra")
+        push_arg(inout cc_args, "-Wno-psabi")
+        push_arg(inout cc_args, "-Werror=implicit-function-declaration")
+        if symbols { push_arg(inout cc_args, "-g") }
+        if needs_pic { push_arg(inout cc_args, "-fPIC") }
+        if hide_internal { push_arg(inout cc_args, "-fvisibility=hidden") }
+        push_arg(inout cc_args, "-pthread")
+        push_arg(inout cc_args, "-c")
+        for j in 0usize..Vec.len(c_inc_dirs) {
+            Vec.push(inout cc_args, String.fmt("-I{}", String.as_str(c_inc_dirs[j])))
+        }
+        for j in 0usize..Vec.len(c_defines) {
+            Vec.push(inout cc_args, String.fmt("-D{}", String.as_str(c_defines[j])))
+        }
+        push_arg(inout cc_args, String.as_str(c_path))
+        push_arg(inout cc_args, "-o")
+        push_arg(inout cc_args, String.as_str(main_obj))
+        let (ok_c, rc_c) = os.spawn_wait_strings(String.as_str(cc_bin), cc_args)
+        if (!ok_c) or (rc_c != 0) {
+            compile_ok = false
+        } else if emit_kind == EMIT_STATICLIB {
+            let _ = os.remove_file(out_path)
+            match os.resolve_in_path("ar") {
+                .Some(ar_bin) => {
+                    var ar_args = Vec.[String].new()
+                    push_arg(inout ar_args, "rcs")
+                    push_arg(inout ar_args, out_path)
+                    push_arg(inout ar_args, String.as_str(main_obj))
+                    for j in 0usize..Vec.len(obj_files) {
+                        push_arg(inout ar_args, String.as_str(obj_files[j]))
+                    }
+                    let (ok_ar, rc_ar) = os.spawn_wait_strings(String.as_str(ar_bin), ar_args)
+                    if (!ok_ar) or (rc_ar != 0) {
+                        err_out = String.from_str("archiver 'ar' failed")
+                        compile_ok = false
+                    }
+                }
+                .None => {
+                    err_out = String.from_str("cannot find 'ar' in PATH")
+                    compile_ok = false
+                }
+            }
+        } else {
+            var link_args = Vec.[String].new()
+            if symbols { push_arg(inout link_args, "-g") }
+            if emit_kind == EMIT_CDYLIB { push_arg(inout link_args, "-shared") }
+            push_arg(inout link_args, "-pthread")
+            push_arg(inout link_args, String.as_str(main_obj))
+            for j in 0usize..Vec.len(obj_files) {
+                push_arg(inout link_args, String.as_str(obj_files[j]))
+            }
+            push_arg(inout link_args, "-o")
+            push_arg(inout link_args, out_path)
+            if (emit_kind == EMIT_EXE) and (Slice.len(dead_strip_flag) > 0usize) {
+                push_arg(inout link_args, dead_strip_flag)
+            }
+            for j in 0usize..Vec.len(c_link_libs) {
+                let lib = String.as_str(c_link_libs[j])
+                if (lib != "m") and manifest.is_safe_ffi_identifier(lib) {
+                    Vec.push(inout link_args, String.fmt("-l{}", lib))
+                }
+            }
+            push_arg(inout link_args, "-lm")
+            let (ok_lk, rc_lk) = os.spawn_wait_strings(String.as_str(cc_bin), link_args)
+            compile_ok = ok_lk and (rc_lk == 0)
+        }
+    }
+
+    let _ = os.remove_dir_all(tmp_s)
+    if !compile_ok {
+        if String.is_empty(err_out) {
+            err_out = String.from_str("C compiler/linker failed")
+        }
+        return false
+    }
+
+    if has_header {
+        if !os.write_file_atomic(header_path, String.as_str(header_code)) {
+            err_out = String.fmt("failed to write '{}'", header_path)
+            return false
+        }
+    }
+    if has_cpp_header {
+        if !os.write_file_atomic(cpp_header_path, String.as_str(cpp_header_code)) {
+            err_out = String.fmt("failed to write '{}'", cpp_header_path)
+            return false
+        }
+    }
+    true
+}
+
+fn compile_split_c11_output(
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    in sm: source.SourceMap,
+    out_path: Str,
+    cc_arg: Str,
+    release_mode: bool,
+    symbols: bool,
+    cache_dir: Str,
+    has_cache_dir: bool,
+    no_cache: bool,
+    inout diags: diag.DiagBag,
+    inout out_cached: usize,
+    inout out_rebuilt: usize,
+    inout err_out: String,
+) -> bool needs Alloc {
+    out_cached = 0usize
+    out_rebuilt = 0usize
+    let rm = rvsdg.build_and_optimize(pool, strings, sr)
+    let split = emit_c.emit_program_c11_split(pool, strings, sr, rm, sm, inout diags)
+    if diag.has_errors(diags) {
+        return false
+    }
+
+    let cc_bin = match build_cache.resolve_c_compiler(cc_arg) {
+        .Some(p) => move p,
+        .None => {
+            err_out = String.fmt("cannot find C compiler '{}'", cc_arg)
+            return false
+        }
+    }
+
+    let tmp_dir = match os.make_temp_dir("stria_split_build") {
+        .Some(d) => move d,
+        .None => {
+            err_out = String.from_str("failed to create temporary build directory")
+            return false
+        }
+    }
+    let tmp_s = String.as_str(tmp_dir)
+
+    if !os.ensure_parent_dirs(out_path) {
+        let _ = os.remove_dir_all(tmp_s)
+        err_out = String.fmt("failed to create output directory for '{}'", out_path)
+        return false
+    }
+
+    let opt_flag = if release_mode { "-O2" } else { "-O1" }
+    let decls_hash = build_cache.sha256_hex(String.as_str(split.decls_header))
+    let opt_key = String.fmt("{}:{}", opt_flag, if symbols { "g" } else { "nog" })
+
+    var obj_cache_allowed = false
+    var compiler_fp = String.new()
+    var cc_fp = String.new()
+    if has_cache_dir and (!build_cache.is_cache_disabled(no_cache)) {
+        match build_cache.running_compiler_fingerprint_cached(cache_dir) {
+            .Some(cfp) => {
+                match build_cache.resolve_and_hash_c_compiler(cc_arg, cache_dir) {
+                    .Some(ccdig) => {
+                        compiler_fp = move cfp
+                        cc_fp = move ccdig
+                        obj_cache_allowed = true
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+
+    let header_path = manifest.path_join(tmp_s, "stria_decls.h")
+    var header_written = false
+    var obj_files = Vec.[String].with_capacity(Vec.len(split.units))
+
+    for ui in 0usize..Vec.len(split.units) {
+        let unit_name = String.as_str(split.units[ui].unit_name)
+        let unit_src = String.as_str(split.units[ui].c_source)
+        var obj_key = String.new()
+        var cached_obj = String.new()
+        var cached_stamp = String.new()
+        if obj_cache_allowed {
+            let unit_hash = build_cache.sha256_hex(unit_src)
+            obj_key = module_cache.compute_c_object_cache_key(
+                String.as_str(compiler_fp),
+                String.as_str(cc_fp),
+                String.as_str(opt_key),
+                String.as_str(decls_hash),
+                String.as_str(unit_hash),
+            )
+            cached_obj = module_cache.c_object_cache_path(cache_dir, String.as_str(obj_key))
+            cached_stamp = module_cache.c_object_stamp_path(cache_dir, String.as_str(obj_key))
+            if module_cache.verify_cached_object_hit(
+                String.as_str(cached_obj),
+                String.as_str(cached_stamp),
+                String.as_str(obj_key),
+            ) {
+                out_cached = out_cached + 1usize
+                Vec.push(inout obj_files, move cached_obj)
+                continue
+            }
+        }
+
+        if !header_written {
+            if !os.write_file(String.as_str(header_path), String.as_str(split.decls_header)) {
+                let _ = os.remove_dir_all(tmp_s)
+                err_out = String.fmt("failed to write '{}'", String.as_str(header_path))
+                return false
+            }
+            header_written = true
+        }
+
+        let unit_c_leaf = String.fmt("{}.c", unit_name)
+        let unit_o_leaf = String.fmt("{}.o", unit_name)
+        let unit_c_path = manifest.path_join(tmp_s, String.as_str(unit_c_leaf))
+        let unit_o_path = manifest.path_join(tmp_s, String.as_str(unit_o_leaf))
+        if !os.write_file(String.as_str(unit_c_path), unit_src) {
+            let _ = os.remove_dir_all(tmp_s)
+            err_out = String.fmt("failed to write '{}'", String.as_str(unit_c_path))
+            return false
+        }
+
+        var cc_args = Vec.[String].new()
+        push_arg(inout cc_args, "-std=c11")
+        push_arg(inout cc_args, "-ffp-contract=off")
+        push_arg(inout cc_args, opt_flag)
+        push_arg(inout cc_args, "-ffunction-sections")
+        push_arg(inout cc_args, "-Wall")
+        push_arg(inout cc_args, "-Wextra")
+        push_arg(inout cc_args, "-Wno-psabi")
+        push_arg(inout cc_args, "-Werror=implicit-function-declaration")
+        if symbols { push_arg(inout cc_args, "-g") }
+        push_arg(inout cc_args, "-pthread")
+        push_arg(inout cc_args, "-c")
+        Vec.push(inout cc_args, String.fmt("-I{}", tmp_s))
+        push_arg(inout cc_args, String.as_str(unit_c_path))
+        push_arg(inout cc_args, "-o")
+        push_arg(inout cc_args, String.as_str(unit_o_path))
+        let (ok_c, rc_c) = os.spawn_wait_strings(String.as_str(cc_bin), cc_args)
+        if (!ok_c) or (rc_c != 0) {
+            let _ = os.remove_dir_all(tmp_s)
+            err_out = String.from_str("C compilation of split module failed")
+            return false
+        }
+
+        if obj_cache_allowed {
+            let _ = module_cache.store_cached_object(
+                String.as_str(cached_obj),
+                String.as_str(cached_stamp),
+                String.as_str(obj_key),
+                String.as_str(unit_o_path),
+            )
+        }
+        out_rebuilt = out_rebuilt + 1usize
+        Vec.push(inout obj_files, move unit_o_path)
+    }
+
+    let dead_strip_flag = detect_dead_strip_flag(String.as_str(cc_bin))
+    var link_args = Vec.[String].new()
+    if symbols { push_arg(inout link_args, "-g") }
+    push_arg(inout link_args, "-pthread")
+    for oi in 0usize..Vec.len(obj_files) {
+        push_arg(inout link_args, String.as_str(obj_files[oi]))
+    }
+    push_arg(inout link_args, "-o")
+    push_arg(inout link_args, out_path)
+    if Slice.len(dead_strip_flag) > 0usize {
+        push_arg(inout link_args, dead_strip_flag)
+    }
+    push_arg(inout link_args, "-lm")
+    let (ok_lk, rc_lk) = os.spawn_wait_strings(String.as_str(cc_bin), link_args)
+    let _ = os.remove_dir_all(tmp_s)
+    if (!ok_lk) or (rc_lk != 0) {
+        err_out = String.from_str("C linker failed")
+        return false
+    }
+    true
+}
+
+pub fn store_dirty_native_module_caches(
+    in prog: modules.Program,
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    in fps: Vec[module_cache.ModuleFingerprint],
+    in mod_ir_hit: Vec[u8],
+    cache_dir: Str,
+    emit_mod_elf_objs: bool,
+    is_freebsd: bool,
+) needs Alloc {
+    let rm = rvsdg.build_and_optimize(pool, strings, sr)
+    let osabi = if is_freebsd { obj_formats.ELF_OSABI_FREEBSD } else { obj_formats.ELF_OSABI_SYSV }
+    for mi in 0usize..Vec.len(fps) {
+        if (mi < Vec.len(mod_ir_hit)) and (mod_ir_hit[mi] != 0u8) {
+            continue
+        }
+        let ir_art = module_cache.build_module_ir_artifact(fps[mi], rm)
+        let _ = module_cache.store_module_ir(cache_dir, ir_art)
+        let smod_art = module_cache.build_module_summary_artifact_with_ir(fps[mi], sr, rm)
+        let _ = module_cache.store_module_summary(cache_dir, smod_art)
+        if emit_mod_elf_objs {
+            var scratch_diags = diag.new()
+            match emit_native_cx.emit_module_x86_64_object_payload(prog, pool, strings, sr, fps[mi].module_id, inout scratch_diags) {
+                .Some(payload) => {
+                    match obj_formats.build_elf64_object(payload, obj_formats.ELF_EM_X86_64, osabi) {
+                        .Some(obj_bytes) => {
+                            let mk = String.as_str(fps[mi].module_cache_key)
+                            let op = module_cache.native_object_cache_path(cache_dir, mk)
+                            let sp = module_cache.native_object_stamp_path(cache_dir, mk)
+                            let _ = module_cache.store_cached_object_bytes(
+                                String.as_str(op),
+                                String.as_str(sp),
+                                mk,
+                                Vec.as_slice(obj_bytes),
+                            )
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+}
+
+fn parse_emit_value(val: Str) -> (bool, u8) {
+    if val == "exe" {
+        return (true, EMIT_EXE)
+    }
+    if val == "staticlib" {
+        return (true, EMIT_STATICLIB)
+    }
+    if val == "cdylib" {
+        return (true, EMIT_CDYLIB)
+    }
+    (false, EMIT_EXE)
+}
+
+fn emit_kind_name(emit_kind: u8) -> Str {
+    if emit_kind == EMIT_STATICLIB {
+        return "staticlib"
+    }
+    if emit_kind == EMIT_CDYLIB {
+        return "cdylib"
+    }
+    "exe"
+}
+
+fn resolve_output_path(
+    in prog: modules.Program,
+    input_path: Str,
+    out_path_arg: Str,
+    has_out_path: bool,
+    use_c: bool,
+    emit_kind: u8,
+    target_triple: Str,
+    emit_obj: bool,
+    emit_staticlib: bool,
+    emit_sharedlib: bool,
+) -> String needs Alloc {
+    if has_out_path {
+        return String.from_str(out_path_arg)
+    }
+    let stem = derive_default_out_stem(prog, input_path)
+    if use_c {
+        if emit_kind == EMIT_STATICLIB {
+            return String.fmt("lib{}.a", String.as_str(stem))
+        }
+        if emit_kind == EMIT_CDYLIB {
+            return String.fmt("lib{}.so", String.as_str(stem))
+        }
+        return move stem
+    }
+    if emit_staticlib {
+        return String.fmt("lib{}.a", String.as_str(stem))
+    }
+    if emit_sharedlib {
+        return String.fmt("lib{}.so", String.as_str(stem))
+    }
+    if (target_triple == "wasm32") or (target_triple == "wasm32-unknown-unknown") or (target_triple == "wasm32-wasi") or
+        (target_triple == "wasm32-wasip1") or (target_triple == "wasm32-wasip2") or
+        (target_triple == "wasm64") or (target_triple == "wasm64-unknown-unknown") or (target_triple == "wasm64-wasi") {
+        return String.fmt("{}.wasm", String.as_str(stem))
+    }
+    if (target_triple == "x86_64-windows-coff") or ((target_triple == "x86_64-windows-pe") and emit_obj) {
+        return String.fmt("{}.obj", String.as_str(stem))
+    }
+    if target_triple == "x86_64-windows-pe" {
+        return String.fmt("{}.exe", String.as_str(stem))
+    }
+    if emit_obj {
+        return String.fmt("{}.o", String.as_str(stem))
+    }
+    move stem
+}
+
+fn build_single_artifact(
+    cmd_label: Str,
+    input_path: Str,
+    out_path_arg: Str,
+    has_out_path: bool,
+    backend_mode: u8,
+    target_triple: Str,
+    has_target_flag: bool,
+    emit_kind: u8,
+    emit_obj: bool,
+    emit_staticlib: bool,
+    emit_sharedlib: bool,
+    header_path: Str,
+    has_header: bool,
+    cpp_header_path: Str,
+    has_cpp_header: bool,
+    depfile_path: Str,
+    has_depfile: bool,
+    cc_arg: Str,
+    has_cc_flag: bool,
+    release_mode: bool,
+    keep_c: bool,
+    symbols: bool,
+    debug_info: bool,
+    cache_dir_arg: Str,
+    no_cache: bool,
+    incremental: bool,
+    cache_stats: bool,
+    jobs: u32,
+    in load_opts: modules.LoadOptions,
+) -> i32 needs Alloc, Tasks {
+    let mode_cnt: u8 = (if emit_obj { 1u8 } else { 0u8 }) + (if emit_staticlib { 1u8 } else { 0u8 }) +
+    (if emit_sharedlib { 1u8 } else { 0u8 })
+    if mode_cnt > 1u8 {
+        let msg = String.fmt("stria {}: '--emit-obj', '--emit-staticlib', and '--emit-sharedlib' cannot be combined\n", cmd_label)
+        let _ = os.write_stderr(String.as_str(msg))
+        return 1
+    }
+    if has_header and (Slice.len(header_path) == 0usize) {
+        let msg = String.fmt("stria {}: '--emit-header' requires a non-empty path\n", cmd_label)
+        let _ = os.write_stderr(String.as_str(msg))
+        return 1
+    }
+    if has_cpp_header and (Slice.len(cpp_header_path) == 0usize) {
+        let msg = String.fmt("stria {}: '--emit-cpp-header' requires a non-empty path\n", cmd_label)
+        let _ = os.write_stderr(String.as_str(msg))
+        return 1
+    }
+    if has_depfile and (Slice.len(depfile_path) == 0usize) {
+        let msg = String.fmt("stria {}: '--depfile' requires a non-empty path\n", cmd_label)
+        let _ = os.write_stderr(String.as_str(msg))
+        return 1
+    }
+    if has_header and (emit_kind == EMIT_EXE) {
+        let msg = String.fmt("stria {}: '--emit-header' requires '--emit-lib', '--emit staticlib', or '--emit cdylib'\n", cmd_label)
+        let _ = os.write_stderr(String.as_str(msg))
+        return 1
+    }
+    if has_cpp_header and (emit_kind == EMIT_EXE) {
+        let msg = String.fmt("stria {}: '--emit-cpp-header' requires '--emit-lib', '--emit staticlib', or '--emit cdylib'\n", cmd_label)
+        let _ = os.write_stderr(String.as_str(msg))
+        return 1
+    }
+    let has_c_only_flags = (emit_kind != EMIT_EXE) or has_header or has_cpp_header or has_cc_flag or keep_c
+    if (backend_mode == cli_test.BACKEND_NATIVE) and has_c_only_flags {
+        let msg = String.fmt("stria {}: '--backend=native' cannot be combined with C-only library or compiler flags\n", cmd_label)
+        let _ = os.write_stderr(String.as_str(msg))
+        return 1
+    }
+    if (has_target_flag or emit_obj or emit_staticlib or emit_sharedlib) and has_c_only_flags {
+        let msg = String.fmt("stria {}: '--target', '--emit-obj', '--emit-staticlib', and '--emit-sharedlib' cannot be combined with C-only library or compiler flags\n", cmd_label)
+        let _ = os.write_stderr(String.as_str(msg))
+        return 1
+    }
+    if (backend_mode == cli_test.BACKEND_C) and (has_target_flag or emit_obj or emit_staticlib or emit_sharedlib) {
+        let msg = String.fmt("stria {}: '--backend=c' cannot be combined with '--target', '--emit-obj', '--emit-staticlib', or '--emit-sharedlib'\n", cmd_label)
+        let _ = os.write_stderr(String.as_str(msg))
+        return 1
+    }
+    if has_target_flag and (!is_valid_native_target(target_triple)) {
+        let msg = String.fmt(
+            "stria {}: unknown target '{}' (supported: {})\n",
+            cmd_label,
+            target_triple,
+            supported_native_targets_str(),
+        )
+        let _ = os.write_stderr(String.as_str(msg))
+        return 1
+    }
+    if emit_obj and (!target_supports_emit_obj(target_triple)) {
+        let msg = String.fmt("stria {}: E_TARGET_UNSUPPORTED: target '{}' does not support '--emit-obj'\n", cmd_label, target_triple)
+        let _ = os.write_stderr(String.as_str(msg))
+        return 1
+    }
+    if emit_staticlib and (!target_supports_emit_staticlib(target_triple)) {
+        let msg = String.fmt("stria {}: E_TARGET_UNSUPPORTED: target '{}' does not support '--emit-staticlib'\n", cmd_label, target_triple)
+        let _ = os.write_stderr(String.as_str(msg))
+        return 1
+    }
+    if emit_sharedlib and (!target_supports_emit_sharedlib(target_triple)) {
+        let msg = String.fmt("stria {}: E_TARGET_UNSUPPORTED: target '{}' does not support '--emit-sharedlib'\n", cmd_label, target_triple)
+        let _ = os.write_stderr(String.as_str(msg))
+        return 1
+    }
+
+    var sm = source.new()
+    var strings = intern.new()
+    var diags = diag.new()
+    var pool = ast.new()
+
+    let prog = modules.load_program_with_options_parallel_with_jobs(input_path, load_opts, jobs, inout sm, inout strings, inout pool, inout diags)
+    if diag.has_errors(diags) or (prog.entry_module_id == modules.INVALID_MOD) {
+        let report = diag.render_human(diags, sm)
+        let _ = os.write_stderr(String.as_str(report))
+        return 1
+    }
+
+    let ast_ffi = build_cache.program_has_external_ffi(prog, pool, strings)
+    let pre_use_c = if backend_mode == cli_test.BACKEND_C {
+        true
+    } else if backend_mode == cli_test.BACKEND_NATIVE {
+        false
+    } else if has_target_flag or emit_obj or emit_staticlib or emit_sharedlib {
+        false
+    } else {
+        has_c_only_flags or ast_ffi
+    }
+    let pre_out = resolve_output_path(
+        prog,
+        input_path,
+        out_path_arg,
+        has_out_path,
+        pre_use_c,
+        emit_kind,
+        target_triple,
+        emit_obj,
+        emit_staticlib,
+        emit_sharedlib,
+    )
+
+    var has_cache_dir = false
+    var cache_dir = String.new()
+    match build_cache.resolve_project_cache_dir(prog, input_path, cache_dir_arg) {
+        .Some(cd) => {
+            has_cache_dir = true
+            cache_dir = move cd
+        }
+        .None => {}
+    }
+
+    var has_cache_key = false
+    var cache_key = String.new()
+    if has_cache_dir {
+        let cache_req = build_cache.BuildCacheRequest.{
+            command: String.from_str(cmd_label),
+            backend: String.from_str(if pre_use_c { "c" } else { "native" }),
+            target_triple: String.from_str(if pre_use_c { "" } else { target_triple }),
+            emit_kind: String.from_str(if pre_use_c { emit_kind_name(emit_kind) } else if emit_sharedlib { "sharedlib" } else if emit_staticlib { "staticlib" } else if emit_obj { "obj" } else { "exe" }),
+            emit_obj: emit_obj,
+            release_mode: release_mode,
+            debug_symbols: symbols,
+            debug_info: debug_info,
+            keep_c: keep_c,
+            has_header: has_header,
+            header_path: String.from_str(header_path),
+            has_cpp_header: has_cpp_header,
+            cpp_header_path: String.from_str(cpp_header_path),
+            export_prefix: if emit_kind != EMIT_EXE { derive_export_prefix(prog) } else { String.new() },
+            cc_arg: String.from_str(cc_arg),
+        }
+        match build_cache.compute_build_cache_key(prog, pool, sm, strings, cache_req, no_cache, String.as_str(cache_dir)) {
+            .Some(k) => {
+                has_cache_key = true
+                cache_key = move k
+            }
+            .None => {}
+        }
+    }
+
+    let want_inc = incremental or cache_stats
+    let pre_split_c = pre_use_c and want_inc and (emit_kind == EMIT_EXE) and (!keep_c) and
+        (Vec.len(prog.modules) > 1usize) and (!ast_ffi)
+    var has_mod_fps = false
+    var mod_fps = Vec.[module_cache.ModuleFingerprint].new()
+    var mod_hit = Vec.[u8].new()
+    var cached_mod_count: usize = 0usize
+    if want_inc and has_cache_dir {
+        let mode_tag = if pre_use_c {
+            String.from_str("build-c")
+        } else {
+            String.fmt(
+                "native:{}:{}:{}:{}",
+                target_triple,
+                if emit_sharedlib { "sharedlib" } else if emit_staticlib { "staticlib" } else if emit_obj { "obj" } else { "exe" },
+                if debug_info { "g" } else { "nog" },
+                if symbols { "sym" } else { "nosym" },
+            )
+        }
+        match module_cache.compute_program_module_fingerprints(
+            prog,
+            pool,
+            sm,
+            strings,
+            String.as_str(mode_tag),
+            no_cache,
+            String.as_str(cache_dir),
+        ) {
+            .Some(fps) => {
+                has_mod_fps = true
+                let n = Vec.len(fps)
+                for mi in 0usize..n {
+                    let is_hit = if pre_use_c {
+                        match module_cache.verify_module_summary_hit(String.as_str(cache_dir), fps[mi]) {
+                            .Some(_) => true,
+                            .None => false,
+                        }
+                    } else {
+                        match module_cache.verify_module_ir_hit(String.as_str(cache_dir), fps[mi]) {
+                            .Some(_) => true,
+                            .None => false,
+                        }
+                    }
+                    if is_hit {
+                        cached_mod_count = cached_mod_count + 1usize
+                        Vec.push(inout mod_hit, 1u8)
+                    } else {
+                        Vec.push(inout mod_hit, 0u8)
+                    }
+                }
+                mod_fps = move fps
+            }
+            .None => {}
+        }
+    }
+
+    var nobj_cache_valid = true
+    if (!pre_use_c) and emit_obj and want_inc and has_cache_dir and has_cache_key {
+        let nobj_p = module_cache.native_object_cache_path(String.as_str(cache_dir), String.as_str(cache_key))
+        let nobj_s = module_cache.native_object_stamp_path(String.as_str(cache_dir), String.as_str(cache_key))
+        nobj_cache_valid = module_cache.verify_cached_object_hit(String.as_str(nobj_p), String.as_str(nobj_s), String.as_str(cache_key))
+    }
+    let all_mods_valid = (!want_inc) or (has_mod_fps and (cached_mod_count == Vec.len(mod_fps)))
+
+    if has_cache_dir and has_cache_key and (Vec.len(diags.items) == 0usize) and all_mods_valid and nobj_cache_valid {
+        let stamp_path = build_cache.build_stamp_path(String.as_str(cache_dir), String.as_str(pre_out))
+        let req_exec = if pre_use_c { emit_kind == EMIT_EXE } else { target_is_executable(target_triple, emit_obj or emit_staticlib or emit_sharedlib) }
+        if build_cache.verify_build_cache_hit(
+            String.as_str(stamp_path),
+            String.as_str(cache_key),
+            String.as_str(pre_out),
+            req_exec,
+            has_header,
+            header_path,
+            has_cpp_header,
+            cpp_header_path,
+        ) {
+            if has_depfile {
+                let deps = build_cache.collect_depfile_inputs(prog, pool, strings)
+                if !build_cache.write_depfile_from_inputs(depfile_path, String.as_str(pre_out), deps) {
+                    let msg = String.fmt("stria {}: cannot write depfile '{}'\n", cmd_label, depfile_path)
+                    let _ = os.write_stderr(String.as_str(msg))
+                    return 1
+                }
+                build_cache.refresh_stale_output_mtimes(deps, String.as_str(pre_out), has_header, header_path, has_cpp_header, cpp_header_path)
+            }
+            if want_inc {
+                let msg = String.fmt("incremental build: {} cached, 0 rebuilt\n", Vec.len(prog.modules))
+                let _ = os.write_stdout(String.as_str(msg))
+            }
+            return 0
+        }
+    }
+
+    if (!pre_use_c) and emit_obj and want_inc and has_cache_dir and has_cache_key and (Vec.len(diags.items) == 0usize) and all_mods_valid and nobj_cache_valid {
+        let nobj_p = module_cache.native_object_cache_path(String.as_str(cache_dir), String.as_str(cache_key))
+        if build_cache.copy_file_atomic(String.as_str(nobj_p), String.as_str(pre_out), false) {
+            if has_depfile {
+                if !build_cache.write_depfile(depfile_path, String.as_str(pre_out), prog, pool, strings) {
+                    let msg = String.fmt("stria {}: cannot write depfile '{}'\n", cmd_label, depfile_path)
+                    let _ = os.write_stderr(String.as_str(msg))
+                    return 1
+                }
+            }
+            let stamp_path = build_cache.build_stamp_path(String.as_str(cache_dir), String.as_str(pre_out))
+            let _ = build_cache.store_build_cache_stamp(String.as_str(stamp_path), String.as_str(cache_key), String.as_str(pre_out), false, "", false, "")
+            let msg = String.fmt("incremental build: {} cached, 0 rebuilt\n", Vec.len(prog.modules))
+            let _ = os.write_stdout(String.as_str(msg))
+            return 0
+        }
+    }
+
+    let sr = sema.check_program(inout pool, prog, inout strings, inout diags)
+    if diag.has_errors(diags) {
+        let report = diag.render_human(diags, sm)
+        let _ = os.write_stderr(String.as_str(report))
+        return 1
+    }
+
+    let uses_ffi = program_uses_ffi(prog, pool, strings, sr)
+    let needs_c = has_c_only_flags or uses_ffi or program_uses_host_c_only_features(pool, sr)
+    let use_c = if backend_mode == cli_test.BACKEND_C {
+        true
+    } else if backend_mode == cli_test.BACKEND_NATIVE {
+        false
+    } else if has_target_flag or emit_obj or emit_staticlib or emit_sharedlib {
+        false
+    } else {
+        needs_c
+    }
+
+    let resolved_out = resolve_output_path(
+        prog,
+        input_path,
+        out_path_arg,
+        has_out_path,
+        use_c,
+        emit_kind,
+        target_triple,
+        emit_obj,
+        emit_staticlib,
+        emit_sharedlib,
+    )
+
+    if use_c {
+        var c_err = String.new()
+        var split_cached: usize = 0usize
+        var split_rebuilt: usize = Vec.len(prog.modules)
+        let use_split_c = pre_split_c and (!uses_ffi)
+        let c_ok = if use_split_c {
+            compile_split_c11_output(
+                pool,
+                strings,
+                sr,
+                sm,
+                String.as_str(resolved_out),
+                cc_arg,
+                release_mode,
+                symbols or debug_info,
+                String.as_str(cache_dir),
+                has_cache_dir,
+                no_cache,
+                inout diags,
+                inout split_cached,
+                inout split_rebuilt,
+                inout c_err,
+            )
+        } else {
+            compile_c11_output(
+                prog,
+                pool,
+                strings,
+                sr,
+                sm,
+                String.as_str(resolved_out),
+                emit_kind,
+                header_path,
+                has_header,
+                cpp_header_path,
+                has_cpp_header,
+                cc_arg,
+                release_mode,
+                keep_c,
+                symbols or debug_info,
+                jobs,
+                inout diags,
+                inout c_err,
+            )
+        }
+        if !c_ok {
+            if diag.has_errors(diags) {
+                let report = diag.render_human(diags, sm)
+                let _ = os.write_stderr(String.as_str(report))
+            } else if !String.is_empty(c_err) {
+                let msg = String.fmt("stria {}: {}\n", cmd_label, String.as_str(c_err))
+                let _ = os.write_stderr(String.as_str(msg))
+            }
+            return 1
+        }
+        if has_depfile {
+            if !build_cache.write_depfile(depfile_path, String.as_str(resolved_out), prog, pool, strings) {
+                let msg = String.fmt("stria {}: cannot write depfile '{}'\n", cmd_label, depfile_path)
+                let _ = os.write_stderr(String.as_str(msg))
+                return 1
+            }
+        }
+        if Vec.len(diags.items) > 0usize {
+            let report = diag.render_human(diags, sm)
+            let _ = os.write_stderr(String.as_str(report))
+        } else if has_cache_dir and has_cache_key and (!uses_ffi) and (use_c == pre_use_c) {
+            let stamp_path = build_cache.build_stamp_path(String.as_str(cache_dir), String.as_str(resolved_out))
+            let _ = build_cache.store_build_cache_stamp(
+                String.as_str(stamp_path),
+                String.as_str(cache_key),
+                String.as_str(resolved_out),
+                has_header,
+                header_path,
+                has_cpp_header,
+                cpp_header_path,
+            )
+            if use_split_c and has_mod_fps {
+                for mi in 0usize..Vec.len(mod_fps) {
+                    if (mi >= Vec.len(mod_hit)) or (mod_hit[mi] == 0u8) {
+                        let art = module_cache.build_module_summary_artifact(mod_fps[mi], sr)
+                        let _ = module_cache.store_module_summary(String.as_str(cache_dir), art)
+                    }
+                }
+            }
+        }
+        if want_inc {
+            let msg = String.fmt("incremental build: {} cached, {} rebuilt\n", split_cached, split_rebuilt)
+            let _ = os.write_stdout(String.as_str(msg))
+        }
+        return 0
+    }
+
+    let out_bytes = if debug_info and (emit_staticlib or emit_sharedlib) {
+        diag.error(
+            inout diags,
+            "E_TARGET_UNSUPPORTED",
+            source.span_invalid(),
+            "'-g' / '--debug-info' is only supported for 'x86_64-linux-elf' and 'x86_64-freebsd-elf' native executables",
+        )
+        Vec.[u8].new()
+    } else if emit_sharedlib {
+        emit_native_sharedlib_bytes(pool, strings, sr, target_triple, inout diags)
+    } else if emit_staticlib {
+        let member_name = derive_archive_member_name(prog, input_path)
+        emit_native_staticlib_bytes(pool, strings, sr, target_triple, String.as_str(member_name), inout diags)
+    } else {
+        var link_opts = emit_native.default_native_link_options()
+        link_opts.emit_debug_info = debug_info
+        link_opts.emit_symbols = symbols
+        collect_manifest_native_link_libs(prog, inout link_opts.extra_link_libs)
+        emit_native_bytes_with_options_sm_parallel_with_jobs(pool, strings, sr, sm, target_triple, emit_obj, link_opts, jobs, inout diags)
+    }
+    if diag.has_errors(diags) {
+        let report = diag.render_human(diags, sm)
+        let _ = os.write_stderr(String.as_str(report))
+        return 1
+    }
+    if Vec.len(diags.items) > 0usize {
+        let report = diag.render_human(diags, sm)
+        let _ = os.write_stderr(String.as_str(report))
+    }
+    if Vec.len(out_bytes) == 0usize {
+        let msg = String.fmt("stria {}: native emitter produced empty output\n", cmd_label)
+        let _ = os.write_stderr(String.as_str(msg))
+        return 1
+    }
+    if !os.ensure_parent_dirs(String.as_str(resolved_out)) {
+        let msg = String.fmt("stria {}: cannot create output directory for '{}'\n", cmd_label, String.as_str(resolved_out))
+        let _ = os.write_stderr(String.as_str(msg))
+        return 1
+    }
+    let write_ok = if target_is_executable(target_triple, emit_obj or emit_staticlib or emit_sharedlib) {
+        os.write_executable_file(String.as_str(resolved_out), Vec.as_slice(out_bytes))
+    } else {
+        os.write_file(String.as_str(resolved_out), Vec.as_slice(out_bytes))
+    }
+    if !write_ok {
+        let msg = String.fmt("stria {}: cannot write output '{}'\n", cmd_label, String.as_str(resolved_out))
+        let _ = os.write_stderr(String.as_str(msg))
+        return 1
+    }
+    if has_depfile {
+        if !build_cache.write_depfile(depfile_path, String.as_str(resolved_out), prog, pool, strings) {
+            let msg = String.fmt("stria {}: cannot write depfile '{}'\n", cmd_label, depfile_path)
+            let _ = os.write_stderr(String.as_str(msg))
+            return 1
+        }
+    }
+    if (Vec.len(diags.items) == 0usize) and has_cache_dir and has_cache_key and (!uses_ffi) and (use_c == pre_use_c) {
+        let stamp_path = build_cache.build_stamp_path(String.as_str(cache_dir), String.as_str(resolved_out))
+        let _ = build_cache.store_build_cache_stamp(
+            String.as_str(stamp_path),
+            String.as_str(cache_key),
+            String.as_str(resolved_out),
+            false,
+            "",
+            false,
+            "",
+        )
+        if emit_obj and want_inc {
+            let nobj_p = module_cache.native_object_cache_path(String.as_str(cache_dir), String.as_str(cache_key))
+            let nobj_s = module_cache.native_object_stamp_path(String.as_str(cache_dir), String.as_str(cache_key))
+            let _ = module_cache.store_cached_object(
+                String.as_str(nobj_p),
+                String.as_str(nobj_s),
+                String.as_str(cache_key),
+                String.as_str(resolved_out),
+            )
+        }
+    }
+    if (Vec.len(diags.items) == 0usize) and want_inc and has_cache_dir and has_mod_fps and (!uses_ffi) {
+        let is_freebsd = target_triple == "x86_64-freebsd-elf"
+        let emit_mod_objs = ((target_triple == "x86_64-linux-elf") or is_freebsd) and (!emit_staticlib) and (!emit_sharedlib)
+        store_dirty_native_module_caches(prog, pool, strings, sr, mod_fps, mod_hit, String.as_str(cache_dir), emit_mod_objs, is_freebsd)
+    }
+    if want_inc {
+        let total_mods = Vec.len(prog.modules)
+        let rebuilt_mods = if total_mods >= cached_mod_count { total_mods - cached_mod_count } else { total_mods }
+        let msg = String.fmt("incremental build: {} cached, {} rebuilt\n", cached_mod_count, rebuilt_mods)
+        let _ = os.write_stdout(String.as_str(msg))
+    }
+    0
+}
+
+pub fn run_new(args: view [Str]) -> i32 needs Alloc {
+    let argc = Slice.len(args)
+    var target_dir = ""
+    var has_target = false
+    var pkg_name = ""
+    var has_name_cli = false
+    var is_lib = false
+
+    var i: usize = 2usize
+    loop {
+        if i >= argc {
+            break
+        }
+        let arg = args[i]
+        if arg == "--lib" {
+            is_lib = true
+            i = i + 1usize
+        } else if arg == "--name" {
+            if (i + 1usize) >= argc {
+                let _ = os.write_stderr("stria new: missing value for '--name'\n")
+                return 1
+            }
+            pkg_name = args[i + 1usize]
+            has_name_cli = true
+            i = i + 2usize
+        } else if manifest.starts_with(arg, "--name=") {
+            pkg_name = Slice.sub(arg, 7usize, Slice.len(arg))
+            has_name_cli = true
+            i = i + 1usize
+        } else if (Slice.len(arg) > 0usize) and (arg[0usize] == '-') {
+            let msg = String.fmt("stria new: unknown flag '{}'\n", arg)
+            let _ = os.write_stderr(String.as_str(msg))
+            return 1
+        } else if !has_target {
+            target_dir = arg
+            has_target = true
+            i = i + 1usize
+        } else {
+            let msg = String.fmt("stria new: unexpected extra argument '{}'\n", arg)
+            let _ = os.write_stderr(String.as_str(msg))
+            return 1
+        }
+    }
+
+    if (!has_target) or (Slice.len(target_dir) == 0usize) {
+        let _ = os.write_stderr("stria new: expected <dir>\n")
+        return 1
+    }
+    if has_name_cli and (Slice.len(pkg_name) == 0usize) {
+        let _ = os.write_stderr("stria new: '--name' requires a non-empty package name\n")
+        return 1
+    }
+
+    var trim_len = Slice.len(target_dir)
+    loop {
+        if (trim_len <= 1usize) or (target_dir[trim_len - 1usize] != '/') {
+            break
+        }
+        trim_len = trim_len - 1usize
+    }
+    let trimmed_dir = Slice.sub(target_dir, 0usize, trim_len)
+
+    if os.path_exists_lstat(trimmed_dir) {
+        if !os.is_dir(trimmed_dir) {
+            let msg = String.fmt("stria new: target '{}' exists and is not a directory\n", target_dir)
+            let _ = os.write_stderr(String.as_str(msg))
+            return 1
+        }
+        match os.read_dir(trimmed_dir) {
+            .Some(entries) => {
+                if Vec.len(entries) > 0usize {
+                    let msg = String.fmt("stria new: target directory '{}' is not empty\n", target_dir)
+                    let _ = os.write_stderr(String.as_str(msg))
+                    return 1
+                }
+            }
+            .None => {
+                let msg = String.fmt("stria new: target directory '{}' is not empty\n", target_dir)
+                let _ = os.write_stderr(String.as_str(msg))
+                return 1
+            }
+        }
+    }
+
+    var owned_pkg = String.new()
+    if has_name_cli {
+        owned_pkg = String.from_str(pkg_name)
+    } else {
+        let abs_dir = manifest.path_abs(trimmed_dir)
+        let norm_s = String.as_str(abs_dir)
+        owned_pkg = String.from_str(manifest.path_filename(norm_s))
+    }
+    let pkg_s = String.as_str(owned_pkg)
+    if !manifest.is_valid_package_name(pkg_s) {
+        let msg = String.fmt("stria new: invalid package name '{}'\n", pkg_s)
+        let _ = os.write_stderr(String.as_str(msg))
+        return 1
+    }
+
+    let mod_ident = sanitize_module_ident(pkg_s)
+    let entry_rel = if is_lib { "src/lib.stria" } else { "src/main.stria" }
+
+    let toml_content = String.fmt(
+        "# SPDX-FileCopyrightText: 2026 Phosphor Works Team\n# SPDX-License-Identifier: GPL-3.0-or-later\n\n[package]\nname = \"{}\"\nversion = \"0.1.0\"\nedition = \"2026\"\nentry = \"{}\"\n\n[test]\nno_tests = \"error\"\n",
+        pkg_s,
+        entry_rel,
+    )
+    let gitignore_content =
+    "# SPDX-FileCopyrightText: 2026 Phosphor Works Team\n# SPDX-License-Identifier: CC0-1.0\n\n/build/\n*.o\n*.a\n*.so\n"
+
+    let src_content = if is_lib {
+        String.fmt(
+            "// SPDX-FileCopyrightText: 2026 Phosphor Works Team\n// SPDX-License-Identifier: GPL-3.0-or-later\n\nmodule {}\n\npub fn add(a: i32, b: i32) -> i32 {{\n    a + b\n}}\n\ntest \"add works\" {{\n    assert(add(2, 3) == 5)\n}}\n",
+            String.as_str(mod_ident),
+        )
+    } else {
+        String.fmt(
+            "// SPDX-FileCopyrightText: 2026 Phosphor Works Team\n// SPDX-License-Identifier: GPL-3.0-or-later\n\nmodule {}\n\nfn add(a: i32, b: i32) -> i32 {{\n    a + b\n}}\n\nfn main() -> i32 {{\n    io.println(\"hello from {}\")\n    0\n}}\n\ntest \"add works\" {{\n    assert(add(2, 3) == 5)\n}}\n",
+            String.as_str(mod_ident),
+            pkg_s,
+        )
+    }
+
+    let toml_path = manifest.path_join(trimmed_dir, "stria.toml")
+    let gi_path = manifest.path_join(trimmed_dir, ".gitignore")
+    let entry_path = manifest.path_join(trimmed_dir, entry_rel)
+
+    if (!os.write_file_atomic(String.as_str(toml_path), String.as_str(toml_content))) or
+        (!os.write_file_atomic(String.as_str(gi_path), gitignore_content)) or
+        (!os.write_file_atomic(String.as_str(entry_path), String.as_str(src_content))) {
+        let msg = String.fmt("stria new: failed to write scaffold files in '{}'\n", target_dir)
+        let _ = os.write_stderr(String.as_str(msg))
+        return 1
+    }
+
+    let kind_label = if is_lib { "library" } else { "package" }
+    let ok_line = String.fmt("created {} '{}' in {}\n", kind_label, pkg_s, target_dir)
+    let _ = os.write_stdout(String.as_str(ok_line))
+    0
+}
+
+pub fn run_build(args: view [Str]) -> i32 needs Alloc, Tasks {
+    let argc = Slice.len(args)
+    var input_path = "."
+    var has_input = false
+    var out_path = ""
+    var has_out = false
+    var backend_mode: u8 = cli_test.BACKEND_AUTO
+    var target_triple = target_info.host_native_target_triple()
+    var has_target = false
+    var emit_kind: u8 = EMIT_EXE
+    var emit_obj = false
+    var emit_staticlib = false
+    var emit_sharedlib = false
+    var header_path = ""
+    var has_header = false
+    var cpp_header_path = ""
+    var has_cpp_header = false
+    var depfile_path = ""
+    var has_depfile = false
+    var cc_arg = "cc"
+    var has_cc = false
+    var release_mode = false
+    var keep_c = false
+    var symbols = false
+    var debug_info = false
+    var cache_dir_arg = ""
+    var no_cache = false
+    var incremental = false
+    var cache_stats = false
+    var offline = false
+    var cli_jobs: u32 = 0u32
+    var has_cli_jobs = false
+    var overrides = Vec.[lockfile.DepOverride].new()
+
+    var i: usize = 2usize
+    loop {
+        if i >= argc {
+            break
+        }
+        let arg = args[i]
+        if arg == "-o" {
+            if (i + 1usize) >= argc {
+                let _ = os.write_stderr("stria build: missing value for '-o'\n")
+                return 1
+            }
+            out_path = args[i + 1usize]
+            has_out = true
+            i = i + 2usize
+        } else if arg == "--backend" {
+            if (i + 1usize) >= argc {
+                let _ = os.write_stderr("stria build: missing value for '--backend'\n")
+                return 1
+            }
+            let (ok, b) = cli_test.parse_backend_value(args[i + 1usize])
+            if !ok {
+                let msg = String.fmt("stria build: invalid --backend value '{}' (expected native or c)\n", args[i + 1usize])
+                let _ = os.write_stderr(String.as_str(msg))
+                return 1
+            }
+            backend_mode = b
+            i = i + 2usize
+        } else if manifest.starts_with(arg, "--backend=") {
+            let val = Slice.sub(arg, 10usize, Slice.len(arg))
+            let (ok, b) = cli_test.parse_backend_value(val)
+            if !ok {
+                let msg = String.fmt("stria build: invalid --backend value '{}' (expected native or c)\n", val)
+                let _ = os.write_stderr(String.as_str(msg))
+                return 1
+            }
+            backend_mode = b
+            i = i + 1usize
+        } else if arg == "--target" {
+            if (i + 1usize) >= argc {
+                let _ = os.write_stderr("stria build: missing value for '--target'\n")
+                return 1
+            }
+            target_triple = args[i + 1usize]
+            has_target = true
+            i = i + 2usize
+        } else if manifest.starts_with(arg, "--target=") {
+            target_triple = Slice.sub(arg, 9usize, Slice.len(arg))
+            has_target = true
+            i = i + 1usize
+        } else if arg == "--release" {
+            release_mode = true
+            i = i + 1usize
+        } else if arg == "--emit-lib" {
+            emit_kind = EMIT_STATICLIB
+            i = i + 1usize
+        } else if arg == "--emit" {
+            if (i + 1usize) >= argc {
+                let _ = os.write_stderr("stria build: missing value for '--emit'\n")
+                return 1
+            }
+            let (ok, ek) = parse_emit_value(args[i + 1usize])
+            if !ok {
+                let msg = String.fmt("stria build: invalid --emit value '{}' (expected exe, staticlib, or cdylib)\n", args[i + 1usize])
+                let _ = os.write_stderr(String.as_str(msg))
+                return 1
+            }
+            emit_kind = ek
+            i = i + 2usize
+        } else if manifest.starts_with(arg, "--emit=") {
+            let val = Slice.sub(arg, 7usize, Slice.len(arg))
+            let (ok, ek) = parse_emit_value(val)
+            if !ok {
+                let msg = String.fmt("stria build: invalid --emit value '{}' (expected exe, staticlib, or cdylib)\n", val)
+                let _ = os.write_stderr(String.as_str(msg))
+                return 1
+            }
+            emit_kind = ek
+            i = i + 1usize
+        } else if arg == "--emit-obj" {
+            emit_obj = true
+            i = i + 1usize
+        } else if arg == "--emit-staticlib" {
+            emit_staticlib = true
+            i = i + 1usize
+        } else if arg == "--emit-sharedlib" {
+            emit_sharedlib = true
+            i = i + 1usize
+        } else if arg == "--emit-header" {
+            if (i + 1usize) >= argc {
+                let _ = os.write_stderr("stria build: missing value for '--emit-header'\n")
+                return 1
+            }
+            header_path = args[i + 1usize]
+            has_header = true
+            i = i + 2usize
+        } else if manifest.starts_with(arg, "--emit-header=") {
+            header_path = Slice.sub(arg, 14usize, Slice.len(arg))
+            has_header = true
+            i = i + 1usize
+        } else if arg == "--emit-cpp-header" {
+            if (i + 1usize) >= argc {
+                let _ = os.write_stderr("stria build: missing value for '--emit-cpp-header'\n")
+                return 1
+            }
+            cpp_header_path = args[i + 1usize]
+            has_cpp_header = true
+            i = i + 2usize
+        } else if manifest.starts_with(arg, "--emit-cpp-header=") {
+            cpp_header_path = Slice.sub(arg, 18usize, Slice.len(arg))
+            has_cpp_header = true
+            i = i + 1usize
+        } else if arg == "--depfile" {
+            if (i + 1usize) >= argc {
+                let _ = os.write_stderr("stria build: missing value for '--depfile'\n")
+                return 1
+            }
+            depfile_path = args[i + 1usize]
+            has_depfile = true
+            i = i + 2usize
+        } else if manifest.starts_with(arg, "--depfile=") {
+            depfile_path = Slice.sub(arg, 10usize, Slice.len(arg))
+            has_depfile = true
+            i = i + 1usize
+        } else if arg == "--cc" {
+            if (i + 1usize) >= argc {
+                let _ = os.write_stderr("stria build: missing value for '--cc'\n")
+                return 1
+            }
+            cc_arg = args[i + 1usize]
+            has_cc = true
+            i = i + 2usize
+        } else if manifest.starts_with(arg, "--cc=") {
+            cc_arg = Slice.sub(arg, 5usize, Slice.len(arg))
+            has_cc = true
+            i = i + 1usize
+        } else if arg == "--keep-c" {
+            keep_c = true
+            i = i + 1usize
+        } else if arg == "--symbols" {
+            symbols = true
+            i = i + 1usize
+        } else if (arg == "-g") or (arg == "--debug-info") {
+            debug_info = true
+            i = i + 1usize
+        } else if arg == "--cache-dir" {
+            if (i + 1usize) >= argc {
+                let _ = os.write_stderr("stria build: missing value for '--cache-dir'\n")
+                return 1
+            }
+            cache_dir_arg = args[i + 1usize]
+            i = i + 2usize
+        } else if manifest.starts_with(arg, "--cache-dir=") {
+            cache_dir_arg = Slice.sub(arg, 12usize, Slice.len(arg))
+            i = i + 1usize
+        } else if arg == "--no-cache" {
+            no_cache = true
+            i = i + 1usize
+        } else if arg == "--incremental" {
+            incremental = true
+            i = i + 1usize
+        } else if arg == "--cache-stats" {
+            cache_stats = true
+            i = i + 1usize
+        } else if arg == "--offline" {
+            offline = true
+            i = i + 1usize
+        } else {
+            var jobs_err = String.new()
+            let jrc = cli_test.try_parse_jobs_flag(args, i, inout cli_jobs, inout has_cli_jobs, inout jobs_err)
+            if jrc < 0 {
+                let msg = String.fmt("stria build: {}\n", String.as_str(jobs_err))
+                let _ = os.write_stderr(String.as_str(msg))
+                return 1
+            } else if jrc > 0 {
+                i = i + usize.from(jrc)
+            } else if arg == "--override" {
+                if (i + 1usize) >= argc {
+                    let _ = os.write_stderr("stria build: missing value for '--override'\n")
+                    return 1
+                }
+                let parsed = lockfile.parse_dep_override_arg(args[i + 1usize])
+                if !parsed.ok {
+                    let msg = String.fmt("stria build: {}: {}\n", String.as_str(parsed.code), String.as_str(parsed.message))
+                    let _ = os.write_stderr(String.as_str(msg))
+                    return 1
+                }
+                lockfile.set_dep_override(inout overrides, parsed.item)
+                i = i + 2usize
+            } else if manifest.starts_with(arg, "--override=") {
+                let val = Slice.sub(arg, 11usize, Slice.len(arg))
+                let parsed = lockfile.parse_dep_override_arg(val)
+                if !parsed.ok {
+                    let msg = String.fmt("stria build: {}: {}\n", String.as_str(parsed.code), String.as_str(parsed.message))
+                    let _ = os.write_stderr(String.as_str(msg))
+                    return 1
+                }
+                lockfile.set_dep_override(inout overrides, parsed.item)
+                i = i + 1usize
+            } else if (Slice.len(arg) > 0usize) and (arg[0usize] == '-') {
+                let msg = String.fmt("stria build: unknown flag '{}'\n", arg)
+                let _ = os.write_stderr(String.as_str(msg))
+                return 1
+            } else if !has_input {
+                input_path = arg
+                has_input = true
+                i = i + 1usize
+            } else {
+                let msg = String.fmt("stria build: unexpected extra argument '{}'\n", arg)
+                let _ = os.write_stderr(String.as_str(msg))
+                return 1
+            }
+        }
+    }
+
+    var env_jobs_err = String.new()
+    let (jobs_ok, eff_jobs) = cli_test.resolve_effective_jobs(has_cli_jobs, cli_jobs, inout env_jobs_err)
+    if !jobs_ok {
+        let msg = String.fmt("stria build: {}\n", String.as_str(env_jobs_err))
+        let _ = os.write_stderr(String.as_str(msg))
+        return 1
+    }
+
+    var build_target = target_info.host_target_info()
+    if has_target {
+        let parsed_t = target_info.parse_target_triple(target_triple)
+        if parsed_t.ok {
+            build_target = parsed_t.info
+        } else {
+            let msg = String.fmt(
+                "stria build: unknown target '{}' (supported: {})\n",
+                target_triple,
+                supported_native_targets_str(),
+            )
+            let _ = os.write_stderr(String.as_str(msg))
+            return 1
+        }
+    }
+    let load_opts = modules.LoadOptions.{
+        offline: offline,
+        overrides: move overrides,
+        target: build_target,
+    }
+
+    build_single_artifact(
+        "build",
+        input_path,
+        out_path,
+        has_out,
+        backend_mode,
+        target_triple,
+        has_target,
+        emit_kind,
+        emit_obj,
+        emit_staticlib,
+        emit_sharedlib,
+        header_path,
+        has_header,
+        cpp_header_path,
+        has_cpp_header,
+        depfile_path,
+        has_depfile,
+        cc_arg,
+        has_cc,
+        release_mode,
+        keep_c,
+        symbols,
+        debug_info,
+        cache_dir_arg,
+        no_cache,
+        incremental,
+        cache_stats,
+        eff_jobs,
+        load_opts,
+    )
+}
+
+pub fn run_run(args: view [Str]) -> i32 needs Alloc, Tasks {
+    let argc = Slice.len(args)
+    var input_path = "."
+    var has_input = false
+    var backend_mode: u8 = cli_test.BACKEND_AUTO
+    var cc_arg = "cc"
+    var has_cc = false
+    var release_mode = false
+    var symbols = false
+    var debug_info = false
+    var cache_dir_arg = ""
+    var no_cache = false
+    var offline = false
+    var cli_jobs: u32 = 0u32
+    var has_cli_jobs = false
+    var overrides = Vec.[lockfile.DepOverride].new()
+    var fwd_args = Vec.[String].new()
+
+    var i: usize = 2usize
+    loop {
+        if i >= argc {
+            break
+        }
+        let arg = args[i]
+        if arg == "--" {
+            var j = i + 1usize
+            loop {
+                if j >= argc {
+                    break
+                }
+                Vec.push(inout fwd_args, String.from_str(args[j]))
+                j = j + 1usize
+            }
+            break
+        }
+        if arg == "--backend" {
+            if (i + 1usize) >= argc {
+                let _ = os.write_stderr("stria run: missing value for '--backend'\n")
+                return 1
+            }
+            let (ok, b) = cli_test.parse_backend_value(args[i + 1usize])
+            if !ok {
+                let msg = String.fmt("stria run: invalid --backend value '{}' (expected native or c)\n", args[i + 1usize])
+                let _ = os.write_stderr(String.as_str(msg))
+                return 1
+            }
+            backend_mode = b
+            i = i + 2usize
+        } else if manifest.starts_with(arg, "--backend=") {
+            let val = Slice.sub(arg, 10usize, Slice.len(arg))
+            let (ok, b) = cli_test.parse_backend_value(val)
+            if !ok {
+                let msg = String.fmt("stria run: invalid --backend value '{}' (expected native or c)\n", val)
+                let _ = os.write_stderr(String.as_str(msg))
+                return 1
+            }
+            backend_mode = b
+            i = i + 1usize
+        } else if arg == "--cc" {
+            if (i + 1usize) >= argc {
+                let _ = os.write_stderr("stria run: missing value for '--cc'\n")
+                return 1
+            }
+            cc_arg = args[i + 1usize]
+            has_cc = true
+            i = i + 2usize
+        } else if manifest.starts_with(arg, "--cc=") {
+            cc_arg = Slice.sub(arg, 5usize, Slice.len(arg))
+            has_cc = true
+            i = i + 1usize
+        } else if arg == "--release" {
+            release_mode = true
+            i = i + 1usize
+        } else if arg == "--symbols" {
+            symbols = true
+            i = i + 1usize
+        } else if (arg == "-g") or (arg == "--debug-info") {
+            debug_info = true
+            i = i + 1usize
+        } else if arg == "--cache-dir" {
+            if (i + 1usize) >= argc {
+                let _ = os.write_stderr("stria run: missing value for '--cache-dir'\n")
+                return 1
+            }
+            cache_dir_arg = args[i + 1usize]
+            i = i + 2usize
+        } else if manifest.starts_with(arg, "--cache-dir=") {
+            cache_dir_arg = Slice.sub(arg, 12usize, Slice.len(arg))
+            i = i + 1usize
+        } else if arg == "--no-cache" {
+            no_cache = true
+            i = i + 1usize
+        } else if arg == "--offline" {
+            offline = true
+            i = i + 1usize
+        } else {
+            var jobs_err = String.new()
+            let jrc = cli_test.try_parse_jobs_flag(args, i, inout cli_jobs, inout has_cli_jobs, inout jobs_err)
+            if jrc < 0 {
+                let msg = String.fmt("stria run: {}\n", String.as_str(jobs_err))
+                let _ = os.write_stderr(String.as_str(msg))
+                return 1
+            } else if jrc > 0 {
+                i = i + usize.from(jrc)
+            } else if arg == "--override" {
+                if (i + 1usize) >= argc {
+                    let _ = os.write_stderr("stria run: missing value for '--override'\n")
+                    return 1
+                }
+                let parsed = lockfile.parse_dep_override_arg(args[i + 1usize])
+                if !parsed.ok {
+                    let msg = String.fmt("stria run: {}: {}\n", String.as_str(parsed.code), String.as_str(parsed.message))
+                    let _ = os.write_stderr(String.as_str(msg))
+                    return 1
+                }
+                lockfile.set_dep_override(inout overrides, parsed.item)
+                i = i + 2usize
+            } else if manifest.starts_with(arg, "--override=") {
+                let val = Slice.sub(arg, 11usize, Slice.len(arg))
+                let parsed = lockfile.parse_dep_override_arg(val)
+                if !parsed.ok {
+                    let msg = String.fmt("stria run: {}: {}\n", String.as_str(parsed.code), String.as_str(parsed.message))
+                    let _ = os.write_stderr(String.as_str(msg))
+                    return 1
+                }
+                lockfile.set_dep_override(inout overrides, parsed.item)
+                i = i + 1usize
+            } else if (Slice.len(arg) > 0usize) and (arg[0usize] == '-') {
+                let msg = String.fmt("stria run: unknown flag '{}'\n", arg)
+                let _ = os.write_stderr(String.as_str(msg))
+                return 1
+            } else if !has_input {
+                input_path = arg
+                has_input = true
+                i = i + 1usize
+            } else {
+                let msg = String.fmt("stria run: unexpected extra argument '{}'\n", arg)
+                let _ = os.write_stderr(String.as_str(msg))
+                return 1
+            }
+        }
+    }
+
+    var env_jobs_err = String.new()
+    let (jobs_ok, eff_jobs) = cli_test.resolve_effective_jobs(has_cli_jobs, cli_jobs, inout env_jobs_err)
+    if !jobs_ok {
+        let msg = String.fmt("stria run: {}\n", String.as_str(env_jobs_err))
+        let _ = os.write_stderr(String.as_str(msg))
+        return 1
+    }
+
+    let has_c_only_flags = has_cc
+    if (backend_mode == cli_test.BACKEND_NATIVE) and has_c_only_flags {
+        let _ = os.write_stderr("stria run: '--backend=native' cannot be combined with C-only library or compiler flags\n")
+        return 1
+    }
+
+    let load_opts = modules.LoadOptions.{
+        offline: offline,
+        overrides: move overrides,
+        target: target_info.host_target_info(),
+    }
+
+    var sm = source.new()
+    var strings = intern.new()
+    var diags = diag.new()
+    var pool = ast.new()
+
+    let prog = modules.load_program_with_options_parallel_with_jobs(input_path, load_opts, eff_jobs, inout sm, inout strings, inout pool, inout diags)
+    if diag.has_errors(diags) or (prog.entry_module_id == modules.INVALID_MOD) {
+        let report = diag.render_human(diags, sm)
+        let _ = os.write_stderr(String.as_str(report))
+        return 1
+    }
+
+    let ast_ffi = build_cache.program_has_external_ffi(prog, pool, strings)
+    let pre_use_c = if backend_mode == cli_test.BACKEND_C {
+        true
+    } else if backend_mode == cli_test.BACKEND_NATIVE {
+        false
+    } else {
+        has_c_only_flags or ast_ffi
+    }
+
+    var has_cache_dir = false
+    var cache_dir = String.new()
+    match build_cache.resolve_project_cache_dir(prog, input_path, cache_dir_arg) {
+        .Some(cd) => {
+            has_cache_dir = true
+            cache_dir = move cd
+        }
+        .None => {}
+    }
+
+    var has_cache_key = false
+    var cache_key = String.new()
+    if has_cache_dir {
+        let cache_req = build_cache.BuildCacheRequest.{
+            command: String.from_str("run"),
+            backend: String.from_str(if pre_use_c { "c" } else { "native" }),
+            target_triple: String.from_str(if pre_use_c { "" } else { target_info.host_native_target_triple() }),
+            emit_kind: String.from_str("exe"),
+            emit_obj: false,
+            release_mode: release_mode,
+            debug_symbols: symbols,
+            debug_info: debug_info,
+            keep_c: false,
+            has_header: false,
+            header_path: String.new(),
+            has_cpp_header: false,
+            cpp_header_path: String.new(),
+            export_prefix: String.new(),
+            cc_arg: String.from_str(cc_arg),
+        }
+        match build_cache.compute_build_cache_key(prog, pool, sm, strings, cache_req, no_cache, String.as_str(cache_dir)) {
+            .Some(k) => {
+                has_cache_key = true
+                cache_key = move k
+            }
+            .None => {}
+        }
+    }
+
+    if has_cache_dir and has_cache_key and (Vec.len(diags.items) == 0usize) {
+        let cached_bin = build_cache.run_cached_bin_path(String.as_str(cache_dir), String.as_str(cache_key))
+        let cached_stamp = build_cache.run_cached_stamp_path(String.as_str(cache_dir), String.as_str(cache_key))
+        if (!String.is_empty(cached_bin)) and (!String.is_empty(cached_stamp)) and
+            build_cache.verify_build_cache_hit(
+            String.as_str(cached_stamp),
+            String.as_str(cache_key),
+            String.as_str(cached_bin),
+            true,
+            false,
+            "",
+            false,
+            "",
+        ) {
+            let (ok_spawn, child_rc) = os.spawn_wait_strings(String.as_str(cached_bin), fwd_args)
+            if ok_spawn {
+                return child_rc
+            }
+        }
+    }
+
+    let sr = sema.check_program(inout pool, prog, inout strings, inout diags)
+    if diag.has_errors(diags) {
+        let report = diag.render_human(diags, sm)
+        let _ = os.write_stderr(String.as_str(report))
+        return 1
+    }
+
+    let uses_ffi = program_uses_ffi(prog, pool, strings, sr)
+    let use_c = if backend_mode == cli_test.BACKEND_C {
+        true
+    } else if backend_mode == cli_test.BACKEND_NATIVE {
+        false
+    } else {
+        has_c_only_flags or uses_ffi or program_uses_host_c_only_features(pool, sr)
+    }
+
+    let tmp_dir = match os.make_temp_dir("stria_run") {
+        .Some(d) => move d,
+        .None => {
+            let _ = os.write_stderr("stria run: failed to create temporary directory\n")
+            return 1
+        }
+    }
+    let tmp_s = String.as_str(tmp_dir)
+    let bin_path = manifest.path_join(tmp_s, "program")
+
+    if use_c {
+        var c_err = String.new()
+        if !compile_c11_output(
+            prog,
+            pool,
+            strings,
+            sr,
+            sm,
+            String.as_str(bin_path),
+            EMIT_EXE,
+            "",
+            false,
+            "",
+            false,
+            cc_arg,
+            release_mode,
+            false,
+            symbols or debug_info,
+            eff_jobs,
+            inout diags,
+            inout c_err,
+        ) {
+            let _ = os.remove_dir_all(tmp_s)
+            if diag.has_errors(diags) {
+                let report = diag.render_human(diags, sm)
+                let _ = os.write_stderr(String.as_str(report))
+            } else if !String.is_empty(c_err) {
+                let msg = String.fmt("stria run: {}\n", String.as_str(c_err))
+                let _ = os.write_stderr(String.as_str(msg))
+            }
+            return 1
+        }
+        if Vec.len(diags.items) > 0usize {
+            let report = diag.render_human(diags, sm)
+            let _ = os.write_stderr(String.as_str(report))
+        }
+    } else {
+        var link_opts = emit_native.default_native_link_options()
+        link_opts.emit_debug_info = debug_info
+        link_opts.emit_symbols = symbols
+        let out_bytes = emit_native_bytes_with_options_sm_parallel_with_jobs(pool, strings, sr, sm, target_info.host_native_target_triple(), false, link_opts, eff_jobs, inout diags)
+        if diag.has_errors(diags) {
+            let _ = os.remove_dir_all(tmp_s)
+            let report = diag.render_human(diags, sm)
+            let _ = os.write_stderr(String.as_str(report))
+            return 1
+        }
+        if Vec.len(diags.items) > 0usize {
+            let report = diag.render_human(diags, sm)
+            let _ = os.write_stderr(String.as_str(report))
+        }
+        if Vec.len(out_bytes) == 0usize {
+            let _ = os.remove_dir_all(tmp_s)
+            let _ = os.write_stderr("stria run: native emitter produced empty output\n")
+            return 1
+        }
+        if !os.write_executable_file(String.as_str(bin_path), Vec.as_slice(out_bytes)) {
+            let _ = os.remove_dir_all(tmp_s)
+            let msg = String.fmt("stria run: cannot write output '{}'\n", String.as_str(bin_path))
+            let _ = os.write_stderr(String.as_str(msg))
+            return 1
+        }
+    }
+
+    if (Vec.len(diags.items) == 0usize) and has_cache_dir and has_cache_key and (!uses_ffi) and (use_c == pre_use_c) {
+        let _ = build_cache.store_run_cached_artifact(String.as_str(cache_dir), String.as_str(cache_key), String.as_str(bin_path))
+    }
+
+    let (ok_spawn, child_rc) = os.spawn_wait_strings(String.as_str(bin_path), fwd_args)
+    let _ = os.remove_dir_all(tmp_s)
+    if !ok_spawn {
+        let _ = os.write_stderr("stria run: failed to execute compiled binary\n")
+        return 1
+    }
+    child_rc
+}
+
+fn run_single_test_target(in opts: cli_test.TestCliOptions) -> i32 needs Alloc, Tasks {
+    var sm = source.new()
+    var strings = intern.new()
+    var diags = diag.new()
+    var pool = ast.new()
+
+    let prep = cli_test.prepare_test_harness(opts, inout sm, inout strings, inout pool, inout diags)
+    if !prep.ready {
+        return prep.exit_code
+    }
+
+    let ast_ffi = build_cache.program_has_external_ffi(prep.prog, pool, strings)
+    let use_c = if opts.backend_mode == cli_test.BACKEND_C {
+        true
+    } else if opts.backend_mode == cli_test.BACKEND_NATIVE {
+        false
+    } else {
+        opts.has_cc or ast_ffi
+    }
+    let final_use_c = use_c or ((opts.backend_mode == cli_test.BACKEND_AUTO) and (program_uses_ffi(prep.prog, pool, strings, prep.sr) or program_uses_c_only_caps(prep.sr) or program_uses_host_c_only_features(pool, prep.sr)))
+
+    let tmp_dir = match os.make_temp_dir("stria_test") {
+        .Some(d) => move d,
+        .None => {
+            cli_test.emit_test_error(opts.json_mode, "failed to create temporary directory")
+            return 1
+        }
+    }
+    let tmp_s = String.as_str(tmp_dir)
+    let bin_path = manifest.path_join(tmp_s, "test_harness")
+
+    var built_ok = false
+    if final_use_c {
+        var c_err = String.new()
+        built_ok = compile_c11_output(
+            prep.prog,
+            pool,
+            strings,
+            prep.sr,
+            sm,
+            String.as_str(bin_path),
+            EMIT_EXE,
+            "",
+            false,
+            "",
+            false,
+            String.as_str(opts.cc_arg),
+            false,
+            false,
+            false,
+            opts.jobs,
+            inout diags,
+            inout c_err,
+        )
+        if !built_ok {
+            let _ = os.remove_dir_all(tmp_s)
+            if diag.has_errors(diags) {
+                cli_test.emit_test_diags(opts.json_mode, diags, sm)
+            } else if !String.is_empty(c_err) {
+                cli_test.emit_test_error(opts.json_mode, String.as_str(c_err))
+            } else {
+                cli_test.emit_test_error(opts.json_mode, "C compiler/linker failed")
+            }
+            return 1
+        }
+    } else {
+        let test_link_opts = emit_native.default_native_link_options()
+        let out_bytes = emit_native_bytes_with_options_sm_parallel_with_jobs(pool, strings, prep.sr, sm, target_info.host_native_target_triple(), false, test_link_opts, opts.jobs, inout diags)
+        if diag.has_errors(diags) or (Vec.len(out_bytes) == 0usize) {
+            let _ = os.remove_dir_all(tmp_s)
+            if diag.has_errors(diags) {
+                cli_test.emit_test_diags(opts.json_mode, diags, sm)
+            } else {
+                cli_test.emit_test_error(opts.json_mode, "native emitter produced empty output")
+            }
+            return 1
+        }
+        built_ok = os.write_executable_file(String.as_str(bin_path), Vec.as_slice(out_bytes))
+        if !built_ok {
+            let _ = os.remove_dir_all(tmp_s)
+            cli_test.emit_test_error(opts.json_mode, "failed to write test harness executable")
+            return 1
+        }
+    }
+
+    let rc = cli_test.execute_and_report(String.as_str(bin_path), prep.discovered, opts.json_mode)
+    let _ = os.remove_dir_all(tmp_s)
+    rc
+}
+
+fn clone_test_opts_for_input(in opts: cli_test.TestCliOptions, new_input: Str) -> cli_test.TestCliOptions needs Alloc {
+    var ovs = Vec.[lockfile.DepOverride].with_capacity(Vec.len(opts.overrides))
+    for i in 0usize..Vec.len(opts.overrides) {
+        Vec.push(
+            inout ovs,
+            lockfile.DepOverride.{
+                name: String.from_str(String.as_str(opts.overrides[i].name)),
+                path: String.from_str(String.as_str(opts.overrides[i].path)),
+            },
+        )
+    }
+    cli_test.TestCliOptions.{
+        ok: opts.ok,
+        input_path: String.from_str(new_input),
+        filter: String.from_str(String.as_str(opts.filter)),
+        filter_is_regex: opts.filter_is_regex,
+        list_only: opts.list_only,
+        json_mode: opts.json_mode,
+        backend_mode: opts.backend_mode,
+        cc_arg: String.from_str(String.as_str(opts.cc_arg)),
+        has_cc: opts.has_cc,
+        no_tests_policy: String.from_str(String.as_str(opts.no_tests_policy)),
+        has_no_tests_cli: opts.has_no_tests_cli,
+        offline: opts.offline,
+        jobs: opts.jobs,
+        overrides: move ovs,
+        target: opts.target,
+    }
+}
+
+pub fn run_test(args: view [Str]) -> i32 needs Alloc, Tasks {
+    let opts = cli_test.parse_test_args(args)
+    if !opts.ok {
+        return 1
+    }
+
+    // Check if target is a virtual [workspace] manifest and run tests for all members.
+    let in_s = String.as_str(opts.input_path)
+    var cand_mf = String.new()
+    if os.is_dir(in_s) {
+        cand_mf = manifest.path_join(in_s, "stria.toml")
+    } else if manifest.path_filename(in_s) == "stria.toml" {
+        cand_mf = String.from_str(in_s)
+    }
+    if (!String.is_empty(cand_mf)) and os.file_exists(String.as_str(cand_mf)) {
+        var ws_diags = diag.new()
+        let ws_m = manifest.load_manifest(String.as_str(cand_mf), inout ws_diags)
+        if ws_m.valid and manifest.is_virtual_workspace(ws_m) {
+            if Vec.len(ws_m.workspace_members) == 0usize {
+                cli_test.emit_test_error(opts.json_mode, "workspace has no members")
+                return 1
+            }
+            if opts.json_mode {
+                let _ = os.write_stdout("[")
+            }
+            var final_rc: i32 = 0
+            for mi in 0usize..Vec.len(ws_m.workspace_members) {
+                if opts.json_mode and (mi > 0usize) {
+                    let _ = os.write_stdout(",")
+                }
+                let mem_dir = manifest.path_join(String.as_str(ws_m.root_dir), String.as_str(ws_m.workspace_members[mi]))
+                let mem_opts = clone_test_opts_for_input(opts, String.as_str(mem_dir))
+                let rc = run_single_test_target(mem_opts)
+                if rc != 0 {
+                    final_rc = rc
+                }
+            }
+            if opts.json_mode {
+                let _ = os.write_stdout("]\n")
+            }
+            return final_rc
+        }
+    }
+
+    run_single_test_target(opts)
+}
+
+test "cli workflow helpers validate package names module idents and string unquoting" {
+    assert(manifest.is_valid_package_name("demo_app"))
+    assert(manifest.is_valid_package_name("my-app.v1"))
+    assert(!manifest.is_valid_package_name(""))
+    assert(!manifest.is_valid_package_name("."))
+    assert(!manifest.is_valid_package_name(".."))
+    assert(!manifest.is_valid_package_name("-bad"))
+    assert(!manifest.is_valid_package_name(".hidden"))
+    assert(!manifest.is_valid_package_name("bad/name"))
+
+    let m1 = sanitize_module_ident("my-app")
+    assert(String.as_str(m1) == "my_app")
+    let m2 = sanitize_module_ident("123app")
+    assert(String.as_str(m2) == "pkg_123app")
+    let m3 = sanitize_module_ident("match")
+    assert(String.as_str(m3) == "pkg_match")
+    let m4 = sanitize_module_ident("test")
+    assert(String.as_str(m4) == "pkg_test")
+
+    let u1 = cli_test.unquote_string_literal("\"hello\\nworld\"")
+    assert(String.as_str(u1) == "hello\nworld")
+    let u2 = cli_test.unquote_string_literal("\"a\\\"b\\\\c\"")
+    assert(String.as_str(u2) == "a\"b\\c")
+    assert(is_safe_output_stem("demo"))
+    assert(!is_safe_output_stem("../bad"))
+    assert(manifest.is_safe_ffi_identifier("pthread"))
+    assert(!manifest.is_safe_ffi_identifier("-Wl,--bad"))
+}

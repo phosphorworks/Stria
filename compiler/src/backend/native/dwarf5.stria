@@ -1,0 +1,1263 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// DWARF v5 debug info encoder (.debug_info, .debug_abbrev, .debug_line, .debug_str)
+// for the standalone native ELF64 backend, dogfooding std/encoding/leb128.
+
+module backend/native/dwarf5
+
+import backend/native/obj_formats
+import frontend/intern
+import frontend/source
+import frontend/types
+import std/collections/str_map as str_map
+import std/encoding/leb128 as leb128
+
+// DWARF v5 constants (DWARF Debugging Information Format Version 5).
+// DWARF v5 section 7.4 reserved initial length boundary.
+const MAX_DWARF32_UNIT_LEN: u64 = 0xFFFFFFEFu64
+const MAX_U32_U64: u64 = 0xFFFFFFFFu64
+
+const DW_UT_COMPILE: u8 = 0x01u8
+const DW_LANG_C11: u16 = 0x001Du16
+
+const DW_CHILDREN_NO: u8 = 0x00u8
+const DW_CHILDREN_YES: u8 = 0x01u8
+
+const DW_TAG_FORMAL_PARAMETER: u32 = 0x05u32
+const DW_TAG_MEMBER: u32 = 0x0Du32
+const DW_TAG_POINTER_TYPE: u32 = 0x0Fu32
+const DW_TAG_COMPILE_UNIT: u32 = 0x11u32
+const DW_TAG_STRUCTURE_TYPE: u32 = 0x13u32
+const DW_TAG_UNION_TYPE: u32 = 0x17u32
+const DW_TAG_BASE_TYPE: u32 = 0x24u32
+const DW_TAG_SUBPROGRAM: u32 = 0x2Eu32
+const DW_TAG_VARIABLE: u32 = 0x34u32
+
+const DW_AT_LOCATION: u32 = 0x02u32
+const DW_AT_NAME: u32 = 0x03u32
+const DW_AT_BYTE_SIZE: u32 = 0x0Bu32
+const DW_AT_STMT_LIST: u32 = 0x10u32
+const DW_AT_LOW_PC: u32 = 0x11u32
+const DW_AT_HIGH_PC: u32 = 0x12u32
+const DW_AT_LANGUAGE: u32 = 0x13u32
+const DW_AT_COMP_DIR: u32 = 0x1Bu32
+const DW_AT_PRODUCER: u32 = 0x25u32
+const DW_AT_DATA_MEMBER_LOCATION: u32 = 0x38u32
+const DW_AT_DECL_FILE: u32 = 0x3Au32
+const DW_AT_DECL_LINE: u32 = 0x3Bu32
+const DW_AT_ENCODING: u32 = 0x3Eu32
+const DW_AT_EXTERNAL: u32 = 0x3Fu32
+const DW_AT_FRAME_BASE: u32 = 0x40u32
+const DW_AT_TYPE: u32 = 0x49u32
+
+const DW_FORM_ADDR: u32 = 0x01u32
+const DW_FORM_DATA2: u32 = 0x05u32
+const DW_FORM_STRING: u32 = 0x08u32
+const DW_FORM_DATA1: u32 = 0x0Bu32
+const DW_FORM_FLAG: u32 = 0x0Cu32
+const DW_FORM_STRP: u32 = 0x0Eu32
+const DW_FORM_UDATA: u32 = 0x0Fu32
+const DW_FORM_REF4: u32 = 0x13u32
+const DW_FORM_SEC_OFFSET: u32 = 0x17u32
+const DW_FORM_EXPRLOC: u32 = 0x18u32
+
+const DW_ATE_BOOLEAN: u8 = 0x02u8
+const DW_ATE_FLOAT: u8 = 0x04u8
+const DW_ATE_SIGNED: u8 = 0x05u8
+const DW_ATE_UNSIGNED: u8 = 0x07u8
+
+const DW_OP_DEREF: u8 = 0x06u8
+// RBP in x86-64 System V DWARF register numbering.
+const DW_OP_REG6: u8 = 0x56u8
+const DW_OP_FBREG: u8 = 0x91u8
+
+const DW_LNCT_PATH: u32 = 0x01u32
+const DW_LNCT_DIRECTORY_INDEX: u32 = 0x02u32
+
+const DW_LNS_COPY: u8 = 0x01u8
+const DW_LNS_ADVANCE_PC: u8 = 0x02u8
+const DW_LNS_ADVANCE_LINE: u8 = 0x03u8
+const DW_LNS_SET_FILE: u8 = 0x04u8
+const DW_LNS_SET_COLUMN: u8 = 0x05u8
+const DW_LNS_NEGATE_STMT: u8 = 0x06u8
+const DW_LNS_SET_PROLOGUE_END: u8 = 0x0Au8
+
+const DW_LNE_END_SEQUENCE: u8 = 0x01u8
+const DW_LNE_SET_ADDRESS: u8 = 0x02u8
+
+const ABBREV_COMPILE_UNIT: u32 = 1u32
+const ABBREV_BASE_TYPE: u32 = 2u32
+const ABBREV_POINTER_TYPE: u32 = 3u32
+const ABBREV_STRUCT_TYPE: u32 = 4u32
+const ABBREV_MEMBER: u32 = 5u32
+const ABBREV_SUBPROGRAM_VOID: u32 = 6u32
+const ABBREV_SUBPROGRAM_TYPED: u32 = 7u32
+const ABBREV_FORMAL_PARAM: u32 = 8u32
+const ABBREV_VARIABLE: u32 = 9u32
+const ABBREV_STRUCT_OPAQUE: u32 = 10u32
+const ABBREV_UNION_TYPE: u32 = 11u32
+const ABBREV_UNION_OPAQUE: u32 = 12u32
+
+const INVALID_FILE_IDX: u32 = 0xFFFFFFFFu32
+
+@flat
+pub struct DwarfLineEntry {
+    code_offset: u32,
+    span: source.Span,
+    is_stmt: bool,
+    prologue_end: bool,
+}
+
+pub struct DwarfVarInfo {
+    name: String,
+    ty: u32,
+    span: source.Span,
+    rbp_offset: i32,
+    is_param: bool,
+    is_ptr: bool,
+}
+
+pub struct DwarfFuncInfo {
+    name: String,
+    decl_span: source.Span,
+    code_start: u32,
+    code_end: u32,
+    return_type: u32,
+    has_return_type: bool,
+    is_global: bool,
+    vars: Vec[DwarfVarInfo],
+    lines: Vec[DwarfLineEntry],
+}
+
+fn push_u16(inout out: Vec[u8], v: u16) needs Alloc {
+    Vec.push(inout out, u8.trunc(v & 0xFFu16))
+    Vec.push(inout out, u8.trunc((v >> 8u16) & 0xFFu16))
+}
+
+fn push_u32(inout out: Vec[u8], v: u32) needs Alloc {
+    Vec.push(inout out, u8.trunc(v & 0xFFu32))
+    Vec.push(inout out, u8.trunc((v >> 8u32) & 0xFFu32))
+    Vec.push(inout out, u8.trunc((v >> 16u32) & 0xFFu32))
+    Vec.push(inout out, u8.trunc((v >> 24u32) & 0xFFu32))
+}
+
+fn push_u64(inout out: Vec[u8], v: u64) needs Alloc {
+    push_u32(inout out, u32.trunc(v & 0xFFFFFFFFu64))
+    push_u32(inout out, u32.trunc((v >> 32u64) & 0xFFFFFFFFu64))
+}
+
+fn patch_u32(inout out: Vec[u8], off: usize, v: u32) {
+    out[off] = u8.trunc(v & 0xFFu32)
+    out[off + 1usize] = u8.trunc((v >> 8u32) & 0xFFu32)
+    out[off + 2usize] = u8.trunc((v >> 16u32) & 0xFFu32)
+    out[off + 3usize] = u8.trunc((v >> 24u32) & 0xFFu32)
+}
+
+fn push_cstr(inout out: Vec[u8], s: Str) needs Alloc {
+    let n = Slice.len(s)
+    for i in 0usize..n {
+        let b = s[i]
+        Vec.push(inout out, if b == 0u8 { '?' } else { b })
+    }
+    Vec.push(inout out, 0u8)
+}
+
+struct DebugStrTable {
+    bytes: Vec[u8],
+    index: str_map.StrMap[u32],
+    overflow: bool,
+}
+
+fn new_debug_str_table() -> DebugStrTable needs Alloc {
+    var bytes = Vec.[u8].with_capacity(256usize)
+    Vec.push(inout bytes, 0u8)
+    var index = str_map.StrMap.[u32].with_seed(0u64)
+    let _ = str_map.StrMap.insert(inout index, "", 0u32)
+    DebugStrTable.{ bytes: move bytes, index: move index, overflow: false }
+}
+
+fn intern_debug_str(inout tab: DebugStrTable, s: Str) -> u32 needs Alloc {
+    match str_map.StrMap.get(tab.index, s) {
+        .Some(off) => { return off }
+        .None => {}
+    }
+    let cur_len = u64.from(Vec.len(tab.bytes))
+    if cur_len > MAX_U32_U64 {
+        tab.overflow = true
+        return 0u32
+    }
+    let off = u32.trunc(cur_len)
+    push_cstr(inout tab.bytes, s)
+    if u64.from(Vec.len(tab.bytes)) > MAX_U32_U64 {
+        tab.overflow = true
+    }
+    let _ = str_map.StrMap.insert(inout tab.index, s, off)
+    off
+}
+
+struct SplitPath {
+    dir: String,
+    file: String,
+}
+
+fn split_source_path(full_path: Str) -> SplitPath needs Alloc {
+    let n = Slice.len(full_path)
+    if n == 0usize {
+        return SplitPath.{ dir: String.from_str("."), file: String.from_str("unknown.stria") }
+    }
+    var found = false
+    var slash: usize = 0usize
+    var i = n
+    loop {
+        if i == 0usize {
+            break
+        }
+        i = i - 1usize
+        let ch = full_path[i]
+        if (ch == '/') or (ch == '\\') {
+            found = true
+            slash = i
+            break
+        }
+    }
+    if !found {
+        return SplitPath.{ dir: String.from_str("."), file: String.from_str(full_path) }
+    }
+    let dir = if slash == 0usize {
+        String.from_str("/")
+    } else {
+        String.from_str(Slice.sub(full_path, 0usize, slash))
+    }
+    let file_slice = Slice.sub(full_path, slash + 1usize, n)
+    let file = if Slice.len(file_slice) == 0usize {
+        String.from_str("unknown.stria")
+    } else {
+        String.from_str(file_slice)
+    }
+    SplitPath.{ dir: move dir, file: move file }
+}
+
+struct DwarfFileEntry {
+    name: String,
+    dir_idx: u32,
+}
+
+struct FileTable {
+    dirs: Vec[String],
+    files: Vec[DwarfFileEntry],
+    file_id_to_idx: Vec[u32],
+}
+
+fn new_file_table(file_count: u32) -> FileTable needs Alloc {
+    var map = Vec.[u32].with_capacity(usize.from(file_count) + 1usize)
+    Vec.resize(inout map, usize.from(file_count) + 1usize, INVALID_FILE_IDX)
+    FileTable.{
+        dirs: Vec.[String].with_capacity(4usize),
+        files: Vec.[DwarfFileEntry].with_capacity(8usize),
+        file_id_to_idx: move map,
+    }
+}
+
+fn ftab_intern_dir(inout ft: FileTable, dir: Str) -> u32 needs Alloc {
+    let n = Vec.len(ft.dirs)
+    for i in 0usize..n {
+        if String.as_str(ft.dirs[i]) == dir {
+            return u32.trunc(i)
+        }
+    }
+    let idx = u32.trunc(n)
+    Vec.push(inout ft.dirs, String.from_str(dir))
+    idx
+}
+
+fn ftab_intern_file(inout ft: FileTable, fid: u32, in sm: source.SourceMap) -> u32 needs Alloc {
+    let fi = usize.from(fid)
+    if (fid != source.INVALID_FILE) and (fi < Vec.len(ft.file_id_to_idx)) {
+        let existing = ft.file_id_to_idx[fi]
+        if existing != INVALID_FILE_IDX {
+            return existing
+        }
+    }
+    let raw_path = if source.valid_file(sm, fid) { source.file_path(sm, fid) } else { "" }
+    let sp = split_source_path(raw_path)
+    let dir_idx = ftab_intern_dir(inout ft, String.as_str(sp.dir))
+    let fname = String.as_str(sp.file)
+    let fn_n = Vec.len(ft.files)
+    for i in 0usize..fn_n {
+        if (ft.files[i].dir_idx == dir_idx) and (String.as_str(ft.files[i].name) == fname) {
+            let existing = u32.trunc(i)
+            if (fid != source.INVALID_FILE) and (fi < Vec.len(ft.file_id_to_idx)) {
+                ft.file_id_to_idx[fi] = existing
+            }
+            return existing
+        }
+    }
+    let idx = u32.trunc(fn_n)
+    Vec.push(inout ft.files, DwarfFileEntry.{ name: String.from_str(fname), dir_idx: dir_idx })
+    if (fid != source.INVALID_FILE) and (fi < Vec.len(ft.file_id_to_idx)) {
+        ft.file_id_to_idx[fi] = idx
+    }
+    idx
+}
+
+fn ftab_lookup(in ft: FileTable, fid: u32) -> u32 {
+    let fi = usize.from(fid)
+    if (fid != source.INVALID_FILE) and (fi < Vec.len(ft.file_id_to_idx)) {
+        let idx = ft.file_id_to_idx[fi]
+        if idx != INVALID_FILE_IDX {
+            return idx
+        }
+    }
+    0u32
+}
+
+fn emit_abbrev_head(inout out: Vec[u8], code: u32, tag: u32, has_children: u8) needs Alloc {
+    leb128.encode_u32(code, inout out)
+    leb128.encode_u32(tag, inout out)
+    Vec.push(inout out, has_children)
+}
+
+fn emit_abbrev_attr(inout out: Vec[u8], attr: u32, form: u32) needs Alloc {
+    leb128.encode_u32(attr, inout out)
+    leb128.encode_u32(form, inout out)
+}
+
+fn emit_abbrev_end(inout out: Vec[u8]) needs Alloc {
+    leb128.encode_u32(0u32, inout out)
+    leb128.encode_u32(0u32, inout out)
+}
+
+fn build_debug_abbrev() -> Vec[u8] needs Alloc {
+    var out = Vec.[u8].with_capacity(256usize)
+
+    // 1: DW_TAG_compile_unit
+    emit_abbrev_head(inout out, ABBREV_COMPILE_UNIT, DW_TAG_COMPILE_UNIT, DW_CHILDREN_YES)
+    emit_abbrev_attr(inout out, DW_AT_PRODUCER, DW_FORM_STRP)
+    emit_abbrev_attr(inout out, DW_AT_LANGUAGE, DW_FORM_DATA2)
+    emit_abbrev_attr(inout out, DW_AT_NAME, DW_FORM_STRP)
+    emit_abbrev_attr(inout out, DW_AT_COMP_DIR, DW_FORM_STRP)
+    emit_abbrev_attr(inout out, DW_AT_LOW_PC, DW_FORM_ADDR)
+    emit_abbrev_attr(inout out, DW_AT_HIGH_PC, DW_FORM_UDATA)
+    emit_abbrev_attr(inout out, DW_AT_STMT_LIST, DW_FORM_SEC_OFFSET)
+    emit_abbrev_end(inout out)
+
+    // 2: DW_TAG_base_type
+    emit_abbrev_head(inout out, ABBREV_BASE_TYPE, DW_TAG_BASE_TYPE, DW_CHILDREN_NO)
+    emit_abbrev_attr(inout out, DW_AT_NAME, DW_FORM_STRP)
+    emit_abbrev_attr(inout out, DW_AT_ENCODING, DW_FORM_DATA1)
+    emit_abbrev_attr(inout out, DW_AT_BYTE_SIZE, DW_FORM_DATA1)
+    emit_abbrev_end(inout out)
+
+    // 3: DW_TAG_pointer_type
+    emit_abbrev_head(inout out, ABBREV_POINTER_TYPE, DW_TAG_POINTER_TYPE, DW_CHILDREN_NO)
+    emit_abbrev_attr(inout out, DW_AT_BYTE_SIZE, DW_FORM_DATA1)
+    emit_abbrev_end(inout out)
+
+    // 4: DW_TAG_structure_type (with members)
+    emit_abbrev_head(inout out, ABBREV_STRUCT_TYPE, DW_TAG_STRUCTURE_TYPE, DW_CHILDREN_YES)
+    emit_abbrev_attr(inout out, DW_AT_NAME, DW_FORM_STRP)
+    emit_abbrev_attr(inout out, DW_AT_BYTE_SIZE, DW_FORM_UDATA)
+    emit_abbrev_end(inout out)
+
+    // 5: DW_TAG_member
+    emit_abbrev_head(inout out, ABBREV_MEMBER, DW_TAG_MEMBER, DW_CHILDREN_NO)
+    emit_abbrev_attr(inout out, DW_AT_NAME, DW_FORM_STRP)
+    emit_abbrev_attr(inout out, DW_AT_TYPE, DW_FORM_REF4)
+    emit_abbrev_attr(inout out, DW_AT_DATA_MEMBER_LOCATION, DW_FORM_UDATA)
+    emit_abbrev_end(inout out)
+
+    // 6: DW_TAG_subprogram (void return)
+    emit_abbrev_head(inout out, ABBREV_SUBPROGRAM_VOID, DW_TAG_SUBPROGRAM, DW_CHILDREN_YES)
+    emit_abbrev_attr(inout out, DW_AT_NAME, DW_FORM_STRP)
+    emit_abbrev_attr(inout out, DW_AT_DECL_FILE, DW_FORM_UDATA)
+    emit_abbrev_attr(inout out, DW_AT_DECL_LINE, DW_FORM_UDATA)
+    emit_abbrev_attr(inout out, DW_AT_LOW_PC, DW_FORM_ADDR)
+    emit_abbrev_attr(inout out, DW_AT_HIGH_PC, DW_FORM_UDATA)
+    emit_abbrev_attr(inout out, DW_AT_FRAME_BASE, DW_FORM_EXPRLOC)
+    emit_abbrev_attr(inout out, DW_AT_EXTERNAL, DW_FORM_FLAG)
+    emit_abbrev_end(inout out)
+
+    // 7: DW_TAG_subprogram (typed return)
+    emit_abbrev_head(inout out, ABBREV_SUBPROGRAM_TYPED, DW_TAG_SUBPROGRAM, DW_CHILDREN_YES)
+    emit_abbrev_attr(inout out, DW_AT_NAME, DW_FORM_STRP)
+    emit_abbrev_attr(inout out, DW_AT_DECL_FILE, DW_FORM_UDATA)
+    emit_abbrev_attr(inout out, DW_AT_DECL_LINE, DW_FORM_UDATA)
+    emit_abbrev_attr(inout out, DW_AT_LOW_PC, DW_FORM_ADDR)
+    emit_abbrev_attr(inout out, DW_AT_HIGH_PC, DW_FORM_UDATA)
+    emit_abbrev_attr(inout out, DW_AT_FRAME_BASE, DW_FORM_EXPRLOC)
+    emit_abbrev_attr(inout out, DW_AT_TYPE, DW_FORM_REF4)
+    emit_abbrev_attr(inout out, DW_AT_EXTERNAL, DW_FORM_FLAG)
+    emit_abbrev_end(inout out)
+
+    // 8: DW_TAG_formal_parameter
+    emit_abbrev_head(inout out, ABBREV_FORMAL_PARAM, DW_TAG_FORMAL_PARAMETER, DW_CHILDREN_NO)
+    emit_abbrev_attr(inout out, DW_AT_NAME, DW_FORM_STRP)
+    emit_abbrev_attr(inout out, DW_AT_DECL_FILE, DW_FORM_UDATA)
+    emit_abbrev_attr(inout out, DW_AT_DECL_LINE, DW_FORM_UDATA)
+    emit_abbrev_attr(inout out, DW_AT_TYPE, DW_FORM_REF4)
+    emit_abbrev_attr(inout out, DW_AT_LOCATION, DW_FORM_EXPRLOC)
+    emit_abbrev_end(inout out)
+
+    // 9: DW_TAG_variable
+    emit_abbrev_head(inout out, ABBREV_VARIABLE, DW_TAG_VARIABLE, DW_CHILDREN_NO)
+    emit_abbrev_attr(inout out, DW_AT_NAME, DW_FORM_STRP)
+    emit_abbrev_attr(inout out, DW_AT_DECL_FILE, DW_FORM_UDATA)
+    emit_abbrev_attr(inout out, DW_AT_DECL_LINE, DW_FORM_UDATA)
+    emit_abbrev_attr(inout out, DW_AT_TYPE, DW_FORM_REF4)
+    emit_abbrev_attr(inout out, DW_AT_LOCATION, DW_FORM_EXPRLOC)
+    emit_abbrev_end(inout out)
+
+    // 10: DW_TAG_structure_type (opaque, no children)
+    emit_abbrev_head(inout out, ABBREV_STRUCT_OPAQUE, DW_TAG_STRUCTURE_TYPE, DW_CHILDREN_NO)
+    emit_abbrev_attr(inout out, DW_AT_NAME, DW_FORM_STRP)
+    emit_abbrev_attr(inout out, DW_AT_BYTE_SIZE, DW_FORM_UDATA)
+    emit_abbrev_end(inout out)
+
+    // 11: DW_TAG_union_type (with members)
+    emit_abbrev_head(inout out, ABBREV_UNION_TYPE, DW_TAG_UNION_TYPE, DW_CHILDREN_YES)
+    emit_abbrev_attr(inout out, DW_AT_NAME, DW_FORM_STRP)
+    emit_abbrev_attr(inout out, DW_AT_BYTE_SIZE, DW_FORM_UDATA)
+    emit_abbrev_end(inout out)
+
+    // 12: DW_TAG_union_type (opaque, no children)
+    emit_abbrev_head(inout out, ABBREV_UNION_OPAQUE, DW_TAG_UNION_TYPE, DW_CHILDREN_NO)
+    emit_abbrev_attr(inout out, DW_AT_NAME, DW_FORM_STRP)
+    emit_abbrev_attr(inout out, DW_AT_BYTE_SIZE, DW_FORM_UDATA)
+    emit_abbrev_end(inout out)
+
+    // End of abbreviation table.
+    Vec.push(inout out, 0u8)
+    out
+}
+
+@flat
+struct ResolvedLineRow {
+    code_offset: u32,
+    file_idx: u32,
+    line: u32,
+    col: u32,
+    is_stmt: bool,
+    prologue_end: bool,
+}
+
+fn build_debug_line(
+    in funcs: Vec[DwarfFuncInfo],
+    in ftab: FileTable,
+    in sm: source.SourceMap,
+    text_vaddr: u64,
+) -> Option[Vec[u8]] needs Alloc {
+    var out = Vec.[u8].with_capacity(512usize)
+
+    // DWARF v5 Line Number Program Header.
+    let unit_len_pos = Vec.len(out)
+    push_u32(inout out, 0u32) // unit_length (patched at end)
+    push_u16(inout out, 5u16) // version = 5
+    Vec.push(inout out, 8u8) // address_size = 8
+    Vec.push(inout out, 0u8) // segment_selector_size = 0
+    let hdr_len_pos = Vec.len(out)
+    push_u32(inout out, 0u32) // header_length (patched after header)
+    let hdr_start = Vec.len(out)
+
+    Vec.push(inout out, 1u8) // minimum_instruction_length
+    Vec.push(inout out, 1u8) // maximum_operations_per_instruction
+    Vec.push(inout out, 1u8) // default_is_stmt
+    Vec.push(inout out, 0xFBu8) // line_base = -5
+    Vec.push(inout out, 14u8) // line_range
+    Vec.push(inout out, 13u8) // opcode_base
+    // standard_opcode_lengths for opcodes 1..12.
+    let std_lengths: [u8; 12] = [0u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 1u8]
+    for i in 0usize..12usize {
+        Vec.push(inout out, std_lengths[i])
+    }
+
+    // directory_entry_format_count = 1: (DW_LNCT_path, DW_FORM_string)
+    Vec.push(inout out, 1u8)
+    leb128.encode_u32(DW_LNCT_PATH, inout out)
+    leb128.encode_u32(DW_FORM_STRING, inout out)
+    leb128.encode_u64(u64.from(Vec.len(ftab.dirs)), inout out)
+    for i in 0usize..Vec.len(ftab.dirs) {
+        push_cstr(inout out, String.as_str(ftab.dirs[i]))
+    }
+
+    // file_name_entry_format_count = 2: (DW_LNCT_path, DW_FORM_string), (DW_LNCT_directory_index, DW_FORM_udata)
+    Vec.push(inout out, 2u8)
+    leb128.encode_u32(DW_LNCT_PATH, inout out)
+    leb128.encode_u32(DW_FORM_STRING, inout out)
+    leb128.encode_u32(DW_LNCT_DIRECTORY_INDEX, inout out)
+    leb128.encode_u32(DW_FORM_UDATA, inout out)
+    leb128.encode_u64(u64.from(Vec.len(ftab.files)), inout out)
+    for i in 0usize..Vec.len(ftab.files) {
+        push_cstr(inout out, String.as_str(ftab.files[i].name))
+        leb128.encode_u32(ftab.files[i].dir_idx, inout out)
+    }
+
+    let hdr_len_u64 = u64.from(Vec.len(out) - hdr_start)
+    if hdr_len_u64 > MAX_U32_U64 {
+        return Option.[Vec[u8]].None
+    }
+    patch_u32(inout out, hdr_len_pos, u32.trunc(hdr_len_u64))
+
+    for fi in 0usize..Vec.len(funcs) {
+        let code_start = funcs[fi].code_start
+        let code_end = funcs[fi].code_end
+        if code_end <= code_start {
+            continue
+        }
+        let decl_span = funcs[fi].decl_span
+        let raw_n = Vec.len(funcs[fi].lines)
+        var rows = Vec.[ResolvedLineRow].with_capacity(raw_n + 2usize)
+        for li in 0usize..raw_n {
+            let raw = funcs[fi].lines[li]
+            if (raw.code_offset < code_start) or (raw.code_offset >= code_end) {
+                continue
+            }
+            let use_raw_span = raw.span.file_id != source.INVALID_FILE
+            let fid = if use_raw_span { raw.span.file_id } else { decl_span.file_id }
+            let lc = if use_raw_span { source.line_col(sm, raw.span) } else { source.line_col(sm, decl_span) }
+            let fidx = ftab_lookup(ftab, fid)
+            let line = if lc.line == 0u32 { 1u32 } else { lc.line }
+            let col = if lc.col == 0u32 { 1u32 } else { lc.col }
+
+            let rn = Vec.len(rows)
+            if rn > 0usize {
+                let prev = rows[rn - 1usize]
+                if raw.code_offset < prev.code_offset {
+                    continue
+                }
+                if raw.code_offset == prev.code_offset {
+                    rows[rn - 1usize] = ResolvedLineRow.{
+                        code_offset: prev.code_offset,
+                        file_idx: fidx,
+                        line: line,
+                        col: col,
+                        is_stmt: prev.is_stmt or raw.is_stmt,
+                        prologue_end: prev.prologue_end or raw.prologue_end,
+                    }
+                    continue
+                }
+                if (prev.file_idx == fidx) and (prev.line == line) and (!raw.prologue_end) {
+                    continue
+                }
+            }
+            Vec.push(
+                inout rows,
+                ResolvedLineRow.{
+                    code_offset: raw.code_offset,
+                    file_idx: fidx,
+                    line: line,
+                    col: col,
+                    is_stmt: raw.is_stmt,
+                    prologue_end: raw.prologue_end,
+                },
+            )
+        }
+        if Vec.len(rows) == 0usize {
+            let lc = source.line_col(sm, decl_span)
+            Vec.push(
+                inout rows,
+                ResolvedLineRow.{
+                    code_offset: code_start,
+                    file_idx: ftab_lookup(ftab, decl_span.file_id),
+                    line: if lc.line == 0u32 { 1u32 } else { lc.line },
+                    col: if lc.col == 0u32 { 1u32 } else { lc.col },
+                    is_stmt: true,
+                    prologue_end: false,
+                },
+            )
+        }
+
+        // Start a contiguous line sequence for this function.
+        // Initial DWARF state machine registers after reset: address=0, file=1, line=1, col=0, is_stmt=1.
+        var cur_addr = text_vaddr + u64.from(rows[0usize].code_offset)
+        var cur_file: u32 = 1u32
+        var cur_line: u32 = 1u32
+        var cur_col: u32 = 0u32
+        var cur_is_stmt = true
+
+        // DW_LNE_set_address(cur_addr)
+        Vec.push(inout out, 0u8)
+        leb128.encode_u32(9u32, inout out)
+        Vec.push(inout out, DW_LNE_SET_ADDRESS)
+        push_u64(inout out, cur_addr)
+
+        for ri in 0usize..Vec.len(rows) {
+            let row = rows[ri]
+            let target_addr = text_vaddr + u64.from(row.code_offset)
+            if target_addr > cur_addr {
+                Vec.push(inout out, DW_LNS_ADVANCE_PC)
+                leb128.encode_u64(target_addr - cur_addr, inout out)
+                cur_addr = target_addr
+            }
+            if row.file_idx != cur_file {
+                Vec.push(inout out, DW_LNS_SET_FILE)
+                leb128.encode_u32(row.file_idx, inout out)
+                cur_file = row.file_idx
+            }
+            if row.line != cur_line {
+                Vec.push(inout out, DW_LNS_ADVANCE_LINE)
+                leb128.encode_i64(i64.from(row.line) - i64.from(cur_line), inout out)
+                cur_line = row.line
+            }
+            if row.col != cur_col {
+                Vec.push(inout out, DW_LNS_SET_COLUMN)
+                leb128.encode_u32(row.col, inout out)
+                cur_col = row.col
+            }
+            if row.is_stmt != cur_is_stmt {
+                Vec.push(inout out, DW_LNS_NEGATE_STMT)
+                cur_is_stmt = row.is_stmt
+            }
+            if row.prologue_end {
+                Vec.push(inout out, DW_LNS_SET_PROLOGUE_END)
+            }
+            Vec.push(inout out, DW_LNS_COPY)
+        }
+
+        let end_addr = text_vaddr + u64.from(code_end)
+        if end_addr > cur_addr {
+            Vec.push(inout out, DW_LNS_ADVANCE_PC)
+            leb128.encode_u64(end_addr - cur_addr, inout out)
+        }
+        // DW_LNE_end_sequence
+        Vec.push(inout out, 0u8)
+        leb128.encode_u32(1u32, inout out)
+        Vec.push(inout out, DW_LNE_END_SEQUENCE)
+    }
+
+    let line_unit_len_u64 = u64.from(Vec.len(out) - (unit_len_pos + 4usize))
+    if line_unit_len_u64 > MAX_DWARF32_UNIT_LEN {
+        return Option.[Vec[u8]].None
+    }
+    patch_u32(inout out, unit_len_pos, u32.trunc(line_unit_len_u64))
+    Option.[Vec[u8]].Some(move out)
+}
+
+struct TypeDieEmitter {
+    i8_off: u32,
+    i16_off: u32,
+    i32_off: u32,
+    i64_off: u32,
+    isize_off: u32,
+    u8_off: u32,
+    u16_off: u32,
+    u32_off: u32,
+    u64_off: u32,
+    usize_off: u32,
+    f32_off: u32,
+    f64_off: u32,
+    bool_off: u32,
+    ptr_off: u32,
+    str_off: u32,
+    overflow: bool,
+    emitted_offs: Vec[u32],
+    in_progress: Vec[u8],
+}
+
+fn new_type_die_emitter(type_count: u32) -> TypeDieEmitter needs Alloc {
+    let n = usize.from(type_count)
+    var emitted = Vec.[u32].with_capacity(n)
+    Vec.resize(inout emitted, n, 0u32)
+    var prog = Vec.[u8].with_capacity(n)
+    Vec.resize(inout prog, n, 0u8)
+    TypeDieEmitter.{
+        i8_off: 0u32,
+        i16_off: 0u32,
+        i32_off: 0u32,
+        i64_off: 0u32,
+        isize_off: 0u32,
+        u8_off: 0u32,
+        u16_off: 0u32,
+        u32_off: 0u32,
+        u64_off: 0u32,
+        usize_off: 0u32,
+        f32_off: 0u32,
+        f64_off: 0u32,
+        bool_off: 0u32,
+        ptr_off: 0u32,
+        str_off: 0u32,
+        overflow: false,
+        emitted_offs: move emitted,
+        in_progress: move prog,
+    }
+}
+
+fn cur_die_off(inout te: TypeDieEmitter, in dinfo: Vec[u8]) -> u32 {
+    let cur = u64.from(Vec.len(dinfo))
+    if cur > MAX_U32_U64 {
+        te.overflow = true
+        return 0u32
+    }
+    u32.trunc(cur)
+}
+
+fn emit_base_type(
+    inout te: TypeDieEmitter,
+    inout dinfo: Vec[u8],
+    inout strtab: DebugStrTable,
+    name: Str,
+    enc: u8,
+    sz: u8,
+) -> u32 needs Alloc {
+    let off = cur_die_off(inout te, dinfo)
+    leb128.encode_u32(ABBREV_BASE_TYPE, inout dinfo)
+    push_u32(inout dinfo, intern_debug_str(inout strtab, name))
+    Vec.push(inout dinfo, enc)
+    Vec.push(inout dinfo, sz)
+    off
+}
+
+fn emit_member_die(
+    inout dinfo: Vec[u8],
+    inout strtab: DebugStrTable,
+    name: Str,
+    type_off: u32,
+    byte_off: u64,
+) needs Alloc {
+    leb128.encode_u32(ABBREV_MEMBER, inout dinfo)
+    push_u32(inout dinfo, intern_debug_str(inout strtab, name))
+    push_u32(inout dinfo, type_off)
+    leb128.encode_u64(byte_off, inout dinfo)
+}
+
+fn emit_primitive_types(inout te: TypeDieEmitter, inout dinfo: Vec[u8], inout strtab: DebugStrTable) needs Alloc {
+    let i8_off = emit_base_type(inout te, inout dinfo, inout strtab, "i8", DW_ATE_SIGNED, 1u8)
+    let i16_off = emit_base_type(inout te, inout dinfo, inout strtab, "i16", DW_ATE_SIGNED, 2u8)
+    let i32_off = emit_base_type(inout te, inout dinfo, inout strtab, "i32", DW_ATE_SIGNED, 4u8)
+    let i64_off = emit_base_type(inout te, inout dinfo, inout strtab, "i64", DW_ATE_SIGNED, 8u8)
+    let isize_off = emit_base_type(inout te, inout dinfo, inout strtab, "isize", DW_ATE_SIGNED, 8u8)
+    let u8_off = emit_base_type(inout te, inout dinfo, inout strtab, "u8", DW_ATE_UNSIGNED, 1u8)
+    let u16_off = emit_base_type(inout te, inout dinfo, inout strtab, "u16", DW_ATE_UNSIGNED, 2u8)
+    let u32_off = emit_base_type(inout te, inout dinfo, inout strtab, "u32", DW_ATE_UNSIGNED, 4u8)
+    let u64_off = emit_base_type(inout te, inout dinfo, inout strtab, "u64", DW_ATE_UNSIGNED, 8u8)
+    let usize_off = emit_base_type(inout te, inout dinfo, inout strtab, "usize", DW_ATE_UNSIGNED, 8u8)
+    let f32_off = emit_base_type(inout te, inout dinfo, inout strtab, "f32", DW_ATE_FLOAT, 4u8)
+    let f64_off = emit_base_type(inout te, inout dinfo, inout strtab, "f64", DW_ATE_FLOAT, 8u8)
+    let bool_off = emit_base_type(inout te, inout dinfo, inout strtab, "bool", DW_ATE_BOOLEAN, 1u8)
+
+    let ptr_off = cur_die_off(inout te, dinfo)
+    leb128.encode_u32(ABBREV_POINTER_TYPE, inout dinfo)
+    Vec.push(inout dinfo, 8u8)
+
+    // Fat-pointer struct for Str and view slices.
+    let str_off = cur_die_off(inout te, dinfo)
+    leb128.encode_u32(ABBREV_STRUCT_TYPE, inout dinfo)
+    push_u32(inout dinfo, intern_debug_str(inout strtab, "Str"))
+    leb128.encode_u64(16u64, inout dinfo)
+    emit_member_die(inout dinfo, inout strtab, "ptr", ptr_off, 0u64)
+    emit_member_die(inout dinfo, inout strtab, "len", usize_off, 8u64)
+    Vec.push(inout dinfo, 0u8)
+
+    te.i8_off = i8_off
+    te.i16_off = i16_off
+    te.i32_off = i32_off
+    te.i64_off = i64_off
+    te.isize_off = isize_off
+    te.u8_off = u8_off
+    te.u16_off = u16_off
+    te.u32_off = u32_off
+    te.u64_off = u64_off
+    te.usize_off = usize_off
+    te.f32_off = f32_off
+    te.f64_off = f64_off
+    te.bool_off = bool_off
+    te.ptr_off = ptr_off
+    te.str_off = str_off
+}
+
+@flat
+struct MemberDesc {
+    name_sym: u32,
+    type_off: u32,
+    byte_off: u64,
+}
+
+fn emit_opaque_aggregate(
+    inout te: TypeDieEmitter,
+    inout dinfo: Vec[u8],
+    inout strtab: DebugStrTable,
+    in tp: types.TypePool,
+    u: u32,
+    fallback_name: Str,
+) -> u32 needs Alloc {
+    let ui = usize.from(u)
+    if (ui < Vec.len(te.emitted_offs)) and (te.emitted_offs[ui] != 0u32) {
+        return te.emitted_offs[ui]
+    }
+    let lay = types.layout_of(tp, u)
+    let sz = if lay.valid and (lay.size > 0u64) { lay.size } else { 8u64 }
+    let off = cur_die_off(inout te, dinfo)
+    leb128.encode_u32(ABBREV_STRUCT_OPAQUE, inout dinfo)
+    push_u32(inout dinfo, intern_debug_str(inout strtab, fallback_name))
+    leb128.encode_u64(sz, inout dinfo)
+    if ui < Vec.len(te.emitted_offs) {
+        te.emitted_offs[ui] = off
+    }
+    off
+}
+
+fn ensure_struct_die(
+    inout te: TypeDieEmitter,
+    inout dinfo: Vec[u8],
+    inout strtab: DebugStrTable,
+    in tp: types.TypePool,
+    in strings: intern.StringInterner,
+    u: u32,
+) -> u32 needs Alloc {
+    let ui = usize.from(u)
+    if ui < Vec.len(te.emitted_offs) {
+        if te.emitted_offs[ui] != 0u32 {
+            return te.emitted_offs[ui]
+        }
+        if te.in_progress[ui] != 0u8 {
+            return te.ptr_off
+        }
+        te.in_progress[ui] = 1u8
+    }
+
+    let sp = usize.from(types.payload_of(tp, u))
+    let sl = types.struct_layout_of(tp, u)
+    let sname_sym = tp.structs[sp].name
+    let sname = if sname_sym != intern.INVALID_SYM { intern.get(strings, sname_sym) } else { "struct" }
+    let is_union = tp.structs[sp].is_union
+    let byte_size = if sl.valid and (sl.size > 0u64) { sl.size } else { 1u64 }
+
+    var members = Vec.[MemberDesc].new()
+    let fcount = Vec.len(tp.structs[sp].fields)
+    if sl.valid and (fcount == Vec.len(sl.fields)) {
+        for i in 0usize..fcount {
+            let fty = tp.structs[sp].fields[i].ty
+            let fk = types.kind_of(tp, fty)
+            if (fk == types.TK_UNIT) or (fk == types.TK_NEVER) or (fk == types.TK_ERROR) {
+                continue
+            }
+            let ftype_off = ensure_type_die(inout te, inout dinfo, inout strtab, tp, strings, fty)
+            let foff = if is_union { 0u64 } else { sl.fields[i].byte_offset }
+            Vec.push(
+                inout members,
+                MemberDesc.{
+                    name_sym: tp.structs[sp].fields[i].name,
+                    type_off: ftype_off,
+                    byte_off: foff,
+                },
+            )
+        }
+    }
+
+    let off = cur_die_off(inout te, dinfo)
+    if Vec.len(members) == 0usize {
+        leb128.encode_u32(if is_union { ABBREV_UNION_OPAQUE } else { ABBREV_STRUCT_OPAQUE }, inout dinfo)
+        push_u32(inout dinfo, intern_debug_str(inout strtab, sname))
+        leb128.encode_u64(byte_size, inout dinfo)
+    } else {
+        leb128.encode_u32(if is_union { ABBREV_UNION_TYPE } else { ABBREV_STRUCT_TYPE }, inout dinfo)
+        push_u32(inout dinfo, intern_debug_str(inout strtab, sname))
+        leb128.encode_u64(byte_size, inout dinfo)
+        for i in 0usize..Vec.len(members) {
+            let m = members[i]
+            let mname = if m.name_sym != intern.INVALID_SYM { intern.get(strings, m.name_sym) } else { "field" }
+            emit_member_die(inout dinfo, inout strtab, mname, m.type_off, m.byte_off)
+        }
+        Vec.push(inout dinfo, 0u8)
+    }
+
+    if ui < Vec.len(te.emitted_offs) {
+        te.in_progress[ui] = 0u8
+        te.emitted_offs[ui] = off
+    }
+    off
+}
+
+fn ensure_type_die(
+    inout te: TypeDieEmitter,
+    inout dinfo: Vec[u8],
+    inout strtab: DebugStrTable,
+    in tp: types.TypePool,
+    in strings: intern.StringInterner,
+    ty: u32,
+) -> u32 needs Alloc {
+    let u = types.unwrap_distinct(tp, ty)
+    let k = types.kind_of(tp, u)
+    if k == types.TK_I8 { return te.i8_off }
+    if (k == types.TK_I16) or (k == types.TK_I16_LE) or (k == types.TK_I16_BE) { return te.i16_off }
+    if (k == types.TK_I32) or (k == types.TK_I32_LE) or (k == types.TK_I32_BE) { return te.i32_off }
+    if (k == types.TK_I64) or (k == types.TK_I64_LE) or (k == types.TK_I64_BE) { return te.i64_off }
+    if k == types.TK_ISIZE { return te.isize_off }
+    if k == types.TK_U8 { return te.u8_off }
+    if (k == types.TK_U16) or (k == types.TK_U16_LE) or (k == types.TK_U16_BE) { return te.u16_off }
+    if (k == types.TK_U32) or (k == types.TK_U32_LE) or (k == types.TK_U32_BE) { return te.u32_off }
+    if (k == types.TK_U64) or (k == types.TK_U64_LE) or (k == types.TK_U64_BE) { return te.u64_off }
+    if k == types.TK_USIZE { return te.usize_off }
+    if k == types.TK_F32 { return te.f32_off }
+    if k == types.TK_F64 { return te.f64_off }
+    if k == types.TK_BOOL { return te.bool_off }
+    if (k == types.TK_CPTR) or (k == types.TK_CSTR) or (k == types.TK_CFN) or
+        (k == types.TK_SCOPE_HANDLE) or (k == types.TK_TASK) {
+        return te.ptr_off
+    }
+    if (k == types.TK_STR) or (k == types.TK_VIEW_SLICE) { return te.str_off }
+    if k == types.TK_ENUM {
+        if !types.enum_has_payload(tp, u) {
+            let ep = usize.from(types.payload_of(tp, u))
+            return if tp.enums[ep].is_open_extern_c { te.i32_off } else { te.u32_off }
+        }
+        return emit_opaque_aggregate(inout te, inout dinfo, inout strtab, tp, u, "enum")
+    }
+    if k == types.TK_STRUCT {
+        return ensure_struct_die(inout te, inout dinfo, inout strtab, tp, strings, u)
+    }
+    emit_opaque_aggregate(inout te, inout dinfo, inout strtab, tp, u, "value")
+}
+
+// Encodes DWARF v5 sections and ELF .symtab function symbols for a native ELF64 executable.
+pub fn encode_dwarf5(
+    primary_file: u32,
+    entry_stub_start: u32,
+    entry_stub_end: u32,
+    in funcs: Vec[DwarfFuncInfo],
+    in sm: source.SourceMap,
+    in tp: types.TypePool,
+    in strings: intern.StringInterner,
+    text_vaddr: u64,
+) -> Option[obj_formats.ElfDebugSections] needs Alloc {
+    var strtab = new_debug_str_table()
+    var ftab = new_file_table(source.file_count(sm))
+
+    // Register primary source file at index 0 (DWARF v5: file_names[0] matches DW_AT_name,
+    // directories[0] matches DW_AT_comp_dir).
+    let _ = ftab_intern_file(inout ftab, primary_file, sm)
+    for fi in 0usize..Vec.len(funcs) {
+        if funcs[fi].decl_span.file_id != source.INVALID_FILE {
+            let _ = ftab_intern_file(inout ftab, funcs[fi].decl_span.file_id, sm)
+        }
+        for li in 0usize..Vec.len(funcs[fi].lines) {
+            let lfid = funcs[fi].lines[li].span.file_id
+            if lfid != source.INVALID_FILE {
+                let _ = ftab_intern_file(inout ftab, lfid, sm)
+            }
+        }
+        for vi in 0usize..Vec.len(funcs[fi].vars) {
+            let vfid = funcs[fi].vars[vi].span.file_id
+            if vfid != source.INVALID_FILE {
+                let _ = ftab_intern_file(inout ftab, vfid, sm)
+            }
+        }
+    }
+
+    var has_cu_range = false
+    var cu_low_pc: u64 = 0xFFFFFFFFFFFFFFFFu64
+    var cu_high_pc: u64 = 0u64
+    for fi in 0usize..Vec.len(funcs) {
+        let cs = funcs[fi].code_start
+        let ce = funcs[fi].code_end
+        if ce <= cs {
+            continue
+        }
+        let lo = text_vaddr + u64.from(cs)
+        let hi = text_vaddr + u64.from(ce)
+        if (!has_cu_range) or (lo < cu_low_pc) {
+            cu_low_pc = lo
+        }
+        if (!has_cu_range) or (hi > cu_high_pc) {
+            cu_high_pc = hi
+        }
+        has_cu_range = true
+    }
+    if (!has_cu_range) or (cu_high_pc <= cu_low_pc) {
+        cu_low_pc = text_vaddr
+        cu_high_pc = text_vaddr + 1u64
+    }
+
+    let debug_abbrev = build_debug_abbrev()
+    let debug_line = match build_debug_line(funcs, ftab, sm, text_vaddr) {
+        .Some(b) => move b,
+        .None => { return Option.[obj_formats.ElfDebugSections].None }
+    }
+
+    // Build .debug_info (DWARF v5 32-bit Compile Unit).
+    var dinfo = Vec.[u8].with_capacity(1024usize)
+
+    // 12-byte DWARF v5 CU header: unit_length (4), version (2), unit_type (1), address_size (1), abbrev_offset (4).
+    let cu_len_pos = Vec.len(dinfo)
+    push_u32(inout dinfo, 0u32)
+    push_u16(inout dinfo, 5u16)
+    Vec.push(inout dinfo, DW_UT_COMPILE)
+    Vec.push(inout dinfo, 8u8)
+    push_u32(inout dinfo, 0u32)
+
+    // DW_TAG_compile_unit
+    leb128.encode_u32(ABBREV_COMPILE_UNIT, inout dinfo)
+    push_u32(inout dinfo, intern_debug_str(inout strtab, "stria"))
+    push_u16(inout dinfo, DW_LANG_C11)
+    push_u32(inout dinfo, intern_debug_str(inout strtab, String.as_str(ftab.files[0usize].name)))
+    push_u32(inout dinfo, intern_debug_str(inout strtab, String.as_str(ftab.dirs[0usize])))
+    push_u64(inout dinfo, cu_low_pc)
+    leb128.encode_u64(cu_high_pc - cu_low_pc, inout dinfo)
+    push_u32(inout dinfo, 0u32) // DW_AT_stmt_list = 0
+
+    var te = new_type_die_emitter(types.count(tp))
+    emit_primitive_types(inout te, inout dinfo, inout strtab)
+
+    // Pre-emit any struct or aggregate types referenced by signatures or locals before subprograms.
+    for fi in 0usize..Vec.len(funcs) {
+        if funcs[fi].code_end <= funcs[fi].code_start {
+            continue
+        }
+        if funcs[fi].has_return_type {
+            let _ = ensure_type_die(inout te, inout dinfo, inout strtab, tp, strings, funcs[fi].return_type)
+        }
+        for vi in 0usize..Vec.len(funcs[fi].vars) {
+            let vty = funcs[fi].vars[vi].ty
+            let vk = types.kind_of(tp, vty)
+            if (vk != types.TK_UNIT) and (vk != types.TK_NEVER) and (vk != types.TK_ERROR) {
+                let _ = ensure_type_die(inout te, inout dinfo, inout strtab, tp, strings, vty)
+            }
+        }
+    }
+
+    var loc_expr = Vec.[u8].with_capacity(16usize)
+    for fi in 0usize..Vec.len(funcs) {
+        let cs = funcs[fi].code_start
+        let ce = funcs[fi].code_end
+        if ce <= cs {
+            continue
+        }
+        let decl_span = funcs[fi].decl_span
+        let fn_file_idx = ftab_lookup(ftab, decl_span.file_id)
+        let fn_lc = source.line_col(sm, decl_span)
+        let fn_line = if fn_lc.line == 0u32 { 1u32 } else { fn_lc.line }
+        let fn_low_pc = text_vaddr + u64.from(cs)
+        let fn_size = u64.from(ce - cs)
+        let fn_name_off = intern_debug_str(inout strtab, String.as_str(funcs[fi].name))
+
+        let ext_flag: u8 = if funcs[fi].is_global { 1u8 } else { 0u8 }
+        if funcs[fi].has_return_type {
+            let ret_type_off = ensure_type_die(inout te, inout dinfo, inout strtab, tp, strings, funcs[fi].return_type)
+            leb128.encode_u32(ABBREV_SUBPROGRAM_TYPED, inout dinfo)
+            push_u32(inout dinfo, fn_name_off)
+            leb128.encode_u32(fn_file_idx, inout dinfo)
+            leb128.encode_u32(fn_line, inout dinfo)
+            push_u64(inout dinfo, fn_low_pc)
+            leb128.encode_u64(fn_size, inout dinfo)
+            // DW_AT_frame_base = [DW_OP_reg6] (rbp)
+            leb128.encode_u32(1u32, inout dinfo)
+            Vec.push(inout dinfo, DW_OP_REG6)
+            push_u32(inout dinfo, ret_type_off)
+            Vec.push(inout dinfo, ext_flag)
+        } else {
+            leb128.encode_u32(ABBREV_SUBPROGRAM_VOID, inout dinfo)
+            push_u32(inout dinfo, fn_name_off)
+            leb128.encode_u32(fn_file_idx, inout dinfo)
+            leb128.encode_u32(fn_line, inout dinfo)
+            push_u64(inout dinfo, fn_low_pc)
+            leb128.encode_u64(fn_size, inout dinfo)
+            leb128.encode_u32(1u32, inout dinfo)
+            Vec.push(inout dinfo, DW_OP_REG6)
+            Vec.push(inout dinfo, ext_flag)
+        }
+
+        for vi in 0usize..Vec.len(funcs[fi].vars) {
+            let vname = String.as_str(funcs[fi].vars[vi].name)
+            let rbp_off = funcs[fi].vars[vi].rbp_offset
+            if (Slice.len(vname) == 0usize) or (rbp_off == 0) {
+                continue
+            }
+            let vty = funcs[fi].vars[vi].ty
+            let vk = types.kind_of(tp, vty)
+            if (vk == types.TK_UNIT) or (vk == types.TK_NEVER) or (vk == types.TK_ERROR) {
+                continue
+            }
+            let vtype_off = ensure_type_die(inout te, inout dinfo, inout strtab, tp, strings, vty)
+            let vspan = funcs[fi].vars[vi].span
+            let has_vspan = vspan.file_id != source.INVALID_FILE
+            let vfid = if has_vspan { vspan.file_id } else { decl_span.file_id }
+            let vfile_idx = ftab_lookup(ftab, vfid)
+            let vlc = if has_vspan { source.line_col(sm, vspan) } else { fn_lc }
+            let vline = if vlc.line == 0u32 { fn_line } else { vlc.line }
+
+            Vec.clear(inout loc_expr)
+            Vec.push(inout loc_expr, DW_OP_FBREG)
+            leb128.encode_i64(i64.from(rbp_off), inout loc_expr)
+            if funcs[fi].vars[vi].is_ptr {
+                Vec.push(inout loc_expr, DW_OP_DEREF)
+            }
+
+            let abbrev = if funcs[fi].vars[vi].is_param { ABBREV_FORMAL_PARAM } else { ABBREV_VARIABLE }
+            leb128.encode_u32(abbrev, inout dinfo)
+            push_u32(inout dinfo, intern_debug_str(inout strtab, vname))
+            leb128.encode_u32(vfile_idx, inout dinfo)
+            leb128.encode_u32(vline, inout dinfo)
+            push_u32(inout dinfo, vtype_off)
+            leb128.encode_u64(u64.from(Vec.len(loc_expr)), inout dinfo)
+            Vec.extend_from_slice(inout dinfo, Vec.as_slice(loc_expr))
+        }
+
+        Vec.push(inout dinfo, 0u8) // End children of DW_TAG_subprogram.
+    }
+
+    Vec.push(inout dinfo, 0u8) // End children of DW_TAG_compile_unit.
+    let cu_len_u64 = u64.from(Vec.len(dinfo) - (cu_len_pos + 4usize))
+    if (cu_len_u64 > MAX_DWARF32_UNIT_LEN) or te.overflow or strtab.overflow or (u64.from(Vec.len(strtab.bytes)) > MAX_U32_U64) {
+        return Option.[obj_formats.ElfDebugSections].None
+    }
+    patch_u32(inout dinfo, cu_len_pos, u32.trunc(cu_len_u64))
+
+    // Populate ELF .symtab function symbols (_start + all emitted functions).
+    var func_symbols = Vec.[obj_formats.ElfFuncSymbol].with_capacity(Vec.len(funcs) + 1usize)
+    if entry_stub_end > entry_stub_start {
+        Vec.push(
+            inout func_symbols,
+            obj_formats.ElfFuncSymbol.{
+                name: String.from_str("_start"),
+                text_offset: entry_stub_start,
+                size: entry_stub_end - entry_stub_start,
+                is_global: true,
+            },
+        )
+    }
+    for fi in 0usize..Vec.len(funcs) {
+        let cs = funcs[fi].code_start
+        let ce = funcs[fi].code_end
+        let fname = String.as_str(funcs[fi].name)
+        if (ce <= cs) or (Slice.len(fname) == 0usize) {
+            continue
+        }
+        Vec.push(
+            inout func_symbols,
+            obj_formats.ElfFuncSymbol.{
+                name: String.from_str(fname),
+                text_offset: cs,
+                size: ce - cs,
+                is_global: funcs[fi].is_global,
+            },
+        )
+    }
+
+    var debug_str = Vec.[u8].with_capacity(Vec.len(strtab.bytes))
+    Vec.extend_from_slice(inout debug_str, Vec.as_slice(strtab.bytes))
+
+    Option.[obj_formats.ElfDebugSections].Some(
+        obj_formats.ElfDebugSections.{
+            debug_info: move dinfo,
+            debug_abbrev: move debug_abbrev,
+            debug_line: move debug_line,
+            debug_str: move debug_str,
+            func_symbols: move func_symbols,
+        },
+    )
+}
+
+// Builds ELF64 function symbol table metadata without emitting DWARF sections.
+pub fn encode_symtab_only(
+    entry_stub_start: u32,
+    entry_stub_end: u32,
+    in funcs: Vec[DwarfFuncInfo],
+) -> obj_formats.ElfDebugSections needs Alloc {
+    var func_symbols = Vec.[obj_formats.ElfFuncSymbol].with_capacity(Vec.len(funcs) + 1usize)
+    if entry_stub_end > entry_stub_start {
+        Vec.push(
+            inout func_symbols,
+            obj_formats.ElfFuncSymbol.{
+                name: String.from_str("_start"),
+                text_offset: entry_stub_start,
+                size: entry_stub_end - entry_stub_start,
+                is_global: true,
+            },
+        )
+    }
+    for fi in 0usize..Vec.len(funcs) {
+        let cs = funcs[fi].code_start
+        let ce = funcs[fi].code_end
+        let fname = String.as_str(funcs[fi].name)
+        if (ce <= cs) or (Slice.len(fname) == 0usize) {
+            continue
+        }
+        Vec.push(
+            inout func_symbols,
+            obj_formats.ElfFuncSymbol.{
+                name: String.from_str(fname),
+                text_offset: cs,
+                size: ce - cs,
+                is_global: funcs[fi].is_global,
+            },
+        )
+    }
+    obj_formats.ElfDebugSections.{
+        debug_info: Vec.[u8].new(),
+        debug_abbrev: Vec.[u8].new(),
+        debug_line: Vec.[u8].new(),
+        debug_str: Vec.[u8].new(),
+        func_symbols: move func_symbols,
+    }
+}
+
+test "dwarf5 encoder produces valid v5 headers and leb128 payloads" {
+    var sm = source.new()
+    let fid = source.add_file_str(inout sm, "/tmp/demo/main.stria", "fn main() -> i32 {\n    let x: i32 = 42\n    x\n}\n")
+    let tp = types.new()
+    let strings = intern.new()
+
+    var vars = Vec.[DwarfVarInfo].new()
+    Vec.push(
+        inout vars,
+        DwarfVarInfo.{
+            name: String.from_str("x"),
+            ty: types.TY_I32,
+            span: source.span_new(fid, 23u32, 1u32),
+            rbp_offset: -8,
+            is_param: false,
+            is_ptr: false,
+        },
+    )
+    var lines = Vec.[DwarfLineEntry].new()
+    Vec.push(
+        inout lines,
+        DwarfLineEntry.{
+            code_offset: 16u32,
+            span: source.span_new(fid, 0u32, 2u32),
+            is_stmt: true,
+            prologue_end: false,
+        },
+    )
+    Vec.push(
+        inout lines,
+        DwarfLineEntry.{
+            code_offset: 24u32,
+            span: source.span_new(fid, 23u32, 3u32),
+            is_stmt: true,
+            prologue_end: true,
+        },
+    )
+    var funcs = Vec.[DwarfFuncInfo].new()
+    Vec.push(
+        inout funcs,
+        DwarfFuncInfo.{
+            name: String.from_str("main"),
+            decl_span: source.span_new(fid, 0u32, 2u32),
+            code_start: 16u32,
+            code_end: 40u32,
+            return_type: types.TY_I32,
+            has_return_type: true,
+            is_global: true,
+            vars: move vars,
+            lines: move lines,
+        },
+    )
+
+    let secs = match encode_dwarf5(fid, 0u32, 16u32, funcs, sm, tp, strings, 0x4000F0u64) {
+        .Some(s) => move s,
+        .None => {
+            assert(false)
+            obj_formats.empty_elf_debug_sections()
+        }
+    }
+    assert(Vec.len(secs.debug_info) > 12usize)
+    assert((secs.debug_info[4usize] == 5u8) and (secs.debug_info[5usize] == 0u8))
+    assert((secs.debug_info[6usize] == DW_UT_COMPILE) and (secs.debug_info[7usize] == 8u8))
+    assert(Vec.len(secs.debug_line) > 12usize)
+    assert((secs.debug_line[4usize] == 5u8) and (secs.debug_line[5usize] == 0u8))
+    assert((secs.debug_line[6usize] == 8u8) and (secs.debug_line[7usize] == 0u8))
+    assert(Vec.len(secs.debug_abbrev) > 10usize)
+    assert(Vec.len(secs.debug_str) > 10usize)
+    assert(Vec.len(secs.func_symbols) == 2usize)
+}

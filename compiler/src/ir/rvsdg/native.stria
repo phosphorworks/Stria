@@ -1,0 +1,879 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Native optimization facade, x86-64 parallel-move and LEA helpers, and inline unit tests.
+
+module ir/rvsdg/native
+
+import backend/native/bce as native_bce
+import backend/native/common as native_common
+import backend/native/gvn as native_gvn
+import backend/native/inline as native_inline
+import backend/native/loop_opt as native_loop_opt
+import backend/native/sroa as native_sroa
+import backend/native/vdso as native_vdso
+import backend/native/x86_64
+import frontend/ast
+import frontend/intern
+import frontend/token
+import frontend/types
+import sema/sema
+
+// Public constants re-exported from native_* modules for external callers.
+pub const REG_NONE: u8 = native_common.REG_NONE
+
+pub const BSS_SLAB_BYTES: u64 = native_vdso.BSS_SLAB_BYTES
+pub const BSS_AUXV_PAGESZ_OFF: u32 = native_vdso.BSS_AUXV_PAGESZ_OFF
+pub const BSS_AUXV_HWCAP_OFF: u32 = native_vdso.BSS_AUXV_HWCAP_OFF
+pub const BSS_AUXV_HWCAP2_OFF: u32 = native_vdso.BSS_AUXV_HWCAP2_OFF
+pub const BSS_AUXV_VDSO_EHDR_OFF: u32 = native_vdso.BSS_AUXV_VDSO_EHDR_OFF
+pub const BSS_VDSO_CLOCK_GETTIME_OFF: u32 = native_vdso.BSS_VDSO_CLOCK_GETTIME_OFF
+pub const BSS_VDSO_GETTIMEOFDAY_OFF: u32 = native_vdso.BSS_VDSO_GETTIMEOFDAY_OFF
+pub const BSS_VDSO_GETCPU_OFF: u32 = native_vdso.BSS_VDSO_GETCPU_OFF
+pub const BSS_CPU_AVX2_FMA_OFF: u32 = native_vdso.BSS_CPU_AVX2_FMA_OFF
+pub const BSS_SIG_FLAGS_OFF: u32 = native_vdso.BSS_SIG_FLAGS_OFF
+pub const BSS_SIG_ACTIVE_OFF: u32 = native_vdso.BSS_SIG_ACTIVE_OFF
+pub const BSS_ALLOC_HOOK_OFF: u32 = native_vdso.BSS_ALLOC_HOOK_OFF
+pub const BSS_LARGE_FREE_OFF: u32 = native_vdso.BSS_LARGE_FREE_OFF
+pub const BSS_LARGE_CLASS_COUNTS_OFF: u32 = native_vdso.BSS_LARGE_CLASS_COUNTS_OFF
+pub const BSS_HEAP_LOCK_OFF: u32 = native_vdso.BSS_HEAP_LOCK_OFF
+pub const BSS_THREADS_ACTIVE_OFF: u32 = native_vdso.BSS_THREADS_ACTIVE_OFF
+pub const BSS_TCACHE_ENABLED_OFF: u32 = native_vdso.BSS_TCACHE_ENABLED_OFF
+pub const BSS_TCACHE_FALLBACK_TLS_OFF: u32 = native_vdso.BSS_TCACHE_FALLBACK_TLS_OFF
+pub const BSS_ALLOC_TLS_TABLE_OFF: u32 = native_vdso.BSS_ALLOC_TLS_TABLE_OFF
+pub const BSS_TOTAL_SIZE: u64 = native_vdso.BSS_TOTAL_SIZE
+pub const BSS_PAR_POOL_OFF: u32 = native_vdso.BSS_PAR_POOL_OFF
+pub const BSS_TASK_QUEUE_OFF: u32 = native_vdso.BSS_TASK_QUEUE_OFF
+pub const BSS_THREAD_TLS_TABLE_OFF: u32 = native_vdso.BSS_THREAD_TLS_TABLE_OFF
+pub const BSS_TCACHE_TABLE_OFF: u32 = native_vdso.BSS_TCACHE_TABLE_OFF
+pub const TCACHE_OFF_SELF: i32 = native_vdso.TCACHE_OFF_SELF
+pub const TCACHE_OFF_STATE: i32 = native_vdso.TCACHE_OFF_STATE
+pub const BSS_PAR_TOTAL_SIZE: u64 = native_vdso.BSS_PAR_TOTAL_SIZE
+pub const BSS_DEFAULT_RNG_STATE_OFF: u32 = native_vdso.BSS_DEFAULT_RNG_STATE_OFF
+pub const BSS_SCOPE_CANCEL_OFF: u32 = native_vdso.BSS_SCOPE_CANCEL_OFF
+pub const BSS_USER_CAP_BASE: u32 = native_vdso.BSS_USER_CAP_BASE
+
+pub const SYS_NR_GETTIMEOFDAY: u64 = native_vdso.SYS_NR_GETTIMEOFDAY
+pub const SYS_NR_CLOCK_GETTIME: u64 = native_vdso.SYS_NR_CLOCK_GETTIME
+pub const SYS_NR_GETCPU: u64 = native_vdso.SYS_NR_GETCPU
+
+pub const SROA_NONE: u8 = native_common.SROA_NONE
+pub const SROA_SLICE: u8 = native_common.SROA_SLICE
+pub const SROA_STRUCT: u8 = native_common.SROA_STRUCT
+pub const SROA_REF_VIEW: u8 = native_common.SROA_REF_VIEW
+pub const SROA_MAX_FIELDS: usize = native_common.SROA_MAX_FIELDS
+
+pub const MAX_INLINE_DEPTH: u8 = native_inline.MAX_INLINE_DEPTH
+pub const MAX_INLINE_RAW_NODES: u32 = native_inline.MAX_INLINE_RAW_NODES
+pub const MAX_INLINE_SINGLE_CALLER_NODES: u32 = native_inline.MAX_INLINE_SINGLE_CALLER_NODES
+pub const MAX_INLINE_EXPANDED_NODES: u32 = native_inline.MAX_INLINE_EXPANDED_NODES
+pub const MAX_INLINE_SINGLE_CALLER_EXPANDED: u32 = native_inline.MAX_INLINE_SINGLE_CALLER_EXPANDED
+
+pub const BCE_WINDOW: u8 = native_bce.BCE_WINDOW
+pub const BCE_EXACT_LEN: u8 = native_bce.BCE_EXACT_LEN
+pub const BCE_GE_LOCAL: u8 = native_bce.BCE_GE_LOCAL
+
+pub const UNROLL_NONE: u8 = native_loop_opt.UNROLL_NONE
+pub const UNROLL_2X: u8 = native_loop_opt.UNROLL_2X
+pub const UNROLL_4X: u8 = native_loop_opt.UNROLL_4X
+
+pub const VEC_KIND_NONE: u8 = native_loop_opt.VEC_KIND_NONE
+pub const VEC_KIND_MAP_BIN: u8 = native_loop_opt.VEC_KIND_MAP_BIN
+pub const VEC_KIND_MAP_SCALAR: u8 = native_loop_opt.VEC_KIND_MAP_SCALAR
+pub const VEC_KIND_MAP_AFFINE: u8 = native_loop_opt.VEC_KIND_MAP_AFFINE
+pub const VEC_KIND_REDUCE: u8 = native_loop_opt.VEC_KIND_REDUCE
+pub const VEC_KIND_REDUCE_U8_U64: u8 = native_loop_opt.VEC_KIND_REDUCE_U8_U64
+pub const VEC_KIND_COPY: u8 = native_loop_opt.VEC_KIND_COPY
+
+pub const VEC_OP_NONE: u8 = native_loop_opt.VEC_OP_NONE
+pub const VEC_OP_ADD: u8 = native_loop_opt.VEC_OP_ADD
+pub const VEC_OP_SUB: u8 = native_loop_opt.VEC_OP_SUB
+pub const VEC_OP_MUL: u8 = native_loop_opt.VEC_OP_MUL
+pub const VEC_OP_AND: u8 = native_loop_opt.VEC_OP_AND
+pub const VEC_OP_OR: u8 = native_loop_opt.VEC_OP_OR
+pub const VEC_OP_XOR: u8 = native_loop_opt.VEC_OP_XOR
+pub const VEC_OP_ADD_SAT_U8: u8 = native_loop_opt.VEC_OP_ADD_SAT_U8
+pub const VEC_OP_SUB_SAT_U8: u8 = native_loop_opt.VEC_OP_SUB_SAT_U8
+
+pub const GVN_KIND_NONE: u8 = native_gvn.GVN_KIND_NONE
+pub const GVN_KIND_BIN: u8 = native_gvn.GVN_KIND_BIN
+pub const GVN_KIND_UN: u8 = native_gvn.GVN_KIND_UN
+pub const GVN_KIND_FIELD: u8 = native_gvn.GVN_KIND_FIELD
+pub const GVN_KIND_LEN: u8 = native_gvn.GVN_KIND_LEN
+pub const GVN_KIND_INDEX: u8 = native_gvn.GVN_KIND_INDEX
+
+pub const GVN_OP_NONE: u8 = native_gvn.GVN_OP_NONE
+pub const GVN_OP_LOCAL: u8 = native_gvn.GVN_OP_LOCAL
+pub const GVN_OP_CONST: u8 = native_gvn.GVN_OP_CONST
+pub const GVN_OP_VN: u8 = native_gvn.GVN_OP_VN
+pub const GVN_OP_SYM: u8 = native_gvn.GVN_OP_SYM
+
+pub const GVN_HOLDER_LOCAL: u8 = native_gvn.GVN_HOLDER_LOCAL
+pub const GVN_HOLDER_SLOT: u8 = native_gvn.GVN_HOLDER_SLOT
+
+pub const DSE_KEEP: u8 = native_gvn.DSE_KEEP
+pub const DSE_SKIP_ALL: u8 = native_gvn.DSE_SKIP_ALL
+pub const DSE_EVAL_RHS_ONLY: u8 = native_gvn.DSE_EVAL_RHS_ONLY
+
+pub const MAX_CMOV_ARM_NODES: u32 = native_gvn.MAX_CMOV_ARM_NODES
+pub const MAX_CMOV_CHAIN_NODES: u32 = native_gvn.MAX_CMOV_CHAIN_NODES
+
+pub const INVALID_LAMBDA_ID: u32 = native_inline.INVALID_LAMBDA_ID
+
+// Public types re-exported from native_* modules for external callers.
+pub type Reachability = native_inline.Reachability
+pub type InlineAnalysis = native_inline.InlineAnalysis
+pub type CallerInlinePlan = native_inline.CallerInlinePlan
+pub type SroaAnalysis = native_sroa.SroaAnalysis
+pub type SroaScratch = native_sroa.SroaScratch
+pub type BceFact = native_bce.BceFact
+pub type BceState = native_bce.BceState
+pub type BceMark = native_bce.BceMark
+pub type CountedWhilePlan = native_loop_opt.CountedWhilePlan
+pub type IvSliceCand = native_loop_opt.IvSliceCand
+pub type VecLoopPlan = native_loop_opt.VecLoopPlan
+pub type VecTablePlan = native_loop_opt.VecTablePlan
+pub type GvnKey = native_gvn.GvnKey
+pub type GvnEntry = native_gvn.GvnEntry
+pub type GvnMark = native_gvn.GvnMark
+pub type GvnState = native_gvn.GvnState
+
+// ============================================================================
+// Public Re-Export Forwarders
+// ============================================================================
+
+pub fn is_slice_sroa_type(in pool: types.TypePool, ty: u32) -> bool {
+    native_common.is_slice_sroa_type(pool, ty)
+}
+
+pub fn is_struct_sroa_type(in pool: types.TypePool, ty: u32) -> bool {
+    native_common.is_struct_sroa_type(pool, ty)
+}
+
+pub fn struct_field_index_by_sym(in pool: types.TypePool, struct_ty: u32, fsym: u32) -> Option[usize] {
+    native_common.struct_field_index_by_sym(pool, struct_ty, fsym)
+}
+
+pub fn compute_reachability(in pool: ast.AstPool, in sr: sema.SemaResult) -> Reachability needs Alloc {
+    native_inline.compute_reachability(pool, sr)
+}
+
+pub fn empty_caller_inline_plan() -> CallerInlinePlan needs Alloc {
+    native_inline.empty_caller_inline_plan()
+}
+
+pub fn disabled_caller_inline_plan() -> CallerInlinePlan needs Alloc {
+    native_inline.disabled_caller_inline_plan()
+}
+
+pub fn is_call_site_inlined(
+    in inline_cands: Vec[u8],
+    in plan: CallerInlinePlan,
+    call_node: u32,
+    callee_fi: usize,
+    cur_fn: usize,
+) -> bool {
+    native_inline.is_call_site_inlined(inline_cands, plan, call_node, callee_fi, cur_fn)
+}
+
+pub fn is_inline_pure_builtin(tk: u8) -> bool {
+    native_inline.is_inline_pure_builtin(tk)
+}
+
+pub fn is_inline_len_or_ptr(tk: u8) -> bool {
+    native_inline.is_inline_len_or_ptr(tk)
+}
+
+pub fn compute_inline_analysis(in pool: ast.AstPool, in sr: sema.SemaResult) -> InlineAnalysis needs Alloc {
+    native_inline.compute_inline_analysis(pool, sr)
+}
+
+pub fn compute_extended_inline_candidates(in pool: ast.AstPool, in sr: sema.SemaResult) -> Vec[u8] needs Alloc {
+    native_inline.compute_extended_inline_candidates(pool, sr)
+}
+
+pub fn compute_caller_inline_plan(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in info: InlineAnalysis,
+    caller_fi: usize,
+    max_inlined_nodes: u32,
+) -> CallerInlinePlan needs Alloc {
+    native_inline.compute_caller_inline_plan(pool, sr, info, caller_fi, max_inlined_nodes)
+}
+
+pub fn new_sroa_scratch(local_count: usize) -> SroaScratch needs Alloc {
+    native_sroa.new_sroa_scratch(local_count)
+}
+
+pub fn analyze_function_sroa_into(
+    inout sc: SroaScratch,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in inline_cands: Vec[u8],
+    in inline_plan: CallerInlinePlan,
+    fidx: usize,
+) -> u32 needs Alloc {
+    native_sroa.analyze_function_sroa_into(inout sc, pool, sr, inline_cands, inline_plan, fidx)
+}
+
+pub fn analyze_function_sroa(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in inline_cands: Vec[u8],
+    in inline_plan: CallerInlinePlan,
+    fidx: usize,
+) -> SroaAnalysis needs Alloc {
+    native_sroa.analyze_function_sroa(pool, sr, inline_cands, inline_plan, fidx)
+}
+
+pub fn new_bce_state() -> BceState needs Alloc {
+    native_bce.new_bce_state()
+}
+
+pub fn bce_clear(inout st: BceState) {
+    native_bce.bce_clear(inout st)
+}
+
+pub fn bce_clone(in st: BceState) -> BceState needs Alloc {
+    native_bce.bce_clone(st)
+}
+
+pub fn bce_copy_from(inout dst: BceState, in src: BceState) needs Alloc {
+    native_bce.bce_copy_from(inout dst, src)
+}
+
+pub fn bce_mark(in st: BceState) -> BceMark needs Alloc {
+    native_bce.bce_mark(st)
+}
+
+pub fn bce_restore(inout st: BceState, in m: BceMark) needs Alloc {
+    native_bce.bce_restore(inout st, m)
+}
+
+pub fn bce_record_len_alias(inout st: BceState, var_lid: u32, slice_lid: u32) needs Alloc {
+    native_bce.bce_record_len_alias(inout st, var_lid, slice_lid)
+}
+
+pub fn bce_resolve_len_alias(in st: BceState, var_lid: u32) -> u32 {
+    native_bce.bce_resolve_len_alias(st, var_lid)
+}
+
+pub fn bce_record_min_len(inout st: BceState, slice_lid: u32, min_k: u64) needs Alloc {
+    native_bce.bce_record_min_len(inout st, slice_lid, min_k)
+}
+
+pub fn bce_has_min_len(in st: BceState, slice_lid: u32, need_k: u64) -> bool {
+    native_bce.bce_has_min_len(st, slice_lid, need_k)
+}
+
+pub fn bce_record_window(inout st: BceState, idx_lid: u32, slice_lid: u32, window_k: u64) needs Alloc {
+    native_bce.bce_record_window(inout st, idx_lid, slice_lid, window_k)
+}
+
+pub fn bce_record_exact_len(inout st: BceState, slice_lid: u32, len_var_lid: u32) needs Alloc {
+    native_bce.bce_record_exact_len(inout st, slice_lid, len_var_lid)
+}
+
+pub fn bce_record_ge_local(inout st: BceState, lhs_lid: u32, rhs_lid: u32) needs Alloc {
+    native_bce.bce_record_ge_local(inout st, lhs_lid, rhs_lid)
+}
+
+pub fn bce_invalidate_local(inout st: BceState, lid: u32) {
+    native_bce.bce_invalidate_local(inout st, lid)
+}
+
+pub fn bce_is_window_proven(in st: BceState, slice_lid: u32, idx_lid: u32, offset: u64, width: u64) -> bool {
+    native_bce.bce_is_window_proven(st, slice_lid, idx_lid, offset, width)
+}
+
+pub fn bce_is_exact_len_match(in st: BceState, slice_lid: u32, len_var_lid: u32) -> bool {
+    native_bce.bce_is_exact_len_match(st, slice_lid, len_var_lid)
+}
+
+pub fn bce_is_ge_local(in st: BceState, lhs_lid: u32, rhs_lid: u32) -> bool {
+    native_bce.bce_is_ge_local(st, lhs_lid, rhs_lid)
+}
+
+pub fn emit_auxv_capture_in_start(inout cb: x86_64.CodeBuf, vdso_init_lbl: u32) needs Alloc {
+    native_vdso.emit_auxv_capture_in_start(inout cb, vdso_init_lbl)
+}
+
+pub fn emit_vdso_init_stub(
+    inout cb: x86_64.CodeBuf,
+    vdso_init_lbl: u32,
+    ro_clk_off: u32,
+    ro_gtod_off: u32,
+    ro_getcpu_off: u32,
+) needs Alloc {
+    native_vdso.emit_vdso_init_stub(inout cb, vdso_init_lbl, ro_clk_off, ro_gtod_off, ro_getcpu_off)
+}
+
+pub fn emit_vdso_syscall_dispatch(inout cb: x86_64.CodeBuf, nr: u64, arg_count: u32) -> bool needs Alloc {
+    native_vdso.emit_vdso_syscall_dispatch(inout cb, nr, arg_count)
+}
+
+pub fn emit_cpuid_detect_in_start(inout cb: x86_64.CodeBuf) needs Alloc {
+    native_vdso.emit_cpuid_detect_in_start(inout cb)
+}
+
+pub fn analyze_loop_unroll_factor(in pool: ast.AstPool, in sr: sema.SemaResult, body: u32) -> u8 {
+    native_loop_opt.analyze_loop_unroll_factor(pool, sr, body)
+}
+
+pub fn analyze_counted_while_loop(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    body: u32,
+    rotate_cond: u32,
+) -> CountedWhilePlan {
+    native_loop_opt.analyze_counted_while_loop(pool, sr, strings, body, rotate_cond)
+}
+
+pub fn collect_iv_slice_candidates(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    body: u32,
+    ind_lid: u32,
+    in sroa_kind: Vec[u8],
+    in sroa_vbase: Vec[u32],
+    in local_reg: Vec[u8],
+    in local_captured: Vec[u8],
+) -> Vec[IvSliceCand] needs Alloc {
+    native_loop_opt.collect_iv_slice_candidates(
+        pool, sr, strings, body, ind_lid, sroa_kind, sroa_vbase, local_reg, local_captured,
+    )
+}
+
+pub fn expr_may_write_mem_or_call(in pool: ast.AstPool, in sr: sema.SemaResult, id: u32) -> bool {
+    native_loop_opt.expr_may_write_mem_or_call(pool, sr, id)
+}
+
+pub fn block_may_write_mem_or_call(in pool: ast.AstPool, in sr: sema.SemaResult, blk: u32) -> bool {
+    native_loop_opt.block_may_write_mem_or_call(pool, sr, blk)
+}
+
+pub fn empty_vec_loop_plan() -> VecLoopPlan {
+    native_loop_opt.empty_vec_loop_plan()
+}
+
+pub fn analyze_for_vectorization(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    body: u32,
+    ind_lid: u32,
+    in local_captured: Vec[u8],
+    in local_is_ptr: Vec[u8],
+) -> VecLoopPlan {
+    native_loop_opt.analyze_for_vectorization(pool, sr, strings, body, ind_lid, local_captured, local_is_ptr)
+}
+
+pub fn analyze_table_each_vectorization(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    te_idx: usize,
+    lam_idx: usize,
+    in local_captured: Vec[u8],
+    in local_is_ptr: Vec[u8],
+) -> VecTablePlan {
+    native_loop_opt.analyze_table_each_vectorization(pool, sr, te_idx, lam_idx, local_captured, local_is_ptr)
+}
+
+pub fn new_gvn_state() -> GvnState needs Alloc {
+    native_gvn.new_gvn_state()
+}
+
+pub fn gvn_clear(inout st: GvnState) {
+    native_gvn.gvn_clear(inout st)
+}
+
+pub fn gvn_mark(in st: GvnState) -> GvnMark {
+    native_gvn.gvn_mark(st)
+}
+
+pub fn gvn_restore(inout st: GvnState, m: GvnMark) {
+    native_gvn.gvn_restore(inout st, m)
+}
+
+pub fn gvn_keys_equal(a: GvnKey, b: GvnKey) -> bool {
+    native_gvn.gvn_keys_equal(a, b)
+}
+
+pub fn gvn_is_commutative_binop(tok: u8) -> bool {
+    native_gvn.gvn_is_commutative_binop(tok)
+}
+
+pub fn gvn_make_bin_key(op: u8, ty: u32, k1: u8, v1: u64, k2: u8, v2: u64) -> GvnKey {
+    native_gvn.gvn_make_bin_key(op, ty, k1, v1, k2, v2)
+}
+
+pub fn gvn_lookup(in st: GvnState, key: GvnKey) -> Option[usize] {
+    native_gvn.gvn_lookup(st, key)
+}
+
+pub fn gvn_is_repeated_key(in st: GvnState, key: GvnKey) -> bool {
+    native_gvn.gvn_is_repeated_key(st, key)
+}
+
+pub fn gvn_record(
+    inout st: GvnState,
+    key: GvnKey,
+    is_mem_dep: bool,
+    holder_kind: u8,
+    holder_lid: u32,
+    holder_reg: u8,
+    holder_slot: i32,
+) -> u32 needs Alloc {
+    native_gvn.gvn_record(inout st, key, is_mem_dep, holder_kind, holder_lid, holder_reg, holder_slot)
+}
+
+pub fn gvn_invalidate_local(inout st: GvnState, lid: u32) {
+    native_gvn.gvn_invalidate_local(inout st, lid)
+}
+
+pub fn gvn_invalidate_reg(inout st: GvnState, reg: u8) {
+    native_gvn.gvn_invalidate_reg(inout st, reg)
+}
+
+pub fn gvn_invalidate_caller_saved_regs(inout st: GvnState) {
+    native_gvn.gvn_invalidate_caller_saved_regs(inout st)
+}
+
+pub fn gvn_bump_mem_epoch(inout st: GvnState) {
+    native_gvn.gvn_bump_mem_epoch(inout st)
+}
+
+pub fn gvn_build_expr_key(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    in st: GvnState,
+    expr: u32,
+) -> (bool, GvnKey, bool) {
+    native_gvn.gvn_build_expr_key(pool, sr, strings, st, expr)
+}
+
+pub fn gvn_prepare_function(
+    inout st: GvnState,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    body: u32,
+) needs Alloc {
+    native_gvn.gvn_prepare_function(inout st, pool, sr, strings, body)
+}
+
+pub fn is_dse_pure_trap_free_expr(in pool: ast.AstPool, in sr: sema.SemaResult, id: u32) -> bool {
+    native_gvn.is_dse_pure_trap_free_expr(pool, sr, id)
+}
+
+pub fn check_dead_store_in_block(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in sroa_kind: Vec[u8],
+    in local_captured: Vec[u8],
+    in local_is_ptr: Vec[u8],
+    st_s: u32,
+    st_c: u32,
+    st_idx: u32,
+) -> u8 {
+    native_gvn.check_dead_store_in_block(pool, sr, sroa_kind, local_captured, local_is_ptr, st_s, st_c, st_idx)
+}
+
+pub fn is_cmov_safe_pure_gp_expr(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    id: u32,
+    inout nodes: u32,
+    max_nodes: u32,
+) -> bool {
+    native_gvn.is_cmov_safe_pure_gp_expr(pool, sr, id, inout nodes, max_nodes)
+}
+
+pub fn extract_cmov_arm_expr(in pool: ast.AstPool, arm_node: u32) -> u32 {
+    native_gvn.extract_cmov_arm_expr(pool, arm_node)
+}
+
+pub fn can_lower_if_to_cmov(in pool: ast.AstPool, in sr: sema.SemaResult, if_node: u32) -> bool {
+    native_gvn.can_lower_if_to_cmov(pool, sr, if_node)
+}
+
+pub fn analyze_known_closures(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    body: u32,
+    local_count: usize,
+) -> Vec[u32] needs Alloc {
+    native_inline.analyze_known_closures(pool, sr, body, local_count)
+}
+
+pub fn is_inlineable_leaf_lambda(in pool: ast.AstPool, in sr: sema.SemaResult, lam_id: usize) -> bool {
+    native_inline.is_inlineable_leaf_lambda(pool, sr, lam_id)
+}
+
+pub fn is_inlineable_closure_helper(in pool: ast.AstPool, in sr: sema.SemaResult, fidx: usize) -> bool {
+    native_inline.is_inlineable_closure_helper(pool, sr, fidx)
+}
+
+// ============================================================================
+// Parallel-Move (pmove) Cycle-Safe ABI and Phi Bridge
+// ============================================================================
+
+@flat
+pub struct RegMove {
+    dst: u8,
+    src: u8,
+    is_xmm: bool,
+    width: u8, // 4 = f32, 8 = f64/gp64, 16 = simd128
+}
+
+fn emit_single_reg_move(inout cb: x86_64.CodeBuf, mv: RegMove) needs Alloc {
+    if mv.dst == mv.src {
+        return
+    }
+    if mv.is_xmm {
+        if mv.width == 4u8 {
+            x86_64.movss_xx(inout cb, mv.dst, mv.src)
+        } else if mv.width == 8u8 {
+            x86_64.movsd_xx(inout cb, mv.dst, mv.src)
+        } else {
+            x86_64.movdqu_xx(inout cb, mv.dst, mv.src)
+        }
+    } else {
+        x86_64.mov_rr64(inout cb, mv.dst, mv.src)
+    }
+}
+
+// Lowers a set of simultaneous register-to-register moves without clobbering live sources,
+// breaking permutation cycles with scratch_gp / scratch_xmm instead of stack spills.
+pub fn emit_parallel_moves(
+    inout cb: x86_64.CodeBuf,
+    in moves: Vec[RegMove],
+    scratch_gp: u8,
+    scratch_xmm: u8,
+) needs Alloc {
+    var pending = Vec.[RegMove].with_capacity(Vec.len(moves))
+    let total = Vec.len(moves)
+    for i in 0usize..total {
+        let m = moves[i]
+        if m.dst != m.src {
+            Vec.push(inout pending, m)
+        }
+    }
+
+    loop {
+        let n = Vec.len(pending)
+        if n == 0usize {
+            break
+        }
+
+        // Find any move whose destination is not read as a source by another pending move.
+        var ready_idx = n
+        for i in 0usize..n {
+            let cand = pending[i]
+            var blocked = false
+            for j in 0usize..n {
+                if (j != i) and (pending[j].is_xmm == cand.is_xmm) and (pending[j].src == cand.dst) {
+                    blocked = true
+                    break
+                }
+            }
+            if !blocked {
+                ready_idx = i
+                break
+            }
+        }
+
+        if ready_idx < n {
+            let mv = Vec.swap_remove(inout pending, ready_idx)
+            emit_single_reg_move(inout cb, mv)
+            continue
+        }
+
+        // All remaining moves form disjoint cycles. Break the cycle at pending[0] with scratch.
+        // Preserve the full 128-bit XMM register when breaking a mixed-width XMM cycle.
+        let head = pending[0usize]
+        let scr = if head.is_xmm { scratch_xmm } else { scratch_gp }
+        let save_width: u8 = if head.is_xmm { 16u8 } else { 8u8 }
+        emit_single_reg_move(
+            inout cb,
+            RegMove.{ dst: scr, src: head.dst, is_xmm: head.is_xmm, width: save_width },
+        )
+        for j in 0usize..n {
+            if (pending[j].is_xmm == head.is_xmm) and (pending[j].src == head.dst) {
+                pending[j].src = scr
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Scaled-Index LEA Strength Reduction
+// ============================================================================
+
+// Emits lea dst, [base + idx * elem_size + disp] using SIB and multi-LEA strength reduction.
+// Fails closed if dst == base for non-SIB strides where the intermediate step overwrites dst.
+pub fn emit_scaled_index_lea(inout cb: x86_64.CodeBuf, dst: u8, base: u8, idx: u8, elem_size: u64, disp: i32) needs Alloc {
+    if (elem_size == 1u64) or (elem_size == 2u64) or (elem_size == 4u64) or (elem_size == 8u64) {
+        x86_64.lea_rm64_sib(inout cb, dst, base, idx, u8.trunc(elem_size), disp)
+        return
+    }
+    if dst == base {
+        cb.has_error = true
+        return
+    }
+    // 24-byte stride (e.g. Vec / String): dst = idx * 3, then dst = base + dst * 8 + disp (2 LEAs, no imul).
+    if elem_size == 24u64 {
+        x86_64.lea_rm64_sib(inout cb, dst, idx, idx, 2u8, 0)
+        x86_64.lea_rm64_sib(inout cb, dst, base, dst, 8u8, disp)
+        return
+    }
+    if elem_size == 12u64 {
+        x86_64.lea_rm64_sib(inout cb, dst, idx, idx, 2u8, 0)
+        x86_64.lea_rm64_sib(inout cb, dst, base, dst, 4u8, disp)
+        return
+    }
+    if elem_size == 16u64 {
+        if dst != idx {
+            x86_64.mov_rr64(inout cb, dst, idx)
+        }
+        x86_64.shl_ri64(inout cb, dst, 4u8)
+        x86_64.lea_rm64_sib(inout cb, dst, base, dst, 1u8, disp)
+        return
+    }
+    if elem_size == 32u64 {
+        if dst != idx {
+            x86_64.mov_rr64(inout cb, dst, idx)
+        }
+        x86_64.shl_ri64(inout cb, dst, 5u8)
+        x86_64.lea_rm64_sib(inout cb, dst, base, dst, 1u8, disp)
+        return
+    }
+    x86_64.imul_rri64(inout cb, dst, idx, i32.trunc(elem_size))
+    if disp == 0 {
+        x86_64.add_rr64(inout cb, dst, base)
+    } else {
+        x86_64.lea_rm64_sib(inout cb, dst, base, dst, 1u8, disp)
+    }
+}
+
+// ============================================================================
+// Inline Unit Tests
+// ============================================================================
+
+test "parallel move solver handles DAGs, 2-cycles, 3-cycles, and XMM moves" {
+    // 1. Identity moves emit zero bytes.
+    var cb0 = x86_64.new_buf()
+    var id_moves = Vec.[RegMove].new()
+    Vec.push(inout id_moves, RegMove.{ dst: x86_64.RDI, src: x86_64.RDI, is_xmm: false, width: 8u8 })
+    Vec.push(inout id_moves, RegMove.{ dst: x86_64.XMM0, src: x86_64.XMM0, is_xmm: true, width: 16u8 })
+    emit_parallel_moves(inout cb0, id_moves, x86_64.R11, x86_64.XMM3)
+    assert(Vec.len(cb0.bytes) == 0usize)
+
+    // 2. Chain RAX <- RBX, RBX <- RCX emits 2 GP movs (6 bytes total).
+    var cb1 = x86_64.new_buf()
+    var chain = Vec.[RegMove].new()
+    Vec.push(inout chain, RegMove.{ dst: x86_64.RBX, src: x86_64.RCX, is_xmm: false, width: 8u8 })
+    Vec.push(inout chain, RegMove.{ dst: x86_64.RAX, src: x86_64.RBX, is_xmm: false, width: 8u8 })
+    emit_parallel_moves(inout cb1, chain, x86_64.R11, x86_64.XMM3)
+    assert(Vec.len(cb1.bytes) == 6usize)
+    // First emitted move must be RAX <- RBX (48 89 D8), then RBX <- RCX (48 89 CB).
+    assert((cb1.bytes[0usize] == 0x48u8) and (cb1.bytes[1usize] == 0x89u8) and (cb1.bytes[2usize] == 0xD8u8))
+    assert((cb1.bytes[3usize] == 0x48u8) and (cb1.bytes[4usize] == 0x89u8) and (cb1.bytes[5usize] == 0xCBu8))
+
+    // 3. 2-cycle swap RDI <-> RSI breaks cycle via R11 (3 mov instructions, 9 bytes).
+    var cb2 = x86_64.new_buf()
+    var swap = Vec.[RegMove].new()
+    Vec.push(inout swap, RegMove.{ dst: x86_64.RDI, src: x86_64.RSI, is_xmm: false, width: 8u8 })
+    Vec.push(inout swap, RegMove.{ dst: x86_64.RSI, src: x86_64.RDI, is_xmm: false, width: 8u8 })
+    emit_parallel_moves(inout cb2, swap, x86_64.R11, x86_64.XMM3)
+    assert(Vec.len(cb2.bytes) == 9usize)
+
+    // 4. 3-cycle GP rotation RDI <- RSI <- RDX <- RDI breaks cycle via R11 (4 movs, 12 bytes).
+    var cb3 = x86_64.new_buf()
+    var rot3 = Vec.[RegMove].new()
+    Vec.push(inout rot3, RegMove.{ dst: x86_64.RDI, src: x86_64.RSI, is_xmm: false, width: 8u8 })
+    Vec.push(inout rot3, RegMove.{ dst: x86_64.RSI, src: x86_64.RDX, is_xmm: false, width: 8u8 })
+    Vec.push(inout rot3, RegMove.{ dst: x86_64.RDX, src: x86_64.RDI, is_xmm: false, width: 8u8 })
+    emit_parallel_moves(inout cb3, rot3, x86_64.R11, x86_64.XMM3)
+    assert(Vec.len(cb3.bytes) == 12usize)
+
+    // 5. Mixed-width XMM 2-cycle swap (f32 + 128-bit) preserves full 128-bit register in scratch (movdqu = F3 0F 6F).
+    var cb4 = x86_64.new_buf()
+    var xswap = Vec.[RegMove].new()
+    Vec.push(inout xswap, RegMove.{ dst: x86_64.XMM0, src: x86_64.XMM1, is_xmm: true, width: 4u8 })
+    Vec.push(inout xswap, RegMove.{ dst: x86_64.XMM1, src: x86_64.XMM0, is_xmm: true, width: 16u8 })
+    emit_parallel_moves(inout cb4, xswap, x86_64.R11, x86_64.XMM3)
+    assert(Vec.len(cb4.bytes) == 12usize)
+    assert((cb4.bytes[0usize] == 0xF3u8) and (cb4.bytes[1usize] == 0x0Fu8) and (cb4.bytes[2usize] == 0x6Fu8))
+}
+
+test "bce window proofs and fail-closed invalidation" {
+    var st = new_bce_state()
+    bce_record_len_alias(inout st, 10u32, 2u32)
+    assert(bce_resolve_len_alias(st, 10u32) == 2u32)
+    bce_record_min_len(inout st, 2u32, 16u64)
+    assert(bce_has_min_len(st, 2u32, 16u64))
+    assert(!bce_has_min_len(st, 2u32, 17u64))
+
+    bce_record_window(inout st, 5u32, 2u32, 3u64)
+    assert(bce_is_window_proven(st, 2u32, 5u32, 0u64, 1u64))
+    assert(bce_is_window_proven(st, 2u32, 5u32, 2u64, 1u64))
+    assert(!bce_is_window_proven(st, 2u32, 5u32, 3u64, 1u64))
+    assert(!bce_is_window_proven(st, 2u32, 5u32, 0u64, 4u64))
+    assert(!bce_is_window_proven(st, 2u32, 5u32, 0xFFFFFFFFFFFFFFFFu64, 1u64))
+
+    bce_record_exact_len(inout st, 7u32, 8u32)
+    assert(bce_is_exact_len_match(st, 7u32, 8u32))
+
+    // Mutating index local 5 invalidates window proof for 5, leaving slice 7 intact.
+    bce_invalidate_local(inout st, 5u32)
+    assert(!bce_is_window_proven(st, 2u32, 5u32, 0u64, 1u64))
+    assert(bce_is_exact_len_match(st, 7u32, 8u32))
+}
+
+test "scaled index lea safety and vdso dispatch encode cleanly" {
+    // Valid stride-24 LEA with distinct dst/base succeeds.
+    var cb_ok = x86_64.new_buf()
+    emit_scaled_index_lea(inout cb_ok, x86_64.RCX, x86_64.RAX, x86_64.RCX, 24u64, 0)
+    assert(!cb_ok.has_error)
+
+    // Non-SIB stride with dst == base fails closed.
+    var cb_bad = x86_64.new_buf()
+    emit_scaled_index_lea(inout cb_bad, x86_64.RAX, x86_64.RAX, x86_64.RCX, 24u64, 0)
+    assert(cb_bad.has_error)
+
+    var cb = x86_64.new_buf()
+    let v_lbl = x86_64.new_label(inout cb)
+    emit_auxv_capture_in_start(inout cb, v_lbl)
+    emit_vdso_init_stub(inout cb, v_lbl, 0u32, 24u32, 48u32)
+    let disp_start = Vec.len(cb.bytes)
+    assert(emit_vdso_syscall_dispatch(inout cb, SYS_NR_CLOCK_GETTIME, 3u32))
+    // Verify call r11 (41 FF D3) is followed by movsx rax, eax (48 63 C0).
+    var found_sign_ext = false
+    var p = disp_start
+    loop {
+        if (p + 6usize) > Vec.len(cb.bytes) { break }
+        if (cb.bytes[p] == 0x41u8) and (cb.bytes[p + 1usize] == 0xFFu8) and (cb.bytes[p + 2usize] == 0xD3u8) and
+            (cb.bytes[p + 3usize] == 0x48u8) and (cb.bytes[p + 4usize] == 0x63u8) and (cb.bytes[p + 5usize] == 0xC0u8) {
+            found_sign_ext = true
+            break
+        }
+        p = p + 1usize
+    }
+    assert(found_sign_ext)
+    assert(emit_vdso_syscall_dispatch(inout cb, SYS_NR_GETTIMEOFDAY, 3u32))
+    assert(emit_vdso_syscall_dispatch(inout cb, SYS_NR_GETCPU, 4u32))
+    assert(!emit_vdso_syscall_dispatch(inout cb, 1u64, 4u32))
+    assert(x86_64.patch_labels(inout cb))
+}
+
+test "cpuid detection and gvn canonicalization invalidation work cleanly" {
+    // 1. Verify CPUID/XGETBV detection encodes cleanly and patches all branches.
+    var cb = x86_64.new_buf()
+    emit_cpuid_detect_in_start(inout cb)
+    assert(!cb.has_error)
+    assert(x86_64.patch_labels(inout cb))
+    // Verify cpuid (0F A2) and xgetbv (0F 01 D0) are present in the emitted probe.
+    var found_cpuid = false
+    var found_xgetbv = false
+    var p: usize = 0usize
+    loop {
+        if (p + 2usize) > Vec.len(cb.bytes) { break }
+        if (cb.bytes[p] == 0x0Fu8) and (cb.bytes[p + 1usize] == 0xA2u8) {
+            found_cpuid = true
+        }
+        if ((p + 3usize) <= Vec.len(cb.bytes)) and (cb.bytes[p] == 0x0Fu8) and
+            (cb.bytes[p + 1usize] == 0x01u8) and (cb.bytes[p + 2usize] == 0xD0u8) {
+            found_xgetbv = true
+        }
+        p = p + 1usize
+    }
+    assert(found_cpuid and found_xgetbv)
+
+    // 2. Verify GVN commutative canonicalization, local invalidation, register invalidation, and memory epochs.
+    var gvn = new_gvn_state()
+    let k1 = gvn_make_bin_key(token.TOK_PLUS_PERCENT, types.TY_U64, GVN_OP_LOCAL, 5u64, GVN_OP_LOCAL, 2u64)
+    let k2 = gvn_make_bin_key(token.TOK_PLUS_PERCENT, types.TY_U64, GVN_OP_LOCAL, 2u64, GVN_OP_LOCAL, 5u64)
+    assert(gvn_keys_equal(k1, k2))
+    let vid1 = gvn_record(inout gvn, k1, false, GVN_HOLDER_LOCAL, 9u32, x86_64.RBX, 0)
+    assert(vid1 != 0u32)
+    match gvn_lookup(gvn, k2) {
+        .Some(idx) => assert(gvn.entries[idx].holder_lid == 9u32),
+        .None => assert(false),
+    }
+
+    // Bumping the memory epoch invalidates the memory-dependent entry and keeps the pure entry.
+    let km = GvnKey.{ kind: GVN_KIND_FIELD, op: 0u8, ty: types.TY_U64, k1: GVN_OP_LOCAL, v1: 3u64, k2: GVN_OP_SYM, v2: 1u64 }
+    let _ = gvn_record(inout gvn, km, true, GVN_HOLDER_SLOT, 0u32, REG_NONE, -16)
+    match gvn_lookup(gvn, km) {
+        .Some(_) => {}
+        .None => assert(false),
+    }
+    gvn_bump_mem_epoch(inout gvn)
+    match gvn_lookup(gvn, km) {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+    match gvn_lookup(gvn, k2) {
+        .Some(_) => {}
+        .None => assert(false),
+    }
+
+    // Mutating local 5 invalidates entries that depend on local 5 while unrelated entries survive.
+    let k3 = gvn_make_bin_key(token.TOK_PLUS_PERCENT, types.TY_U64, GVN_OP_LOCAL, 7u64, GVN_OP_CONST, 1u64)
+    let _ = gvn_record(inout gvn, k3, false, GVN_HOLDER_LOCAL, 10u32, x86_64.R12, 0)
+    gvn_invalidate_local(inout gvn, 5u32)
+    match gvn_lookup(gvn, k2) {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+    match gvn_lookup(gvn, k3) {
+        .Some(_) => {}
+        .None => assert(false),
+    }
+
+    // Overwriting register R12 invalidates holders in R12 to prevent linear-scan reuse bugs.
+    gvn_invalidate_reg(inout gvn, x86_64.R12)
+    match gvn_lookup(gvn, k3) {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+}
+
+test "native_bce range tracking, relational tightening, and tombstone-safe invalidation" {
+    var st = native_bce.new_bce_state()
+    // Record signed i64 relation local 1 < local 2 so local 1 tightens hi_s to I64_MAX - 1.
+    native_bce.bce_record_lt_local(inout st, 1u32, 2u32, true)
+    assert(native_bce.bce_is_lt_local(st, 1u32, 2u32, true))
+    assert(native_bce.bce_is_le_local(st, 1u32, 2u32, true))
+    assert(!native_bce.bce_is_lt_local(st, 2u32, 1u32, true))
+    let r1 = native_bce.bce_query_local_range(st, 1u32, true, 64u32)
+    assert(r1.valid)
+    assert(r1.hi_s == (9223372036854775807 - 1))
+
+    // Verify that invalidating local 1 in a cloned branch does not leak facts after restore.
+    let saved = native_bce.bce_clone(st)
+    let m = native_bce.bce_mark(st)
+    native_bce.bce_record_range_s(inout st, 3u32, 1, 100, true, true)
+    native_bce.bce_invalidate_local(inout st, 1u32)
+    assert(!native_bce.bce_is_lt_local(st, 1u32, 2u32, true))
+    let r3_in = native_bce.bce_query_local_range(st, 3u32, true, 64u32)
+    assert(r3_in.non_zero and r3_in.not_neg_one and (r3_in.lo_s == 1) and (r3_in.hi_s == 100))
+    native_bce.bce_restore(inout st, m)
+    let r3_after = native_bce.bce_query_local_range(st, 3u32, true, 64u32)
+    assert((!r3_after.non_zero) and (!r3_after.not_neg_one))
+    native_bce.bce_copy_from(inout st, saved)
+    assert(native_bce.bce_is_lt_local(st, 1u32, 2u32, true))
+
+    // Verify that signed d != 0 does not imply d != -1 while d > 0 implies both.
+    native_bce.bce_record_range_s(inout st, 4u32, -9223372036854775807 - 1, 9223372036854775807, true, false)
+    let r4 = native_bce.bce_query_local_range(st, 4u32, true, 64u32)
+    assert(r4.non_zero and (!r4.not_neg_one))
+    native_bce.bce_record_range_s(inout st, 5u32, 1, 9223372036854775807, false, false)
+    let r5 = native_bce.bce_query_local_range(st, 5u32, true, 64u32)
+    assert(r5.non_zero and r5.not_neg_one)
+}

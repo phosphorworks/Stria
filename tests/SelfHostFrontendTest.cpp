@@ -291,7 +291,7 @@ TEST(SelfHostFrontendTest, SelfHostNativeParsesAllRepoStriaFiles)
         ADD_FAILURE() << "invalid JSON:\n" << checkRes.stdoutText;
     }
 
-    const auto parserFile = root / "compiler" / "src" / "parser.stria";
+    const auto parserFile = root / "compiler" / "src" / "frontend" / "parser.stria";
     const ProcResult lexRes = runCommand({binPath.string(), "lex", parserFile.string(), "--json"});
     EXPECT_EQ(lexRes.exitCode, 0) << "stderr:\n" << lexRes.stderrText;
     if (isValidJson(lexRes.stdoutText)) {
