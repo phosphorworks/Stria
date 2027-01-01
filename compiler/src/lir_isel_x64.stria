@@ -5,6 +5,7 @@
 
 module lir_isel_x64
 
+import emit_native_containers
 import emit_native_data
 import emit_native_model
 import emit_native_simd
@@ -2199,6 +2200,334 @@ fn emit_lir_inst(
         x86_64.call_label(inout em.cb, rt.memset)
         return
     }
+    if op == lir.LI_ASSERT {
+        let cr = load_gp_operand(inout em, f, s0, x86_64.R10, saved_bytes)
+        x86_64.test_rr32(inout em.cb, cr, cr)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_E, rt.trap_assert)
+        return
+    }
+    if op == lir.LI_MEMCMP_EQ {
+        emit_load_gp_triple(inout em, f, s0, x86_64.RDI, s1, x86_64.RSI, s2, x86_64.RDX, saved_bytes)
+        x86_64.call_label(inout em.cb, rt.memcmp)
+        x86_64.test_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+        let cc = if aux != 0u32 { x86_64.CC_NE } else { x86_64.CC_E }
+        x86_64.setcc(inout em.cb, cc, x86_64.RAX)
+        x86_64.movzx_r64_r8(inout em.cb, x86_64.RAX, x86_64.RAX)
+        store_gp_dst(inout em, f, dst, x86_64.RAX, saved_bytes)
+        return
+    }
+    if op == lir.LI_FMT_VAL {
+        if (aux == lir.FMT_VAL_I64) or (aux == lir.FMT_VAL_U64) {
+            emit_load_gp_pair(inout em, f, s0, x86_64.RDI, s1, x86_64.RSI, saved_bytes)
+            if aux == lir.FMT_VAL_I64 {
+                x86_64.call_label(inout em.cb, rt.fmt_i64)
+            } else {
+                x86_64.call_label(inout em.cb, rt.fmt_u64)
+            }
+        } else {
+            let is_f32 = aux == lir.FMT_VAL_F32
+            let xr = load_xmm_operand(inout em, f, s0, is_f32, x86_64.XMM0, saved_bytes)
+            if xr != x86_64.XMM0 {
+                x86_64.movaps_xx(inout em.cb, x86_64.XMM0, xr)
+            }
+            if is_f32 {
+                x86_64.cvtss2sd(inout em.cb, x86_64.XMM0, x86_64.XMM0)
+            }
+            let br = load_gp_operand(inout em, f, s1, x86_64.RDI, saved_bytes)
+            if br != x86_64.RDI {
+                x86_64.mov_rr64(inout em.cb, x86_64.RDI, br)
+            }
+            x86_64.call_label(inout em.cb, rt.fmt_f64)
+        }
+        store_gp_dst(inout em, f, dst, x86_64.RAX, saved_bytes)
+        return
+    }
+    if op == lir.LI_WITH_SCRATCH_ENTER {
+        emit_load_gp_pair(inout em, f, s0, x86_64.R10, s1, x86_64.R11, saved_bytes)
+        x86_64.mov_mr64(inout em.cb, x86_64.R11, 0, x86_64.R15)
+        x86_64.mov_mr64(inout em.cb, x86_64.R11, 8, x86_64.R10)
+        x86_64.mov_rm64(inout em.cb, x86_64.R15, x86_64.R10, 8)
+        x86_64.mov_mr64(inout em.cb, x86_64.R11, 16, x86_64.R15)
+        x86_64.mov_rr64(inout em.cb, x86_64.R15, x86_64.R10)
+        return
+    }
+    if op == lir.LI_WITH_SCRATCH_EXIT {
+        let sp = load_gp_operand(inout em, f, s0, x86_64.R11, saved_bytes)
+        if sp != x86_64.R11 {
+            x86_64.mov_rr64(inout em.cb, x86_64.R11, sp)
+        }
+        x86_64.mov_rm64(inout em.cb, x86_64.R10, x86_64.R11, 8)
+        x86_64.mov_rm64(inout em.cb, x86_64.R15, x86_64.R11, 16)
+        x86_64.mov_mr64(inout em.cb, x86_64.R10, 8, x86_64.R15)
+        x86_64.mov_rm64(inout em.cb, x86_64.R15, x86_64.R11, 0)
+        return
+    }
+    if op == lir.LI_BUMP_ARENA_NEW {
+        let cap_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+        let out_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+        let cr = load_gp_operand(inout em, f, s0, x86_64.R10, saved_bytes)
+        x86_64.mov_mr64(inout em.cb, x86_64.RBP, cap_slot, cr)
+        let or_ = load_gp_operand(inout em, f, s1, x86_64.R11, saved_bytes)
+        x86_64.mov_mr64(inout em.cb, x86_64.RBP, out_slot, or_)
+        x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, cap_slot)
+        x86_64.call_label(inout em.cb, rt.alloc)
+        x86_64.mov_rm64(inout em.cb, x86_64.R8, x86_64.RBP, out_slot)
+        x86_64.mov_mr64(inout em.cb, x86_64.R8, 0, x86_64.RAX)
+        x86_64.xor_rr32(inout em.cb, x86_64.RCX, x86_64.RCX)
+        x86_64.mov_mr64(inout em.cb, x86_64.R8, 8, x86_64.RCX)
+        x86_64.mov_rm64(inout em.cb, x86_64.RDX, x86_64.RBP, cap_slot)
+        x86_64.mov_mr64(inout em.cb, x86_64.R8, 16, x86_64.RDX)
+        return
+    }
+    if op == lir.LI_TEMP_VEC_RESERVE {
+        emit_load_gp_pair(inout em, f, s0, x86_64.RDI, s1, x86_64.RSI, saved_bytes)
+        if (flags & lir.IFLAG_RESERVE_ADD_LEN) != 0u8 {
+            x86_64.add_rm64(inout em.cb, x86_64.RSI, x86_64.RDI, 8)
+            emit_native_model.emit_jcc_cold_alloc(inout em, x86_64.CC_B)
+        }
+        x86_64.mov_ri64_fast(inout em.cb, x86_64.RDX, imm)
+        x86_64.mov_rr64(inout em.cb, x86_64.RCX, x86_64.R15)
+        x86_64.call_label(inout em.cb, rt.temp_vec_reserve)
+        return
+    }
+    if op == lir.LI_TEMP_VEC_PUSH {
+        let esz = imm
+        let vp_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+        let val_slot = emit_native_model.alloc_slot(inout em, if esz < 8u64 { 8u64 } else { esz }, 8u64)
+        let vr = load_gp_operand(inout em, f, s0, x86_64.R10, saved_bytes)
+        x86_64.mov_mr64(inout em.cb, x86_64.RBP, vp_slot, vr)
+        if (flags & lir.IFLAG_PUSH_BY_PTR) != 0u8 {
+            let pr = load_gp_operand(inout em, f, s1, x86_64.RSI, saved_bytes)
+            if pr != x86_64.RSI { x86_64.mov_rr64(inout em.cb, x86_64.RSI, pr) }
+            x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, val_slot)
+            emit_native_model.emit_copy_bytes(inout em, x86_64.RDI, x86_64.RSI, esz)
+        } else if (aux >> 16u32) != 0u32 {
+            let is_f32 = (aux & 0xFFFFu32) == 4u32
+            let xr = load_xmm_operand(inout em, f, s1, is_f32, x86_64.XMM0, saved_bytes)
+            if is_f32 {
+                x86_64.movss_mx(inout em.cb, x86_64.RBP, val_slot, xr)
+            } else {
+                x86_64.movsd_mx(inout em.cb, x86_64.RBP, val_slot, xr)
+            }
+        } else {
+            let sr_v = load_gp_operand(inout em, f, s1, x86_64.RAX, saved_bytes)
+            x86_64.mov_mr64(inout em.cb, x86_64.RBP, val_slot, sr_v)
+        }
+        x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, vp_slot)
+        x86_64.mov_ri64_fast(inout em.cb, x86_64.RSI, esz)
+        x86_64.mov_rr64(inout em.cb, x86_64.RCX, x86_64.R15)
+        x86_64.call_label(inout em.cb, rt.temp_vec_push_slot)
+        x86_64.mov_rr64(inout em.cb, x86_64.RDI, x86_64.RAX)
+        x86_64.lea_rm64(inout em.cb, x86_64.RSI, x86_64.RBP, val_slot)
+        emit_native_model.emit_copy_bytes(inout em, x86_64.RDI, x86_64.RSI, esz)
+        return
+    }
+    if op == lir.LI_TEMP_APPEND {
+        emit_load_gp_triple(inout em, f, s0, x86_64.RDI, s1, x86_64.RSI, s2, x86_64.RDX, saved_bytes)
+        x86_64.mov_rr64(inout em.cb, x86_64.RCX, x86_64.R15)
+        x86_64.call_label(inout em.cb, rt.temp_append)
+        return
+    }
+    if op == lir.LI_TEMP_PUSH_CHAR {
+        emit_load_gp_pair(inout em, f, s0, x86_64.RAX, s1, x86_64.RDI, saved_bytes)
+        x86_64.sub_ri64(inout em.cb, x86_64.RSP, 16)
+        x86_64.mov_mr64(inout em.cb, x86_64.RSP, 0, x86_64.RAX)
+        x86_64.lea_rm64(inout em.cb, x86_64.RSI, x86_64.RBP, utf8_buf_slot)
+        x86_64.call_label(inout em.cb, rt.utf8_encode_cp)
+        x86_64.mov_rr64(inout em.cb, x86_64.RDX, x86_64.RAX)
+        x86_64.lea_rm64(inout em.cb, x86_64.RSI, x86_64.RBP, utf8_buf_slot)
+        x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RSP, 0)
+        x86_64.add_ri64(inout em.cb, x86_64.RSP, 16)
+        x86_64.mov_rr64(inout em.cb, x86_64.RCX, x86_64.R15)
+        x86_64.call_label(inout em.cb, rt.temp_append)
+        return
+    }
+    if op == lir.LI_VEC_CONTAINER_OP {
+        let vty = emit_native_model.unwrap_distinct(sr.types, u32.trunc(imm))
+        let sub = u32.trunc(imm >> 32u64)
+        let is_temp = types.kind_of(sr.types, vty) == types.TK_TEMP_VEC
+        let et = if is_temp {
+            sr.types.temp_vecs[usize.from(types.payload_of(sr.types, vty))]
+        } else {
+            sr.types.vecs[usize.from(types.payload_of(sr.types, vty))]
+        }
+        let esz = emit_native_model.type_size(sr.types, et)
+        let eal = emit_native_model.type_align(sr.types, et)
+        let pbuf_slot: i32 = if (flags & lir.IFLAG_STACK_BUF) != 0u8 {
+            f.stack_alloc_offsets[usize.from(aux)]
+        } else {
+            0
+        }
+        let vp_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+        let vr = load_gp_operand(inout em, f, s0, x86_64.R10, saved_bytes)
+        x86_64.mov_mr64(inout em.cb, x86_64.RBP, vp_slot, vr)
+        if (sub == lir.VCONT_VEC_EXTEND_SLICE) or (sub == lir.VCONT_TEMP_VEC_EXTEND_SLICE) {
+            let sl_ptr_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+            let sl_len_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+            let pr = load_gp_operand(inout em, f, s1, x86_64.R10, saved_bytes)
+            x86_64.mov_mr64(inout em.cb, x86_64.RBP, sl_ptr_slot, pr)
+            let lr = load_gp_operand(inout em, f, s2, x86_64.R11, saved_bytes)
+            x86_64.mov_mr64(inout em.cb, x86_64.RBP, sl_len_slot, lr)
+            let sl = emit_native_model.SliceSlots.{ ptr_slot: sl_ptr_slot, len_slot: sl_len_slot, ok: true }
+            if is_temp {
+                emit_native_containers.emit_temp_vec_extend_from_slice_slots(inout em, vp_slot, sl, esz)
+            } else {
+                emit_native_containers.emit_vec_extend_from_slice_slots_pbuf(inout em, pbuf_slot, vp_slot, sl, esz)
+            }
+            return
+        }
+        if (sub == lir.VCONT_VEC_RESIZE) or (sub == lir.VCONT_TEMP_VEC_RESIZE) or
+            (sub == lir.VCONT_VEC_INSERT) or (sub == lir.VCONT_TEMP_VEC_INSERT) {
+            let idx_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+            let val_slot = emit_native_model.alloc_slot(inout em, if esz < 8u64 { 8u64 } else { esz }, if eal < 8u64 { 8u64 } else { eal })
+            let ir = load_gp_operand(inout em, f, s1, x86_64.R10, saved_bytes)
+            x86_64.mov_mr64(inout em.cb, x86_64.RBP, idx_slot, ir)
+            if (flags & lir.IFLAG_PUSH_BY_PTR) != 0u8 {
+                let pr = load_gp_operand(inout em, f, s2, x86_64.RSI, saved_bytes)
+                if pr != x86_64.RSI { x86_64.mov_rr64(inout em.cb, x86_64.RSI, pr) }
+                x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, val_slot)
+                emit_native_model.emit_copy_bytes(inout em, x86_64.RDI, x86_64.RSI, esz)
+            } else if f.vreg_class[usize.from(s2)] == lir.VCLASS_XMM {
+                let is_f32 = f.vreg_width[usize.from(s2)] == 32u8
+                let xr = load_xmm_operand(inout em, f, s2, is_f32, x86_64.XMM0, saved_bytes)
+                if is_f32 {
+                    x86_64.movss_mx(inout em.cb, x86_64.RBP, val_slot, xr)
+                } else {
+                    x86_64.movsd_mx(inout em.cb, x86_64.RBP, val_slot, xr)
+                }
+            } else {
+                let fr = load_gp_operand(inout em, f, s2, x86_64.RAX, saved_bytes)
+                x86_64.mov_mr64(inout em.cb, x86_64.RBP, val_slot, fr)
+            }
+            if sub == lir.VCONT_VEC_RESIZE {
+                emit_native_containers.emit_vec_resize_from_slots_pbuf(inout em, sr, et, esz, pbuf_slot, vp_slot, idx_slot, val_slot)
+            } else if sub == lir.VCONT_TEMP_VEC_RESIZE {
+                emit_native_containers.emit_temp_vec_resize_from_slots(inout em, esz, vp_slot, idx_slot, val_slot)
+            } else if sub == lir.VCONT_VEC_INSERT {
+                emit_native_containers.emit_vec_insert_from_slots(inout em, sr, et, esz, vp_slot, idx_slot, val_slot)
+            } else {
+                emit_native_containers.emit_temp_vec_insert_from_slots(inout em, esz, vp_slot, idx_slot, val_slot)
+            }
+            return
+        }
+        // Remove or swap_remove.
+        let idx_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+        let ir = load_gp_operand(inout em, f, s1, x86_64.R10, saved_bytes)
+        x86_64.mov_mr64(inout em.cb, x86_64.RBP, idx_slot, ir)
+        var out_ptr_slot: i32 = 0
+        if s2 != lir.INVALID_VREG {
+            out_ptr_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+            let or_ = load_gp_operand(inout em, f, s2, x86_64.R11, saved_bytes)
+            x86_64.mov_mr64(inout em.cb, x86_64.RBP, out_ptr_slot, or_)
+        }
+        let is_swap = (sub == lir.VCONT_VEC_SWAP_REMOVE) or (sub == lir.VCONT_TEMP_VEC_SWAP_REMOVE)
+        emit_native_containers.emit_vec_remove_from_slots(inout em, sr, et, esz, is_swap, vp_slot, idx_slot)
+        if s2 != lir.INVALID_VREG {
+            x86_64.mov_rr64(inout em.cb, x86_64.RSI, x86_64.RAX)
+            x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, out_ptr_slot)
+            emit_native_model.emit_copy_bytes(inout em, x86_64.RDI, x86_64.RSI, esz)
+        } else if dst != lir.INVALID_VREG {
+            if f.vreg_class[usize.from(dst)] == lir.VCLASS_XMM {
+                let is_f32 = f.vreg_width[usize.from(dst)] == 32u8
+                store_xmm_dst(inout em, f, dst, is_f32, x86_64.XMM0, saved_bytes)
+            } else {
+                store_gp_dst(inout em, f, dst, x86_64.RAX, saved_bytes)
+            }
+        }
+        return
+    }
+    if op == lir.LI_TABLE_OP {
+        let u_tty = emit_native_model.unwrap_distinct(sr.types, u32.trunc(imm))
+        let extra_ty = u32.trunc(imm >> 32u64)
+        let tp = usize.from(types.payload_of(sr.types, u_tty))
+        let cn = Vec.len(sr.types.tables[tp].cols)
+        if aux == lir.TBLOP_NEW {
+            let tbl_sz = emit_native_model.type_size(sr.types, u_tty)
+            let cap_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+            let dst_ptr_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+            let out_slot = emit_native_model.alloc_slot(inout em, tbl_sz, 8u64)
+            let cr = load_gp_operand(inout em, f, s0, x86_64.R10, saved_bytes)
+            x86_64.mov_mr64(inout em.cb, x86_64.RBP, cap_slot, cr)
+            let dr = load_gp_operand(inout em, f, s1, x86_64.R11, saved_bytes)
+            x86_64.mov_mr64(inout em.cb, x86_64.RBP, dst_ptr_slot, dr)
+            x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, out_slot)
+            emit_native_model.emit_zero_bytes(inout em, x86_64.RDI, tbl_sz)
+            x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, cap_slot)
+            emit_native_containers.emit_table_new_cap_rax(inout em, sr, tp, cn, out_slot)
+            x86_64.mov_rr64(inout em.cb, x86_64.RSI, x86_64.RAX)
+            x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, dst_ptr_slot)
+            emit_native_model.emit_copy_bytes(inout em, x86_64.RDI, x86_64.RSI, tbl_sz)
+            return
+        }
+        let tp_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+        let tr = load_gp_operand(inout em, f, s0, x86_64.R10, saved_bytes)
+        x86_64.mov_mr64(inout em.cb, x86_64.RBP, tp_slot, tr)
+        if aux == lir.TBLOP_CLEAR {
+            emit_native_containers.emit_table_clear_from_slots(inout em, sr, tp, cn, tp_slot)
+            return
+        }
+        if aux == lir.TBLOP_RESERVE {
+            let extra_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+            let er = load_gp_operand(inout em, f, s1, x86_64.R11, saved_bytes)
+            x86_64.mov_mr64(inout em.cb, x86_64.RBP, extra_slot, er)
+            emit_native_containers.emit_table_reserve_from_slots(inout em, sr, tp, cn, tp_slot, extra_slot)
+            return
+        }
+        if (aux == lir.TBLOP_INSERT) or (aux == lir.TBLOP_PUSH) {
+            let is_push = aux == lir.TBLOP_PUSH
+            let row_ty = emit_native_model.unwrap_distinct(sr.types, extra_ty)
+            let row_sz = emit_native_model.type_size(sr.types, row_ty)
+            let row_al = emit_native_model.type_align(sr.types, row_ty)
+            let row_slot = emit_native_model.alloc_slot(inout em, if row_sz == 0u64 { 8u64 } else { row_sz }, if row_al < 8u64 { 8u64 } else { row_al })
+            let idx_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+            let gen_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+            var id_dst_slot: i32 = 0
+            if !is_push {
+                id_dst_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+                let idr = load_gp_operand(inout em, f, s2, x86_64.R11, saved_bytes)
+                x86_64.mov_mr64(inout em.cb, x86_64.RBP, id_dst_slot, idr)
+            }
+            let rr = load_gp_operand(inout em, f, s1, x86_64.RSI, saved_bytes)
+            if rr != x86_64.RSI { x86_64.mov_rr64(inout em.cb, x86_64.RSI, rr) }
+            x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, row_slot)
+            emit_native_model.emit_copy_bytes(inout em, x86_64.RDI, x86_64.RSI, row_sz)
+            emit_native_containers.emit_table_insert_or_push(inout em, sr, is_push, tp, cn, row_ty, tp_slot, row_slot, idx_slot, gen_slot)
+            if is_push {
+                store_gp_dst(inout em, f, dst, x86_64.RAX, saved_bytes)
+            } else {
+                x86_64.mov_rm64(inout em.cb, x86_64.RDX, x86_64.RAX, 0)
+                x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, id_dst_slot)
+                x86_64.mov_mr64(inout em.cb, x86_64.RDI, 0, x86_64.RDX)
+            }
+            return
+        }
+        // Copy the 8-byte Id into id_slot for remove, is_alive, or get.
+        let id_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+        let idr = load_gp_operand(inout em, f, s1, x86_64.R11, saved_bytes)
+        x86_64.mov_rm64(inout em.cb, x86_64.R10, idr, 0)
+        x86_64.mov_mr64(inout em.cb, x86_64.RBP, id_slot, x86_64.R10)
+        if aux == lir.TBLOP_REMOVE {
+            emit_native_containers.emit_table_remove(inout em, sr, tp, cn, tp_slot, id_slot)
+            store_gp_dst(inout em, f, dst, x86_64.RAX, saved_bytes)
+            return
+        }
+        if aux == lir.TBLOP_IS_ALIVE {
+            emit_native_containers.emit_table_is_alive_or_get(inout em, sr, false, u_tty, types.TY_BOOL, tp_slot, id_slot)
+            store_gp_dst(inout em, f, dst, x86_64.RAX, saved_bytes)
+            return
+        }
+        // TBLOP_GET.
+        let opt_ty = emit_native_model.unwrap_distinct(sr.types, extra_ty)
+        let opt_sz = emit_native_model.type_size(sr.types, opt_ty)
+        let opt_dst_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+        let or_ = load_gp_operand(inout em, f, s2, x86_64.R11, saved_bytes)
+        x86_64.mov_mr64(inout em.cb, x86_64.RBP, opt_dst_slot, or_)
+        emit_native_containers.emit_table_is_alive_or_get(inout em, sr, true, u_tty, opt_ty, tp_slot, id_slot)
+        x86_64.mov_rr64(inout em.cb, x86_64.RSI, x86_64.RAX)
+        x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, opt_dst_slot)
+        emit_native_model.emit_copy_bytes(inout em, x86_64.RDI, x86_64.RSI, opt_sz)
+        return
+    }
 
     // Direct call with full Stria internal SysV ABI marshaling.
     if op == lir.LI_CALL_DIRECT {
@@ -2693,6 +3022,10 @@ pub fn emit_lir_function(
 ) needs Alloc {
     let fidx = usize.from(f.fn_idx)
     let fn_lbl = em.fn_labels[fidx]
+    Vec.clear(inout em.cur_call_saved_xmm_regs)
+    Vec.clear(inout em.cur_call_saved_xmm_slots)
+    Vec.clear(inout em.cur_cold_call_saved_gp_regs)
+    Vec.clear(inout em.cur_cold_call_saved_gp_slots)
 
     // Collect callee-saved GP registers used by the allocator.
     var saved_regs = Vec.[u8].with_capacity(5usize)
@@ -2712,6 +3045,7 @@ pub fn emit_lir_function(
     Vec.resize(inout stack_alloc_used, n_allocs, 0u8)
     var has_fma = false
     var has_utf8_push = false
+    var has_dynamic_frame = false
     var max_call_slices: u32 = 0u32
     let rpo_len = Vec.len(f.rpo_order)
     for ri in 0usize..rpo_len {
@@ -2729,13 +3063,18 @@ pub fn emit_lir_function(
                 if (op == lir.LI_DROP_SLOT) or (op == lir.LI_VEC_PUSH) {
                     let aid = usize.from(u32.trunc(f.inst_imm[ci]))
                     if aid < n_allocs { stack_alloc_used[aid] = 1u8 }
-                } else if (op == lir.LI_VEC_RESERVE) or (op == lir.LI_STRING_APPEND) or (op == lir.LI_STRING_PUSH_CHAR) {
+                } else if (op == lir.LI_VEC_RESERVE) or (op == lir.LI_STRING_APPEND) or
+                    (op == lir.LI_STRING_PUSH_CHAR) or (op == lir.LI_VEC_CONTAINER_OP) {
                     let aid = usize.from(f.inst_aux[ci])
                     if aid < n_allocs { stack_alloc_used[aid] = 1u8 }
                 }
             }
             if op == lir.LI_FFMA { has_fma = true }
-            if op == lir.LI_STRING_PUSH_CHAR { has_utf8_push = true }
+            if (op == lir.LI_STRING_PUSH_CHAR) or (op == lir.LI_TEMP_PUSH_CHAR) { has_utf8_push = true }
+            if (op == lir.LI_DROP_SLOT) or (op == lir.LI_BUMP_ARENA_NEW) or (op == lir.LI_TEMP_VEC_PUSH) or
+                (op == lir.LI_VEC_CONTAINER_OP) or (op == lir.LI_TABLE_OP) {
+                has_dynamic_frame = true
+            }
             if op == lir.LI_CALL_DIRECT {
                 let cdi = usize.from(f.inst_aux[ci])
                 let as_ = usize.from(f.call_arg_start[cdi])
@@ -2799,7 +3138,10 @@ pub fn emit_lir_function(
     em.cur_frame_bytes = frame_bytes
     let aligned_frame = emit_native_model.align_up_u32(frame_bytes, 16u32)
     let sub_bytes = aligned_frame - u32.trunc(saved_n * 8usize)
-    if sub_bytes > 0u32 {
+    var frame_patch_off: u32 = 0u32
+    if has_dynamic_frame {
+        frame_patch_off = x86_64.sub_ri64_patchable(inout em.cb, x86_64.RSP, 0)
+    } else if sub_bytes > 0u32 {
         x86_64.sub_ri64(inout em.cb, x86_64.RSP, i32.trunc(sub_bytes))
     }
 
@@ -2914,12 +3256,20 @@ pub fn emit_lir_function(
             cur = next_i
         }
     }
-    assert(em.cur_frame_bytes == frame_bytes)
+    if !has_dynamic_frame {
+        assert(em.cur_frame_bytes == frame_bytes)
+    }
+
+    let final_aligned = emit_native_model.align_up_u32(em.cur_frame_bytes, 16u32)
+    let final_sub = final_aligned - u32.trunc(saved_n * 8usize)
+    if has_dynamic_frame {
+        x86_64.patch_i32_le(inout em.cb, frame_patch_off, i32.trunc(final_sub))
+    }
 
     // Epilogue restores callee-saved registers and tears down the frame.
     x86_64.bind_label(inout em.cb, epilogue_lbl)
     if saved_n > 0usize {
-        if sub_bytes > 0u32 {
+        if has_dynamic_frame or (final_sub > 0u32) {
             x86_64.lea_rm64(inout em.cb, x86_64.RSP, x86_64.RBP, 0 - saved_bytes)
         }
         var si = saved_n
@@ -2928,7 +3278,7 @@ pub fn emit_lir_function(
             si = si - 1usize
             x86_64.pop_r(inout em.cb, saved_regs[si])
         }
-    } else if sub_bytes > 0u32 {
+    } else if has_dynamic_frame or (final_sub > 0u32) {
         x86_64.mov_rr64(inout em.cb, x86_64.RSP, x86_64.RBP)
     }
     x86_64.pop_r(inout em.cb, x86_64.RBP)

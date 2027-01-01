@@ -4,6 +4,7 @@
 module rvsdg
 
 import ast
+import captures
 import diag
 import intern
 import modules
@@ -30,6 +31,7 @@ pub const REG_SCOPE: u8 = 6u8
 pub const REG_DEFER: u8 = 7u8
 pub const REG_ERRDEFER: u8 = 8u8
 pub const REG_WITH_ALLOC: u8 = 9u8
+pub const REG_WITH_SCRATCH: u8 = 10u8
 
 // RVSDG operation codes.
 pub const OP_INVALID: u16 = 0u16
@@ -172,6 +174,25 @@ pub const OP_STRING_PUSH_CHAR: u16 = 136u16
 pub const OP_STRING_CLEAR: u16 = 137u16
 pub const OP_STRING_CAP: u16 = 138u16
 pub const OP_STRING_RESERVE: u16 = 139u16
+pub const OP_WITH_SCRATCH: u16 = 140u16
+pub const OP_ASSERT: u16 = 141u16
+pub const OP_SLICE_FROM_ARRAY: u16 = 142u16
+pub const OP_VEC_RESIZE: u16 = 143u16
+pub const OP_VEC_EXTEND_SLICE: u16 = 144u16
+pub const OP_VEC_INSERT: u16 = 145u16
+pub const OP_VEC_REMOVE: u16 = 146u16
+pub const OP_FMT_CALL: u16 = 147u16
+pub const OP_BUMP_ARENA_NEW: u16 = 148u16
+pub const OP_BUMP_ARENA_RESET: u16 = 149u16
+pub const OP_BUMP_ARENA_QUERY: u16 = 150u16
+pub const OP_TABLE_NEW: u16 = 151u16
+pub const OP_TABLE_QUERY: u16 = 152u16
+pub const OP_TABLE_CLEAR: u16 = 153u16
+pub const OP_TABLE_RESERVE: u16 = 154u16
+pub const OP_TABLE_INSERT: u16 = 155u16
+pub const OP_TABLE_REMOVE: u16 = 156u16
+pub const OP_TABLE_GET: u16 = 157u16
+pub const OP_TABLE_COL: u16 = 158u16
 
 // Node flags.
 pub const FLAG_PURE: u8 = 1u8
@@ -606,6 +627,25 @@ pub fn op_name(op: u16) -> Str {
     if op == OP_STRING_CLEAR { return "StringClear" }
     if op == OP_STRING_CAP { return "StringCap" }
     if op == OP_STRING_RESERVE { return "StringReserve" }
+    if op == OP_WITH_SCRATCH { return "WithScratch" }
+    if op == OP_ASSERT { return "Assert" }
+    if op == OP_SLICE_FROM_ARRAY { return "SliceFromArray" }
+    if op == OP_VEC_RESIZE { return "VecResize" }
+    if op == OP_VEC_EXTEND_SLICE { return "VecExtendSlice" }
+    if op == OP_VEC_INSERT { return "VecInsert" }
+    if op == OP_VEC_REMOVE { return "VecRemove" }
+    if op == OP_FMT_CALL { return "FmtCall" }
+    if op == OP_BUMP_ARENA_NEW { return "BumpArenaNew" }
+    if op == OP_BUMP_ARENA_RESET { return "BumpArenaReset" }
+    if op == OP_BUMP_ARENA_QUERY { return "BumpArenaQuery" }
+    if op == OP_TABLE_NEW { return "TableNew" }
+    if op == OP_TABLE_QUERY { return "TableQuery" }
+    if op == OP_TABLE_CLEAR { return "TableClear" }
+    if op == OP_TABLE_RESERVE { return "TableReserve" }
+    if op == OP_TABLE_INSERT { return "TableInsert" }
+    if op == OP_TABLE_REMOVE { return "TableRemove" }
+    if op == OP_TABLE_GET { return "TableGet" }
+    if op == OP_TABLE_COL { return "TableCol" }
     "Invalid"
 }
 
@@ -619,6 +659,7 @@ pub fn region_kind_name(kind: u8) -> Str {
     if kind == REG_DEFER { return "Defer" }
     if kind == REG_ERRDEFER { return "ErrDefer" }
     if kind == REG_WITH_ALLOC { return "WithAlloc" }
+    if kind == REG_WITH_SCRATCH { return "WithScratch" }
     "Invalid"
 }
 
@@ -1920,6 +1961,9 @@ fn lower_assign_to_lhs(
             lower_move_or_expr(inout b, inout g, pool, strings, sr, region, rhs_ast)
         }
         if (base_val != INVALID_NODE) and (idx_val != INVALID_NODE) and (rhs_val != INVALID_NODE) {
+            if g.node_ops[usize.from(base_val)] == OP_TABLE_COL {
+                g.node_aux2[usize.from(base_val)] = 1u32
+            }
             var fp_start: u32 = 0u32
             let fp_count = u32.trunc(Vec.len(fpath))
             if fp_count > 0u32 {
@@ -2203,6 +2247,40 @@ fn lower_stmt(
                     }
                     return if w_want { w_node } else { INVALID_NODE }
                 }
+            } else if (bind != ast.INVALID_NODE) and (pool.kinds[bni] == ast.NODE_CAP_BIND) and
+                (bni < Vec.len(sr.node_target_kinds)) and (sr.node_target_kinds[bni] == sema.TGT_NONE) and
+                (sr.node_targets[bni] == sema.CAP_SCRATCH) {
+                let arena_ref = try_lower_place_ref(inout b, inout g, pool, strings, sr, region, pool.a[bni])
+                if arena_ref != INVALID_NODE {
+                    let w_ty = if si < Vec.len(sr.node_types) { sr.node_types[si] } else { types.TY_UNIT }
+                    let w_want = want_val and (w_ty != types.TY_UNIT) and (w_ty != types.TY_NEVER)
+                    let w_reg = add_region(inout g, REG_WITH_SCRATCH, region, INVALID_NODE)
+                    let w_st = add_node_0(inout g, w_reg, OP_STATE_TOKEN, types.TY_UNIT, sp, st, 0u64, 0u32, 0u32, 0u8)
+                    var wa: [u32; 1] = [w_st]
+                    set_region_args(inout g, w_reg, Slice.as_view(wa))
+                    let saved_state = b.state
+                    let ssa_mark = Vec.len(b.ssa_trail_lid)
+                    b.state = w_st
+                    let w_val = if (body != ast.INVALID_NODE) and (pool.kinds[usize.from(body)] == ast.NODE_BLOCK) {
+                        lower_block(inout b, inout g, pool, strings, sr, w_reg, body, w_want)
+                    } else {
+                        lower_value_expr(inout b, inout g, pool, strings, sr, w_reg, body, w_want)
+                    }
+                    var w_res = Vec.[u32].with_capacity(2usize)
+                    Vec.push(inout w_res, b.state)
+                    if w_want and (w_val != INVALID_NODE) {
+                        Vec.push(inout w_res, w_val)
+                    }
+                    set_region_results(inout g, w_reg, Vec.as_slice(w_res))
+                    unwind_local_ssa(inout b, ssa_mark)
+                    let w_node = add_node_2(inout g, region, OP_WITH_SCRATCH, if w_want { w_ty } else { types.TY_UNIT }, sp, st, saved_state, arena_ref, 0u64, w_reg, 0u32, 0u8)
+                    g.region_owner_nodes[usize.from(w_reg)] = w_node
+                    b.state = w_node
+                    if g.region_terminates[usize.from(w_reg)] != 0u8 {
+                        g.region_terminates[usize.from(region)] = 1u8
+                    }
+                    return if w_want { w_node } else { INVALID_NODE }
+                }
             }
         }
         b.state = add_node_1(inout g, region, OP_OPAQUE_STMT, types.TY_UNIT, sp, st, b.state, 0u64, 0u32, 0u32, 0u8)
@@ -2237,6 +2315,10 @@ fn lower_expr(
         if (tk == token.TOK_KW_TRUE) or (tk == token.TOK_KW_FALSE) {
             let bv = if tk == token.TOK_KW_TRUE { 1u64 } else { 0u64 }
             return add_node_0(inout g, region, OP_CONST_BOOL, types.TY_BOOL, sp, id, bv, 0u32, 0u32, FLAG_PURE)
+        }
+        if tk == token.TOK_BYTE_LIT {
+            let bv = captures.decode_byte_lit(intern.get(strings, pool.names[ni]))
+            return add_node_0(inout g, region, OP_CONST_INT, ty, sp, id, u64.from(bv), 0u32, 0u32, FLAG_PURE)
         }
         if tk == token.TOK_INT_LIT {
             match parse_int_u64(intern.get(strings, pool.names[ni])) {
@@ -2452,6 +2534,87 @@ fn lower_expr(
         if tk == sema.TGT_CONST {
             return lower_const_target(b, inout g, sr, region, sr.node_targets[ni], ty, sp, id)
         }
+        if tk == sema.TGT_NUMERIC_CONST {
+            let pt = types.unwrap_distinct(sr.types, sr.node_targets[ni])
+            let pk = types.kind_of(sr.types, pt)
+            let cname = intern.get(strings, pool.names[ni])
+            if cname == "BITS" {
+                let bits: u64 = if (pk == types.TK_I8) or (pk == types.TK_U8) { 8u64 }
+                else if (pk == types.TK_I16) or (pk == types.TK_U16) { 16u64 }
+                else if (pk == types.TK_I32) or (pk == types.TK_U32) or (pk == types.TK_F32) { 32u64 }
+                else if (pk == types.TK_I128) or (pk == types.TK_U128) { 128u64 }
+                else { 64u64 }
+                return add_node_0(inout g, region, OP_CONST_INT, ty, sp, id, bits, 0u32, 0u32, FLAG_PURE)
+            }
+            if (pk == types.TK_F32) or (pk == types.TK_F64) {
+                var f64_bits: u64 = 0u64
+                var ok_num = true
+                if pk == types.TK_F32 {
+                    var b32: u32 = 0u32
+                    if cname == "MIN" { b32 = 0xFF7FFFFFu32 }
+                    else if cname == "MAX" { b32 = 0x7F7FFFFFu32 }
+                    else if cname == "INFINITY" { b32 = 0x7F800000u32 }
+                    else if cname == "NEG_INFINITY" { b32 = 0xFF800000u32 }
+                    else if cname == "NAN" { b32 = 0x7FC00000u32 }
+                    else if cname == "EPSILON" { b32 = 0x34000000u32 }
+                    else { ok_num = false }
+                    if ok_num {
+                        f64_bits = bitcast.[u64](f64.from(bitcast.[f32](b32)))
+                    }
+                } else {
+                    if cname == "MIN" { f64_bits = 0xFFEFFFFFFFFFFFFFu64 }
+                    else if cname == "MAX" { f64_bits = 0x7FEFFFFFFFFFFFFFu64 }
+                    else if cname == "INFINITY" { f64_bits = 0x7FF0000000000000u64 }
+                    else if cname == "NEG_INFINITY" { f64_bits = 0xFFF0000000000000u64 }
+                    else if cname == "NAN" { f64_bits = 0x7FF8000000000000u64 }
+                    else if cname == "EPSILON" { f64_bits = 0x3CB0000000000000u64 }
+                    else { ok_num = false }
+                }
+                if ok_num {
+                    return add_node_0(inout g, region, OP_CONST_FLOAT, ty, sp, id, f64_bits, 0u32, 0u32, FLAG_PURE)
+                }
+            } else if (pk != types.TK_I128) and (pk != types.TK_U128) {
+                var v: u64 = 0u64
+                var ok_num = true
+                if cname == "MIN" {
+                    if pk == types.TK_I8 { v = bitcast.[u64](-128i64) }
+                    else if pk == types.TK_I16 { v = bitcast.[u64](-32768i64) }
+                    else if pk == types.TK_I32 { v = bitcast.[u64](-2147483648i64) }
+                    else if (pk == types.TK_I64) or (pk == types.TK_ISIZE) { v = 0x8000000000000000u64 }
+                    else { v = 0u64 }
+                } else if cname == "MAX" {
+                    if pk == types.TK_I8 { v = 127u64 }
+                    else if pk == types.TK_I16 { v = 32767u64 }
+                    else if pk == types.TK_I32 { v = 2147483647u64 }
+                    else if (pk == types.TK_I64) or (pk == types.TK_ISIZE) { v = 0x7FFFFFFFFFFFFFFFu64 }
+                    else if pk == types.TK_U8 { v = 255u64 }
+                    else if pk == types.TK_U16 { v = 65535u64 }
+                    else if pk == types.TK_U32 { v = 4294967295u64 }
+                    else { v = 0xFFFFFFFFFFFFFFFFu64 }
+                } else {
+                    ok_num = false
+                }
+                if ok_num {
+                    var fl = FLAG_PURE
+                    if types.is_signed_int(sr.types, ty) { fl = fl | FLAG_SIGNED }
+                    return add_node_0(inout g, region, OP_CONST_INT, ty, sp, id, v, 0u32, 0u32, fl)
+                }
+            }
+        }
+        if tk == sema.TGT_ID_NULL {
+            return add_node_0(inout g, region, OP_CONST_ZERO, ty, sp, id, 0u64, 0u32, 0u32, FLAG_PURE)
+        }
+        if tk == sema.TGT_TABLE_COL_FIELD {
+            let tbl_node = pool.a[usize.from(base)]
+            var tbl_ref = try_lower_place_ref(inout b, inout g, pool, strings, sr, region, tbl_node)
+            if tbl_ref == INVALID_NODE {
+                tbl_ref = lower_expr(inout b, inout g, pool, strings, sr, region, tbl_node)
+            }
+            if tbl_ref != INVALID_NODE {
+                return add_node_2(inout g, region, OP_TABLE_COL, ty, sp, id, b.state, tbl_ref, 0u64, sr.node_targets[ni], 0u32, 0u8)
+            }
+            return add_node_1(inout g, region, OP_OPAQUE_EXPR, ty, sp, id, b.state, 0u64, 0u32, 0u32, 0u8)
+        }
         if tk == sema.TGT_OPTION_NONE {
             return add_node_0(inout g, region, OP_ENUM_CONSTRUCT, ty, sp, id, 0u64, 0u32, 0u32, FLAG_PURE)
         }
@@ -2482,6 +2645,18 @@ fn lower_expr(
             let fn_n = Vec.len(sr.types.structs[sidx].fields)
             for fi in 0usize..fn_n {
                 if sr.types.structs[sidx].fields[fi].name == pool.names[ni] {
+                    return add_node_1(inout g, region, OP_FIELD_PROJ, ty, sp, id, bv, 0u64, u32.trunc(fi), 0u32, FLAG_PURE)
+                }
+            }
+        }
+        if types.kind_of(sr.types, bt) == types.TK_TABLE_ROW {
+            let bv = lower_expr(inout b, inout g, pool, strings, sr, region, base)
+            if bv == INVALID_NODE { return INVALID_NODE }
+            let tbl_ty = sr.types.table_row_targets[usize.from(types.payload_of(sr.types, bt))]
+            let tidx = usize.from(types.payload_of(sr.types, tbl_ty))
+            let cn = Vec.len(sr.types.tables[tidx].cols)
+            for fi in 0usize..cn {
+                if sr.types.tables[tidx].cols[fi].name == pool.names[ni] {
                     return add_node_1(inout g, region, OP_FIELD_PROJ, ty, sp, id, bv, 0u64, u32.trunc(fi), 0u32, FLAG_PURE)
                 }
             }
@@ -2529,6 +2704,33 @@ fn lower_expr(
     }
 
     if nk == ast.NODE_STRUCT_LIT_EXPR {
+        if types.kind_of(sr.types, ty) == types.TK_TABLE_ROW {
+            let tbl_ty = sr.types.table_row_targets[usize.from(types.payload_of(sr.types, ty))]
+            let tidx = usize.from(types.payload_of(sr.types, tbl_ty))
+            let fcount = Vec.len(sr.types.tables[tidx].cols)
+            var fvals = Vec.[u32].with_capacity(fcount)
+            Vec.resize(inout fvals, fcount, INVALID_NODE)
+            let s = pool.a[ni]
+            let c = pool.b[ni]
+            for i in 0u32..c {
+                let fin = list_item(pool, s, i)
+                let fn_sym = pool.names[usize.from(fin)]
+                let fv = lower_move_or_expr(inout b, inout g, pool, strings, sr, region, pool.a[usize.from(fin)])
+                for k in 0usize..fcount {
+                    if sr.types.tables[tidx].cols[k].name == fn_sym {
+                        fvals[k] = fv
+                        break
+                    }
+                }
+            }
+            for k in 0usize..fcount {
+                if fvals[k] == INVALID_NODE {
+                    fvals[k] = add_node_0(inout g, region, OP_CONST_ZERO, sr.types.tables[tidx].cols[k].ty, sp, id, 0u64, 0u32, 0u32, FLAG_PURE)
+                }
+            }
+            let fl = if (!b.is_kernel) and types.needs_drop(sr.types, ty) { 0u8 } else { FLAG_PURE }
+            return add_node(inout g, region, OP_STRUCT_CONSTRUCT, ty, sp, id, Vec.as_slice(fvals), 0u64, 0u32, 0u32, fl)
+        }
         if types.kind_of(sr.types, ty) != types.TK_STRUCT {
             return add_node_1(inout g, region, OP_OPAQUE_EXPR, ty, sp, id, b.state, 0u64, 0u32, 0u32, 0u8)
         }
@@ -2566,6 +2768,9 @@ fn lower_expr(
         }
         let idx_val = lower_expr(inout b, inout g, pool, strings, sr, region, pool.b[ni])
         if (base_val == INVALID_NODE) or (idx_val == INVALID_NODE) { return INVALID_NODE }
+        if g.node_ops[usize.from(base_val)] == OP_TABLE_COL {
+            g.node_aux2[usize.from(base_val)] = 1u32
+        }
         return add_node_3(inout g, region, OP_INDEX_LOAD, ty, sp, id, b.state, base_val, idx_val, 0u64, 0u32, 0u32, 0u8)
     }
 
@@ -2634,6 +2839,75 @@ fn lower_expr(
         if else_node != ast.INVALID_NODE {
             else_val = lower_value_expr(inout b, inout g, pool, strings, sr, else_reg, else_node, want_val)
         }
+        var else_res = Vec.[u32].with_capacity(2usize)
+        Vec.push(inout else_res, b.state)
+        if want_val and (else_val != INVALID_NODE) {
+            Vec.push(inout else_res, else_val)
+        }
+        set_region_results(inout g, else_reg, Vec.as_slice(else_res))
+
+        unwind_local_ssa(inout b, ssa_mark)
+        let gamma_node = add_node_2(inout g, region, OP_GAMMA, ty, sp, id, cond_val, saved_state, 0u64, gamma_reg, 0u32, 0u8)
+        g.region_owner_nodes[usize.from(gamma_reg)] = gamma_node
+        b.state = gamma_node
+        if (g.region_terminates[usize.from(then_reg)] != 0u8) and (g.region_terminates[usize.from(else_reg)] != 0u8) {
+            g.region_terminates[usize.from(region)] = 1u8
+        }
+        return gamma_node
+    }
+
+    if nk == ast.NODE_COALESCE_EXPR {
+        let lhs_node = pool.a[ni]
+        let rhs_node = pool.b[ni]
+        let lhs_ty = sr.node_types[usize.from(lhs_node)]
+        let lhs_val = lower_move_or_expr(inout b, inout g, pool, strings, sr, region, lhs_node)
+        if lhs_val == INVALID_NODE { return INVALID_NODE }
+        let tag = add_node_1(inout g, region, OP_ENUM_TAG, types.TY_U32, sp, id, lhs_val, 0u64, 0u32, 0u32, FLAG_PURE)
+        let zero = add_node_0(inout g, region, OP_CONST_INT, types.TY_U32, sp, id, 0u64, 0u32, 0u32, FLAG_PURE)
+        let cond_val = add_node_2(inout g, region, OP_NE, types.TY_BOOL, sp, id, tag, zero, 0u64, 0u32, 0u32, FLAG_PURE)
+
+        let gamma_reg = add_region(inout g, REG_GAMMA, region, INVALID_NODE)
+        g.region_pred_node[usize.from(gamma_reg)] = cond_val
+        let then_reg = add_region(inout g, REG_GAMMA, gamma_reg, INVALID_NODE)
+        let else_reg = add_region(inout g, REG_GAMMA, gamma_reg, INVALID_NODE)
+        var subs: [u32; 2] = [then_reg, else_reg]
+        set_region_subregions(inout g, gamma_reg, Slice.as_view(subs))
+
+        let saved_state = b.state
+        let ssa_mark = Vec.len(b.ssa_trail_lid)
+        let want_val = (ty != types.TY_UNIT) and (ty != types.TY_NEVER)
+        let lhs_drop = (!b.is_kernel) and types.needs_drop(sr.types, lhs_ty)
+
+        let then_st = add_node_0(inout g, then_reg, OP_STATE_TOKEN, types.TY_UNIT, sp, id, 0u64, 0u32, 0u32, 0u8)
+        var t_args: [u32; 1] = [then_st]
+        set_region_args(inout g, then_reg, Slice.as_view(t_args))
+        b.state = then_st
+        var then_res = Vec.[u32].with_capacity(2usize)
+        if want_val {
+            let pfl = if lhs_drop { FLAG_PURE | FLAG_DESTRUCTURE } else { FLAG_PURE }
+            let pv = add_node_1(inout g, then_reg, OP_ENUM_PAYLOAD, ty, sp, id, lhs_val, 0u64, 1u32, 0u32, pfl)
+            if lhs_drop {
+                b.state = add_node_2(inout g, then_reg, OP_DROP_VALUE, types.TY_UNIT, sp, id, b.state, lhs_val, 0u64, 1u32, 0u32, 0u8)
+            }
+            Vec.push(inout then_res, b.state)
+            Vec.push(inout then_res, pv)
+        } else {
+            if lhs_drop {
+                b.state = add_node_2(inout g, then_reg, OP_DROP_VALUE, types.TY_UNIT, sp, id, b.state, lhs_val, 0u64, 1u32, 0u32, 0u8)
+            }
+            Vec.push(inout then_res, b.state)
+        }
+        set_region_results(inout g, then_reg, Vec.as_slice(then_res))
+
+        unwind_local_ssa(inout b, ssa_mark)
+        let else_st = add_node_0(inout g, else_reg, OP_STATE_TOKEN, types.TY_UNIT, sp, id, 0u64, 0u32, 0u32, 0u8)
+        var e_args: [u32; 1] = [else_st]
+        set_region_args(inout g, else_reg, Slice.as_view(e_args))
+        b.state = else_st
+        if lhs_drop {
+            b.state = add_node_2(inout g, else_reg, OP_DROP_VALUE, types.TY_UNIT, sp, id, b.state, lhs_val, 0u64, 1u32, 0u32, 0u8)
+        }
+        let else_val = lower_value_expr(inout b, inout g, pool, strings, sr, else_reg, rhs_node, want_val)
         var else_res = Vec.[u32].with_capacity(2usize)
         Vec.push(inout else_res, b.state)
         if want_val and (else_val != INVALID_NODE) {
@@ -3486,6 +3760,19 @@ fn try_lower_place_ref(
             }
             if fidx == sema.INVALID_INDEX { return INVALID_NODE }
             Vec.push(inout fp_rev, fidx)
+        } else if (ck == ast.NODE_FIELD_EXPR) and (types.kind_of(sr.types, bt) == types.TK_TABLE_ROW) {
+            let tbl_ty = sr.types.table_row_targets[usize.from(types.payload_of(sr.types, bt))]
+            let tidx = usize.from(types.payload_of(sr.types, tbl_ty))
+            let cn = Vec.len(sr.types.tables[tidx].cols)
+            var fidx = sema.INVALID_INDEX
+            for fi in 0usize..cn {
+                if sr.types.tables[tidx].cols[fi].name == pool.names[ci] {
+                    fidx = u32.trunc(fi)
+                    break
+                }
+            }
+            if fidx == sema.INVALID_INDEX { return INVALID_NODE }
+            Vec.push(inout fp_rev, fidx)
         } else if ck == ast.NODE_TUPLE_INDEX_EXPR {
             match parse_int_u64(intern.get(strings, pool.names[ci])) {
                 .Some(idx) => { Vec.push(inout fp_rev, u32.trunc(idx)) }
@@ -3504,7 +3791,7 @@ fn try_lower_place_ref(
         return INVALID_NODE
     }
     let lid = sr.node_targets[ci]
-    if (usize.from(lid) >= sema.local_count(sr)) or sema.local_at(sr, usize.from(lid)).is_workgroup {
+    if (usize.from(lid) >= sema.local_count(sr)) or sema.local_at(sr, usize.from(lid)).is_workgroup or (!is_mut_local(b, lid)) {
         return INVALID_NODE
     }
     let lty = sema.local_at(sr, usize.from(lid)).ty
@@ -3646,10 +3933,10 @@ fn lower_call_expr(
         return an
     }
 
-    if (tk == sema.TGT_VEC_NEW) and (c == 0u32) {
+    if ((tk == sema.TGT_VEC_NEW) or (tk == sema.TGT_TEMP_VEC_NEW)) and (c == 0u32) {
         return add_node_1(inout g, region, OP_VEC_NEW, ty, sp, id, b.state, 0u64, 0u32, 0u32, 0u8)
     }
-    if (tk == sema.TGT_VEC_WITH_CAPACITY) and (c == 1u32) {
+    if ((tk == sema.TGT_VEC_WITH_CAPACITY) or (tk == sema.TGT_TEMP_VEC_WITH_CAPACITY)) and (c == 1u32) {
         let cap_v = lower_expr(inout b, inout g, pool, strings, sr, region, pool.a[usize.from(list_item(pool, s, 0u32))])
         if cap_v != INVALID_NODE {
             let wn = add_node_2(inout g, region, OP_VEC_WITH_CAP, ty, sp, id, b.state, cap_v, 0u64, 0u32, 0u32, 0u8)
@@ -3658,7 +3945,7 @@ fn lower_call_expr(
         }
         return INVALID_NODE
     }
-    if (tk == sema.TGT_VEC_PUSH) and (c == 2u32) {
+    if ((tk == sema.TGT_VEC_PUSH) or (tk == sema.TGT_TEMP_VEC_PUSH)) and (c == 2u32) {
         let vec_expr = pool.a[usize.from(list_item(pool, s, 0u32))]
         let val_expr = pool.a[usize.from(list_item(pool, s, 1u32))]
         let vref = try_lower_place_ref(inout b, inout g, pool, strings, sr, region, vec_expr)
@@ -3672,7 +3959,7 @@ fn lower_call_expr(
         b.state = on
         return on
     }
-    if (tk == sema.TGT_VEC_AS_MUT_SLICE) and (c == 1u32) {
+    if ((tk == sema.TGT_VEC_AS_MUT_SLICE) or (tk == sema.TGT_TEMP_VEC_AS_MUT_SLICE)) and (c == 1u32) {
         let vec_expr = pool.a[usize.from(list_item(pool, s, 0u32))]
         let vref = try_lower_place_ref(inout b, inout g, pool, strings, sr, region, vec_expr)
         if vref != INVALID_NODE {
@@ -3682,7 +3969,7 @@ fn lower_call_expr(
         b.state = on
         return on
     }
-    if (tk == sema.TGT_VEC_RESERVE) and (c == 2u32) {
+    if ((tk == sema.TGT_VEC_RESERVE) or (tk == sema.TGT_TEMP_VEC_RESERVE)) and (c == 2u32) {
         let vref = try_lower_place_ref(inout b, inout g, pool, strings, sr, region, pool.a[usize.from(list_item(pool, s, 0u32))])
         let add_v = lower_expr(inout b, inout g, pool, strings, sr, region, pool.a[usize.from(list_item(pool, s, 1u32))])
         if (vref != INVALID_NODE) and (add_v != INVALID_NODE) {
@@ -3694,7 +3981,7 @@ fn lower_call_expr(
         b.state = on
         return on
     }
-    if (tk == sema.TGT_VEC_CLEAR) and (c == 1u32) {
+    if ((tk == sema.TGT_VEC_CLEAR) or (tk == sema.TGT_TEMP_VEC_CLEAR)) and (c == 1u32) {
         let vref = try_lower_place_ref(inout b, inout g, pool, strings, sr, region, pool.a[usize.from(list_item(pool, s, 0u32))])
         if vref != INVALID_NODE {
             let cn = add_node_2(inout g, region, OP_VEC_CLEAR, ty, sp, id, b.state, vref, 0u64, 0u32, 0u32, 0u8)
@@ -3705,7 +3992,7 @@ fn lower_call_expr(
         b.state = on
         return on
     }
-    if (tk == sema.TGT_VEC_TRUNCATE) and (c == 2u32) {
+    if ((tk == sema.TGT_VEC_TRUNCATE) or (tk == sema.TGT_TEMP_VEC_TRUNCATE)) and (c == 2u32) {
         let vref = try_lower_place_ref(inout b, inout g, pool, strings, sr, region, pool.a[usize.from(list_item(pool, s, 0u32))])
         let nlen = lower_expr(inout b, inout g, pool, strings, sr, region, pool.a[usize.from(list_item(pool, s, 1u32))])
         if (vref != INVALID_NODE) and (nlen != INVALID_NODE) {
@@ -3717,7 +4004,7 @@ fn lower_call_expr(
         b.state = on
         return on
     }
-    if (tk == sema.TGT_VEC_POP) and (c == 1u32) {
+    if ((tk == sema.TGT_VEC_POP) or (tk == sema.TGT_TEMP_VEC_POP)) and (c == 1u32) {
         let vref = try_lower_place_ref(inout b, inout g, pool, strings, sr, region, pool.a[usize.from(list_item(pool, s, 0u32))])
         if vref != INVALID_NODE {
             let pn = add_node_2(inout g, region, OP_VEC_POP, ty, sp, id, b.state, vref, 0u64, 0u32, 0u32, 0u8)
@@ -3728,7 +4015,59 @@ fn lower_call_expr(
         b.state = on
         return on
     }
-    if (tk == sema.TGT_STRING_NEW) and (c == 0u32) {
+    if ((tk == sema.TGT_VEC_RESIZE) or (tk == sema.TGT_TEMP_VEC_RESIZE)) and (c == 3u32) {
+        let vref = try_lower_place_ref(inout b, inout g, pool, strings, sr, region, pool.a[usize.from(list_item(pool, s, 0u32))])
+        let nlen = lower_expr(inout b, inout g, pool, strings, sr, region, pool.a[usize.from(list_item(pool, s, 1u32))])
+        let fval = lower_expr(inout b, inout g, pool, strings, sr, region, pool.a[usize.from(list_item(pool, s, 2u32))])
+        if (vref != INVALID_NODE) and (nlen != INVALID_NODE) and (fval != INVALID_NODE) {
+            let rn = add_node_4(inout g, region, OP_VEC_RESIZE, ty, sp, id, b.state, vref, nlen, fval, 0u64, 0u32, 0u32, 0u8)
+            b.state = rn
+            return rn
+        }
+        let on = add_node_1(inout g, region, OP_OPAQUE_EXPR, ty, sp, id, b.state, 0u64, 0u32, 0u32, 0u8)
+        b.state = on
+        return on
+    }
+    if ((tk == sema.TGT_VEC_EXTEND_FROM_SLICE) or (tk == sema.TGT_TEMP_VEC_EXTEND_FROM_SLICE)) and (c == 2u32) {
+        let vref = try_lower_place_ref(inout b, inout g, pool, strings, sr, region, pool.a[usize.from(list_item(pool, s, 0u32))])
+        let sl = lower_expr(inout b, inout g, pool, strings, sr, region, pool.a[usize.from(list_item(pool, s, 1u32))])
+        if (vref != INVALID_NODE) and (sl != INVALID_NODE) {
+            let en = add_node_3(inout g, region, OP_VEC_EXTEND_SLICE, ty, sp, id, b.state, vref, sl, 0u64, 0u32, 0u32, 0u8)
+            b.state = en
+            return en
+        }
+        let on = add_node_1(inout g, region, OP_OPAQUE_EXPR, ty, sp, id, b.state, 0u64, 0u32, 0u32, 0u8)
+        b.state = on
+        return on
+    }
+    if ((tk == sema.TGT_VEC_INSERT) or (tk == sema.TGT_TEMP_VEC_INSERT)) and (c == 3u32) {
+        let vref = try_lower_place_ref(inout b, inout g, pool, strings, sr, region, pool.a[usize.from(list_item(pool, s, 0u32))])
+        let idxv = lower_expr(inout b, inout g, pool, strings, sr, region, pool.a[usize.from(list_item(pool, s, 1u32))])
+        let val = lower_move_or_expr(inout b, inout g, pool, strings, sr, region, pool.a[usize.from(list_item(pool, s, 2u32))])
+        if (vref != INVALID_NODE) and (idxv != INVALID_NODE) and (val != INVALID_NODE) {
+            let inn = add_node_4(inout g, region, OP_VEC_INSERT, ty, sp, id, b.state, vref, idxv, val, 0u64, 0u32, 0u32, 0u8)
+            b.state = inn
+            return inn
+        }
+        let on = add_node_1(inout g, region, OP_OPAQUE_EXPR, ty, sp, id, b.state, 0u64, 0u32, 0u32, 0u8)
+        b.state = on
+        return on
+    }
+    if ((tk == sema.TGT_VEC_REMOVE) or (tk == sema.TGT_VEC_SWAP_REMOVE) or
+        (tk == sema.TGT_TEMP_VEC_REMOVE) or (tk == sema.TGT_TEMP_VEC_SWAP_REMOVE)) and (c == 2u32) {
+        let vref = try_lower_place_ref(inout b, inout g, pool, strings, sr, region, pool.a[usize.from(list_item(pool, s, 0u32))])
+        let idxv = lower_expr(inout b, inout g, pool, strings, sr, region, pool.a[usize.from(list_item(pool, s, 1u32))])
+        if (vref != INVALID_NODE) and (idxv != INVALID_NODE) {
+            let is_swap: u32 = if (tk == sema.TGT_VEC_SWAP_REMOVE) or (tk == sema.TGT_TEMP_VEC_SWAP_REMOVE) { 1u32 } else { 0u32 }
+            let rn = add_node_3(inout g, region, OP_VEC_REMOVE, ty, sp, id, b.state, vref, idxv, 0u64, is_swap, 0u32, 0u8)
+            b.state = rn
+            return rn
+        }
+        let on = add_node_1(inout g, region, OP_OPAQUE_EXPR, ty, sp, id, b.state, 0u64, 0u32, 0u32, 0u8)
+        b.state = on
+        return on
+    }
+    if ((tk == sema.TGT_STRING_NEW) or (tk == sema.TGT_TEMP_STR_NEW)) and (c == 0u32) {
         return add_node_1(inout g, region, OP_STRING_NEW, ty, sp, id, b.state, 0u64, 0u32, 0u32, 0u8)
     }
     if (tk == sema.TGT_STRING_WITH_CAPACITY) and (c == 1u32) {
@@ -3740,7 +4079,7 @@ fn lower_call_expr(
         }
         return INVALID_NODE
     }
-    if (tk == sema.TGT_STRING_FROM_STR) and (c == 1u32) {
+    if ((tk == sema.TGT_STRING_FROM_STR) or (tk == sema.TGT_TEMP_STR_FROM_STR)) and (c == 1u32) {
         let sv = lower_expr(inout b, inout g, pool, strings, sr, region, pool.a[usize.from(list_item(pool, s, 0u32))])
         if sv != INVALID_NODE {
             let sn = add_node_2(inout g, region, OP_STRING_FROM_STR, ty, sp, id, b.state, sv, 0u64, 0u32, 0u32, 0u8)
@@ -3749,7 +4088,7 @@ fn lower_call_expr(
         }
         return INVALID_NODE
     }
-    if (tk == sema.TGT_STRING_PUSH_STR) and (c == 2u32) {
+    if ((tk == sema.TGT_STRING_PUSH_STR) or (tk == sema.TGT_TEMP_STR_PUSH_STR)) and (c == 2u32) {
         let sref = try_lower_place_ref(inout b, inout g, pool, strings, sr, region, pool.a[usize.from(list_item(pool, s, 0u32))])
         let sv = lower_expr(inout b, inout g, pool, strings, sr, region, pool.a[usize.from(list_item(pool, s, 1u32))])
         if (sref != INVALID_NODE) and (sv != INVALID_NODE) {
@@ -3761,7 +4100,7 @@ fn lower_call_expr(
         b.state = on
         return on
     }
-    if (tk == sema.TGT_STRING_PUSH_CHAR) and (c == 2u32) {
+    if ((tk == sema.TGT_STRING_PUSH_CHAR) or (tk == sema.TGT_TEMP_STR_PUSH_CHAR)) and (c == 2u32) {
         let sref = try_lower_place_ref(inout b, inout g, pool, strings, sr, region, pool.a[usize.from(list_item(pool, s, 0u32))])
         let ch = lower_expr(inout b, inout g, pool, strings, sr, region, pool.a[usize.from(list_item(pool, s, 1u32))])
         if (sref != INVALID_NODE) and (ch != INVALID_NODE) {
@@ -3773,7 +4112,7 @@ fn lower_call_expr(
         b.state = on
         return on
     }
-    if (tk == sema.TGT_STRING_CLEAR) and (c == 1u32) {
+    if ((tk == sema.TGT_STRING_CLEAR) or (tk == sema.TGT_TEMP_STR_CLEAR)) and (c == 1u32) {
         let sref = try_lower_place_ref(inout b, inout g, pool, strings, sr, region, pool.a[usize.from(list_item(pool, s, 0u32))])
         if sref != INVALID_NODE {
             let cn = add_node_2(inout g, region, OP_STRING_CLEAR, ty, sp, id, b.state, sref, 0u64, 0u32, 0u32, 0u8)
@@ -3791,6 +4130,180 @@ fn lower_call_expr(
             let rn = add_node_3(inout g, region, OP_STRING_RESERVE, ty, sp, id, b.state, sref, add_v, 0u64, 0u32, 0u32, 0u8)
             b.state = rn
             return rn
+        }
+        let on = add_node_1(inout g, region, OP_OPAQUE_EXPR, ty, sp, id, b.state, 0u64, 0u32, 0u32, 0u8)
+        b.state = on
+        return on
+    }
+    if (tk == sema.TGT_BUILTIN_ASSERT) and (c == 1u32) {
+        let cond = lower_expr(inout b, inout g, pool, strings, sr, region, pool.a[usize.from(list_item(pool, s, 0u32))])
+        if cond != INVALID_NODE {
+            let an = add_node_2(inout g, region, OP_ASSERT, ty, sp, id, b.state, cond, 0u64, 0u32, 0u32, 0u8)
+            b.state = an
+            return an
+        }
+        return INVALID_NODE
+    }
+    if ((tk == sema.TGT_SLICE_AS_VIEW) or (tk == sema.TGT_SLICE_AS_MUT)) and (c == 1u32) {
+        let arg_expr = pool.a[usize.from(list_item(pool, s, 0u32))]
+        let arg_ty = if usize.from(arg_expr) < Vec.len(sr.node_types) {
+            types.unwrap_distinct(sr.types, sr.node_types[usize.from(arg_expr)])
+        } else {
+            types.TY_ERROR
+        }
+        var aref = if types.kind_of(sr.types, arg_ty) == types.TK_ARRAY {
+            try_lower_place_ref(inout b, inout g, pool, strings, sr, region, arg_expr)
+        } else {
+            INVALID_NODE
+        }
+        if aref == INVALID_NODE {
+            aref = lower_expr(inout b, inout g, pool, strings, sr, region, arg_expr)
+        }
+        if aref != INVALID_NODE {
+            return add_node_1(inout g, region, OP_SLICE_FROM_ARRAY, ty, sp, id, aref, 0u64, 0u32, 0u32, FLAG_PURE)
+        }
+        return INVALID_NODE
+    }
+    if (tk == sema.TGT_FMT_STRING) or (tk == sema.TGT_FMT_TEMP_STR) or (tk == sema.TGT_FMT_TO) {
+        let fkind: u32 = if tk == sema.TGT_FMT_STRING { 0u32 } else if tk == sema.TGT_FMT_TEMP_STR { 1u32 } else { 2u32 }
+        let arg_start: u32 = if fkind == 2u32 { 2u32 } else { 1u32 }
+        var fins = Vec.[u32].with_capacity(1usize + usize.from(c))
+        Vec.push(inout fins, INVALID_NODE)
+        if (fkind == 2u32) and (c >= 1u32) {
+            let dst = lower_expr(inout b, inout g, pool, strings, sr, region, pool.a[usize.from(list_item(pool, s, 0u32))])
+            if dst == INVALID_NODE { return INVALID_NODE }
+            Vec.push(inout fins, dst)
+        }
+        var ai = arg_start
+        loop {
+            if ai >= c { break }
+            let av = lower_expr(inout b, inout g, pool, strings, sr, region, pool.a[usize.from(list_item(pool, s, ai))])
+            if av == INVALID_NODE { return INVALID_NODE }
+            Vec.push(inout fins, av)
+            ai = ai + 1u32
+        }
+        fins[0usize] = b.state
+        let fn_node = add_node(inout g, region, OP_FMT_CALL, ty, sp, id, Vec.as_slice(fins), 0u64, target, fkind, 0u8)
+        b.state = fn_node
+        return fn_node
+    }
+    if (tk == sema.TGT_BUMP_ARENA_NEW) and (c == 1u32) {
+        let cap_v = lower_expr(inout b, inout g, pool, strings, sr, region, pool.a[usize.from(list_item(pool, s, 0u32))])
+        if cap_v != INVALID_NODE {
+            let bn = add_node_2(inout g, region, OP_BUMP_ARENA_NEW, ty, sp, id, b.state, cap_v, 0u64, 0u32, 0u32, 0u8)
+            b.state = bn
+            return bn
+        }
+        return INVALID_NODE
+    }
+    if (tk == sema.TGT_BUMP_ARENA_RESET) and (c == 1u32) {
+        let aref = try_lower_place_ref(inout b, inout g, pool, strings, sr, region, pool.a[usize.from(list_item(pool, s, 0u32))])
+        if aref != INVALID_NODE {
+            let rn = add_node_2(inout g, region, OP_BUMP_ARENA_RESET, ty, sp, id, b.state, aref, 0u64, 0u32, 0u32, 0u8)
+            b.state = rn
+            return rn
+        }
+        let on = add_node_1(inout g, region, OP_OPAQUE_EXPR, ty, sp, id, b.state, 0u64, 0u32, 0u32, 0u8)
+        b.state = on
+        return on
+    }
+    if ((tk == sema.TGT_BUMP_ARENA_USED_BYTES) or (tk == sema.TGT_BUMP_ARENA_CAPACITY) or
+        (tk == sema.TGT_BUMP_ARENA_REMAINING)) and (c == 1u32) {
+        let arg_expr = pool.a[usize.from(list_item(pool, s, 0u32))]
+        var av = try_lower_place_ref(inout b, inout g, pool, strings, sr, region, arg_expr)
+        if av == INVALID_NODE {
+            av = lower_expr(inout b, inout g, pool, strings, sr, region, arg_expr)
+        }
+        if av != INVALID_NODE {
+            let qk: u32 = if tk == sema.TGT_BUMP_ARENA_USED_BYTES { 0u32 } else if tk == sema.TGT_BUMP_ARENA_CAPACITY { 1u32 } else { 2u32 }
+            return add_node_2(inout g, region, OP_BUMP_ARENA_QUERY, ty, sp, id, b.state, av, 0u64, qk, 0u32, 0u8)
+        }
+        return INVALID_NODE
+    }
+    if (tk == sema.TGT_ID_NULL) and (c == 0u32) {
+        return add_node_0(inout g, region, OP_CONST_ZERO, ty, sp, id, 0u64, 0u32, 0u32, FLAG_PURE)
+    }
+    if (tk == sema.TGT_TABLE_NEW) and (c == 1u32) {
+        let cap_v = lower_expr(inout b, inout g, pool, strings, sr, region, pool.a[usize.from(list_item(pool, s, 0u32))])
+        if cap_v != INVALID_NODE {
+            let tn = add_node_2(inout g, region, OP_TABLE_NEW, ty, sp, id, b.state, cap_v, 0u64, 0u32, 0u32, 0u8)
+            b.state = tn
+            return tn
+        }
+        return INVALID_NODE
+    }
+    if ((tk == sema.TGT_TABLE_LEN) or (tk == sema.TGT_TABLE_CAPACITY) or (tk == sema.TGT_TABLE_IS_EMPTY)) and (c == 1u32) {
+        let tbl_expr = pool.a[usize.from(list_item(pool, s, 0u32))]
+        var tref = try_lower_place_ref(inout b, inout g, pool, strings, sr, region, tbl_expr)
+        if tref == INVALID_NODE {
+            tref = lower_expr(inout b, inout g, pool, strings, sr, region, tbl_expr)
+        }
+        if tref != INVALID_NODE {
+            let qk: u32 = if tk == sema.TGT_TABLE_LEN { 0u32 } else if tk == sema.TGT_TABLE_CAPACITY { 1u32 } else { 2u32 }
+            return add_node_2(inout g, region, OP_TABLE_QUERY, ty, sp, id, b.state, tref, 0u64, qk, 0u32, 0u8)
+        }
+        let on = add_node_1(inout g, region, OP_OPAQUE_EXPR, ty, sp, id, b.state, 0u64, 0u32, 0u32, 0u8)
+        b.state = on
+        return on
+    }
+    if (tk == sema.TGT_TABLE_CLEAR) and (c == 1u32) {
+        let tref = try_lower_place_ref(inout b, inout g, pool, strings, sr, region, pool.a[usize.from(list_item(pool, s, 0u32))])
+        if tref != INVALID_NODE {
+            let cn = add_node_2(inout g, region, OP_TABLE_CLEAR, ty, sp, id, b.state, tref, 0u64, target, 0u32, 0u8)
+            b.state = cn
+            return cn
+        }
+        let on = add_node_1(inout g, region, OP_OPAQUE_EXPR, ty, sp, id, b.state, 0u64, 0u32, 0u32, 0u8)
+        b.state = on
+        return on
+    }
+    if (tk == sema.TGT_TABLE_RESERVE) and (c == 2u32) {
+        let tref = try_lower_place_ref(inout b, inout g, pool, strings, sr, region, pool.a[usize.from(list_item(pool, s, 0u32))])
+        let extra = lower_expr(inout b, inout g, pool, strings, sr, region, pool.a[usize.from(list_item(pool, s, 1u32))])
+        if (tref != INVALID_NODE) and (extra != INVALID_NODE) {
+            let rn = add_node_3(inout g, region, OP_TABLE_RESERVE, ty, sp, id, b.state, tref, extra, 0u64, target, 0u32, 0u8)
+            b.state = rn
+            return rn
+        }
+        let on = add_node_1(inout g, region, OP_OPAQUE_EXPR, ty, sp, id, b.state, 0u64, 0u32, 0u32, 0u8)
+        b.state = on
+        return on
+    }
+    if ((tk == sema.TGT_TABLE_INSERT) or (tk == sema.TGT_TABLE_PUSH)) and (c == 2u32) {
+        let tref = try_lower_place_ref(inout b, inout g, pool, strings, sr, region, pool.a[usize.from(list_item(pool, s, 0u32))])
+        let row_val = lower_move_or_expr(inout b, inout g, pool, strings, sr, region, pool.a[usize.from(list_item(pool, s, 1u32))])
+        if (tref != INVALID_NODE) and (row_val != INVALID_NODE) {
+            let is_push: u32 = if tk == sema.TGT_TABLE_PUSH { 1u32 } else { 0u32 }
+            let inn = add_node_3(inout g, region, OP_TABLE_INSERT, ty, sp, id, b.state, tref, row_val, 0u64, target, is_push, 0u8)
+            b.state = inn
+            return inn
+        }
+        let on = add_node_1(inout g, region, OP_OPAQUE_EXPR, ty, sp, id, b.state, 0u64, 0u32, 0u32, 0u8)
+        b.state = on
+        return on
+    }
+    if (tk == sema.TGT_TABLE_REMOVE) and (c == 2u32) {
+        let tref = try_lower_place_ref(inout b, inout g, pool, strings, sr, region, pool.a[usize.from(list_item(pool, s, 0u32))])
+        let idv = lower_expr(inout b, inout g, pool, strings, sr, region, pool.a[usize.from(list_item(pool, s, 1u32))])
+        if (tref != INVALID_NODE) and (idv != INVALID_NODE) {
+            let rn = add_node_3(inout g, region, OP_TABLE_REMOVE, ty, sp, id, b.state, tref, idv, 0u64, target, 0u32, 0u8)
+            b.state = rn
+            return rn
+        }
+        let on = add_node_1(inout g, region, OP_OPAQUE_EXPR, ty, sp, id, b.state, 0u64, 0u32, 0u32, 0u8)
+        b.state = on
+        return on
+    }
+    if ((tk == sema.TGT_TABLE_IS_ALIVE) or (tk == sema.TGT_TABLE_GET)) and (c == 2u32) {
+        let tbl_expr = pool.a[usize.from(list_item(pool, s, 0u32))]
+        var tref = try_lower_place_ref(inout b, inout g, pool, strings, sr, region, tbl_expr)
+        if tref == INVALID_NODE {
+            tref = lower_expr(inout b, inout g, pool, strings, sr, region, tbl_expr)
+        }
+        let idv = lower_expr(inout b, inout g, pool, strings, sr, region, pool.a[usize.from(list_item(pool, s, 1u32))])
+        if (tref != INVALID_NODE) and (idv != INVALID_NODE) {
+            let is_get: u32 = if tk == sema.TGT_TABLE_GET { 1u32 } else { 0u32 }
+            return add_node_3(inout g, region, OP_TABLE_GET, ty, sp, id, b.state, tref, idv, 0u64, target, is_get, 0u8)
         }
         let on = add_node_1(inout g, region, OP_OPAQUE_EXPR, ty, sp, id, b.state, 0u64, 0u32, 0u32, 0u8)
         b.state = on
@@ -3926,6 +4439,9 @@ fn lower_call_expr(
                     if (base_val == INVALID_NODE) or (idx_val == INVALID_NODE) {
                         return INVALID_NODE
                     }
+                    if g.node_ops[usize.from(base_val)] == OP_TABLE_COL {
+                        g.node_aux2[usize.from(base_val)] = 1u32
+                    }
                     init_val = add_node_3(inout g, region, OP_INDEX_LOAD, sr.node_types[usize.from(cur)], ast.span_of(pool, cur), cur, b.state, base_val, idx_val, 0u64, 0u32, 0u32, 0u8)
                     let plen = Vec.len(proj_rev)
                     for pi_fwd in 0usize..plen {
@@ -4009,6 +4525,11 @@ fn lower_call_expr(
 
     if tk == sema.TGT_SLICE_LEN {
         return add_node(inout g, region, OP_SLICE_LEN, ty, sp, id, Vec.as_slice(arg_vals), 0u64, 0u32, 0u32, FLAG_PURE)
+    }
+    if (tk == sema.TGT_SLICE_IS_EMPTY) and (Vec.len(arg_vals) == 1usize) {
+        let ln = add_node_1(inout g, region, OP_SLICE_LEN, types.TY_USIZE, sp, id, arg_vals[0usize], 0u64, 0u32, 0u32, FLAG_PURE)
+        let zr = add_node_0(inout g, region, OP_CONST_INT, types.TY_USIZE, sp, id, 0u64, 0u32, 0u32, FLAG_PURE)
+        return add_node_2(inout g, region, OP_EQ, ty, sp, id, ln, zr, 0u64, 0u32, 0u32, FLAG_PURE)
     }
     if (tk == sema.TGT_BUILTIN_DIV_OR) or (tk == sema.TGT_BUILTIN_REM_OR) {
         let op = if tk == sema.TGT_BUILTIN_DIV_OR { OP_DIV_OR } else { OP_REM_OR }
@@ -4178,32 +4699,33 @@ fn lower_call_expr(
     if tk == sema.TGT_BUILTIN_BITCAST {
         return add_node(inout g, region, OP_BITCAST, ty, sp, id, Vec.as_slice(arg_vals), 0u64, 0u32, 0u32, FLAG_PURE)
     }
-    if (tk == sema.TGT_VEC_AS_SLICE) and (Vec.len(arg_vals) == 1usize) {
+    if ((tk == sema.TGT_VEC_AS_SLICE) or (tk == sema.TGT_TEMP_VEC_AS_SLICE)) and (Vec.len(arg_vals) == 1usize) {
         return add_node_2(inout g, region, OP_VEC_AS_SLICE, ty, sp, id, b.state, arg_vals[0usize], 0u64, 0u32, 0u32, 0u8)
     }
-    if (tk == sema.TGT_VEC_LEN) and (Vec.len(arg_vals) == 1usize) {
+    if ((tk == sema.TGT_VEC_LEN) or (tk == sema.TGT_TEMP_VEC_LEN)) and (Vec.len(arg_vals) == 1usize) {
         return add_node_2(inout g, region, OP_VEC_LEN, ty, sp, id, b.state, arg_vals[0usize], 0u64, 0u32, 0u32, 0u8)
     }
-    if (tk == sema.TGT_VEC_CAPACITY) and (Vec.len(arg_vals) == 1usize) {
+    if ((tk == sema.TGT_VEC_CAPACITY) or (tk == sema.TGT_TEMP_VEC_CAPACITY)) and (Vec.len(arg_vals) == 1usize) {
         return add_node_2(inout g, region, OP_VEC_CAP, ty, sp, id, b.state, arg_vals[0usize], 0u64, 0u32, 0u32, 0u8)
     }
-    if (tk == sema.TGT_VEC_IS_EMPTY) and (Vec.len(arg_vals) == 1usize) {
+    if ((tk == sema.TGT_VEC_IS_EMPTY) or (tk == sema.TGT_TEMP_VEC_IS_EMPTY)) and (Vec.len(arg_vals) == 1usize) {
         let ln = add_node_2(inout g, region, OP_VEC_LEN, types.TY_USIZE, sp, id, b.state, arg_vals[0usize], 0u64, 0u32, 0u32, 0u8)
         let zr = add_node_0(inout g, region, OP_CONST_INT, types.TY_USIZE, sp, id, 0u64, 0u32, 0u32, FLAG_PURE)
         return add_node_2(inout g, region, OP_EQ, ty, sp, id, ln, zr, 0u64, 0u32, 0u32, FLAG_PURE)
     }
-    if (tk == sema.TGT_STRING_LEN) and (Vec.len(arg_vals) == 1usize) {
+    if ((tk == sema.TGT_STRING_LEN) or (tk == sema.TGT_TEMP_STR_LEN)) and (Vec.len(arg_vals) == 1usize) {
         return add_node_2(inout g, region, OP_STRING_LEN, ty, sp, id, b.state, arg_vals[0usize], 0u64, 0u32, 0u32, 0u8)
     }
-    if (tk == sema.TGT_STRING_CAPACITY) and (Vec.len(arg_vals) == 1usize) {
+    if ((tk == sema.TGT_STRING_CAPACITY) or (tk == sema.TGT_TEMP_STR_CAPACITY)) and (Vec.len(arg_vals) == 1usize) {
         return add_node_2(inout g, region, OP_STRING_CAP, ty, sp, id, b.state, arg_vals[0usize], 0u64, 0u32, 0u32, 0u8)
     }
-    if (tk == sema.TGT_STRING_IS_EMPTY) and (Vec.len(arg_vals) == 1usize) {
+    if ((tk == sema.TGT_STRING_IS_EMPTY) or (tk == sema.TGT_TEMP_STR_IS_EMPTY)) and (Vec.len(arg_vals) == 1usize) {
         let ln = add_node_2(inout g, region, OP_STRING_LEN, types.TY_USIZE, sp, id, b.state, arg_vals[0usize], 0u64, 0u32, 0u32, 0u8)
         let zr = add_node_0(inout g, region, OP_CONST_INT, types.TY_USIZE, sp, id, 0u64, 0u32, 0u32, FLAG_PURE)
         return add_node_2(inout g, region, OP_EQ, ty, sp, id, ln, zr, 0u64, 0u32, 0u32, FLAG_PURE)
     }
-    if ((tk == sema.TGT_STRING_AS_STR) or (tk == sema.TGT_STRING_AS_BYTES)) and (Vec.len(arg_vals) == 1usize) {
+    if ((tk == sema.TGT_STRING_AS_STR) or (tk == sema.TGT_STRING_AS_BYTES) or
+        (tk == sema.TGT_TEMP_STR_AS_STR) or (tk == sema.TGT_TEMP_STR_AS_BYTES)) and (Vec.len(arg_vals) == 1usize) {
         return add_node_2(inout g, region, OP_STRING_AS_STR, ty, sp, id, b.state, arg_vals[0usize], 0u64, 0u32, 0u32, 0u8)
     }
     if (tk == sema.TGT_SLICE_SUB) and (Vec.len(arg_vals) == 3usize) {
@@ -5738,7 +6260,7 @@ fn gvn_visit_region(inout st: GvnState, inout g: RvsdgGraph, in tp: types.TypePo
             cur = next
             continue
         }
-        if (op == OP_CATCH) or (op == OP_SCOPE) or (op == OP_DEFER) or (op == OP_ERRDEFER) or (op == OP_WITH_ALLOC) {
+        if (op == OP_CATCH) or (op == OP_SCOPE) or (op == OP_DEFER) or (op == OP_ERRDEFER) or (op == OP_WITH_ALLOC) or (op == OP_WITH_SCRATCH) {
             let sub_reg = g.node_aux[ci]
             gvn_rewrite_ports(st, inout g, sub_reg)
             gvn_visit_region(inout st, inout g, tp, sub_reg)
@@ -6256,7 +6778,7 @@ fn bce_visit_region(
             cur = g.node_next_in_region[ci]
             continue
         }
-        if (op == OP_CATCH) or (op == OP_SCOPE) or (op == OP_WITH_ALLOC) {
+        if (op == OP_CATCH) or (op == OP_SCOPE) or (op == OP_WITH_ALLOC) or (op == OP_WITH_SCRATCH) {
             let sub_reg = g.node_aux[ci]
             let fmark = Vec.len(st.facts)
             let nmark = Vec.len(st.nn_trail_rel)
@@ -6363,7 +6885,7 @@ fn dce_collect_regions(
             for si in 0u32..sc {
                 dce_collect_regions(g, tp, g.subregion_pool[usize.from(ss) + usize.from(si)], inout st)
             }
-        } else if (op == OP_THETA) or (op == OP_CATCH) or (op == OP_SCOPE) or (op == OP_DEFER) or (op == OP_ERRDEFER) or (op == OP_WITH_ALLOC) {
+        } else if (op == OP_THETA) or (op == OP_CATCH) or (op == OP_SCOPE) or (op == OP_DEFER) or (op == OP_ERRDEFER) or (op == OP_WITH_ALLOC) or (op == OP_WITH_SCRATCH) {
             dce_collect_regions(g, tp, g.node_aux[ci], inout st)
         }
         cur = g.node_next_in_region[ci]
@@ -6621,7 +7143,7 @@ fn merge_rvsdg_chunk(
         let aux2 = chunk.graph.node_aux2[i]
 
         if (op == OP_GAMMA) or (op == OP_THETA) or (op == OP_CATCH) or (op == OP_SCOPE) or
-            (op == OP_DEFER) or (op == OP_ERRDEFER) or (op == OP_WITH_ALLOC) {
+            (op == OP_DEFER) or (op == OP_ERRDEFER) or (op == OP_WITH_ALLOC) or (op == OP_WITH_SCRATCH) {
             aux = remap_rv_id(aux, reg_off)
         } else if op == OP_SWITCH {
             aux = remap_rv_id(aux, reg_off)
@@ -7108,7 +7630,7 @@ fn collect_region_order(in g: RvsdgGraph, reg: u32, inout order: Vec[u32]) needs
             for si in 0u32..sc {
                 collect_region_order(g, g.subregion_pool[usize.from(ss) + usize.from(si)], inout order)
             }
-        } else if (op == OP_THETA) or (op == OP_CATCH) or (op == OP_SCOPE) or (op == OP_DEFER) or (op == OP_ERRDEFER) or (op == OP_WITH_ALLOC) {
+        } else if (op == OP_THETA) or (op == OP_CATCH) or (op == OP_SCOPE) or (op == OP_DEFER) or (op == OP_ERRDEFER) or (op == OP_WITH_ALLOC) or (op == OP_WITH_SCRATCH) {
             collect_region_order(g, g.node_aux[ci], inout order)
         }
         cur = g.node_next_in_region[ci]
@@ -7726,7 +8248,7 @@ test "rvsdg lowers zero-index struct field place refs and float bitcasts without
     assert(zero_fp_refs >= 2u32)
 }
 
-test "rvsdg parallel chunk merge remaps OP_SCOPE, OP_DEFER, OP_ERRDEFER, and OP_WITH_ALLOC regions" {
+test "rvsdg parallel chunk merge remaps OP_SCOPE, OP_DEFER, OP_ERRDEFER, OP_WITH_ALLOC, and OP_WITH_SCRATCH regions" {
     var src = String.with_capacity(16384usize)
     String.push_str(
         inout src,
@@ -7734,13 +8256,13 @@ test "rvsdg parallel chunk merge remaps OP_SCOPE, OP_DEFER, OP_ERRDEFER, and OP_
     )
     for i in 0u32..40u32 {
         let f = String.fmt(
-            "fn scoped_fn_{}(x: i32) -> i32 fails E {{\n    var acc: i32 = {}i32\n    var da = DummyAlloc.{{ calls: 0u64 }}\n    defer {{ acc = acc +% 1i32 }}\n    errdefer {{ acc = acc +% 2i32 }}\n    {{\n        var inner: i32 = x\n        defer {{ acc = acc +% inner }}\n        with Alloc = da {{\n            var v = Vec.[u8].new()\n            acc = acc +% i32.trunc(Vec.len(v))\n        }}\n        acc = acc +% check_pos(inner)?\n    }}\n    acc\n}}\n",
+            "fn scoped_fn_{}(x: i32) -> i32 needs Alloc fails E {{\n    var acc: i32 = {}i32\n    var da = DummyAlloc.{{ calls: 0u64 }}\n    var arena = BumpArena.new(1024usize)\n    defer {{ acc = acc +% 1i32 }}\n    errdefer {{ acc = acc +% 2i32 }}\n    {{\n        var inner: i32 = x\n        defer {{ acc = acc +% inner }}\n        with Alloc = da {{\n            var v = Vec.[u8].new()\n            acc = acc +% i32.trunc(Vec.len(v))\n        }}\n        with Scratch = inout arena {{\n            var tv = TempVec.[u8].new()\n            acc = acc +% i32.trunc(TempVec.len(tv))\n        }}\n        acc = acc +% check_pos(inner)?\n    }}\n    acc\n}}\n",
             i,
             i,
         )
         String.push_str(inout src, String.as_str(f))
     }
-    String.push_str(inout src, "fn main() -> i32 { scoped_fn_0(3) catch |_| { 0 } }\n")
+    String.push_str(inout src, "fn main() -> i32 needs Alloc { scoped_fn_0(3) catch |_| { 0 } }\n")
 
     var sm = source.new()
     var strings = intern.new()
@@ -7761,6 +8283,7 @@ test "rvsdg parallel chunk merge remaps OP_SCOPE, OP_DEFER, OP_ERRDEFER, and OP_
     var defer_cnt: u32 = 0u32
     var errdefer_cnt: u32 = 0u32
     var with_alloc_cnt: u32 = 0u32
+    var with_scratch_cnt: u32 = 0u32
     for ni in 1usize..Vec.len(rm_s.graph.node_ops) {
         let op = rm_s.graph.node_ops[ni]
         assert(rm_p.graph.node_ops[ni] == op)
@@ -7788,12 +8311,19 @@ test "rvsdg parallel chunk merge remaps OP_SCOPE, OP_DEFER, OP_ERRDEFER, and OP_
             let rp = rm_p.graph.node_aux[ni]
             assert(rp == rs)
             assert(rm_p.graph.region_kinds[usize.from(rp)] == REG_WITH_ALLOC)
+        } else if op == OP_WITH_SCRATCH {
+            with_scratch_cnt = with_scratch_cnt + 1u32
+            let rs = rm_s.graph.node_aux[ni]
+            let rp = rm_p.graph.node_aux[ni]
+            assert(rp == rs)
+            assert(rm_p.graph.region_kinds[usize.from(rp)] == REG_WITH_SCRATCH)
         }
     }
     assert(scope_cnt == 40u32)
     assert(defer_cnt == 80u32)
     assert(errdefer_cnt == 40u32)
     assert(with_alloc_cnt == 40u32)
+    assert(with_scratch_cnt == 40u32)
 
     let j_s = match format_ir_json(rm_s, prog, sr, strings, "") {
         .Some(v) => move v,

@@ -4142,7 +4142,8 @@ QueryResult queryIr(const IrQueryOptions& opts)
                     }
                 } else if (g.nodeOps[n] == RvsdgOp::Theta || g.nodeOps[n] == RvsdgOp::Catch
                            || g.nodeOps[n] == RvsdgOp::Scope || g.nodeOps[n] == RvsdgOp::Defer
-                           || g.nodeOps[n] == RvsdgOp::ErrDefer || g.nodeOps[n] == RvsdgOp::WithAlloc) {
+                           || g.nodeOps[n] == RvsdgOp::ErrDefer || g.nodeOps[n] == RvsdgOp::WithAlloc
+                           || g.nodeOps[n] == RvsdgOp::WithScratch) {
                     self(self, g.nodeAux[n]);
                 }
             }
