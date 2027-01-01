@@ -34,6 +34,8 @@ enum class RvsdgRegionKind : uint8_t {
     ErrDefer,
     WithAlloc,
     WithScratch,
+    ArcWith,
+    WeakLock,
 };
 
 enum class RvsdgOp : uint16_t {
@@ -225,6 +227,11 @@ enum class RvsdgOp : uint16_t {
     SimdAnyAll,
     SimdReduceMinMax,
     SimdRound,
+    AtomicOp,
+    SysAtomicOp,
+    ArcOp,
+    ArcWith,
+    WeakLock,
     Return,
     Break,
     Continue,

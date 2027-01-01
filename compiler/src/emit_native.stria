@@ -27019,6 +27019,8 @@ test "emit_native lowers eligible function through SSA LIR and tracks lir_lowere
         allow_table_fmt_scratch: false,
         allow_sys_and_builtins: false,
         allow_simd: false,
+        allow_sync_ops: false,
+        target_os: emit_native_model.TARGET_OS_LINUX,
         has_with_alloc: false,
         with_alloc_tramp_count: 0usize,
     }
@@ -27036,6 +27038,8 @@ test "emit_native lowers eligible function through SSA LIR and tracks lir_lowere
         allow_table_fmt_scratch: false,
         allow_sys_and_builtins: false,
         allow_simd: false,
+        allow_sync_ops: false,
+        target_os: emit_native_model.TARGET_OS_LINUX,
         has_with_alloc: false,
         with_alloc_tramp_count: 0usize,
     }
@@ -27123,6 +27127,8 @@ test "emit_native gates sys, builtins, indexed place-refs, contracts, and tailca
         allow_table_fmt_scratch: true,
         allow_sys_and_builtins: false,
         allow_simd: false,
+        allow_sync_ops: false,
+        target_os: emit_native_model.TARGET_OS_LINUX,
         has_with_alloc: false,
         with_alloc_tramp_count: 0usize,
     }
@@ -27195,6 +27201,8 @@ test "emit_native gates 128-bit and 256-bit SIMD ops per target" {
         allow_table_fmt_scratch: true,
         allow_sys_and_builtins: true,
         allow_simd: false,
+        allow_sync_ops: false,
+        target_os: emit_native_model.TARGET_OS_LINUX,
         has_with_alloc: false,
         with_alloc_tramp_count: 0usize,
     }
@@ -27213,6 +27221,107 @@ test "emit_native gates 128-bit and 256-bit SIMD ops per target" {
         }
     }
     assert(gated_fns == 6u32)
+}
+
+test "lir gate accepts atomic arc weak and error trace ops and fails closed when disabled" {
+    var sm = source.new()
+    var strings = intern.new()
+    var diags = diag.new()
+    var pool = ast.new()
+
+    let src = "module std/os/linux\n\nstruct Counter { v: Atomic[u32] }\n\nfn atomic_ops_fn(in c: Counter) -> u32 {\n    var a = Atomic.[u32].new(10u32)\n    let prev = Atomic.fetch_add(a, 5u32, .seq_cst)\n    let _ = Atomic.compare_exchange(a, 15u32, 20u32, .acq_rel, .acquire)\n    Atomic.fence(.seq_cst)\n    Atomic.spin_loop_hint()\n    let _ = Atomic.fetch_add(c.v, 1u32, .relaxed)\n    prev +% Atomic.load(a, .acquire)\n}\n\nfn sys_atomic_fn(in c: Counter) -> u32 {\n    let addr = Sys.atomic_u32_addr(c.v)\n    Sys.atomic_store_u32_rel(addr, 7u32)\n    let old = Sys.atomic_fetch_add_u32_seq_cst(addr, 3u32)\n    old +% Sys.atomic_load_u32_acq(addr)\n}\n\nfn arc_ops_fn(x: i32) -> i32 needs Alloc {\n    let a = ArcBox.[i32].new(x)\n    let b = ArcBox.clone(a)\n    let w = ArcBox.downgrade(a)\n    let eq = ArcBox.ptr_eq(a, b)\n    let sc = ArcBox.strong_count(a)\n    let r = ArcBox.with_ref(a, |in v: i32| -> i32 { if v < 0 { return 0 }\n        v +% 1 })\n    let _ = WeakBox.upgrade(w)\n    let _ = ArcBox.try_unwrap(move b)\n    if eq { r +% i32.trunc(sc) } else { 0 }\n}\n\nfn arc_mut_fn(x: i32) -> i32 needs Alloc {\n    var a = ArcBox.[i32].new(x)\n    let o = ArcBox.with_mut(inout a, |inout v: i32| -> i32 {\n        v = v +% 4\n        v\n    })\n    match o { .Some(v) => v, .None => -1 }\n}\n\nfn weak_lock_fn(x: i32) -> i32 needs Alloc {\n    var wl = WeakLock.[i32].new(x)\n    var out: i32 = 0\n    weak_section (wl) { } upgrade |inout data| {\n        data = data +% 3\n        out = data\n    }\n    out\n}\n\nfn trace_fn(t: ErrorTrace) -> usize {\n    ErrorTrace.print(t)\n    ErrorTrace.len(t)\n}\n\nfn main() -> i32 needs Alloc {\n    let c = Counter.{ v: Atomic.[u32].new(1u32) }\n    let a = atomic_ops_fn(c)\n    let b = sys_atomic_fn(c)\n    let r0 = arc_ops_fn(5)\n    let r1 = arc_mut_fn(6)\n    let r2 = weak_lock_fn(7)\n    i32.trunc(a +% b) +% r0 +% r1 +% r2\n}\n"
+    var prog = modules.program_from_single_source("lir_sync_gate.stria", src, false, inout sm, inout strings, inout pool, inout diags)
+    prog.modules[0usize].is_std = true
+    assert(!diag.has_errors(diags))
+    let sr = sema.check_program(inout pool, prog, inout strings, inout diags)
+    assert(!diag.has_errors(diags))
+    let rm = rvsdg.build_and_optimize(pool, strings, sr)
+    let dce = emit_native_dce.compute_dce_reachability(pool, sr, emit_native_dce.DCE_MODE_EXECUTABLE)
+    let inline_info = emit_native_inline.compute_combined_inline_analysis(pool, sr, strings, dce)
+    var em = emit_native_model.new_native_emitter_for_os(sr, inline_info, emit_native_model.TARGET_OS_LINUX)
+    let fn_count = Vec.len(sr.fns)
+    for fi in 0usize..fn_count {
+        em.fn_ret_abi[fi] = emit_native_model.classify_fn_ret_abi(sr, fi, false)
+    }
+    for ri in 0usize..Vec.len(rm.functions) {
+        let rfi = usize.from(rm.functions[ri].fn_idx)
+        if rfi < fn_count {
+            em.fn_to_rvsdg_idx[rfi] = u32.trunc(ri)
+        }
+    }
+    var checked_fns: u32 = 0u32
+    for fi in 0usize..fn_count {
+        if !sr.fns[fi].has_body { continue }
+        let nm = intern.get(strings, sr.fns[fi].name)
+        if (nm == "atomic_ops_fn") or (nm == "sys_atomic_fn") or (nm == "arc_ops_fn") or
+            (nm == "arc_mut_fn") or (nm == "weak_lock_fn") or (nm == "trace_fn") {
+            assert(rvsdg_to_lir.try_emit_function_via_lir(inout em, pool, sr, rm, strings, fi))
+            checked_fns = checked_fns + 1u32
+        }
+    }
+    assert(checked_fns == 6u32)
+
+    let a64_sync_off = rvsdg_to_lir.LirTargetContext.{
+        fn_to_rvsdg_idx: Vec.as_slice(em.fn_to_rvsdg_idx),
+        fn_ret_abi: Vec.as_slice(em.fn_ret_abi),
+        const_rodata_offs: Vec.as_slice(em.const_rodata_offs),
+        rodata: Vec.as_slice(em.rodata),
+        inline_candidates: Vec.as_slice(em.inline_candidates),
+        emit_debug_info: false,
+        sret_in_gp0: false,
+        max_gp_arg_regs: 8u32,
+        allow_vec_push: true,
+        allow_drop_and_rt_ops: true,
+        allow_table_fmt_scratch: true,
+        allow_sys_and_builtins: true,
+        allow_simd: true,
+        allow_sync_ops: false,
+        target_os: emit_native_model.TARGET_OS_LINUX,
+        has_with_alloc: false,
+        with_alloc_tramp_count: 0usize,
+    }
+    let freebsd_ctx = rvsdg_to_lir.LirTargetContext.{
+        fn_to_rvsdg_idx: Vec.as_slice(em.fn_to_rvsdg_idx),
+        fn_ret_abi: Vec.as_slice(em.fn_ret_abi),
+        const_rodata_offs: Vec.as_slice(em.const_rodata_offs),
+        rodata: Vec.as_slice(em.rodata),
+        inline_candidates: Vec.as_slice(em.inline_candidates),
+        emit_debug_info: false,
+        sret_in_gp0: true,
+        max_gp_arg_regs: 6u32,
+        allow_vec_push: true,
+        allow_drop_and_rt_ops: true,
+        allow_table_fmt_scratch: true,
+        allow_sys_and_builtins: true,
+        allow_simd: true,
+        allow_sync_ops: true,
+        target_os: emit_native_model.TARGET_OS_FREEBSD,
+        has_with_alloc: false,
+        with_alloc_tramp_count: 0usize,
+    }
+    var gated_fns: u32 = 0u32
+    var freebsd_wl_gated = false
+    for fi in 0usize..fn_count {
+        if !sr.fns[fi].has_body { continue }
+        let nm = intern.get(strings, sr.fns[fi].name)
+        if (nm == "atomic_ops_fn") or (nm == "sys_atomic_fn") or (nm == "arc_ops_fn") or
+            (nm == "arc_mut_fn") or (nm == "weak_lock_fn") or (nm == "trace_fn") {
+            let gated_a64 = match rvsdg_to_lir.build_optimized_lir_for_target(a64_sync_off, pool, sr, rm, strings, fi) {
+                .None => true,
+                .Some(_) => false,
+            }
+            assert(gated_a64)
+            gated_fns = gated_fns + 1u32
+        }
+        if nm == "weak_lock_fn" {
+            freebsd_wl_gated = match rvsdg_to_lir.build_optimized_lir_for_target(freebsd_ctx, pool, sr, rm, strings, fi) {
+                .None => true,
+                .Some(_) => false,
+            }
+        }
+    }
+    assert(gated_fns == 6u32)
+    assert(freebsd_wl_gated)
 }
 
 fn elf_contains_ascii(in bytes: view [u8], needle: Str) -> bool {

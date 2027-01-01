@@ -4132,7 +4132,8 @@ QueryResult queryIr(const IrQueryOptions& opts)
             }
             regOrder.push_back(reg);
             for (RvsdgNodeId n = g.regionFirstNode[reg]; n != kInvalidRvsdgNode; n = g.nodeNextInRegion[n]) {
-                if (g.nodeOps[n] == RvsdgOp::Gamma || g.nodeOps[n] == RvsdgOp::Switch) {
+                if (g.nodeOps[n] == RvsdgOp::Gamma || g.nodeOps[n] == RvsdgOp::Switch
+                    || g.nodeOps[n] == RvsdgOp::WeakLock) {
                     const RvsdgRegionId gr = g.nodeAux[n];
                     regOrder.push_back(gr);
                     const uint32_t ss = g.regionSubStart[gr];
@@ -4143,7 +4144,7 @@ QueryResult queryIr(const IrQueryOptions& opts)
                 } else if (g.nodeOps[n] == RvsdgOp::Theta || g.nodeOps[n] == RvsdgOp::Catch
                            || g.nodeOps[n] == RvsdgOp::Scope || g.nodeOps[n] == RvsdgOp::Defer
                            || g.nodeOps[n] == RvsdgOp::ErrDefer || g.nodeOps[n] == RvsdgOp::WithAlloc
-                           || g.nodeOps[n] == RvsdgOp::WithScratch) {
+                           || g.nodeOps[n] == RvsdgOp::WithScratch || g.nodeOps[n] == RvsdgOp::ArcWith) {
                     self(self, g.nodeAux[n]);
                 }
             }
