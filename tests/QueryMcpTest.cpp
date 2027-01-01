@@ -1954,7 +1954,7 @@ int other_fn(void);
 
     verifyCompiler(STRIA_BOOTSTRAP_BIN_PATH, "stria-bootstrap");
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
     const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
     verifyCompiler(selfHost->native.string(), "self-hosted stria");

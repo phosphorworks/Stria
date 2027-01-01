@@ -559,7 +559,7 @@ fn main() -> i32 needs Alloc {
 
 TEST(StdSpecJsonSemverPercentUtf16Test, InlineTestsPassForJsonPatch)
 {
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
     const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
     const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
@@ -570,7 +570,7 @@ TEST(StdSpecJsonSemverPercentUtf16Test, InlineTestsPassForJsonPatch)
 #endif
 
     const std::string modFilter = "std/json/patch::";
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
     const ProcResult res =
         StriaSelfHost::runStdModuleInlineTests(selfHost->native, stdDir / "json/patch.stria", modFilter);
 #else
@@ -639,7 +639,7 @@ TEST(StdSpecJsonSemverPercentUtf16Test, CombinedProgramRunsCleanlyUnderBootstrap
     }
 }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 TEST(StdSpecJsonSemverPercentUtf16Test, SelfHostChecksSevenTargetsAndRunsC11AndNativeElf64)
 {
     const auto compilers = StriaTest::detectCCompilers();

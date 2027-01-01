@@ -61,7 +61,7 @@ TEST(StdCompressUuidTest, NewModulesPassFilteredStriaTest)
         "compress/deflate.stria", "compress/gzip.stria", "compress/zstd.stria", "compress.stria",
         "encoding/leb128.stria",  "archive/tar.stria",   "archive/zip.stria",   "archive.stria",
     };
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
     const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
     mods.emplace_back("uuid.stria");
@@ -94,7 +94,7 @@ name = "compuuid"
 version = "0.1.0"
 )"));
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
     constexpr std::string_view kMainSrc = R"(
 module main
 
@@ -475,7 +475,7 @@ fn main() needs Alloc {
     }
 }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 TEST(StdCompressUuidTest, SelfHostNativeTypechecksAllFourModulesAndCombinedProgram)
 {
     const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
@@ -772,7 +772,7 @@ fn main() -> i32 needs Alloc {
 )"));
 
     const auto bootCPath = guard.path() / "comparchleb_boot.c";
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
     const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
     const auto selfCPath = guard.path() / "comparchleb_self.c";

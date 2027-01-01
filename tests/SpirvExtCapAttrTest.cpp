@@ -155,7 +155,7 @@ void collectCompilerBinaries(std::vector<std::string>& outBins)
 {
     outBins.clear();
     outBins.emplace_back(STRIA_BOOTSTRAP_BIN_PATH);
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
     const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
     outBins.push_back(selfHost->native.string());
@@ -427,7 +427,7 @@ TEST(SpirvExtCapAttrTest, ComputeVertexFragmentEmitSpirvParityAndSpirvVal)
         }
     }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
     const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
     const auto natExe = guard.path() / "shaders_native_bin";
@@ -514,7 +514,7 @@ fn main() -> i32 needs Alloc {
         }
     }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
     // Verify native x86-64 static execution with an empty PATH.
     const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();

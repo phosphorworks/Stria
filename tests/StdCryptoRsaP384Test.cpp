@@ -508,7 +508,7 @@ TEST(StdCryptoRsaP384Test, OpenSslInteropVerifiesRsa2048AndP384CrossImplementati
     EXPECT_EQ(osslVerify.exitCode, 0) << "stdout:\n" << osslVerify.stdoutText << "\nstderr:\n" << osslVerify.stderrText;
 }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 
 TEST(StdCryptoRsaP384Test, SelfHostNativeCrossTargetChecksRsaAndP384)
 {

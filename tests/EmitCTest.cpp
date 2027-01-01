@@ -943,7 +943,7 @@ pub fn pub_bump(inout p: AbiPair, delta: i32) {
 
     ASSERT_NO_FATAL_FAILURE(verifyCompiler(STRIA_BIN_PATH, "bootstrap", true));
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
     const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
     ASSERT_NO_FATAL_FAILURE(verifyCompiler(selfHost->native.string(), "selfhost", false));
@@ -1256,7 +1256,7 @@ fn main(args: view [Str]) needs Alloc {
 
     ASSERT_NO_FATAL_FAILURE(verifyCompiler(STRIA_BIN_PATH, "bootstrap"));
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
     const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
     ASSERT_NO_FATAL_FAILURE(verifyCompiler(selfHost->native.string(), "selfhost"));
@@ -1591,7 +1591,7 @@ fn main() needs Alloc {
     EXPECT_NE(bootUam.exitCode, 0);
     EXPECT_NE(bootUam.stderrText.find("E_SEMA_USE_AFTER_MOVE"), std::string::npos) << bootUam.stderrText;
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
     const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
     ASSERT_NO_FATAL_FAILURE(verifyCompiler(selfHost->native.string(), "selfhost"));
@@ -1618,9 +1618,9 @@ fn main() needs Alloc {
     EXPECT_EQ(natRun.stdoutText, kExpectedNativeStdout);
 
     // Verify that Mem2Reg folds the mutable tags in all three Never-try functions through LIR lowering.
-    if (StriaTest::hasExecutableInPath("objdump")) {
-        const ProcResult disRes = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
-                                              "--adjust-vma=0x400000", natBin.string()});
+    if (StriaTest::hasGnuObjdump()) {
+        const ProcResult disRes = runCommand({StriaTest::findGnuObjdump(), "-D", "-b", "binary", "-m", "i386:x86-64",
+                                              "-M", "intel", "--adjust-vma=0x400000", natBin.string()});
         ASSERT_EQ(disRes.exitCode, 0) << disRes.stderrText;
         const std::string_view dis = disRes.stdoutText;
         EXPECT_NE(dis.find("0x13572468"), std::string_view::npos) << "try_never_tail did not lower via LIR";

@@ -66,6 +66,24 @@ inline TargetInfo hostTargetInfo()
     return info;
 }
 
+inline std::string_view hostNativeTargetTriple()
+{
+    const TargetInfo info = hostTargetInfo();
+    switch (info.os) {
+    case TargetOs::FreeBSD:
+        return (info.arch == TargetArch::Aarch64) ? "aarch64-freebsd-elf" : "x86_64-freebsd-elf";
+    case TargetOs::MacOS:
+        return (info.arch == TargetArch::Aarch64) ? "aarch64-macos-macho" : "x86_64-macos-macho";
+    case TargetOs::Windows:
+        return "x86_64-windows-pe";
+    case TargetOs::Wasi:
+        return (info.arch == TargetArch::Wasm64) ? "wasm64-wasi" : "wasm32-wasi";
+    case TargetOs::Linux:
+        break;
+    }
+    return (info.arch == TargetArch::Aarch64) ? "aarch64-linux-elf" : "x86_64-linux-elf";
+}
+
 inline std::string_view targetOsVariantName(TargetOs os)
 {
     switch (os) {

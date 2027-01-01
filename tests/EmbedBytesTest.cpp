@@ -521,7 +521,7 @@ fn main() -> i32 {
     EXPECT_NE(*key1, *key2);
 }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 TEST(EmbedBytesTest, SelfHostC11NativeElf64AndFmtParity)
 {
     const auto selfHost = StriaTest::ensureSelfHostNative();

@@ -796,7 +796,7 @@ TEST(StdCryptoTest, InlineTestsPassForAllCryptoAndRandSubmodules)
     for (const char* mod : kCryptoAndRandSubmodules) {
         modules.emplace_back(mod);
     }
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
     const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
     const ProcResult res = StriaSelfHost::runStdModuleBatchInlineTests(selfHost->native.string(), selfHost->stdDir,
@@ -834,7 +834,7 @@ void runCryptoProgramAllBackends(std::string_view src, std::string_view expected
         {"STRIA_STD_DIR", stdDir.string()},
     };
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
     const auto selfHost = StriaTest::ensureSelfHostNative(compilers[0]);
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
     const std::vector<StriaTest::EnvOverride> nativeBuildEnv = {
@@ -945,7 +945,7 @@ TEST(StdCryptoTest, EndToEndCryptoPipelineRunsCleanlyUnderStrictC11AndSanitizers
     runCryptoProgramAllBackends(kCombinedCryptoProgram, "crypto ok\n", "stria_std_crypto_e2e", "combined_crypto");
 }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 TEST(StdCryptoTest, SelfHostNativeTypechecksAllCryptoAndRandSubmodulesAndCombinedProgram)
 {
     const auto stdDir = std::filesystem::path(STRIA_SOURCE_DIR) / "std";

@@ -342,7 +342,7 @@ bool jsonFieldBool(const Stria::JsonValue& obj, const char* key, bool fallback =
     return f->boolVal;
 }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 StriaTest::ProcResult runCommandWithStdinFile(const std::vector<std::string>& args,
                                               const std::filesystem::path& stdinFile)
 {
@@ -860,7 +860,7 @@ TEST(SpirvToolingAndBackendParityTest, EmitSpirvCliAndDualCompilerParity)
     EXPECT_NE(multiFileRes.stderrText.find("directory"), std::string::npos) << multiFileRes.stderrText;
     EXPECT_FALSE(std::filesystem::exists(badFileOut));
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
     const auto sh = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(sh.has_value()) << sh.error();
 
@@ -1033,7 +1033,7 @@ TEST(SpirvToolingAndBackendParityTest, QueryShaderJsonReflectionAndMcpParity)
     EXPECT_EQ(SpirvToolingAndBackendParityDetail::jsonFieldStr(mcpContent->arrVal[0], "text"),
               bootFilteredRes.stdoutText);
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
     const auto sh = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(sh.has_value()) << sh.error();
 
@@ -1107,7 +1107,7 @@ TEST(SpirvToolingAndBackendParityTest, NativeX86_64AndAarch64DispatchCpuParity)
         EXPECT_TRUE(hasDispatchLoop) << "expected AArch64 dispatch loop comparison and increment";
     }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
     const auto sh = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(sh.has_value()) << sh.error();
 
@@ -1246,7 +1246,7 @@ TEST(SpirvToolingAndBackendParityTest, Wasm32ShaderSpirvDualCompilerParity)
         EXPECT_TRUE(wv.stderrText.empty()) << wv.stderrText;
     }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
     const auto sh = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(sh.has_value()) << sh.error();
 

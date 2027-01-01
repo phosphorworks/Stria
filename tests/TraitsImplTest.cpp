@@ -1517,7 +1517,7 @@ TEST(TraitsImplTest, CppCompilerNegativeCoherenceAndBounds)
     runNegativeSuite(STRIA_BIN_PATH, guard.path());
 }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 
 constexpr std::string_view kNativeTraitsAndImplProgram = R"stria(
 module main
@@ -1880,6 +1880,6 @@ TEST(TraitsImplTest, SelfHostNativeBackendParity)
     EXPECT_EQ(crossRun.stdoutText, "cross-mod-ok\n");
 }
 
-#endif // defined(__linux__) && defined(__x86_64__)
+#endif // (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 
 } // namespace TraitsImplDetail

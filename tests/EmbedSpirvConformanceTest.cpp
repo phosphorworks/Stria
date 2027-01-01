@@ -215,7 +215,7 @@ void validateSpirvWords(const std::vector<uint32_t>& words, uint32_t expectedVer
     }
 }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 bool compileStrictC11(const std::filesystem::path& cPath, const std::string& cc, const std::filesystem::path& outBin,
                       std::string& errOut)
 {
@@ -926,7 +926,7 @@ fn main() {
     EXPECT_TRUE(containsBytes(*elf, {0x03U, 0x02U, 0x23U, 0x07U}));
 }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 
 TEST(EmbedSpirvConformanceTest, DualCompilerSpirvByteParityAndC11DispatchCpu)
 {

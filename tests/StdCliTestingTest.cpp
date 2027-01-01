@@ -100,7 +100,7 @@ TEST(StdCliTestingTest, InlineTestsPassForCliAndAsserts)
     for (const auto& mod : kStdSubmodules) {
         mods.emplace_back(mod.relPath);
     }
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
     const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
     const ProcResult res = StriaSelfHost::runStdModuleBatchInlineTests(selfHost->native.string(), selfHost->stdDir,
@@ -224,7 +224,7 @@ test "assert_eq_str prints diff and traps" {
     EXPECT_NE(runRes.stdoutText.find("FAIL "), std::string::npos) << runRes.stdoutText;
 }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 TEST(StdCliTestingTest, SelfHostNativeChecksAndEmitsCliAndAsserts)
 {
     const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
@@ -469,7 +469,7 @@ TEST(StdCliTestingTest, StdCliCompleteDualCompilerParity)
     ASSERT_FALSE(compilers.empty()) << "no C compiler found in PATH";
     const auto bootC = guard.path() / "cli_boot.c";
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
     const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
     const auto selfC = guard.path() / "cli_self.c";

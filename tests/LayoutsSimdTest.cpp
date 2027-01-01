@@ -1528,7 +1528,7 @@ if (got !== 26792) {
         }
     }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
     // 4. Self-hosted compiler parity: emit-c, wasm32, and native x86-64.
     {
         const auto selfHostNative = StriaTest::ensureSelfHostNative();

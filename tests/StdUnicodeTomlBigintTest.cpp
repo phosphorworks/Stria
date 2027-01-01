@@ -198,7 +198,7 @@ TEST(StdUnicodeTomlBigintTest, AllEightPortableModulesPassFilteredStriaTest)
     for (const char* mod : kPortableModules) {
         modules.emplace_back(mod);
     }
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
     const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
     const ProcResult res = StriaSelfHost::runStdModuleBatchInlineTests(selfHost->native.string(), selfHost->stdDir,
@@ -274,7 +274,7 @@ version = "0.1.0"
     }
 }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 TEST(StdUnicodeTomlBigintTest, SelfHostNativeTypechecksAllModulesAndCombinedProgram)
 {
     const auto selfHost = StriaTest::ensureSelfHostNative();
@@ -485,7 +485,7 @@ fn main() needs Alloc {
 
 TEST(StdUnicodeTomlBigintTest, StdRegexInlineTestsPass)
 {
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
     const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
     const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
@@ -524,7 +524,7 @@ version = "0.1.0"
     EXPECT_TRUE(emitRes.stderrText.empty()) << emitRes.stderrText;
     compileAndRunStrictC11(cPath, guard.path(), "std regex ok\n", "stdregexe2e_cc");
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
     const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
 
@@ -660,7 +660,7 @@ TEST(StdUnicodeTomlBigintTest, StdRegexCompleteDualCompilerParity)
     EXPECT_TRUE(bootEmit.stderrText.empty()) << bootEmit.stderrText;
     compileAndRunStrictC11(bootC, guard.path(), "regex complete parity ok\n", "regex_boot_cc");
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
     const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
     const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
@@ -878,7 +878,7 @@ TEST(StdUnicodeTomlBigintTest, StdJsonAndTomlInlineTestsPassAllBackends)
         modules.emplace_back(mod);
     }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
     const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
 
@@ -944,7 +944,7 @@ TEST(StdUnicodeTomlBigintTest, StdJsonAndTomlCompleteThreeBackendParity)
     EXPECT_TRUE(bootEmit.stderrText.empty()) << bootEmit.stderrText;
     compileAndRunStrictC11(bootC, guard.path(), "json toml complete parity ok\n", "json_toml_boot_cc");
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
     const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
     const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());

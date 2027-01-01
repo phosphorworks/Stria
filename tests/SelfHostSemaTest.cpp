@@ -14,7 +14,7 @@
 
 namespace SelfHostSemaDetail {
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 
 using StriaSelfHost::extractJsonUint;
 using StriaTest::ProcResult;

@@ -83,7 +83,7 @@ inline std::string stdModuleFilter(std::string_view relPath)
     return stdModuleImportPath(relPath) + "::";
 }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 inline StriaTest::ProcResult runStdModuleInlineTests(const std::filesystem::path& nativeBin,
                                                      const std::filesystem::path& modPath, const std::string& modFilter)
 {

@@ -790,7 +790,7 @@ fn main() needs Alloc {
     EXPECT_EQ(decRun.stdoutText, "stria-verified-ref\n");
 }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 TEST(StdCompressArchiveFullSpecTest, SelfHostNativeCrossTargetsAndNativeElf64)
 {
     const auto compilers = StriaTest::detectCCompilers();

@@ -12,7 +12,7 @@
 #include <string_view>
 #include <vector>
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 #include "SelfHostTestHelpers.h"
 #include <fstream>
 #include <sys/stat.h>
@@ -30,7 +30,7 @@ bool hasJsonDiagCode(std::string_view json, std::string_view code)
     return json.find(needle) != std::string_view::npos;
 }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 
 using StriaSelfHost::copyDirExcludingCache;
 using StriaSelfHost::readFileBytes;
@@ -329,7 +329,7 @@ TEST(NativeX86BackendTest, SysIntrinsicsQuarantinedAndStdLinuxPassesUnderC11)
 #endif
 }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 
 TEST(NativeX86BackendTest, StandaloneNativeElf64ProgramsTrapsSyscallsAndDeterminism)
 {
@@ -781,6 +781,7 @@ fn main(args: view [Str]) -> i32 needs Alloc {
     EXPECT_TRUE(fullRun.stderrText.empty()) << fullRun.stderrText;
     EXPECT_EQ(fullRun.stdoutText, "tag=ok fib=21 sum=105\n");
 
+#if defined(__linux__)
     // 6. Execute a direct std/os/linux syscall program using openat_cstr, write, read, close, and clock_monotonic_ns.
     const auto roundtripFile = guard.path() / "syscall_io.txt";
     const std::string linuxSrc =
@@ -830,6 +831,7 @@ fn main(args: view [Str]) -> i32 needs Alloc {
     EXPECT_EQ(linuxRun.exitCode, 0) << linuxRun.stderrText;
     EXPECT_TRUE(linuxRun.stderrText.empty()) << linuxRun.stderrText;
     EXPECT_EQ(linuxRun.stdoutText, "direct-linux-syscall\n");
+#endif
 
     // 7. Verify native runtime traps for bounds, overflow, division by zero, and signed minimum division.
     struct TrapCase
@@ -986,6 +988,7 @@ TEST(NativeX86BackendTest, NativeSelfHostingFixedPointAndExamples)
     }
 }
 
+#if defined(__linux__)
 TEST(NativeX86BackendTest, SysAtomicsRawCopyAndSignalFlagsC11AndNative)
 {
     const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
@@ -1187,6 +1190,8 @@ fn main() {
     }
 }
 
+#endif // defined(__linux__)
+
 TEST(NativeX86BackendTest, ScalarFloatFmaMatchesC11AcrossHardwareAndSoftwarePaths)
 {
     const auto selfHost = StriaTest::ensureSelfHostNative();
@@ -1267,9 +1272,9 @@ fn main() -> i32 {
     ASSERT_EQ(cRun.exitCode, 0) << cRun.stderrText;
     EXPECT_EQ(natRun.stdoutText, cRun.stdoutText);
 
-    if (StriaTest::hasExecutableInPath("objdump")) {
-        const ProcResult disRes = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
-                                              "--adjust-vma=0x400000", natBin.string()});
+    if (StriaTest::hasGnuObjdump()) {
+        const ProcResult disRes = runCommand({StriaTest::findGnuObjdump(), "-D", "-b", "binary", "-m", "i386:x86-64",
+                                              "-M", "intel", "--adjust-vma=0x400000", natBin.string()});
         ASSERT_EQ(disRes.exitCode, 0) << disRes.stderrText;
         EXPECT_NE(disRes.stdoutText.find("\tvfmadd231ss "), std::string::npos);
         EXPECT_NE(disRes.stdoutText.find("\tvfmadd231sd "), std::string::npos);
@@ -1530,6 +1535,7 @@ fn main() -> i32 needs Alloc {
     EXPECT_EQ(largeRun.stdoutText, "4\n1005\n6\n");
 }
 
+#if defined(__linux__)
 TEST(NativeX86BackendTest, AstConcurrencyAndArcAllocPreservesLiveXmmParity)
 {
     const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
@@ -1778,9 +1784,9 @@ fn main() -> i32 needs Alloc, Tasks, Threads {
     EXPECT_FALSE(cRun.stdoutText.empty());
     EXPECT_EQ(natRun.stdoutText, cRun.stdoutText);
 
-    if (StriaTest::hasExecutableInPath("objdump")) {
-        const ProcResult disRes = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
-                                              "--adjust-vma=0x400000", natBin.string()});
+    if (StriaTest::hasGnuObjdump()) {
+        const ProcResult disRes = runCommand({StriaTest::findGnuObjdump(), "-D", "-b", "binary", "-m", "i386:x86-64",
+                                              "-M", "intel", "--adjust-vma=0x400000", natBin.string()});
         ASSERT_EQ(disRes.exitCode, 0) << disRes.stderrText;
         auto countOccurrences = [](std::string_view hay, std::string_view needle) {
             size_t cnt = 0U;
@@ -1812,6 +1818,7 @@ fn main() -> i32 needs Alloc, Tasks, Threads {
         EXPECT_GE(countOccurrences(thWin, "movdqu xmm"), 15U) << thWin;
     }
 }
+#endif // defined(__linux__)
 
 #endif
 

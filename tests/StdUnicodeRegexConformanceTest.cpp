@@ -776,7 +776,7 @@ print(f"gc_digest={h_gc:016X}\nqc_digest={h_qc:016X}")
     }
 }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 TEST(StdUnicodeRegexConformanceTest, SelfHostChecksSevenTargetsAndRunsC11AndNativeElf64)
 {
     const auto compilers = StriaTest::detectCCompilers();
