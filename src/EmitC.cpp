@@ -11,6 +11,7 @@
 #include "SpirvEmit.h"
 
 #include <algorithm>
+#include <bit>
 #include <charconv>
 #include <cmath>
 #include <cstdint>
@@ -5499,27 +5500,101 @@ private:
         }
     }
 
+    static bool isFloatFiniteForType(double val, TypeId ty)
+    {
+        if (ty == kF32Type) {
+            const uint32_t bits = std::bit_cast<uint32_t>(static_cast<float>(val));
+            return (bits & 0x7F800000u) != 0x7F800000u;
+        }
+        const uint64_t bits = std::bit_cast<uint64_t>(val);
+        return (bits & 0x7FF0000000000000ULL) != 0x7FF0000000000000ULL;
+    }
+
+    static void appendHexLowerDigits(std::string& out, uint64_t val, uint32_t digits)
+    {
+        static constexpr char kHex[] = "0123456789abcdef";
+        for (uint32_t i = digits; i > 0; --i) {
+            out.push_back(kHex[(val >> ((i - 1u) * 4u)) & 0xFu]);
+        }
+    }
+
+    // Formats a folded float constant as an exact IEEE-754 C11 hexadecimal float literal.
     std::string formatFloatConstLiteral(double val, TypeId ty) const
     {
-        if (std::isnan(val)) {
-            return (ty == kF32Type) ? "((float)NAN)" : "((double)NAN)";
-        }
-        if (std::isinf(val)) {
-            if (val < 0.0) {
-                return (ty == kF32Type) ? "((float)(-INFINITY))" : "((double)(-INFINITY))";
-            }
-            return (ty == kF32Type) ? "((float)INFINITY)" : "((double)INFINITY)";
-        }
-        char buf[64];
-        std::snprintf(buf, sizeof(buf), "%.17g", val);
-        std::string s(buf);
-        if (s.find('.') == std::string::npos && s.find('e') == std::string::npos && s.find('E') == std::string::npos) {
-            s += ".0";
-        }
         if (ty == kF32Type) {
-            return "((float)(" + s + "))";
+            const uint32_t bits = std::bit_cast<uint32_t>(static_cast<float>(val));
+            const bool isNeg = (bits & 0x80000000u) != 0u;
+            const uint32_t exp = (bits >> 23u) & 0xFFu;
+            const uint32_t frac = bits & 0x007FFFFFu;
+            if (exp == 0xFFu) {
+                if (frac != 0u) {
+                    return "((float)NAN)";
+                }
+                return isNeg ? "((float)(-INFINITY))" : "((float)INFINITY)";
+            }
+            if (exp == 0u && frac == 0u) {
+                return isNeg ? "((float)(-0.0f))" : "((float)(0.0f))";
+            }
+            std::string out;
+            out.reserve(32);
+            out += "((float)(";
+            if (isNeg) {
+                out.push_back('-');
+            }
+            // Shift the 23-bit mantissa left by 1 to form 6 exact hex digits.
+            const uint64_t mant24 = static_cast<uint64_t>(frac) << 1u;
+            if (exp == 0u) {
+                out += "0x0.";
+                appendHexLowerDigits(out, mant24, 6u);
+                out += "p-126f))";
+            } else {
+                const int32_t unbiased = static_cast<int32_t>(exp) - 127;
+                out += "0x1.";
+                appendHexLowerDigits(out, mant24, 6u);
+                out.push_back('p');
+                if (unbiased >= 0) {
+                    out.push_back('+');
+                }
+                out += std::to_string(unbiased);
+                out += "f))";
+            }
+            return out;
         }
-        return "((double)(" + s + "))";
+        const uint64_t bits = std::bit_cast<uint64_t>(val);
+        const bool isNeg = (bits & 0x8000000000000000ULL) != 0ULL;
+        const uint64_t exp = (bits >> 52u) & 0x7FFULL;
+        const uint64_t frac = bits & 0x000FFFFFFFFFFFFFULL;
+        if (exp == 0x7FFULL) {
+            if (frac != 0ULL) {
+                return "((double)NAN)";
+            }
+            return isNeg ? "((double)(-INFINITY))" : "((double)INFINITY)";
+        }
+        if (exp == 0ULL && frac == 0ULL) {
+            return isNeg ? "((double)(-0.0))" : "((double)(0.0))";
+        }
+        std::string out;
+        out.reserve(40);
+        out += "((double)(";
+        if (isNeg) {
+            out.push_back('-');
+        }
+        if (exp == 0ULL) {
+            out += "0x0.";
+            appendHexLowerDigits(out, frac, 13u);
+            out += "p-1022))";
+        } else {
+            const int32_t unbiased = static_cast<int32_t>(exp) - 1023;
+            out += "0x1.";
+            appendHexLowerDigits(out, frac, 13u);
+            out.push_back('p');
+            if (unbiased >= 0) {
+                out.push_back('+');
+            }
+            out += std::to_string(unbiased);
+            out += "))";
+        }
+        return out;
     }
 
     std::string formatFoldedConst(const ConstValue& cv, TypeId ty) const
@@ -9282,7 +9357,7 @@ private:
                 dst << "#define " << macroName << " ((" << castTy << ")" << val->unsignedVal << "ULL)\n";
                 emittedAny = true;
             } else if (val->kind == ConstValue::Kind::Float) {
-                if (!std::isfinite(val->floatVal)) {
+                if (!isFloatFiniteForType(val->floatVal, rawTy)) {
                     continue;
                 }
                 const std::string lit = formatFloatConstLiteral(val->floatVal, rawTy);
@@ -10204,7 +10279,7 @@ private:
             if (m_sema.types.kindOf(ci.type) == TypeKind::Distinct && !plan.valueSet.contains(ci.type)) {
                 continue;
             }
-            if (val->kind == ConstValue::Kind::Float && !std::isfinite(val->floatVal)) {
+            if (val->kind == ConstValue::Kind::Float && !isFloatFiniteForType(val->floatVal, rawTy)) {
                 continue;
             }
             const std::string cMacro = prefix + "_" + std::string(m_strings.view(ci.name));

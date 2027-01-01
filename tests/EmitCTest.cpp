@@ -1640,4 +1640,227 @@ fn main() needs Alloc {
 #endif
 }
 
+TEST(EmitCTest, FoldedFloatConstantsPreserveExactIeee754BitsAcrossBootstrapAndSelfHost)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto compilers = StriaTest::detectCCompilers();
+    if (compilers.empty()) {
+        GTEST_SKIP() << "no C compiler found";
+    }
+    const std::string& cc = compilers[0];
+
+    const auto tmpDir = StriaTest::makeUniqueTempDir("stria_emit_c_float_hex");
+    ASSERT_FALSE(tmpDir.empty());
+    const StriaTest::TempDirGuard guard(tmpDir);
+
+    const auto srcPath = guard.path() / "float_consts.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, R"stria(module float_consts
+import std/io as io
+import std/math as math
+
+struct Coeffs {
+    pi64: f64,
+    tau64: f64,
+    inv32k: f32,
+    inv2g: f32,
+    sub64: f64,
+    sub32: f32,
+}
+
+const PI_64: f64 = math.PI
+const TAU_64: f64 = math.TAU
+const PI_32: f32 = 3.14159265358979323846f32
+const TAU_32: f32 = 2.0f32 * PI_32
+const INV_32768_F32: f32 = 1.0f32 / 32768.0f32
+const INV_8388608_F32: f32 = 1.0f32 / 8388608.0f32
+const INV_2147483648_F32: f32 = 1.0f32 / 2147483648.0f32
+const THIRD_F32: f32 = 1.0f32 / 3.0f32
+const THIRD_F64: f64 = 1.0 / 3.0
+const SUB_32: f32 = 1.401298464324817e-45f32
+const NEG_SUB_32: f32 = -SUB_32
+const SUB_64: f64 = 4.9406564584124654e-324
+const NEG_SUB_64: f64 = -SUB_64
+const MAX_32: f32 = 3.4028234663852886e+38f32
+const MAX_64: f64 = 1.7976931348623157e+308
+const POS_ZERO_32: f32 = 0.0f32
+const NEG_ZERO_32: f32 = -0.0f32
+const POS_ZERO_64: f64 = 0.0
+const NEG_ZERO_64: f64 = -0.0
+
+const STATIC_COEFFS: Coeffs = Coeffs.{
+    pi64: PI_64,
+    tau64: TAU_64,
+    inv32k: INV_32768_F32,
+    inv2g: INV_2147483648_F32,
+    sub64: SUB_64,
+    sub32: SUB_32,
+}
+const STATIC_ARR: [f64; 3] = [PI_64, THIRD_F64, SUB_64]
+
+fn main() -> i32 {
+    io.println(bitcast.[u64](PI_64))
+    io.println(bitcast.[u64](TAU_64))
+    io.println(bitcast.[u32](PI_32))
+    io.println(bitcast.[u32](TAU_32))
+    io.println(bitcast.[u32](INV_32768_F32))
+    io.println(bitcast.[u32](INV_8388608_F32))
+    io.println(bitcast.[u32](INV_2147483648_F32))
+    io.println(bitcast.[u32](THIRD_F32))
+    io.println(bitcast.[u64](THIRD_F64))
+    io.println(bitcast.[u32](SUB_32))
+    io.println(bitcast.[u32](NEG_SUB_32))
+    io.println(bitcast.[u64](SUB_64))
+    io.println(bitcast.[u64](NEG_SUB_64))
+    io.println(bitcast.[u32](MAX_32))
+    io.println(bitcast.[u64](MAX_64))
+    io.println(bitcast.[u32](POS_ZERO_32))
+    io.println(bitcast.[u32](NEG_ZERO_32))
+    io.println(bitcast.[u64](POS_ZERO_64))
+    io.println(bitcast.[u64](NEG_ZERO_64))
+    io.println(bitcast.[u64](STATIC_COEFFS.pi64))
+    io.println(bitcast.[u64](STATIC_COEFFS.tau64))
+    io.println(bitcast.[u32](STATIC_COEFFS.inv32k))
+    io.println(bitcast.[u32](STATIC_COEFFS.inv2g))
+    io.println(bitcast.[u64](STATIC_COEFFS.sub64))
+    io.println(bitcast.[u32](STATIC_COEFFS.sub32))
+    io.println(bitcast.[u64](STATIC_ARR[1usize]))
+    0
+}
+)stria"));
+
+    constexpr std::string_view kExpectedStdout =
+        "4614256656552045848\n"
+        "4618760256179416344\n"
+        "1078530011\n"
+        "1086918619\n"
+        "939524096\n"
+        "872415232\n"
+        "805306368\n"
+        "1051372203\n"
+        "4599676419421066581\n"
+        "1\n"
+        "2147483649\n"
+        "1\n"
+        "9223372036854775809\n"
+        "2139095039\n"
+        "9218868437227405311\n"
+        "0\n"
+        "2147483648\n"
+        "0\n"
+        "9223372036854775808\n"
+        "4614256656552045848\n"
+        "4618760256179416344\n"
+        "939524096\n"
+        "805306368\n"
+        "1\n"
+        "1\n"
+        "4599676419421066581\n";
+
+    const auto stdDir = (std::filesystem::path(STRIA_SOURCE_DIR) / "std").string();
+
+    auto verifyCompiler = [&](const std::string& striaBin, const std::string& tag, std::string& outC) {
+        const auto cPath = guard.path() / (tag + ".c");
+        const auto exePath = guard.path() / (tag + ".out");
+        const ProcResult emitRes = StriaTest::runCommandWithEnv(
+            {striaBin, "emit-c", srcPath.string(), "-o", cPath.string()}, {{"STRIA_STD_DIR", stdDir}});
+        ASSERT_EQ(emitRes.exitCode, 0) << tag << " emit-c:\n" << emitRes.stderrText;
+        outC = readWholeTextFile(cPath);
+        ASSERT_FALSE(outC.empty()) << tag;
+
+        EXPECT_NE(outC.find("0x1.921fb54442d18p+1"), std::string::npos) << tag;
+        EXPECT_NE(outC.find("0x1.921fb54442d18p+2"), std::string::npos) << tag;
+        EXPECT_NE(outC.find("0x1.921fb6p+1f"), std::string::npos) << tag;
+        EXPECT_NE(outC.find("0x1.000000p-15f"), std::string::npos) << tag;
+        EXPECT_NE(outC.find("0x1.000000p-23f"), std::string::npos) << tag;
+        EXPECT_NE(outC.find("0x1.000000p-31f"), std::string::npos) << tag;
+        EXPECT_NE(outC.find("0x0.000002p-126f"), std::string::npos) << tag;
+        EXPECT_NE(outC.find("0x0.0000000000001p-1022"), std::string::npos) << tag;
+        EXPECT_NE(outC.find("0x1.fffffep+127f"), std::string::npos) << tag;
+        EXPECT_NE(outC.find("0x1.fffffffffffffp+1023"), std::string::npos) << tag;
+        EXPECT_NE(outC.find("((float)(-0.0f))"), std::string::npos) << tag;
+        EXPECT_NE(outC.find("((double)(-0.0))"), std::string::npos) << tag;
+
+        const ProcResult ccRes =
+            runCommand({cc, "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-Wno-overlength-strings",
+                        cPath.string(), "-o", exePath.string(), "-lm", "-pthread"});
+        ASSERT_EQ(ccRes.exitCode, 0) << tag << " cc:\n" << ccRes.stderrText;
+
+        const ProcResult runRes = runCommand({exePath.string()});
+        ASSERT_EQ(runRes.exitCode, 0) << tag << " run:\n" << runRes.stderrText;
+        EXPECT_TRUE(runRes.stderrText.empty()) << tag << " stderr:\n" << runRes.stderrText;
+        EXPECT_EQ(runRes.stdoutText, kExpectedStdout) << tag;
+    };
+
+    std::string bootC;
+    ASSERT_NO_FATAL_FAILURE(verifyCompiler(STRIA_BIN_PATH, "bootstrap", bootC));
+
+#if defined(__linux__) && defined(__x86_64__)
+    const auto selfHostGen2 = StriaTest::ensureSelfHostGen2(cc);
+    ASSERT_TRUE(selfHostGen2.has_value()) << selfHostGen2.error();
+    ASSERT_FALSE(selfHostGen2->gen2.empty());
+    const auto selfHostNative = StriaTest::ensureSelfHostNative(cc);
+    ASSERT_TRUE(selfHostNative.has_value()) << selfHostNative.error();
+    ASSERT_FALSE(selfHostNative->native.empty());
+    std::string gen2C;
+    std::string nativeC;
+    ASSERT_NO_FATAL_FAILURE(verifyCompiler(selfHostGen2->gen2.string(), "selfhost_gen2_c11", gen2C));
+    ASSERT_NO_FATAL_FAILURE(verifyCompiler(selfHostNative->native.string(), "selfhost_native", nativeC));
+    EXPECT_EQ(gen2C, nativeC);
+#endif
+
+    // Verify C API headers also emit exact hex float macros under strict C11.
+    const auto libPath = guard.path() / "float_hdr_lib.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(libPath, R"stria(module float_hdr_lib
+import std/math as math
+
+pub const PI_64: f64 = math.PI
+pub const INV_32768_F32: f32 = 1.0f32 / 32768.0f32
+pub const SUB_32: f32 = 1.401298464324817e-45f32
+pub const SUB_64: f64 = 4.9406564584124654e-324
+
+pub fn touch(x: f64) -> f64 {
+    x + PI_64
+}
+)stria"));
+
+    auto verifyHeader = [&](const std::string& striaBin, const std::string& tag, std::string& outH) {
+        const auto libC = guard.path() / (tag + "_hdr.c");
+        const auto libH = guard.path() / (tag + "_hdr.h");
+        const ProcResult res = StriaTest::runCommandWithEnv(
+            {striaBin, "emit-c", libPath.string(), "--lib", "--emit-header", libH.string(), "-o", libC.string()},
+            {{"STRIA_STD_DIR", stdDir}});
+        ASSERT_EQ(res.exitCode, 0) << tag << " emit-header:\n" << res.stderrText;
+        outH = readWholeTextFile(libH);
+        EXPECT_NE(outH.find("0x1.921fb54442d18p+1"), std::string::npos) << tag << ":\n" << outH;
+        EXPECT_NE(outH.find("0x1.000000p-15f"), std::string::npos) << tag << ":\n" << outH;
+        EXPECT_NE(outH.find("0x0.000002p-126f"), std::string::npos) << tag << ":\n" << outH;
+        EXPECT_NE(outH.find("0x0.0000000000001p-1022"), std::string::npos) << tag << ":\n" << outH;
+
+        const auto hdrCheckC = guard.path() / (tag + "_hdr_check.c");
+        ASSERT_TRUE(
+            StriaTest::writeTextFile(hdrCheckC,
+                                     "#include \"" + libH.string()
+                                         + "\"\nint main(void) { return (float_hdr_lib_PI_64 > 3.14 && "
+                                           "float_hdr_lib_INV_32768_F32 > 0.0f && float_hdr_lib_SUB_32 > 0.0f && "
+                                           "float_hdr_lib_SUB_64 > 0.0) ? 0 : 1; }\n"));
+        const auto hdrCheckBin = guard.path() / (tag + "_hdr_check.out");
+        const ProcResult ccHdr = runCommand({cc, "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+                                             hdrCheckC.string(), "-o", hdrCheckBin.string()});
+        ASSERT_EQ(ccHdr.exitCode, 0) << tag << " cc header:\n" << ccHdr.stderrText;
+        const ProcResult runHdr = runCommand({hdrCheckBin.string()});
+        ASSERT_EQ(runHdr.exitCode, 0) << tag << " run header:\n" << runHdr.stderrText;
+    };
+
+    std::string bootH;
+    ASSERT_NO_FATAL_FAILURE(verifyHeader(STRIA_BIN_PATH, "bootstrap", bootH));
+#if defined(__linux__) && defined(__x86_64__)
+    std::string gen2H;
+    std::string nativeH;
+    ASSERT_NO_FATAL_FAILURE(verifyHeader(selfHostGen2->gen2.string(), "selfhost_gen2_c11", gen2H));
+    ASSERT_NO_FATAL_FAILURE(verifyHeader(selfHostNative->native.string(), "selfhost_native", nativeH));
+    EXPECT_EQ(bootH, gen2H);
+    EXPECT_EQ(gen2H, nativeH);
+#endif
+}
+
 } // namespace
