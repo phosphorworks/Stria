@@ -533,6 +533,72 @@ fn verify_crypto_and_crc32() needs Alloc {
     crc32.Crc32c.update(inout sc, split_part1)
     crc32.Crc32c.update(inout sc, split_part2)
     assert(crc32.Crc32c.finish(in sc) == full_c)
+
+    // Verify slice-by-8 CRC-32 IEEE and Castagnoli bit-for-bit across lengths, unaligned offsets, and chunks.
+    let crc_buf_len: usize = 65544usize
+    var crc_buf = Vec.[u8].with_capacity(crc_buf_len)
+    Vec.resize(inout crc_buf, crc_buf_len, 0u8)
+    for ci in 0usize..crc_buf_len {
+        crc_buf[ci] = u8.trunc(((ci *% 131usize) +% (ci >> 7usize)) ^ 0x5Ausize)
+    }
+    let crc_sl = Vec.as_slice(crc_buf)
+    let crc_lens: [usize; 16] = [
+        0usize, 1usize, 2usize, 3usize, 7usize, 8usize, 9usize, 15usize,
+        16usize, 17usize, 31usize, 32usize, 63usize, 64usize, 1024usize, 65536usize,
+    ]
+    for li in 0usize..16usize {
+        let l = crc_lens[li]
+        let sub = Slice.sub(crc_sl, 0usize, l)
+        var ref_i: u32 = 0xFFFFFFFFu32
+        var ref_c: u32 = 0xFFFFFFFFu32
+        for bi in 0usize..l {
+            ref_i = ref_i ^ u32.from(sub[bi])
+            ref_c = ref_c ^ u32.from(sub[bi])
+            for _ in 0u32..8u32 {
+                ref_i = (ref_i >> 1u32) ^ (0xEDB88320u32 & (0u32 -% (ref_i & 1u32)))
+                ref_c = (ref_c >> 1u32) ^ (0x82F63B78u32 & (0u32 -% (ref_c & 1u32)))
+            }
+        }
+        assert(crc32.ieee(sub) == (ref_i ^ 0xFFFFFFFFu32))
+        assert(crc32.castagnoli(sub) == (ref_c ^ 0xFFFFFFFFu32))
+    }
+    for off in 1usize..8usize {
+        let sub = Slice.sub(crc_sl, off, off + 257usize)
+        var ref_i: u32 = 0xFFFFFFFFu32
+        var ref_c: u32 = 0xFFFFFFFFu32
+        for bi in 0usize..257usize {
+            ref_i = ref_i ^ u32.from(sub[bi])
+            ref_c = ref_c ^ u32.from(sub[bi])
+            for _ in 0u32..8u32 {
+                ref_i = (ref_i >> 1u32) ^ (0xEDB88320u32 & (0u32 -% (ref_i & 1u32)))
+                ref_c = (ref_c >> 1u32) ^ (0x82F63B78u32 & (0u32 -% (ref_c & 1u32)))
+            }
+        }
+        assert(crc32.ieee(sub) == (ref_i ^ 0xFFFFFFFFu32))
+        assert(crc32.castagnoli(sub) == (ref_c ^ 0xFFFFFFFFu32))
+    }
+    let chunk_src = Slice.sub(crc_sl, 5usize, 5usize + 1021usize)
+    let want_chunk_i = crc32.ieee(chunk_src)
+    let want_chunk_c = crc32.castagnoli(chunk_src)
+    let chunk_sizes: [usize; 4] = [1usize, 3usize, 7usize, 13usize]
+    for ki in 0usize..4usize {
+        let step = chunk_sizes[ki]
+        var hi = crc32.Crc32.new()
+        var hc = crc32.Crc32c.new()
+        var pos: usize = 0usize
+        loop {
+            if pos >= 1021usize {
+                break
+            }
+            let end = if (pos + step) > 1021usize { 1021usize } else { pos + step }
+            let piece = Slice.sub(chunk_src, pos, end)
+            crc32.Crc32.update(inout hi, piece)
+            crc32.Crc32c.update(inout hc, piece)
+            pos = end
+        }
+        assert(crc32.Crc32.finish(in hi) == want_chunk_i)
+        assert(crc32.Crc32c.finish(in hc) == want_chunk_c)
+    }
 }
 
 fn verify_http_spec() needs Alloc {
