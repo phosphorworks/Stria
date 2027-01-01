@@ -10757,6 +10757,173 @@ fn main() -> i32 needs Alloc {
     }
 }
 
+TEST(NativeLirBackendTest, FmtToAndMutSliceOpsOnFixedByteArraysParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const auto tmpDir = StriaTest::makeUniqueTempDir("stria_lir_fmt_to_arr_");
+    ASSERT_FALSE(tmpDir.empty());
+    const StriaTest::TempDirGuard guard(tmpDir);
+    const std::string stdDir = std::string(STRIA_SOURCE_DIR) + "/std";
+    const auto srcPath = guard.path() / "fmt_to_arr.stria";
+    const auto cBin = guard.path() / "fmt_to_arr_c11";
+    const auto natBin = guard.path() / "fmt_to_arr_nat";
+    const auto a64Bin = guard.path() / "fmt_to_arr_a64";
+
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, R"stria(module fmt_to_arr
+import std/io as io
+
+@flat
+struct Sgr {
+    text: [u8; 16],
+    len: usize,
+}
+
+fn make_sgr(layer: u8, color: u8) -> Sgr {
+    var sgr = Sgr.{ ..zeroed }
+    let len = fmt.to(inout sgr.text, "\x1b[{};5;{}m", layer, color) ?? 0usize
+    sgr.len = len
+    sgr
+}
+
+fn fmt_into_param(inout dst: [u8; 16], a: i32, b: u32) -> Option[usize] {
+    fmt.to(inout dst, "{}:{}", a, b)
+}
+
+fn fmt_into_local(tag: u32) -> u64 {
+    var buf: [u8; 16] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let n = fmt.to(inout buf, "v={}", tag) ?? 0usize
+    assert(n == 5usize)
+    assert(Slice.sub(Slice.as_view(buf), 0usize, n) == "v=429")
+    var h: u64 = 0u64
+    for i in 0usize..n {
+        h = (h *% 131u64) +% u64.from(buf[i])
+    }
+    h
+}
+
+fn fmt_overflow_checks() -> u32 {
+    var tiny: [u8; 4] = [0xAAu8, 0xAAu8, 0xAAu8, 0xAAu8]
+    let ovf = fmt.to(inout tiny, "12345")
+    assert((ovf ?? 999usize) == 999usize)
+    let exact = fmt.to(inout tiny, "abcd")
+    assert((exact ?? 999usize) == 4usize)
+    assert(Slice.as_view(tiny) == "abcd")
+    var empty_backing: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    var empty_sl = Slice.sub(Slice.as_mut(inout empty_backing), 0usize, 0usize)
+    assert((fmt.to(inout empty_sl, "") ?? 999usize) == 0usize)
+    assert((fmt.to(inout empty_sl, "x") ?? 999usize) == 999usize)
+    1u32
+}
+
+fn mut_slice_ops_on_struct_array_field() -> u64 {
+    var sgr = Sgr.{ ..zeroed }
+    Slice.fill(inout sgr.text, 0x2Du8)
+    assert(sgr.text[0usize] == 0x2Du8)
+    assert(sgr.text[15usize] == 0x2Du8)
+
+    let copied = Slice.copy(inout sgr.text, "hello")
+    assert(copied == 5usize)
+    assert(Slice.sub(Slice.as_view(sgr.text), 0usize, 6usize) == "hello-")
+
+    Slice.copy_at(inout sgr.text, 5usize, "world", 0usize, 5usize)
+    assert(Slice.sub(Slice.as_view(sgr.text), 0usize, 10usize) == "helloworld")
+
+    Slice.copy_within(inout sgr.text, 0usize, 5usize, 10usize)
+    assert(Slice.sub(Slice.as_view(sgr.text), 10usize, 15usize) == "hello")
+
+    let (left_m, right_m) = Slice.split_at_mut(inout sgr.text, 4usize)
+    left_m[0usize] = 0x48u8
+    right_m[0usize] = 0x4Fu8
+    assert(sgr.text[0usize] == 0x48u8)
+    assert(sgr.text[4usize] == 0x4Fu8)
+    u64.from(sgr.text[0usize]) +% (u64.from(sgr.text[4usize]) *% 256u64) +% u64.from(sgr.text[14usize])
+}
+
+fn main() -> i32 needs Alloc {
+    let fg = make_sgr(38u8, 196u8)
+    let bg = make_sgr(48u8, 0u8)
+    assert(fg.len == 11usize)
+    assert(bg.len == 9usize)
+    assert(Slice.sub(Slice.as_view(fg.text), 0usize, fg.len) == "\x1b[38;5;196m")
+    assert(Slice.sub(Slice.as_view(bg.text), 0usize, bg.len) == "\x1b[48;5;0m")
+
+    var pbuf: [u8; 16] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let pn = fmt_into_param(inout pbuf, -7, 89u32) ?? 0usize
+    assert(pn == 5usize)
+    assert(Slice.sub(Slice.as_view(pbuf), 0usize, pn) == "-7:89")
+
+    var items = Vec.[Sgr].new()
+    Vec.push(inout items, Sgr.{ ..zeroed })
+    Vec.push(inout items, Sgr.{ ..zeroed })
+    let idx_n = fmt.to(inout items[1usize].text, "k={}", 77u32) ?? 0usize
+    items[1usize].len = idx_n
+    assert(idx_n == 4usize)
+    assert(Slice.sub(Slice.as_view(items[1usize].text), 0usize, idx_n) == "k=77")
+
+    let h_loc = fmt_into_local(429u32)
+    let ovf_ok = fmt_overflow_checks()
+    let sl_chk = mut_slice_ops_on_struct_array_field()
+    let line = String.fmt("fmt_arr_ok {} {} {} {} {}", fg.len, bg.len, h_loc, ovf_ok, sl_chk)
+    io.println(String.as_str(line))
+    0
+}
+)stria"));
+
+    const ProcResult bC =
+        runCommandWithEnv({selfHost->native.string(), "build", "--backend=c", srcPath.string(), "-o", cBin.string()},
+                          {{"STRIA_STD_DIR", stdDir}});
+    ASSERT_EQ(bC.exitCode, 0) << bC.stderrText;
+    const ProcResult bNat = runCommandWithEnv(
+        {selfHost->native.string(), "build-native", "--no-cache", srcPath.string(), "-o", natBin.string()},
+        {{"STRIA_STD_DIR", stdDir}, {"PATH", std::string("")}});
+    ASSERT_EQ(bNat.exitCode, 0) << bNat.stderrText;
+
+    const ProcResult rC = runCommand({cBin.string()});
+    const ProcResult rNat = runCommand({natBin.string()});
+    ASSERT_EQ(rC.exitCode, 0) << rC.stderrText;
+    ASSERT_EQ(rNat.exitCode, 0) << rNat.stderrText;
+    EXPECT_TRUE(rC.stderrText.empty()) << rC.stderrText;
+    EXPECT_TRUE(rNat.stderrText.empty()) << rNat.stderrText;
+    EXPECT_EQ(rNat.stdoutText, rC.stdoutText);
+    EXPECT_NE(rNat.stdoutText.find("fmt_arr_ok 11 9 "), std::string::npos) << rNat.stdoutText;
+
+    for (const char* fnName : {"make_sgr", "mut_slice_ops_on_struct_array_field"}) {
+        const ProcResult qBoot = runCommandWithEnv({STRIA_BIN_PATH, "query", "ir", srcPath.string(), fnName, "--json"},
+                                                   {{"STRIA_STD_DIR", stdDir}});
+        const ProcResult qSelf =
+            runCommandWithEnv({selfHost->native.string(), "query", "ir", srcPath.string(), fnName, "--json"},
+                              {{"STRIA_STD_DIR", stdDir}, {"PATH", std::string("")}});
+        ASSERT_EQ(qBoot.exitCode, 0) << fnName << ": " << qBoot.stderrText;
+        ASSERT_EQ(qSelf.exitCode, 0) << fnName << ": " << qSelf.stderrText;
+        EXPECT_NE(qBoot.stdoutText.find("\"LocalRef\""), std::string::npos) << fnName;
+        EXPECT_NE(qSelf.stdoutText.find("\"LocalRef\""), std::string::npos) << fnName;
+        EXPECT_EQ(qBoot.stdoutText.find("\"OpaqueExpr\""), std::string::npos) << fnName;
+        EXPECT_EQ(qSelf.stdoutText.find("\"OpaqueExpr\""), std::string::npos) << fnName;
+        if (std::string_view(fnName) == "make_sgr") {
+            EXPECT_EQ(qSelf.stdoutText, qBoot.stdoutText);
+        }
+    }
+
+    const auto a64Obj = guard.path() / "fmt_to_arr_a64.o";
+    const ProcResult bA64 =
+        runCommandWithEnv({selfHost->native.string(), "build-native", "--no-cache", "--target", "aarch64-linux-elf",
+                           "--emit-obj", srcPath.string(), "-o", a64Obj.string()},
+                          {{"STRIA_STD_DIR", stdDir}, {"PATH", std::string("")}});
+    ASSERT_EQ(bA64.exitCode, 0) << bA64.stderrText;
+    const ProcResult bA64Exe = runCommandWithEnv({selfHost->native.string(), "build-native", "--no-cache", "--target",
+                                                  "aarch64-linux-elf", srcPath.string(), "-o", a64Bin.string()},
+                                                 {{"STRIA_STD_DIR", stdDir}, {"PATH", std::string("")}});
+    ASSERT_EQ(bA64Exe.exitCode, 0) << bA64Exe.stderrText;
+    if (StriaTest::hasExecutableInPath("llvm-objdump")) {
+        const ProcResult dis = runCommand({"llvm-objdump", "-d", a64Obj.string()});
+        ASSERT_EQ(dis.exitCode, 0) << dis.stderrText;
+        EXPECT_EQ(dis.stdoutText.find("<unknown>"), std::string::npos);
+        EXPECT_EQ(dis.stdoutText.find(".word"), std::string::npos);
+    }
+}
+
 #endif // defined(__linux__) && defined(__x86_64__)
 
 } // namespace NativeLirBackendDetail

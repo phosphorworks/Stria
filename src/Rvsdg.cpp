@@ -5048,11 +5048,31 @@ private:
             } else {
                 sop = 7U;
             }
+            const bool isMutSliceOp = (sop <= 3U) || (tk == TargetKind::SliceSplitAtMut);
             std::vector<RvsdgNodeId> sins;
             sins.reserve(1U + c);
             sins.push_back(kInvalidRvsdgNode);
             for (uint32_t i = 0; i < c; ++i) {
-                const RvsdgNodeId av = lowerExpr(region, m_ast.a[listItem(s, i)]);
+                const NodeId argExpr = m_ast.a[listItem(s, i)];
+                RvsdgNodeId av = kInvalidRvsdgNode;
+                if (i == 0U && (isMutSliceOp || tk == TargetKind::SliceSplitAt) && argExpr != kInvalidNode
+                    && argExpr < m_sema.nodeTypes.size()) {
+                    TypeId u0 = m_sema.nodeTypes[argExpr];
+                    while (m_sema.types.kindOf(u0) == TypeKind::Distinct) {
+                        u0 = m_sema.types.distinctInfo(u0).underlying;
+                    }
+                    if (m_sema.types.kindOf(u0) == TypeKind::Array) {
+                        av = tryLowerPlaceRef(region, argExpr);
+                        if (av == kInvalidRvsdgNode && isMutSliceOp) {
+                            const RvsdgNodeId on = m_graph.addNode(region, RvsdgOp::OpaqueExpr, ty, sp, id, {m_state});
+                            m_state = on;
+                            return on;
+                        }
+                    }
+                }
+                if (av == kInvalidRvsdgNode) {
+                    av = lowerExpr(region, argExpr);
+                }
                 if (av == kInvalidRvsdgNode) {
                     return kInvalidRvsdgNode;
                 }
@@ -5636,7 +5656,25 @@ private:
             fins.reserve(1U + c);
             fins.push_back(kInvalidRvsdgNode);
             if (fkind == 2U && c >= 1U) {
-                const RvsdgNodeId dst = lowerExpr(region, m_ast.a[listItem(s, 0U)]);
+                const NodeId dstExpr = m_ast.a[listItem(s, 0U)];
+                RvsdgNodeId dst = kInvalidRvsdgNode;
+                if (dstExpr != kInvalidNode && dstExpr < m_sema.nodeTypes.size()) {
+                    TypeId u0 = m_sema.nodeTypes[dstExpr];
+                    while (m_sema.types.kindOf(u0) == TypeKind::Distinct) {
+                        u0 = m_sema.types.distinctInfo(u0).underlying;
+                    }
+                    if (m_sema.types.kindOf(u0) == TypeKind::Array) {
+                        dst = tryLowerPlaceRef(region, dstExpr);
+                        if (dst == kInvalidRvsdgNode) {
+                            const RvsdgNodeId on = m_graph.addNode(region, RvsdgOp::OpaqueExpr, ty, sp, id, {m_state});
+                            m_state = on;
+                            return on;
+                        }
+                    }
+                }
+                if (dst == kInvalidRvsdgNode) {
+                    dst = lowerExpr(region, dstExpr);
+                }
                 if (dst == kInvalidRvsdgNode) {
                     return kInvalidRvsdgNode;
                 }
