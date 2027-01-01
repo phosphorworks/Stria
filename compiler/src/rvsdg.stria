@@ -1523,12 +1523,13 @@ fn bind_pattern(
     region: u32,
     pat: u32,
     val: u32,
+    is_borrow: bool,
 ) needs Alloc {
     if pat == ast.INVALID_NODE { return }
     let pi = usize.from(pat)
     let pk = pool.kinds[pi]
     let val_ty = g.node_types[usize.from(val)]
-    let val_drop = (!b.is_kernel) and types.needs_drop(sr.types, val_ty)
+    let val_drop = (!b.is_kernel) and (!is_borrow) and types.needs_drop(sr.types, val_ty)
     if pk == ast.NODE_PATTERN_WILD {
         if val_drop {
             b.state = add_node_2(inout g, region, OP_DROP_VALUE, types.TY_UNIT, ast.span_of(pool, pat), pat, b.state, val, 0u64, 0u32, 0u32, 0u8)
@@ -1558,7 +1559,7 @@ fn bind_pattern(
             return
         }
         if pool.b[pi] == 1u32 {
-            bind_pattern(inout b, inout g, pool, strings, sr, region, list_item(pool, pool.a[pi], 0u32), val)
+            bind_pattern(inout b, inout g, pool, strings, sr, region, list_item(pool, pool.a[pi], 0u32), val, is_borrow)
             return
         }
         var lids = Vec.[u32].new()
@@ -1590,7 +1591,7 @@ fn bind_pattern(
                 let ep = list_item(pool, s, i)
                 let elem_ty = sr.types.tuples[tp_idx].elems[usize.from(i)]
                 let ev = add_node_1(inout g, region, OP_TUPLE_PROJ, elem_ty, ast.span_of(pool, ep), ep, val, 0u64, i, 0u32, proj_fl)
-                bind_pattern(inout b, inout g, pool, strings, sr, region, ep, ev)
+                bind_pattern(inout b, inout g, pool, strings, sr, region, ep, ev, is_borrow)
             }
             if val_drop {
                 b.state = add_node_2(inout g, region, OP_DROP_VALUE, types.TY_UNIT, ast.span_of(pool, pat), pat, b.state, val, 0u64, 1u32, 0u32, 0u8)
@@ -1612,7 +1613,7 @@ fn bind_pattern(
                 let inner_ty = sr.types.options[usize.from(types.payload_of(sr.types, st))]
                 let sub_pat = list_item(pool, pool.a[pi], 0u32)
                 let pval = add_node_1(inout g, region, OP_ENUM_PAYLOAD, inner_ty, ast.span_of(pool, sub_pat), sub_pat, val, 0u64, 1u32, 0u32, proj_fl)
-                bind_pattern(inout b, inout g, pool, strings, sr, region, sub_pat, pval)
+                bind_pattern(inout b, inout g, pool, strings, sr, region, sub_pat, pval, is_borrow)
                 if val_drop {
                     b.state = add_node_2(inout g, region, OP_DROP_VALUE, types.TY_UNIT, ast.span_of(pool, pat), pat, b.state, val, 0u64, 1u32, 0u32, 0u8)
                 }
@@ -1633,7 +1634,7 @@ fn bind_pattern(
                         let sub_pat = list_item(pool, s, i)
                         let pty = sr.types.enums[ep].variants[usize.from(vidx)].payloads[usize.from(i)]
                         let pval = add_node_1(inout g, region, OP_ENUM_PAYLOAD, pty, ast.span_of(pool, sub_pat), sub_pat, val, 0u64, vidx, i, proj_fl)
-                        bind_pattern(inout b, inout g, pool, strings, sr, region, sub_pat, pval)
+                        bind_pattern(inout b, inout g, pool, strings, sr, region, sub_pat, pval, is_borrow)
                     }
                     if val_drop {
                         var oi = usize.from(c)
@@ -1669,7 +1670,7 @@ fn bind_pattern(
                     seen[usize.from(fidx)] = 1u8
                     let fty = sr.types.structs[sp_idx].fields[usize.from(fidx)].ty
                     let fv = add_node_1(inout g, region, OP_FIELD_PROJ, fty, ast.span_of(pool, fp), fp, val, 0u64, fidx, 0u32, proj_fl)
-                    bind_pattern(inout b, inout g, pool, strings, sr, region, pool.a[usize.from(fp)], fv)
+                    bind_pattern(inout b, inout g, pool, strings, sr, region, pool.a[usize.from(fp)], fv, is_borrow)
                 }
             }
             if val_drop {
@@ -2139,7 +2140,7 @@ fn lower_stmt(
         let init = pool.c[si]
         let val = lower_move_or_expr(inout b, inout g, pool, strings, sr, region, init)
         if val != INVALID_NODE {
-            bind_pattern(inout b, inout g, pool, strings, sr, region, pat, val)
+            bind_pattern(inout b, inout g, pool, strings, sr, region, pat, val, false)
         }
         return INVALID_NODE
     }
@@ -3499,6 +3500,7 @@ fn lower_match_arm_pat(
     arm_count: u32,
     or_pat: u32,
     or_alt_idx: u32,
+    is_borrow: bool,
 ) -> u32 needs Alloc {
     let mi = usize.from(match_id)
     let match_ty = sr.node_types[mi]
@@ -3512,7 +3514,7 @@ fn lower_match_arm_pat(
     let is_last_alt = (or_pat == ast.INVALID_NODE) or ((or_alt_idx + 1u32) >= pool.b[usize.from(or_pat)])
     let match_want_val = (match_ty != types.TY_UNIT) and (match_ty != types.TY_NEVER)
     if (guard == ast.INVALID_NODE) and ((pc.cond_node == INVALID_NODE) or (((arm_idx + 1u32) == arm_count) and is_last_alt)) {
-        if (!b.is_kernel) and pattern_has_drop_binding(pool, sr, pat) {
+        if (!b.is_kernel) and (!is_borrow) and pattern_has_drop_binding(pool, sr, pat) {
             let s_reg = add_region(inout g, REG_SCOPE, region, INVALID_NODE)
             let s_st = add_node_0(inout g, s_reg, OP_STATE_TOKEN, types.TY_UNIT, sp, arm, 0u64, 0u32, 0u32, 0u8)
             var sa: [u32; 1] = [s_st]
@@ -3520,7 +3522,7 @@ fn lower_match_arm_pat(
             let saved_state = b.state
             let ssa_mark = Vec.len(b.ssa_trail_lid)
             b.state = s_st
-            bind_pattern(inout b, inout g, pool, strings, sr, s_reg, pat, scrut_val)
+            bind_pattern(inout b, inout g, pool, strings, sr, s_reg, pat, scrut_val, is_borrow)
             let s_val = lower_value_expr(inout b, inout g, pool, strings, sr, s_reg, body, match_want_val)
             var sres = Vec.[u32].with_capacity(2usize)
             Vec.push(inout sres, b.state)
@@ -3538,7 +3540,7 @@ fn lower_match_arm_pat(
             return if match_want_val { s_node } else { INVALID_NODE }
         }
         let ssa_mark = Vec.len(b.ssa_trail_lid)
-        bind_pattern(inout b, inout g, pool, strings, sr, region, pat, scrut_val)
+        bind_pattern(inout b, inout g, pool, strings, sr, region, pat, scrut_val, is_borrow)
         let res = lower_value_expr(inout b, inout g, pool, strings, sr, region, body, match_want_val)
         unwind_local_ssa(inout b, ssa_mark)
         return res
@@ -3548,7 +3550,7 @@ fn lower_match_arm_pat(
     if guard != ast.INVALID_NODE {
         if pc.cond_node == INVALID_NODE {
             let g_mark = Vec.len(b.ssa_trail_lid)
-            bind_pattern(inout b, inout g, pool, strings, sr, region, pat, scrut_val)
+            bind_pattern(inout b, inout g, pool, strings, sr, region, pat, scrut_val, true)
             cond_val = lower_expr(inout b, inout g, pool, strings, sr, region, guard)
             unwind_local_ssa(inout b, g_mark)
         } else {
@@ -3566,7 +3568,7 @@ fn lower_match_arm_pat(
             var t_a: [u32; 1] = [t_st]
             set_region_args(inout g, g_then, Slice.as_view(t_a))
             b.state = t_st
-            bind_pattern(inout b, inout g, pool, strings, sr, g_then, pat, scrut_val)
+            bind_pattern(inout b, inout g, pool, strings, sr, g_then, pat, scrut_val, true)
             let gv = lower_expr(inout b, inout g, pool, strings, sr, g_then, guard)
             var t_res = Vec.[u32].with_capacity(2usize)
             Vec.push(inout t_res, b.state)
@@ -3606,7 +3608,7 @@ fn lower_match_arm_pat(
     var ta: [u32; 1] = [then_st]
     set_region_args(inout g, then_reg, Slice.as_view(ta))
     b.state = then_st
-    bind_pattern(inout b, inout g, pool, strings, sr, then_reg, pat, scrut_val)
+    bind_pattern(inout b, inout g, pool, strings, sr, then_reg, pat, scrut_val, is_borrow)
     let then_val = lower_value_expr(inout b, inout g, pool, strings, sr, then_reg, body, match_want_val)
     var then_res = Vec.[u32].with_capacity(2usize)
     Vec.push(inout then_res, b.state)
@@ -3623,9 +3625,9 @@ fn lower_match_arm_pat(
     var else_val = INVALID_NODE
     if !is_last_alt {
         let next_alt = list_item(pool, pool.a[usize.from(or_pat)], or_alt_idx + 1u32)
-        else_val = lower_match_arm_pat(inout b, inout g, pool, strings, sr, else_reg, match_id, arm, next_alt, guard, body, scrut_val, scrut_ty, arm_idx, arm_count, or_pat, or_alt_idx + 1u32)
+        else_val = lower_match_arm_pat(inout b, inout g, pool, strings, sr, else_reg, match_id, arm, next_alt, guard, body, scrut_val, scrut_ty, arm_idx, arm_count, or_pat, or_alt_idx + 1u32, is_borrow)
     } else {
-        else_val = lower_match_gamma_chain(inout b, inout g, pool, strings, sr, else_reg, match_id, scrut_val, scrut_ty, arm_idx + 1u32, arm_count)
+        else_val = lower_match_gamma_chain(inout b, inout g, pool, strings, sr, else_reg, match_id, scrut_val, scrut_ty, arm_idx + 1u32, arm_count, is_borrow)
     }
     var else_res = Vec.[u32].with_capacity(2usize)
     Vec.push(inout else_res, b.state)
@@ -3656,6 +3658,7 @@ fn lower_match_gamma_chain(
     scrut_ty: u32,
     arm_idx: u32,
     arm_count: u32,
+    is_borrow: bool,
 ) -> u32 needs Alloc {
     let mi = usize.from(match_id)
     let match_ty = sr.node_types[mi]
@@ -3673,9 +3676,9 @@ fn lower_match_gamma_chain(
     let body = pool.c[usize.from(arm)]
     if (pat != ast.INVALID_NODE) and (pool.kinds[usize.from(pat)] == ast.NODE_PATTERN_OR) and (pool.b[usize.from(pat)] >= 2u32) and pattern_has_binding(pool, sr, pat) {
         let first_alt = list_item(pool, pool.a[usize.from(pat)], 0u32)
-        return lower_match_arm_pat(inout b, inout g, pool, strings, sr, region, match_id, arm, first_alt, guard, body, scrut_val, scrut_ty, arm_idx, arm_count, pat, 0u32)
+        return lower_match_arm_pat(inout b, inout g, pool, strings, sr, region, match_id, arm, first_alt, guard, body, scrut_val, scrut_ty, arm_idx, arm_count, pat, 0u32, is_borrow)
     }
-    lower_match_arm_pat(inout b, inout g, pool, strings, sr, region, match_id, arm, pat, guard, body, scrut_val, scrut_ty, arm_idx, arm_count, ast.INVALID_NODE, 0u32)
+    lower_match_arm_pat(inout b, inout g, pool, strings, sr, region, match_id, arm, pat, guard, body, scrut_val, scrut_ty, arm_idx, arm_count, ast.INVALID_NODE, 0u32, is_borrow)
 }
 
 struct SwitchArmPlan {
@@ -3697,7 +3700,8 @@ fn lower_match_expr(
     let sp = ast.span_of(pool, id)
     let scrut = pool.c[ni]
     let scrut_ty = sr.node_types[usize.from(scrut)]
-    let scrut_drop = (!b.is_kernel) and types.needs_drop(sr.types, scrut_ty)
+    let is_borrow_match = (ni < Vec.len(sr.node_target_kinds)) and (sr.node_target_kinds[ni] == sema.TGT_MATCH_BORROW)
+    let scrut_drop = (!b.is_kernel) and (!is_borrow_match) and types.needs_drop(sr.types, scrut_ty)
     let s = pool.a[ni]
     let c = pool.b[ni]
     if scrut_drop {
@@ -3709,7 +3713,11 @@ fn lower_match_expr(
             }
         }
     }
-    let scrut_val = lower_move_or_expr(inout b, inout g, pool, strings, sr, region, scrut)
+    let scrut_val = if is_borrow_match {
+        lower_expr(inout b, inout g, pool, strings, sr, region, scrut)
+    } else {
+        lower_move_or_expr(inout b, inout g, pool, strings, sr, region, scrut)
+    }
     if scrut_val == INVALID_NODE { return INVALID_NODE }
     if c == 0u32 { return INVALID_NODE }
     let match_want_val = (ty != types.TY_UNIT) and (ty != types.TY_NEVER)
@@ -3791,7 +3799,7 @@ fn lower_match_expr(
                 var aa: [u32; 1] = [arm_st]
                 set_region_args(inout g, arm_reg, Slice.as_view(aa))
                 b.state = arm_st
-                bind_pattern(inout b, inout g, pool, strings, sr, arm_reg, pool.a[usize.from(arm)], scrut_val)
+                bind_pattern(inout b, inout g, pool, strings, sr, arm_reg, pool.a[usize.from(arm)], scrut_val, is_borrow_match)
                 let arm_val = lower_value_expr(inout b, inout g, pool, strings, sr, arm_reg, pool.c[usize.from(arm)], match_want_val)
                 var arm_res = Vec.[u32].with_capacity(2usize)
                 Vec.push(inout arm_res, b.state)
@@ -3813,10 +3821,10 @@ fn lower_match_expr(
             b.state = def_st
             var def_val = INVALID_NODE
             if explicit_default_arm != ast.INVALID_NODE {
-                bind_pattern(inout b, inout g, pool, strings, sr, def_reg, pool.a[usize.from(explicit_default_arm)], scrut_val)
+                bind_pattern(inout b, inout g, pool, strings, sr, def_reg, pool.a[usize.from(explicit_default_arm)], scrut_val, is_borrow_match)
                 def_val = lower_value_expr(inout b, inout g, pool, strings, sr, def_reg, pool.c[usize.from(explicit_default_arm)], match_want_val)
             } else {
-                def_val = lower_match_gamma_chain(inout b, inout g, pool, strings, sr, def_reg, id, scrut_val, scrut_ty, tail_start_idx, c)
+                def_val = lower_match_gamma_chain(inout b, inout g, pool, strings, sr, def_reg, id, scrut_val, scrut_ty, tail_start_idx, c, is_borrow_match)
             }
             var def_res = Vec.[u32].with_capacity(2usize)
             Vec.push(inout def_res, b.state)
@@ -3841,7 +3849,7 @@ fn lower_match_expr(
         }
     }
 
-    let res = lower_match_gamma_chain(inout b, inout g, pool, strings, sr, region, id, scrut_val, scrut_ty, 0u32, c)
+    let res = lower_match_gamma_chain(inout b, inout g, pool, strings, sr, region, id, scrut_val, scrut_ty, 0u32, c, is_borrow_match)
     if scrut_drop and (g.region_terminates[usize.from(region)] == 0u8) {
         b.state = add_node_2(inout g, region, OP_DROP_VALUE, types.TY_UNIT, sp, id, b.state, scrut_val, 0u64, 1u32, 0u32, 0u8)
     }

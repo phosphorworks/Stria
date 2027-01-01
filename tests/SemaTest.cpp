@@ -1041,4 +1041,252 @@ fn main() needs Alloc {
     }
 }
 
+TEST(SemaTest, MatchBorrowAndOwnershipRules)
+{
+    // Borrowing match on droppable enum field (in/inout/nested/local/array/linear) succeeds without moving.
+    {
+        const auto res = checkSource(R"stria(
+module t
+struct Tracked { buf: Vec[u8] }
+enum Runtime { Live(Tracked, u32), Null }
+struct Inner { runtime: Runtime }
+struct System { runtime: Runtime, inner: Inner }
+linear struct Tok { id: i32 }
+linear enum LinJob { Active(Tok), Idle }
+
+fn is_live(in self: System) -> bool {
+    match self.runtime {
+        .Live(_, _) => true,
+        _ => false,
+    }
+}
+
+fn live_id(in self: System) -> u32 {
+    match self.runtime {
+        .Live(_, id) if id > 0u32 => id,
+        _ => 0u32,
+    }
+}
+
+fn is_live_inout(inout self: System) -> bool {
+    match self.runtime {
+        .Live(_, _) => true,
+        _ => false,
+    }
+}
+
+fn is_inner_live(in self: System) -> bool {
+    match self.inner.runtime {
+        .Live(_, _) => true,
+        _ => false,
+    }
+}
+
+fn check_arr(in arr: [Runtime; 2], idx: usize) -> bool {
+    match arr[idx] {
+        .Live(_, _) => true,
+        _ => false,
+    }
+}
+
+fn check_local_still_live() -> bool needs Alloc {
+    let r = Runtime.Live(Tracked.{ buf: Vec.[u8].new() }, 7u32)
+    let ok = match r {
+        .Live(_, id) => id == 7u32,
+        .Null => false,
+    }
+    let again = match r {
+        .Live(_, _) => true,
+        .Null => false,
+    }
+    ok and again
+}
+
+fn is_job_active(in j: LinJob) -> bool {
+    match j {
+        .Active(_) => true,
+        .Idle => false,
+    }
+}
+)stria");
+        EXPECT_FALSE(res.diags.hasErrors()) << res.diags.renderHuman(res.sources);
+    }
+
+    // Sema rejects binding a non-Copy payload out of `in self.runtime` with E_SEMA_PARTIAL_MOVE.
+    {
+        const auto res = checkSource(R"stria(
+module t
+struct Tracked { buf: Vec[u8] }
+enum Runtime { Live(Tracked), Null }
+struct System { runtime: Runtime }
+fn bad(in self: System) -> usize {
+    match self.runtime {
+        .Live(t) => Vec.len(t.buf),
+        .Null => 0usize,
+    }
+}
+)stria");
+        ASSERT_TRUE(res.diags.hasErrors());
+        EXPECT_EQ(res.diags.diagnostics()[0].code, "E_SEMA_PARTIAL_MOVE") << res.diags.renderHuman(res.sources);
+    }
+
+    // Sema rejects binding a non-Copy payload out of `in r: Runtime` with E_SEMA_MOVE_FROM_IN.
+    {
+        const auto res = checkSource(R"stria(
+module t
+struct Tracked { buf: Vec[u8] }
+enum Runtime { Live(Tracked), Null }
+fn bad(in r: Runtime) -> usize {
+    match r {
+        .Live(t) => Vec.len(t.buf),
+        .Null => 0usize,
+    }
+}
+)stria");
+        ASSERT_TRUE(res.diags.hasErrors());
+        EXPECT_EQ(res.diags.diagnostics()[0].code, "E_SEMA_MOVE_FROM_IN") << res.diags.renderHuman(res.sources);
+    }
+
+    // Sema rejects binding a non-Copy payload out of `inout r: Runtime` with E_SEMA_MOVE_FROM_INOUT.
+    {
+        const auto res = checkSource(R"stria(
+module t
+struct Tracked { buf: Vec[u8] }
+enum Runtime { Live(Tracked), Null }
+fn bad(inout r: Runtime) -> usize {
+    match r {
+        .Live(t) => Vec.len(t.buf),
+        .Null => 0usize,
+    }
+}
+)stria");
+        ASSERT_TRUE(res.diags.hasErrors());
+        EXPECT_EQ(res.diags.diagnostics()[0].code, "E_SEMA_MOVE_FROM_INOUT") << res.diags.renderHuman(res.sources);
+    }
+
+    // Sema rejects using a local after an owning match with E_SEMA_USE_AFTER_MOVE.
+    {
+        const auto res = checkSource(R"stria(
+module t
+struct Tracked { buf: Vec[u8] }
+enum Runtime { Live(Tracked), Null }
+fn bad() -> bool needs Alloc {
+    let r = Runtime.Live(Tracked.{ buf: Vec.[u8].new() })
+    let _ = match r {
+        .Live(t) => Vec.len(t.buf),
+        .Null => 0usize,
+    }
+    match r {
+        .Live(_) => true,
+        .Null => false,
+    }
+}
+)stria");
+        ASSERT_TRUE(res.diags.hasErrors());
+        EXPECT_EQ(res.diags.diagnostics()[0].code, "E_SEMA_USE_AFTER_MOVE") << res.diags.renderHuman(res.sources);
+    }
+
+    // Sema rejects a borrowing match over an already-moved local with E_SEMA_USE_AFTER_MOVE.
+    {
+        const auto res = checkSource(R"stria(
+module t
+struct Tracked { buf: Vec[u8] }
+enum Runtime { Live(Tracked), Null }
+fn bad() -> bool needs Alloc {
+    let r = Runtime.Live(Tracked.{ buf: Vec.[u8].new() })
+    let _ = move r
+    match r {
+        .Live(_) => true,
+        .Null => false,
+    }
+}
+)stria");
+        ASSERT_TRUE(res.diags.hasErrors());
+        EXPECT_EQ(res.diags.diagnostics()[0].code, "E_SEMA_USE_AFTER_MOVE") << res.diags.renderHuman(res.sources);
+    }
+
+    // Sema rejects mutating a MatchBorrow scrutinee inside a guard with E_SEMA_ALIAS_CONFLICT.
+    {
+        const auto res = checkSource(R"stria(
+module t
+struct Tracked { buf: Vec[u8] }
+enum Runtime { Live(Tracked), Null }
+fn bad() -> bool needs Alloc {
+    var r = Runtime.Live(Tracked.{ buf: Vec.[u8].new() })
+    match r {
+        .Live(_) if {
+            r = Runtime.Null
+            true
+        } => true,
+        _ => false,
+    }
+}
+)stria");
+        ASSERT_TRUE(res.diags.hasErrors());
+        EXPECT_EQ(res.diags.diagnostics()[0].code, "E_SEMA_ALIAS_CONFLICT") << res.diags.renderHuman(res.sources);
+    }
+
+    // Sema rejects mutating a backing Vec inside a MatchBorrow guard with E_SEMA_ALIAS_CONFLICT.
+    {
+        const auto res = checkSource(R"stria(
+module t
+struct Tracked { buf: Vec[u8] }
+enum Runtime { Live(Tracked), Null }
+fn bad() -> bool needs Alloc {
+    var v = Vec.[Runtime].new()
+    Vec.push(inout v, Runtime.Live(Tracked.{ buf: Vec.[u8].new() }))
+    match v[0usize] {
+        .Live(_) if {
+            Vec.push(inout v, Runtime.Null)
+            true
+        } => true,
+        _ => false,
+    }
+}
+)stria");
+        ASSERT_TRUE(res.diags.hasErrors());
+        EXPECT_EQ(res.diags.diagnostics()[0].code, "E_SEMA_ALIAS_CONFLICT") << res.diags.renderHuman(res.sources);
+    }
+
+    // Sema rejects mutating a Vec backing a view slice inside a MatchBorrow guard with E_SEMA_ALIAS_CONFLICT.
+    {
+        const auto res = checkSource(R"stria(
+module t
+struct Tracked { buf: Vec[u8] }
+enum Runtime { Live(Tracked), Null }
+fn bad() -> bool needs Alloc {
+    var v = Vec.[Runtime].new()
+    Vec.push(inout v, Runtime.Live(Tracked.{ buf: Vec.[u8].new() }))
+    let s = Vec.as_slice(v)
+    match s[0usize] {
+        .Live(_) if {
+            Vec.push(inout v, Runtime.Null)
+            true
+        } => true,
+        _ => false,
+    }
+}
+)stria");
+        ASSERT_TRUE(res.diags.hasErrors());
+        EXPECT_EQ(res.diags.diagnostics()[0].code, "E_SEMA_ALIAS_CONFLICT") << res.diags.renderHuman(res.sources);
+    }
+
+    // Sema rejects a wildcard inside owning `match move j` on a linear enum with E_SEMA_LINEAR_DISCARD.
+    {
+        const auto res = checkSource(R"stria(
+module t
+linear struct Tok { id: i32 }
+linear enum LinJob { Active(Tok), Idle }
+fn bad(move j: LinJob) -> bool {
+    match move j {
+        .Active(_) => true,
+        .Idle => false,
+    }
+}
+)stria");
+        ASSERT_TRUE(res.diags.hasErrors());
+        EXPECT_EQ(res.diags.diagnostics()[0].code, "E_SEMA_LINEAR_DISCARD") << res.diags.renderHuman(res.sources);
+    }
+}
+
 } // namespace

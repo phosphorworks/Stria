@@ -1206,6 +1206,8 @@ fn cx_emit_pattern_match(
     in strings: intern.StringInterner,
     pat: u32,
     scrut_slot: i32,
+    base_off: i32,
+    is_ptr_slot: bool,
     ty: u32,
     fail_lbl: u32,
     inout diags: diag.DiagBag,
@@ -1226,7 +1228,7 @@ fn cx_emit_pattern_match(
             let sub = pool.lists[usize.from(ps + i)]
             let is_last = (i + 1u32) == pc
             let next_lbl = if is_last { fail_lbl } else { x86_64.new_label(inout cx.cb) }
-            if !cx_emit_pattern_match(inout cx, pool, sr, strings, sub, scrut_slot, u, next_lbl, inout diags) { return false }
+            if !cx_emit_pattern_match(inout cx, pool, sr, strings, sub, scrut_slot, base_off, is_ptr_slot, u, next_lbl, inout diags) { return false }
             if !is_last {
                 x86_64.jmp_label(inout cx.cb, matched_lbl)
                 x86_64.bind_label(inout cx.cb, next_lbl)
@@ -1242,10 +1244,20 @@ fn cx_emit_pattern_match(
         let lty = sema.local_at(sr, lid).ty
         if cx_is_aggregate(sr.types, lty) {
             x86_64.lea_rm64(inout cx.cb, x86_64.R8, x86_64.RBP, lslot)
-            x86_64.lea_rm64(inout cx.cb, x86_64.R9, x86_64.RBP, scrut_slot)
+            if is_ptr_slot {
+                x86_64.mov_rm64(inout cx.cb, x86_64.R9, x86_64.RBP, scrut_slot)
+                if base_off != 0 { x86_64.add_ri64(inout cx.cb, x86_64.R9, base_off) }
+            } else {
+                x86_64.lea_rm64(inout cx.cb, x86_64.R9, x86_64.RBP, scrut_slot + base_off)
+            }
             cx_memcpy_const(inout cx, x86_64.R8, x86_64.R9, cx_type_size(sr.types, lty))
         } else if !cx_is_unit_or_never(sr.types, lty) {
-            cx_load_typed(inout cx, sr.types, x86_64.RBP, scrut_slot, lty)
+            if is_ptr_slot {
+                x86_64.mov_rm64(inout cx.cb, x86_64.R10, x86_64.RBP, scrut_slot)
+                cx_load_typed(inout cx, sr.types, x86_64.R10, base_off, lty)
+            } else {
+                cx_load_typed(inout cx, sr.types, x86_64.RBP, scrut_slot + base_off, lty)
+            }
             cx_store_typed(inout cx, sr.types, x86_64.RBP, lslot, lty)
         }
         return true
@@ -1265,7 +1277,12 @@ fn cx_emit_pattern_match(
             diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, pat), "unsupported literal pattern in x86-64 container emitter")
             return false
         }
-        cx_load_typed(inout cx, sr.types, x86_64.RBP, scrut_slot, u)
+        if is_ptr_slot {
+            x86_64.mov_rm64(inout cx.cb, x86_64.R10, x86_64.RBP, scrut_slot)
+            cx_load_typed(inout cx, sr.types, x86_64.R10, base_off, u)
+        } else {
+            cx_load_typed(inout cx, sr.types, x86_64.RBP, scrut_slot + base_off, u)
+        }
         x86_64.mov_ri64(inout cx.cb, x86_64.RCX, lit_val)
         if cx_is_int64(sr.types, u) { x86_64.cmp_rr64(inout cx.cb, x86_64.RAX, x86_64.RCX) }
         else { x86_64.cmp_rr32(inout cx.cb, x86_64.RAX, x86_64.RCX) }
@@ -1281,7 +1298,7 @@ fn cx_emit_pattern_match(
             let sub = pool.lists[usize.from(ps + i)]
             let et = sr.types.tuples[tp].elems[usize.from(i)]
             let eoff = i32.trunc(emit_native_model.tuple_elem_offset(sr.types, u, usize.from(i)))
-            if !cx_emit_pattern_match(inout cx, pool, sr, strings, sub, scrut_slot + eoff, et, fail_lbl, inout diags) { return false }
+            if !cx_emit_pattern_match(inout cx, pool, sr, strings, sub, scrut_slot, base_off + eoff, is_ptr_slot, et, fail_lbl, inout diags) { return false }
         }
         return true
     }
@@ -1298,32 +1315,47 @@ fn cx_emit_pattern_match(
             if fidx < Vec.len(sr.types.structs[sp].fields) {
                 let ft = sr.types.structs[sp].fields[fidx].ty
                 let foff = i32.trunc(sl.fields[fidx].byte_offset)
-                if !cx_emit_pattern_match(inout cx, pool, sr, strings, pool.a[usize.from(fp)], scrut_slot + foff, ft, fail_lbl, inout diags) { return false }
+                if !cx_emit_pattern_match(inout cx, pool, sr, strings, pool.a[usize.from(fp)], scrut_slot, base_off + foff, is_ptr_slot, ft, fail_lbl, inout diags) { return false }
             }
         }
         return true
     }
 
     if tk == sema.TGT_OPTION_SOME {
-        x86_64.cmp_m8_i8(inout cx.cb, x86_64.RBP, scrut_slot, 0u8)
+        if is_ptr_slot {
+            x86_64.mov_rm64(inout cx.cb, x86_64.R10, x86_64.RBP, scrut_slot)
+            x86_64.cmp_m8_i8(inout cx.cb, x86_64.R10, base_off, 0u8)
+        } else {
+            x86_64.cmp_m8_i8(inout cx.cb, x86_64.RBP, scrut_slot + base_off, 0u8)
+        }
         x86_64.jcc_label(inout cx.cb, x86_64.CC_E, fail_lbl)
         if pool.b[pi] >= 1u32 {
             let inner = sr.types.options[usize.from(types.payload_of(sr.types, u))]
             let poff = i32.trunc(emit_native_model.option_payload_offset(sr.types, u))
             let sub = pool.lists[usize.from(pool.a[pi])]
-            if !cx_emit_pattern_match(inout cx, pool, sr, strings, sub, scrut_slot + poff, inner, fail_lbl, inout diags) { return false }
+            if !cx_emit_pattern_match(inout cx, pool, sr, strings, sub, scrut_slot, base_off + poff, is_ptr_slot, inner, fail_lbl, inout diags) { return false }
         }
         return true
     }
     if tk == sema.TGT_OPTION_NONE {
-        x86_64.cmp_m8_i8(inout cx.cb, x86_64.RBP, scrut_slot, 0u8)
+        if is_ptr_slot {
+            x86_64.mov_rm64(inout cx.cb, x86_64.R10, x86_64.RBP, scrut_slot)
+            x86_64.cmp_m8_i8(inout cx.cb, x86_64.R10, base_off, 0u8)
+        } else {
+            x86_64.cmp_m8_i8(inout cx.cb, x86_64.RBP, scrut_slot + base_off, 0u8)
+        }
         x86_64.jcc_label(inout cx.cb, x86_64.CC_NE, fail_lbl)
         return true
     }
     if tk == sema.TGT_ENUM_VARIANT {
         let vidx = sr.node_targets[pi]
         let want_tag = i32.trunc(emit_native_model.enum_variant_gp_u64(sr.types, u, vidx))
-        x86_64.mov_rm32(inout cx.cb, x86_64.RAX, x86_64.RBP, scrut_slot)
+        if is_ptr_slot {
+            x86_64.mov_rm64(inout cx.cb, x86_64.R10, x86_64.RBP, scrut_slot)
+            x86_64.mov_rm32(inout cx.cb, x86_64.RAX, x86_64.R10, base_off)
+        } else {
+            x86_64.mov_rm32(inout cx.cb, x86_64.RAX, x86_64.RBP, scrut_slot + base_off)
+        }
         x86_64.cmp_ri32(inout cx.cb, x86_64.RAX, want_tag)
         x86_64.jcc_label(inout cx.cb, x86_64.CC_NE, fail_lbl)
         if types.kind_of(sr.types, u) == types.TK_ERROR_UNION {
@@ -1333,7 +1365,7 @@ fn cx_emit_pattern_match(
                 let vt = sr.types.error_unions[eup].variants[vi]
                 let poff = i32.trunc(emit_native_model.error_union_payload_offset(sr.types, u))
                 let sub = pool.lists[usize.from(pool.a[pi])]
-                if !cx_emit_pattern_match(inout cx, pool, sr, strings, sub, scrut_slot + poff, vt, fail_lbl, inout diags) { return false }
+                if !cx_emit_pattern_match(inout cx, pool, sr, strings, sub, scrut_slot, base_off + poff, is_ptr_slot, vt, fail_lbl, inout diags) { return false }
             }
             return true
         }
@@ -1347,7 +1379,7 @@ fn cx_emit_pattern_match(
                 let pt = sr.types.enums[ep].variants[vi].payloads[j]
                 let poff = i32.trunc(emit_native_model.enum_variant_payload_offset(sr.types, u, vi, j))
                 let sub = pool.lists[usize.from(pool.a[pi]) + j]
-                if !cx_emit_pattern_match(inout cx, pool, sr, strings, sub, scrut_slot + poff, pt, fail_lbl, inout diags) { return false }
+                if !cx_emit_pattern_match(inout cx, pool, sr, strings, sub, scrut_slot, base_off + poff, is_ptr_slot, pt, fail_lbl, inout diags) { return false }
             }
         }
         return true
@@ -4144,7 +4176,7 @@ fn cx_emit_stmt(
         }
         let trap_l = x86_64.new_label(inout cx.cb)
         let ok_l = x86_64.new_label(inout cx.cb)
-        if !cx_emit_pattern_match(inout cx, pool, sr, strings, pat, tmp, ity, trap_l, inout diags) { return false }
+        if !cx_emit_pattern_match(inout cx, pool, sr, strings, pat, tmp, 0, false, ity, trap_l, inout diags) { return false }
         x86_64.jmp_label(inout cx.cb, ok_l)
         x86_64.bind_label(inout cx.cb, trap_l)
         x86_64.ud2(inout cx.cb)
@@ -4701,13 +4733,21 @@ fn cx_emit_expr(
     if k == ast.NODE_MATCH_EXPR {
         let scrut = pool.c[idx]
         let sty = emit_native_model.unwrap_distinct(sr.types, sr.node_types[usize.from(scrut)])
-        let sslot = cx_alloc_slot_aligned(inout cx, cx_type_size(sr.types, sty), cx_type_align(sr.types, sty))
-        if !cx_emit_expr(inout cx, pool, sr, strings, scrut, true, inout diags) { return false }
-        if cx_is_aggregate(sr.types, sty) {
-            x86_64.lea_rm64(inout cx.cb, x86_64.R8, x86_64.RBP, sslot)
-            cx_memcpy_const(inout cx, x86_64.R8, x86_64.RAX, cx_type_size(sr.types, sty))
-        } else if !cx_is_unit_or_never(sr.types, sty) {
-            cx_store_typed(inout cx, sr.types, x86_64.RBP, sslot, sty)
+        let is_borrow_match = (idx < Vec.len(sr.node_target_kinds)) and (sr.node_target_kinds[idx] == sema.TGT_MATCH_BORROW)
+        var sslot: i32 = 0
+        if is_borrow_match {
+            if !cx_emit_place_addr(inout cx, pool, sr, strings, scrut, x86_64.RAX, inout diags) { return false }
+            sslot = cx_alloc_slot_aligned(inout cx, 8u32, 8u32)
+            x86_64.mov_mr64(inout cx.cb, x86_64.RBP, sslot, x86_64.RAX)
+        } else {
+            sslot = cx_alloc_slot_aligned(inout cx, cx_type_size(sr.types, sty), cx_type_align(sr.types, sty))
+            if !cx_emit_expr(inout cx, pool, sr, strings, scrut, true, inout diags) { return false }
+            if cx_is_aggregate(sr.types, sty) {
+                x86_64.lea_rm64(inout cx.cb, x86_64.R8, x86_64.RBP, sslot)
+                cx_memcpy_const(inout cx, x86_64.R8, x86_64.RAX, cx_type_size(sr.types, sty))
+            } else if !cx_is_unit_or_never(sr.types, sty) {
+                cx_store_typed(inout cx, sr.types, x86_64.RBP, sslot, sty)
+            }
         }
         let has_val = want_val and (!cx_is_unit_or_never(sr.types, ty))
         var out_slot: i32 = 0
@@ -4724,7 +4764,7 @@ fn cx_emit_expr(
             let guard = pool.b[aidx]
             let body = pool.c[aidx]
             let next_lbl = x86_64.new_label(inout cx.cb)
-            if !cx_emit_pattern_match(inout cx, pool, sr, strings, pat, sslot, sty, next_lbl, inout diags) { return false }
+            if !cx_emit_pattern_match(inout cx, pool, sr, strings, pat, sslot, 0, is_borrow_match, sty, next_lbl, inout diags) { return false }
             if guard != ast.INVALID_NODE {
                 if !cx_emit_expr(inout cx, pool, sr, strings, guard, true, inout diags) { return false }
                 x86_64.test_rr32(inout cx.cb, x86_64.RAX, x86_64.RAX)

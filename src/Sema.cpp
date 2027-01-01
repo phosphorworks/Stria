@@ -34128,6 +34128,7 @@ private:
     {
         std::unordered_map<SymId, PatBindEntry> bound;
         const std::unordered_map<SymId, PatBindEntry>* reuseFrom = nullptr;
+        bool allowLinearWild = false;
     };
 
     bool isPatWildOrLocal(NodeId pat) const
@@ -34427,17 +34428,220 @@ private:
         return isPatternMatrixMissingWitness(defMat, nextTypes, depth + 1);
     }
 
+    bool patternBindsNonCopy(NodeId pat, TypeId scrutTy) const
+    {
+        if (pat == kInvalidNode || scrutTy == kErrorType || scrutTy == kNeverType) {
+            return false;
+        }
+        switch (m_ast.kinds[pat]) {
+        case NodeKind::PatternWild:
+        case NodeKind::PatternLit:
+            return false;
+        case NodeKind::PatternOr: {
+            const uint32_t s = m_ast.a[pat];
+            const uint32_t c = m_ast.b[pat];
+            for (uint32_t i = 0; i < c; ++i) {
+                if (patternBindsNonCopy(listItem(s, i), scrutTy)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        case NodeKind::PatternTuple: {
+            if (m_out.types.kindOf(scrutTy) != TypeKind::Tuple) {
+                return false;
+            }
+            const auto& elems = m_out.types.tupleInfo(scrutTy).elems;
+            const uint32_t s = m_ast.a[pat];
+            const uint32_t c = m_ast.b[pat];
+            if (elems.size() != c) {
+                return false;
+            }
+            for (uint32_t i = 0; i < c; ++i) {
+                if (patternBindsNonCopy(listItem(s, i), elems[i])) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        case NodeKind::PatternStruct: {
+            if (m_out.types.kindOf(scrutTy) != TypeKind::Struct) {
+                return false;
+            }
+            const auto& fields = m_out.types.structInfo(scrutTy).fields;
+            const uint32_t s = m_ast.a[pat];
+            const uint32_t c = m_ast.b[pat];
+            for (uint32_t i = 0; i < c; ++i) {
+                const NodeId fp = listItem(s, i);
+                const SymId fname = m_ast.names[fp];
+                for (const auto& f : fields) {
+                    if (f.name == fname) {
+                        if (patternBindsNonCopy(m_ast.a[fp], f.type)) {
+                            return true;
+                        }
+                        break;
+                    }
+                }
+            }
+            return false;
+        }
+        case NodeKind::PatternDotVariant: {
+            const SymId vname = m_ast.names[pat];
+            const uint32_t subStart = m_ast.a[pat];
+            const uint32_t subCount = m_ast.b[pat];
+            if (m_out.types.kindOf(scrutTy) == TypeKind::Option) {
+                if (m_strings.view(vname) == "Some" && subCount == 1) {
+                    return patternBindsNonCopy(listItem(subStart, 0), m_out.types.optionInfo(scrutTy).inner);
+                }
+                return false;
+            }
+            if (m_out.types.kindOf(scrutTy) == TypeKind::Enum) {
+                const auto& ei = m_out.types.enumInfo(scrutTy);
+                for (const auto& v : ei.variants) {
+                    if (v.name == vname) {
+                        const uint32_t n = std::min(subCount, static_cast<uint32_t>(v.payloads.size()));
+                        for (uint32_t j = 0; j < n; ++j) {
+                            if (patternBindsNonCopy(listItem(subStart, j), v.payloads[j])) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    }
+                }
+            }
+            return false;
+        }
+        case NodeKind::PatternPath: {
+            const SymId sym = m_ast.names[pat];
+            const std::string_view text = m_strings.view(sym);
+            if (m_out.types.kindOf(scrutTy) == TypeKind::ErrorUnion) {
+                TypeId matchErrTy = lookupPrimitiveType(text);
+                if (matchErrTy == kErrorType) {
+                    if (const size_t qdot = text.find('.'); qdot != std::string_view::npos) {
+                        const std::string_view alias = text.substr(0, qdot);
+                        const std::string_view tname = text.substr(qdot + 1);
+                        if (const auto ait = curMod().importAliasByStr.find(alias);
+                            ait != curMod().importAliasByStr.end()) {
+                            const auto& impMod = m_modules[ait->second];
+                            if (const auto sit = impMod.typeSymByStr.find(tname); sit != impMod.typeSymByStr.end()) {
+                                if (const auto tit = impMod.typeByName.find(sit->second);
+                                    tit != impMod.typeByName.end()) {
+                                    matchErrTy = tit->second;
+                                }
+                            }
+                        }
+                    } else if (const auto sit = curMod().typeSymByStr.find(text); sit != curMod().typeSymByStr.end()) {
+                        if (const auto tit = curMod().typeByName.find(sit->second); tit != curMod().typeByName.end()) {
+                            matchErrTy = tit->second;
+                        }
+                    }
+                }
+                if (matchErrTy != kErrorType) {
+                    if (m_ast.b[pat] == 1) {
+                        return patternBindsNonCopy(listItem(m_ast.a[pat], 0), matchErrTy);
+                    }
+                    return false;
+                }
+                if (m_ast.b[pat] > 0 || text.find('.') != std::string_view::npos) {
+                    return false;
+                }
+            }
+            const size_t dot = text.rfind('.');
+            if (dot != std::string_view::npos) {
+                const std::string_view vpart = text.substr(dot + 1);
+                if (m_out.types.kindOf(scrutTy) == TypeKind::Option) {
+                    if (vpart == "Some" && m_ast.b[pat] == 1) {
+                        return patternBindsNonCopy(listItem(m_ast.a[pat], 0), m_out.types.optionInfo(scrutTy).inner);
+                    }
+                    return false;
+                }
+                if (m_out.types.kindOf(scrutTy) == TypeKind::Enum) {
+                    const auto& ei = m_out.types.enumInfo(scrutTy);
+                    for (const auto& v : ei.variants) {
+                        if (m_strings.view(v.name) == vpart) {
+                            const uint32_t n = std::min(m_ast.b[pat], static_cast<uint32_t>(v.payloads.size()));
+                            for (uint32_t j = 0; j < n; ++j) {
+                                if (patternBindsNonCopy(listItem(m_ast.a[pat], j), v.payloads[j])) {
+                                    return true;
+                                }
+                            }
+                            return false;
+                        }
+                    }
+                }
+                return false;
+            }
+            if (m_ast.b[pat] > 0) {
+                return false;
+            }
+            return !m_out.types.isPlain(scrutTy) && !isCopyableView(scrutTy);
+        }
+        default:
+            return false;
+        }
+    }
+
     TypeId checkMatchExpr(NodeId id, TypeId expected)
     {
         const NodeId scrut = m_ast.c[id];
         const TypeId st = checkExpr(scrut, kErrorType);
-        consumeValueIfAffine(scrut);
         if (st == kNeverType) {
             setNode(id, kNeverType);
             return kNeverType;
         }
         const uint32_t s = m_ast.a[id];
         const uint32_t c = m_ast.b[id];
+        const bool scrutIsCopy = (st == kErrorType || m_out.types.isPlain(st) || isCopyableView(st));
+        const PlaceMutInfo scrutPlace = (scrut != kInvalidNode && m_ast.kinds[scrut] != NodeKind::MoveExpr)
+            ? inspectPlaceMutability(scrut)
+            : PlaceMutInfo{};
+        const bool scrutIsPlace = scrutPlace.isPlace;
+        bool anyNonCopyBind = false;
+        if (!scrutIsCopy && scrutIsPlace) {
+            for (uint32_t i = 0; i < c; ++i) {
+                const NodeId arm = listItem(s, i);
+                if (patternBindsNonCopy(m_ast.a[arm], st)) {
+                    anyNonCopyBind = true;
+                    break;
+                }
+            }
+        }
+        const bool isBorrowMatch = !scrutIsCopy && scrutIsPlace && !anyNonCopyBind;
+        if (!isBorrowMatch) {
+            consumeValueIfAffine(scrut);
+        }
+        std::vector<uint32_t> guardPinLids;
+        if (isBorrowMatch) {
+            auto addGuardPinRoot = [&](uint32_t rootLid) {
+                if (rootLid == 0) {
+                    return;
+                }
+                std::vector<std::pair<uint32_t, uint32_t>> affected;
+                std::unordered_set<uint32_t> visited;
+                collectAffectedOwners(rootLid, std::numeric_limits<uint32_t>::max(), affected, visited);
+                for (const auto& [affLid, affCol] : affected) {
+                    (void)affCol;
+                    if (affLid != 0 && !std::ranges::contains(guardPinLids, affLid)) {
+                        guardPinLids.push_back(affLid);
+                    }
+                }
+            };
+            addGuardPinRoot(scrutPlace.rootLocal);
+            NodeId curPin = scrut;
+            for (uint32_t steps = 0; curPin != kInvalidNode && steps < 64U; ++steps) {
+                if (const auto bit = m_nodeBorrowOrigins.find(curPin); bit != m_nodeBorrowOrigins.end()) {
+                    for (const auto& bo : bit->second) {
+                        addGuardPinRoot(bo.ownerLocalId);
+                    }
+                }
+                const NodeKind pk = m_ast.kinds[curPin];
+                if (pk == NodeKind::FieldExpr || pk == NodeKind::TupleIndexExpr || pk == NodeKind::IndexExpr) {
+                    curPin = m_ast.a[curPin];
+                } else {
+                    break;
+                }
+            }
+        }
 
         std::vector<std::vector<NodeId>> unguardedMatrix;
 
@@ -34468,6 +34672,7 @@ private:
             pushScope();
             const bool unguarded = (guard == kInvalidNode);
             PatBindState bindState;
+            bindState.allowLinearWild = isBorrowMatch;
             checkMatchPattern(pat, st, bindState);
             if (unguarded) {
                 unguardedMatrix.push_back({pat});
@@ -34482,7 +34687,12 @@ private:
             bool guardDiverged = false;
             if (guard != kInvalidNode) {
                 const std::vector<uint8_t> guardBefore = m_moved;
+                const size_t pinMark = m_activePins.size();
+                for (const uint32_t pinLid : guardPinLids) {
+                    m_activePins.push_back(ActivePin{pinLid, /*isMut=*/false, "a borrowing 'match'", 0});
+                }
                 const TypeId gt = checkExpr(guard, kBoolType);
+                m_activePins.resize(pinMark);
                 checkAssignable(kBoolType, gt, m_ast.spans[guard], "match guard");
                 if (gt == kNeverType) {
                     guardDiverged = true;
@@ -34577,7 +34787,7 @@ private:
         }
 
         const TypeId resultTy = (c == 0 || inferredTy == kErrorType) ? kUnitType : inferredTy;
-        setNode(id, resultTy);
+        setNode(id, resultTy, isBorrowMatch ? TargetKind::MatchBorrow : TargetKind::None, 0);
         setNodeClosureDepth(id, maxArmDepth);
         return resultTy;
     }
@@ -34623,7 +34833,8 @@ private:
         }
         switch (m_ast.kinds[pat]) {
         case NodeKind::PatternWild:
-            if (scrutTy != kErrorType && scrutTy != kNeverType && m_out.types.isLinear(scrutTy)) {
+            if (!state.allowLinearWild && scrutTy != kErrorType && scrutTy != kNeverType
+                && m_out.types.isLinear(scrutTy)) {
                 m_diags.error("E_SEMA_LINEAR_DISCARD", m_ast.spans[pat],
                               "cannot discard linear value of type '" + m_out.types.format(scrutTy, m_strings)
                                   + "' with wildcard '_'");
@@ -34681,6 +34892,7 @@ private:
             }
             PatBindState firstBranch;
             firstBranch.reuseFrom = state.reuseFrom;
+            firstBranch.allowLinearWild = state.allowLinearWild;
             checkMatchPattern(listItem(s, 0), scrutTy, firstBranch);
             for (const auto& [sym, entry] : firstBranch.bound) {
                 if (state.bound.contains(sym)) {
@@ -34694,6 +34906,7 @@ private:
                 const NodeId alt = listItem(s, i);
                 PatBindState altBranch;
                 altBranch.reuseFrom = &firstBranch.bound;
+                altBranch.allowLinearWild = state.allowLinearWild;
                 checkMatchPattern(alt, scrutTy, altBranch);
                 for (const auto& [sym, entry] : firstBranch.bound) {
                     if (!altBranch.bound.contains(sym)) {
@@ -34782,7 +34995,7 @@ private:
                                   "struct pattern for '" + m_out.types.format(scrutTy, m_strings) + "' omits field '"
                                       + std::string(m_strings.view(fields[j].name)) + "'",
                                   "list all fields or add `..` to ignore remaining fields");
-                } else if (m_out.types.isLinear(fields[j].type)) {
+                } else if (!state.allowLinearWild && m_out.types.isLinear(fields[j].type)) {
                     m_diags.error("E_SEMA_LINEAR_DISCARD", m_ast.spans[pat],
                                   "cannot discard linear field '" + std::string(m_strings.view(fields[j].name))
                                       + "' with '..'");

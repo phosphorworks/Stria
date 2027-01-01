@@ -329,6 +329,128 @@ TEST(SelfHostSemaTest, RejectsSemanticOwnershipCapabilityAndQuarantineErrors)
          "module bad\nstruct Outer { inner: Inner }\nstruct Inner { tex: Sampler2D }\n"
          "fn bad_cpu(in o: Outer) {}\nfn main() {}\n",
          "E_SEMA_GPU_STAGE"},
+        {"bad_match_partial_move.stria",
+         "module bad_mpm\n"
+         "struct Tracked { buf: Vec[u8] }\n"
+         "enum Runtime { Live(Tracked), Null }\n"
+         "struct System { runtime: Runtime }\n"
+         "fn bad(in self: System) -> usize {\n"
+         "    match self.runtime {\n"
+         "        .Live(t) => Vec.len(t.buf),\n"
+         "        .Null => 0usize,\n"
+         "    }\n"
+         "}\n",
+         "E_SEMA_PARTIAL_MOVE"},
+        {"bad_match_move_from_in.stria",
+         "module bad_mmi\n"
+         "struct Tracked { buf: Vec[u8] }\n"
+         "enum Runtime { Live(Tracked), Null }\n"
+         "fn bad(in r: Runtime) -> usize {\n"
+         "    match r {\n"
+         "        .Live(t) => Vec.len(t.buf),\n"
+         "        .Null => 0usize,\n"
+         "    }\n"
+         "}\n",
+         "E_SEMA_MOVE_FROM_IN"},
+        {"bad_match_move_from_inout.stria",
+         "module bad_mmio\n"
+         "struct Tracked { buf: Vec[u8] }\n"
+         "enum Runtime { Live(Tracked), Null }\n"
+         "fn bad(inout r: Runtime) -> usize {\n"
+         "    match r {\n"
+         "        .Live(t) => Vec.len(t.buf),\n"
+         "        .Null => 0usize,\n"
+         "    }\n"
+         "}\n",
+         "E_SEMA_MOVE_FROM_INOUT"},
+        {"bad_match_uam_after_owning.stria",
+         "module bad_muam\n"
+         "struct Tracked { buf: Vec[u8] }\n"
+         "enum Runtime { Live(Tracked), Null }\n"
+         "fn bad() -> bool needs Alloc {\n"
+         "    let r = Runtime.Live(Tracked.{ buf: Vec.[u8].new() })\n"
+         "    let _ = match r {\n"
+         "        .Live(t) => Vec.len(t.buf),\n"
+         "        .Null => 0usize,\n"
+         "    }\n"
+         "    match r {\n"
+         "        .Live(_) => true,\n"
+         "        .Null => false,\n"
+         "    }\n"
+         "}\n",
+         "E_SEMA_USE_AFTER_MOVE"},
+        {"bad_match_linear_move_wild.stria",
+         "module bad_mlmw\n"
+         "linear struct Tok { id: i32 }\n"
+         "linear enum LinJob { Active(Tok), Idle }\n"
+         "fn bad(move j: LinJob) -> bool {\n"
+         "    match move j {\n"
+         "        .Active(_) => true,\n"
+         "        .Idle => false,\n"
+         "    }\n"
+         "}\n",
+         "E_SEMA_LINEAR_DISCARD"},
+        {"bad_match_borrow_after_move.stria",
+         "module bad_mbam\n"
+         "struct Tracked { buf: Vec[u8] }\n"
+         "enum Runtime { Live(Tracked), Null }\n"
+         "fn bad() -> bool needs Alloc {\n"
+         "    let r = Runtime.Live(Tracked.{ buf: Vec.[u8].new() })\n"
+         "    let _ = move r\n"
+         "    match r {\n"
+         "        .Live(_) => true,\n"
+         "        .Null => false,\n"
+         "    }\n"
+         "}\n",
+         "E_SEMA_USE_AFTER_MOVE"},
+        {"bad_match_guard_mutate_scrut.stria",
+         "module bad_mgms\n"
+         "struct Tracked { buf: Vec[u8] }\n"
+         "enum Runtime { Live(Tracked), Null }\n"
+         "fn bad() -> bool needs Alloc {\n"
+         "    var r = Runtime.Live(Tracked.{ buf: Vec.[u8].new() })\n"
+         "    match r {\n"
+         "        .Live(_) if {\n"
+         "            r = Runtime.Null\n"
+         "            true\n"
+         "        } => true,\n"
+         "        _ => false,\n"
+         "    }\n"
+         "}\n",
+         "E_SEMA_ALIAS_CONFLICT"},
+        {"bad_match_guard_mutate_vec.stria",
+         "module bad_mgmv\n"
+         "struct Tracked { buf: Vec[u8] }\n"
+         "enum Runtime { Live(Tracked), Null }\n"
+         "fn bad() -> bool needs Alloc {\n"
+         "    var v = Vec.[Runtime].new()\n"
+         "    Vec.push(inout v, Runtime.Live(Tracked.{ buf: Vec.[u8].new() }))\n"
+         "    match v[0usize] {\n"
+         "        .Live(_) if {\n"
+         "            Vec.push(inout v, Runtime.Null)\n"
+         "            true\n"
+         "        } => true,\n"
+         "        _ => false,\n"
+         "    }\n"
+         "}\n",
+         "E_SEMA_ALIAS_CONFLICT"},
+        {"bad_match_guard_mutate_slice_owner.stria",
+         "module bad_mgmso\n"
+         "struct Tracked { buf: Vec[u8] }\n"
+         "enum Runtime { Live(Tracked), Null }\n"
+         "fn bad() -> bool needs Alloc {\n"
+         "    var v = Vec.[Runtime].new()\n"
+         "    Vec.push(inout v, Runtime.Live(Tracked.{ buf: Vec.[u8].new() }))\n"
+         "    let s = Vec.as_slice(v)\n"
+         "    match s[0usize] {\n"
+         "        .Live(_) if {\n"
+         "            Vec.push(inout v, Runtime.Null)\n"
+         "            true\n"
+         "        } => true,\n"
+         "        _ => false,\n"
+         "    }\n"
+         "}\n",
+         "E_SEMA_ALIAS_CONFLICT"},
     };
 
     for (const auto& tc : cases) {
@@ -814,6 +936,56 @@ TEST(SelfHostSemaTest, PreservesPerFunctionLocalStateAndTypePropCacheAcrossFunct
          "    defer {\n"
          "        let tok = Token.{ id: 1i32 }\n"
          "        defer consume(move tok)\n"
+         "    }\n"
+         "}\n"},
+        {"ok_match_borrow_enum_and_linear.stria",
+         "module ok_mbel\n"
+         "struct Tracked { buf: Vec[u8] }\n"
+         "enum Runtime { Live(Tracked, u32), Null }\n"
+         "struct Inner { runtime: Runtime }\n"
+         "struct System { runtime: Runtime, inner: Inner }\n"
+         "linear struct Tok { id: i32 }\n"
+         "linear enum LinJob { Active(Tok), Idle }\n"
+         "fn is_live(in self: System) -> bool {\n"
+         "    match self.runtime {\n"
+         "        .Live(_, _) => true,\n"
+         "        _ => false,\n"
+         "    }\n"
+         "}\n"
+         "fn live_id(in self: System) -> u32 {\n"
+         "    match self.runtime {\n"
+         "        .Live(_, id) if id > 0u32 => id,\n"
+         "        _ => 0u32,\n"
+         "    }\n"
+         "}\n"
+         "fn is_live_inout(inout self: System) -> bool {\n"
+         "    match self.runtime {\n"
+         "        .Live(_, _) => true,\n"
+         "        _ => false,\n"
+         "    }\n"
+         "}\n"
+         "fn is_inner_live(in self: System) -> bool {\n"
+         "    match self.inner.runtime {\n"
+         "        .Live(_, _) => true,\n"
+         "        _ => false,\n"
+         "    }\n"
+         "}\n"
+         "fn check_local_still_live() -> bool needs Alloc {\n"
+         "    let r = Runtime.Live(Tracked.{ buf: Vec.[u8].new() }, 7u32)\n"
+         "    let ok = match r {\n"
+         "        .Live(_, id) => id == 7u32,\n"
+         "        .Null => false,\n"
+         "    }\n"
+         "    let again = match r {\n"
+         "        .Live(_, _) => true,\n"
+         "        .Null => false,\n"
+         "    }\n"
+         "    ok and again\n"
+         "}\n"
+         "fn is_job_active(in j: LinJob) -> bool {\n"
+         "    match j {\n"
+         "        .Active(_) => true,\n"
+         "        .Idle => false,\n"
          "    }\n"
          "}\n"},
     };

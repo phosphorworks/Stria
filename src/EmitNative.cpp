@@ -3516,7 +3516,8 @@ private:
         return false;
     }
 
-    bool emitPatternMatchAtSlot(NodeId pat, int32_t scrutSlot, uint32_t baseOff, TypeId st, uint32_t failLbl)
+    bool emitPatternMatchAtSlot(NodeId pat, int32_t scrutSlot, uint32_t baseOff, TypeId st, uint32_t failLbl,
+                                bool isPtrSlot = false)
     {
         if (pat == kInvalidNode) {
             return true;
@@ -3529,7 +3530,12 @@ private:
         if (pk == NodeKind::PatternLit) {
             const auto tk = static_cast<TokenKind>(m_ast.c[pat]);
             const bool neg = (m_ast.flags[pat] & kFlagNeg) != 0U;
-            loadTyped(kRbp, scrutSlot + static_cast<int32_t>(baseOff), sty);
+            if (isPtrSlot) {
+                m_cb.movRM64(kR11, kRbp, scrutSlot);
+                loadTyped(kR11, static_cast<int32_t>(baseOff), sty);
+            } else {
+                loadTyped(kRbp, scrutSlot + static_cast<int32_t>(baseOff), sty);
+            }
             if (tk == TokenKind::KwTrue || tk == TokenKind::KwFalse) {
                 m_cb.movRI32(kR10, tk == TokenKind::KwTrue ? 1U : 0U);
                 m_cb.cmpRR(kRax, kR10, false);
@@ -3555,7 +3561,7 @@ private:
             const uint32_t matchedLbl = m_cb.newLabel();
             for (uint32_t i = 0; i < c; ++i) {
                 const uint32_t nextAlt = (i + 1U < c) ? m_cb.newLabel() : failLbl;
-                if (!emitPatternMatchAtSlot(m_ast.listPool[s + i], scrutSlot, baseOff, sty, nextAlt)) {
+                if (!emitPatternMatchAtSlot(m_ast.listPool[s + i], scrutSlot, baseOff, sty, nextAlt, isPtrSlot)) {
                     return false;
                 }
                 m_cb.jmpLabel(matchedLbl);
@@ -3572,7 +3578,7 @@ private:
             const auto& elems = m_sema.types.tupleInfo(sty).elems;
             for (uint32_t i = 0; i < c && i < elems.size(); ++i) {
                 if (!emitPatternMatchAtSlot(m_ast.listPool[s + i], scrutSlot, baseOff + tupleElemOffset(sty, i),
-                                            elems[i], failLbl)) {
+                                            elems[i], failLbl, isPtrSlot)) {
                     return false;
                 }
             }
@@ -3589,7 +3595,7 @@ private:
                 if (fidx < fields.size() && fidx < sl.fields.size()) {
                     if (!emitPatternMatchAtSlot(m_ast.a[fp], scrutSlot,
                                                 baseOff + static_cast<uint32_t>(sl.fields[fidx].byteOffset),
-                                                fields[fidx].type, failLbl)) {
+                                                fields[fidx].type, failLbl, isPtrSlot)) {
                         return false;
                     }
                 }
@@ -3602,30 +3608,52 @@ private:
                 const uint32_t lid = m_sema.nodeTargets[pat];
                 ensureLocalSlot(lid);
                 m_cb.leaRM(kR10, kRbp, m_localSlots[lid]);
-                m_cb.leaRM(kR11, kRbp, scrutSlot + static_cast<int32_t>(baseOff));
+                if (isPtrSlot) {
+                    m_cb.movRM64(kR11, kRbp, scrutSlot);
+                    if (baseOff > 0U) {
+                        m_cb.addRI32(kR11, static_cast<int32_t>(baseOff));
+                    }
+                } else {
+                    m_cb.leaRM(kR11, kRbp, scrutSlot + static_cast<int32_t>(baseOff));
+                }
                 memcpyConst(kR10, kR11, typeSize(sty));
                 return true;
             }
             if (tk == TargetKind::OptionNone) {
-                m_cb.movzxRM8(kRax, kRbp, scrutSlot + static_cast<int32_t>(baseOff));
+                if (isPtrSlot) {
+                    m_cb.movRM64(kR11, kRbp, scrutSlot);
+                    m_cb.movzxRM8(kRax, kR11, static_cast<int32_t>(baseOff));
+                } else {
+                    m_cb.movzxRM8(kRax, kRbp, scrutSlot + static_cast<int32_t>(baseOff));
+                }
                 m_cb.testRR(kRax, kRax, false);
                 m_cb.jccLabel(kCcNe, failLbl);
                 return true;
             }
             if (tk == TargetKind::OptionSome) {
-                m_cb.movzxRM8(kRax, kRbp, scrutSlot + static_cast<int32_t>(baseOff));
+                if (isPtrSlot) {
+                    m_cb.movRM64(kR11, kRbp, scrutSlot);
+                    m_cb.movzxRM8(kRax, kR11, static_cast<int32_t>(baseOff));
+                } else {
+                    m_cb.movzxRM8(kRax, kRbp, scrutSlot + static_cast<int32_t>(baseOff));
+                }
                 m_cb.testRR(kRax, kRax, false);
                 m_cb.jccLabel(kCcE, failLbl);
                 if (m_ast.b[pat] == 1U) {
                     const TypeId inner = m_sema.types.optionInfo(sty).inner;
                     return emitPatternMatchAtSlot(m_ast.listPool[m_ast.a[pat]], scrutSlot,
-                                                  baseOff + optionPayloadOffset(sty), inner, failLbl);
+                                                  baseOff + optionPayloadOffset(sty), inner, failLbl, isPtrSlot);
                 }
                 return true;
             }
             if (tk == TargetKind::EnumVariant) {
                 const uint32_t vIdx = m_sema.nodeTargets[pat];
-                m_cb.movRM32(kRax, kRbp, scrutSlot + static_cast<int32_t>(baseOff));
+                if (isPtrSlot) {
+                    m_cb.movRM64(kR11, kRbp, scrutSlot);
+                    m_cb.movRM32(kRax, kR11, static_cast<int32_t>(baseOff));
+                } else {
+                    m_cb.movRM32(kRax, kRbp, scrutSlot + static_cast<int32_t>(baseOff));
+                }
                 m_cb.movRI32(kR10, vIdx);
                 m_cb.cmpRR(kRax, kR10, false);
                 m_cb.jccLabel(kCcNe, failLbl);
@@ -3635,7 +3663,7 @@ private:
                     for (uint32_t j = 0; j < n; ++j) {
                         if (!emitPatternMatchAtSlot(m_ast.listPool[m_ast.a[pat] + j], scrutSlot,
                                                     baseOff + enumVariantPayloadOffset(sty, vIdx, j), payloads[j],
-                                                    failLbl)) {
+                                                    failLbl, isPtrSlot)) {
                             return false;
                         }
                     }
@@ -3644,14 +3672,19 @@ private:
             }
             if (tk == TargetKind::ErrorUnionVariant) {
                 const uint32_t vIdx = m_sema.nodeTargets[pat];
-                m_cb.movRM32(kRax, kRbp, scrutSlot + static_cast<int32_t>(baseOff));
+                if (isPtrSlot) {
+                    m_cb.movRM64(kR11, kRbp, scrutSlot);
+                    m_cb.movRM32(kRax, kR11, static_cast<int32_t>(baseOff));
+                } else {
+                    m_cb.movRM32(kRax, kRbp, scrutSlot + static_cast<int32_t>(baseOff));
+                }
                 m_cb.movRI32(kR10, vIdx);
                 m_cb.cmpRR(kRax, kR10, false);
                 m_cb.jccLabel(kCcNe, failLbl);
                 if (m_ast.b[pat] == 1U) {
                     const TypeId varTy = m_sema.types.errorUnionInfo(sty).variants[vIdx];
                     return emitPatternMatchAtSlot(m_ast.listPool[m_ast.a[pat]], scrutSlot,
-                                                  baseOff + errorUnionPayloadOffset(sty), varTy, failLbl);
+                                                  baseOff + errorUnionPayloadOffset(sty), varTy, failLbl, isPtrSlot);
                 }
                 return true;
             }
@@ -4475,10 +4508,20 @@ private:
         const NodeId scrut = m_ast.c[id];
         const TypeId scrutTy = unwrapDistinct(m_sema.nodeTypes[scrut]);
         const bool hasVal = wantValue && !isUnitOrNever(ty);
+        const bool isBorrowMatch = (m_sema.nodeTargetKinds[id] == TargetKind::MatchBorrow);
 
-        const int32_t scrutSlot = allocSlot(typeSize(scrutTy), std::max<uint32_t>(typeAlign(scrutTy), 16U));
-        if (!emitExprIntoSlot(scrut, scrutSlot, scrutTy)) {
-            return false;
+        int32_t scrutSlot = 0;
+        if (isBorrowMatch) {
+            if (!emitPlaceAddr(scrut, kRax)) {
+                return false;
+            }
+            scrutSlot = allocSlot(8U, 8U);
+            m_cb.movMR64(kRbp, scrutSlot, kRax);
+        } else {
+            scrutSlot = allocSlot(typeSize(scrutTy), std::max<uint32_t>(typeAlign(scrutTy), 16U));
+            if (!emitExprIntoSlot(scrut, scrutSlot, scrutTy)) {
+                return false;
+            }
         }
         const int32_t outSlot = hasVal ? allocSlot(typeSize(ty), std::max<uint32_t>(typeAlign(ty), 16U)) : 0;
         const uint32_t endLbl = m_cb.newLabel();
@@ -4491,7 +4534,7 @@ private:
             const NodeId guard = m_ast.b[arm];
             const NodeId body = m_ast.c[arm];
             const uint32_t nextLbl = m_cb.newLabel();
-            if (!emitPatternMatchAtSlot(pat, scrutSlot, 0U, scrutTy, nextLbl)) {
+            if (!emitPatternMatchAtSlot(pat, scrutSlot, 0U, scrutTy, nextLbl, isBorrowMatch)) {
                 return false;
             }
             if (guard != kInvalidNode) {

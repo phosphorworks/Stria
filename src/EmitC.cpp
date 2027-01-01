@@ -20737,20 +20737,36 @@ private:
         const TypeId st = m_sema.nodeTypes[scrut];
         const TypeId resTy = m_sema.nodeTypes[id];
         const bool hasValue = (resTy != kUnitType && resTy != kNeverType);
+        const bool isBorrowMatch = (m_sema.nodeTargetKinds[id] == TargetKind::MatchBorrow);
 
-        const std::string scrutVal = emitMoveOrExpr(scrut, out, ind);
-        if (st == kNeverType || scrutVal.empty()) {
-            return {};
+        std::string scrutTmp;
+        if (isBorrowMatch) {
+            const std::string placeExpr = emitPlace(scrut, out, ind, /*isReadOnly=*/true);
+            if (st == kNeverType || placeExpr.empty()) {
+                return {};
+            }
+            const std::string scrutPtr = freshTmp();
+            const bool useConst = !m_sema.types.isInteriorMut(st);
+            indent(out, ind);
+            out << (useConst ? "const " : "") << cType(st) << "* " << scrutPtr << " = &(" << placeExpr << ");\n";
+            indent(out, ind);
+            out << "(void)" << scrutPtr << ";\n";
+            scrutTmp = "(*" + scrutPtr + ")";
+        } else {
+            const std::string scrutVal = emitMoveOrExpr(scrut, out, ind);
+            if (st == kNeverType || scrutVal.empty()) {
+                return {};
+            }
+            scrutTmp = freshTmp();
+            indent(out, ind);
+            out << cType(st) << " " << scrutTmp << " = " << scrutVal << ";\n";
+            indent(out, ind);
+            out << "(void)" << scrutTmp << ";\n";
         }
-        const std::string scrutTmp = freshTmp();
-        indent(out, ind);
-        out << cType(st) << " " << scrutTmp << " = " << scrutVal << ";\n";
-        indent(out, ind);
-        out << "(void)" << scrutTmp << ";\n";
 
-        // The match-level scope owns `scrutTmp` during guard evaluation. After an arm commits
-        // ownership (or drops it for `_`), zeroing `scrutTmp` makes any later cleanup a no-op.
-        const bool scrutNeedsDrop = m_sema.types.needsDrop(st);
+        // The match-level scope owns `scrutTmp` during guard evaluation for owning matches.
+        // After an arm commits ownership (or drops it for `_`), zeroing `scrutTmp` makes any later cleanup a no-op.
+        const bool scrutNeedsDrop = !isBorrowMatch && m_sema.types.needsDrop(st);
         m_scopes.emplace_back();
         if (scrutNeedsDrop) {
             m_scopes.back().push_back(CleanupItem::makeDropTmp(scrutTmp, st));
@@ -20797,9 +20813,11 @@ private:
 
             auto emitArmCommitAndBody = [&](uint32_t commitInd) {
                 m_scopes.emplace_back();
-                for (const auto& [lid, lty] : armLocals) {
-                    if (m_sema.types.needsDrop(lty)) {
-                        m_scopes.back().push_back(CleanupItem::makeDropLocal(lid, lty));
+                if (!isBorrowMatch) {
+                    for (const auto& [lid, lty] : armLocals) {
+                        if (m_sema.types.needsDrop(lty)) {
+                            m_scopes.back().push_back(CleanupItem::makeDropLocal(lid, lty));
+                        }
                     }
                 }
                 if (scrutNeedsDrop) {

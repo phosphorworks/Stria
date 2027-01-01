@@ -1289,15 +1289,20 @@ pub fn inspect_place(in ck: sema_model.Checker, in pool: ast.AstPool, expr: u32)
         }
         if nk == ast.NODE_INDEX_EXPR {
             let base = pool.a[usize.from(cur)]
+            if (base != ast.INVALID_NODE) and (usize.from(base) < Vec.len(ck.out[0usize].node_target_kinds)) and
+                (ck.out[0usize].node_target_kinds[usize.from(base)] == sema_model.TGT_TABLE_COL_FIELD) {
+                let col_access = pool.a[usize.from(base)]
+                cur = if col_access != ast.INVALID_NODE { pool.a[usize.from(col_access)] } else { ast.INVALID_NODE }
+                continue
+            }
             let bt = if usize.from(base) < Vec.len(ck.out[0usize].node_types) { ck.out[0usize].node_types[usize.from(base)] } else { types.TY_ERROR }
             if bt == types.TY_STR {
-                crossed_view = true
-                view_allows_mut = false
-            } else if types.kind_of(ck.out[0usize].types, bt) == types.TK_VIEW_SLICE {
-                crossed_view = true
-                if !ck.out[0usize].types.view_slices[usize.from(types.payload_of(ck.out[0usize].types, bt))].is_mut {
-                    view_allows_mut = false
-                }
+                return PlaceInfo.{ is_place: true, is_mut: false, crossed_view_slice: true, root_local: root_local_of_expr(ck, pool, base) }
+            }
+            if types.kind_of(ck.out[0usize].types, bt) == types.TK_VIEW_SLICE {
+                let sm = ck.out[0usize].types.view_slices[usize.from(types.payload_of(ck.out[0usize].types, bt))].is_mut
+                let can_mut = if crossed_view { view_allows_mut and sm } else { sm }
+                return PlaceInfo.{ is_place: true, is_mut: can_mut, crossed_view_slice: true, root_local: root_local_of_expr(ck, pool, base) }
             }
             cur = base
             continue
@@ -1321,7 +1326,7 @@ pub fn check_active_pin_conflict(
             let pin_mut = (pi < Vec.len(ck.active_pin_is_mut)) and (ck.active_pin_is_mut[pi] != 0u8)
             if is_mut_access or pin_mut {
                 let lname = intern.get(strings, sema_model.local_at(ck.out[0usize], usize.from(lid)).name)
-                let msg = String.fmt("cannot access '{}' while it is borrowed by an active 'with' binding", lname)
+                let msg = String.fmt("cannot access '{}' while it is actively borrowed", lname)
                 diag.error(inout diags, "E_SEMA_ALIAS_CONFLICT", sp, String.as_str(msg))
                 return
             }
@@ -1624,7 +1629,8 @@ pub fn consume_value_if_affine(
                 (loc.is_param or loc.is_in_borrow) {
                 let msg = String.fmt("cannot move out of parameter or 'result' '{}' inside a contract", lname)
                 diag.error(inout diags, "E_SEMA_CONTRACT_MOVE", sp, String.as_str(msg))
-            } else if loc.is_in_borrow {
+            } else if (types.is_linear(ck.out[0usize].types, loc.ty) or loc.is_passed_by_ptr or loc.is_in_borrow) and
+                (loc.is_param or loc.is_in_borrow) and (!loc.is_mut) {
                 let msg = String.fmt("cannot move out of borrowed value '{}'", lname)
                 diag.error(inout diags, "E_SEMA_MOVE_FROM_IN", sp, String.as_str(msg))
             } else {
@@ -1643,6 +1649,24 @@ pub fn consume_value_if_affine(
                 invalidate_borrows_of(inout ck, lid, true)
             }
         }
+        return
+    }
+    let ttk = if usize.from(target) < Vec.len(ck.out[0usize].node_target_kinds) {
+        ck.out[0usize].node_target_kinds[usize.from(target)]
+    } else {
+        sema_model.TGT_NONE
+    }
+    if (ttk == sema_model.TGT_ENUM_VARIANT) or (ttk == sema_model.TGT_OPTION_NONE) or (ttk == sema_model.TGT_TABLE_COL_FIELD) {
+        return
+    }
+    let tnk = pool.kinds[usize.from(target)]
+    if (tnk == ast.NODE_FIELD_EXPR) or (tnk == ast.NODE_TUPLE_INDEX_EXPR) or (tnk == ast.NODE_INDEX_EXPR) {
+        diag.error(
+            inout diags,
+            "E_SEMA_PARTIAL_MOVE",
+            ast.span_of(pool, expr),
+            "cannot move affine value out of a struct field, tuple element or indexed slot",
+        )
     }
 }
 

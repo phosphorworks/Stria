@@ -1281,6 +1281,24 @@ pub fn emit_pattern_check_and_bind(
     zero_src: bool,
     inout diags: diag.DiagBag,
 ) -> bool needs Alloc {
+    emit_pattern_check_and_bind_at(inout em, pool, sr, strings, pat, scrut_slot, 0, false, scrut_ty, fail_lbl, do_bind, zero_src, inout diags)
+}
+
+pub fn emit_pattern_check_and_bind_at(
+    inout em: emit_native_model.NativeEmitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    pat: u32,
+    scrut_slot: i32,
+    base_off: i32,
+    is_ptr_slot: bool,
+    scrut_ty: u32,
+    fail_lbl: u32,
+    do_bind: bool,
+    zero_src: bool,
+    inout diags: diag.DiagBag,
+) -> bool needs Alloc {
     let rt = em.rt
     if pat == ast.INVALID_NODE {
         x86_64.jmp_label(inout em.cb, fail_lbl)
@@ -1301,7 +1319,7 @@ pub fn emit_pattern_check_and_bind(
         for ai in 0u32..oc {
             let alt = emit_native_model.list_item(pool, os, ai)
             let next_alt = if (ai + 1u32) < oc { x86_64.new_label(inout em.cb) } else { fail_lbl }
-            if !emit_pattern_check_and_bind(inout em, pool, sr, strings, alt, scrut_slot, scrut_ty, next_alt, do_bind, zero_src, inout diags) {
+            if !emit_pattern_check_and_bind_at(inout em, pool, sr, strings, alt, scrut_slot, base_off, is_ptr_slot, scrut_ty, next_alt, do_bind, zero_src, inout diags) {
                 return false
             }
             if (ai + 1u32) < oc {
@@ -1320,28 +1338,47 @@ pub fn emit_pattern_check_and_bind(
         if do_bind {
             let lreg = em.local_reg[usize.from(lid)]
             if lreg != emit_native_model.REG_NONE {
-                emit_native_model.emit_load_scalar_gp(inout em, sr.types, u, lreg, x86_64.RBP, scrut_slot)
+                if is_ptr_slot {
+                    x86_64.mov_rm64(inout em.cb, x86_64.R10, x86_64.RBP, scrut_slot)
+                    emit_native_model.emit_load_scalar_gp(inout em, sr.types, u, lreg, x86_64.R10, base_off)
+                } else {
+                    emit_native_model.emit_load_scalar_gp(inout em, sr.types, u, lreg, x86_64.RBP, scrut_slot + base_off)
+                }
             } else {
                 let xreg = em.local_xmm_reg[usize.from(lid)]
                 if xreg != emit_native_model.REG_NONE {
-                    if types.kind_of(sr.types, u) == types.TK_F32 {
-                        x86_64.movss_xm(inout em.cb, xreg, x86_64.RBP, scrut_slot)
-                    } else if types.kind_of(sr.types, u) == types.TK_F64 {
-                        x86_64.movsd_xm(inout em.cb, xreg, x86_64.RBP, scrut_slot)
+                    let breg = if is_ptr_slot {
+                        x86_64.mov_rm64(inout em.cb, x86_64.R10, x86_64.RBP, scrut_slot)
+                        x86_64.R10
                     } else {
-                        x86_64.movdqu_xm(inout em.cb, xreg, x86_64.RBP, scrut_slot)
+                        x86_64.RBP
+                    }
+                    let disp = if is_ptr_slot { base_off } else { scrut_slot + base_off }
+                    if types.kind_of(sr.types, u) == types.TK_F32 {
+                        x86_64.movss_xm(inout em.cb, xreg, breg, disp)
+                    } else if types.kind_of(sr.types, u) == types.TK_F64 {
+                        x86_64.movsd_xm(inout em.cb, xreg, breg, disp)
+                    } else {
+                        x86_64.movdqu_xm(inout em.cb, xreg, breg, disp)
                     }
                 } else {
                     let lslot = emit_native_model.ensure_local_slot(inout em, sr, lid)
                     let sz = emit_native_model.type_size(sr.types, u)
                     x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, lslot)
-                    x86_64.lea_rm64(inout em.cb, x86_64.RSI, x86_64.RBP, scrut_slot)
+                    if is_ptr_slot {
+                        x86_64.mov_rm64(inout em.cb, x86_64.RSI, x86_64.RBP, scrut_slot)
+                        if base_off != 0 {
+                            x86_64.add_ri64(inout em.cb, x86_64.RSI, base_off)
+                        }
+                    } else {
+                        x86_64.lea_rm64(inout em.cb, x86_64.RSI, x86_64.RBP, scrut_slot + base_off)
+                    }
                     emit_native_model.emit_copy_bytes(inout em, x86_64.RDI, x86_64.RSI, sz)
                 }
             }
         }
-        if zero_src and types.needs_drop(sr.types, u) {
-            x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, scrut_slot)
+        if zero_src and (!is_ptr_slot) and types.needs_drop(sr.types, u) {
+            x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, scrut_slot + base_off)
             emit_native_model.emit_zero_bytes(inout em, x86_64.RDI, emit_native_model.type_size(sr.types, u))
         }
         return true
@@ -1352,8 +1389,15 @@ pub fn emit_pattern_check_and_bind(
         if ltk == token.TOK_STRING_LIT {
             let dec = captures.decode_string_lit(intern.get(strings, pool.names[pi]))
             let ro = emit_native_model.add_rodata_cstr(inout em, String.as_str(dec))
-            x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, scrut_slot)
-            x86_64.mov_rm64(inout em.cb, x86_64.RSI, x86_64.RBP, scrut_slot + 8)
+            let breg = if is_ptr_slot {
+                x86_64.mov_rm64(inout em.cb, x86_64.R10, x86_64.RBP, scrut_slot)
+                x86_64.R10
+            } else {
+                x86_64.RBP
+            }
+            let disp = if is_ptr_slot { base_off } else { scrut_slot + base_off }
+            x86_64.mov_rm64(inout em.cb, x86_64.RDI, breg, disp)
+            x86_64.mov_rm64(inout em.cb, x86_64.RSI, breg, disp + 8)
             x86_64.lea_rip_rodata(inout em.cb, x86_64.RDX, ro.off)
             x86_64.mov_ri64(inout em.cb, x86_64.RCX, u64.from(ro.len))
             x86_64.call_label(inout em.cb, rt.str_eq)
@@ -1374,7 +1418,12 @@ pub fn emit_pattern_check_and_bind(
             emit_native_model.fail_native(inout em, ast.span_of(pool, pat), "unsupported literal pattern in native backend", inout diags)
             return false
         }
-        emit_native_model.emit_load_scalar_gp(inout em, sr.types, u, x86_64.RAX, x86_64.RBP, scrut_slot)
+        if is_ptr_slot {
+            x86_64.mov_rm64(inout em.cb, x86_64.R10, x86_64.RBP, scrut_slot)
+            emit_native_model.emit_load_scalar_gp(inout em, sr.types, u, x86_64.RAX, x86_64.R10, base_off)
+        } else {
+            emit_native_model.emit_load_scalar_gp(inout em, sr.types, u, x86_64.RAX, x86_64.RBP, scrut_slot + base_off)
+        }
         x86_64.mov_ri64(inout em.cb, x86_64.RCX, lit_val)
         if types.is_signed_int(sr.types, u) {
             let bits = emit_native_model.int_bit_width(sr.types, u)
@@ -1395,7 +1444,7 @@ pub fn emit_pattern_check_and_bind(
             let sub = emit_native_model.list_item(pool, ps, i)
             let et = sr.types.tuples[tp].elems[usize.from(i)]
             let off = i32.trunc(emit_native_model.tuple_elem_offset(sr.types, u, usize.from(i)))
-            if !emit_pattern_check_and_bind(inout em, pool, sr, strings, sub, scrut_slot + off, et, fail_lbl, do_bind, zero_src, inout diags) {
+            if !emit_pattern_check_and_bind_at(inout em, pool, sr, strings, sub, scrut_slot, base_off + off, is_ptr_slot, et, fail_lbl, do_bind, zero_src, inout diags) {
                 return false
             }
         }
@@ -1414,7 +1463,7 @@ pub fn emit_pattern_check_and_bind(
             if fidx < Vec.len(sr.types.structs[sp_idx].fields) {
                 let ft = sr.types.structs[sp_idx].fields[fidx].ty
                 let off = i32.trunc(sl.fields[fidx].byte_offset)
-                if !emit_pattern_check_and_bind(inout em, pool, sr, strings, pool.a[usize.from(fp)], scrut_slot + off, ft, fail_lbl, do_bind, zero_src, inout diags) {
+                if !emit_pattern_check_and_bind_at(inout em, pool, sr, strings, pool.a[usize.from(fp)], scrut_slot, base_off + off, is_ptr_slot, ft, fail_lbl, do_bind, zero_src, inout diags) {
                     return false
                 }
             }
@@ -1423,27 +1472,42 @@ pub fn emit_pattern_check_and_bind(
     }
 
     if tk == sema.TGT_OPTION_SOME {
-        x86_64.cmp_m8_i8(inout em.cb, x86_64.RBP, scrut_slot, 0u8)
+        if is_ptr_slot {
+            x86_64.mov_rm64(inout em.cb, x86_64.R10, x86_64.RBP, scrut_slot)
+            x86_64.cmp_m8_i8(inout em.cb, x86_64.R10, base_off, 0u8)
+        } else {
+            x86_64.cmp_m8_i8(inout em.cb, x86_64.RBP, scrut_slot + base_off, 0u8)
+        }
         x86_64.jcc_label(inout em.cb, x86_64.CC_E, fail_lbl)
         if pool.b[pi] == 1u32 {
             let inner = sr.types.options[usize.from(types.payload_of(sr.types, u))]
             let poff = i32.trunc(emit_native_model.option_payload_offset(sr.types, u))
             let sub = emit_native_model.list_item(pool, pool.a[pi], 0u32)
-            if !emit_pattern_check_and_bind(inout em, pool, sr, strings, sub, scrut_slot + poff, inner, fail_lbl, do_bind, zero_src, inout diags) {
+            if !emit_pattern_check_and_bind_at(inout em, pool, sr, strings, sub, scrut_slot, base_off + poff, is_ptr_slot, inner, fail_lbl, do_bind, zero_src, inout diags) {
                 return false
             }
         }
         return true
     }
     if tk == sema.TGT_OPTION_NONE {
-        x86_64.cmp_m8_i8(inout em.cb, x86_64.RBP, scrut_slot, 0u8)
+        if is_ptr_slot {
+            x86_64.mov_rm64(inout em.cb, x86_64.R10, x86_64.RBP, scrut_slot)
+            x86_64.cmp_m8_i8(inout em.cb, x86_64.R10, base_off, 0u8)
+        } else {
+            x86_64.cmp_m8_i8(inout em.cb, x86_64.RBP, scrut_slot + base_off, 0u8)
+        }
         x86_64.jcc_label(inout em.cb, x86_64.CC_NE, fail_lbl)
         return true
     }
     if tk == sema.TGT_ENUM_VARIANT {
         let vidx = emit_native_model.node_tgt(sr, pat)
         let want_tag = i32.trunc(emit_native_model.enum_variant_gp_u64(sr.types, u, vidx))
-        x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.RBP, scrut_slot)
+        if is_ptr_slot {
+            x86_64.mov_rm64(inout em.cb, x86_64.R10, x86_64.RBP, scrut_slot)
+            x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.R10, base_off)
+        } else {
+            x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.RBP, scrut_slot + base_off)
+        }
         x86_64.cmp_ri32(inout em.cb, x86_64.RAX, want_tag)
         x86_64.jcc_label(inout em.cb, x86_64.CC_NE, fail_lbl)
         if types.kind_of(sr.types, u) == types.TK_ENUM {
@@ -1456,7 +1520,7 @@ pub fn emit_pattern_check_and_bind(
                 let sub = emit_native_model.list_item(pool, pool.a[pi], u32.trunc(j))
                 let pt = sr.types.enums[ep].variants[vi].payloads[j]
                 let poff = i32.trunc(emit_native_model.enum_variant_payload_offset(sr.types, u, vi, j))
-                if !emit_pattern_check_and_bind(inout em, pool, sr, strings, sub, scrut_slot + poff, pt, fail_lbl, do_bind, zero_src, inout diags) {
+                if !emit_pattern_check_and_bind_at(inout em, pool, sr, strings, sub, scrut_slot, base_off + poff, is_ptr_slot, pt, fail_lbl, do_bind, zero_src, inout diags) {
                     return false
                 }
             }
@@ -1467,7 +1531,7 @@ pub fn emit_pattern_check_and_bind(
             let vty = sr.types.error_unions[ep].variants[usize.from(vidx)]
             if pool.b[pi] == 1u32 {
                 let poff = i32.trunc(emit_native_model.error_union_payload_offset(sr.types, u))
-                if !emit_pattern_check_and_bind(inout em, pool, sr, strings, emit_native_model.list_item(pool, pool.a[pi], 0u32), scrut_slot + poff, vty, fail_lbl, do_bind, zero_src, inout diags) {
+                if !emit_pattern_check_and_bind_at(inout em, pool, sr, strings, emit_native_model.list_item(pool, pool.a[pi], 0u32), scrut_slot, base_off + poff, is_ptr_slot, vty, fail_lbl, do_bind, zero_src, inout diags) {
                     return false
                 }
             }

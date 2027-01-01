@@ -1863,4 +1863,518 @@ pub fn touch(x: f64) -> f64 {
 #endif
 }
 
+TEST(EmitCTest, MatchBorrowDroppableEnumZeroDropParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_match_borrow_drop");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    constexpr std::string_view kSrc = R"stria(module match_borrow_drop
+import std/io as io
+import std/mem as mem
+
+struct CountingAlloc {
+    inner: mem.FixedBufferAllocator,
+    alloc_calls: usize,
+    free_calls: usize,
+    cur_live: usize,
+}
+
+impl CountingAlloc {
+    pub fn new(byte_cap: usize) -> CountingAlloc needs Alloc {
+        CountingAlloc.{
+            inner: mem.FixedBufferAllocator.new(byte_cap),
+            alloc_calls: 0usize,
+            free_calls: 0usize,
+            cur_live: 0usize,
+        }
+    }
+}
+
+impl mem.Allocator for CountingAlloc {
+    pub fn alloc(inout self: Self, size: usize, align: usize) -> mem.AllocBlock fails mem.AllocError {
+        self.alloc_calls = self.alloc_calls + 1usize
+        self.cur_live = self.cur_live + 1usize
+        mem.FixedBufferAllocator.alloc(inout self.inner, size, align)?
+    }
+
+    pub fn realloc(
+        inout self: Self,
+        block: mem.AllocBlock,
+        new_size: usize,
+        new_align: usize,
+    ) -> mem.AllocBlock fails mem.AllocError {
+        mem.FixedBufferAllocator.realloc(inout self.inner, block, new_size, new_align)?
+    }
+
+    pub fn free(inout self: Self, block: mem.AllocBlock) fails mem.AllocError {
+        self.free_calls = self.free_calls + 1usize
+        self.cur_live = self.cur_live - 1usize
+        mem.FixedBufferAllocator.free(inout self.inner, block)?
+    }
+
+    pub fn read_bytes(in self: Self, block: mem.AllocBlock, offset: usize, inout dst: view mut [u8]) fails mem.AllocError {
+        mem.FixedBufferAllocator.read_bytes(in self.inner, block, offset, inout dst)?
+    }
+
+    pub fn write_bytes(inout self: Self, block: mem.AllocBlock, offset: usize, src: view [u8]) fails mem.AllocError {
+        mem.FixedBufferAllocator.write_bytes(inout self.inner, block, offset, src)?
+    }
+}
+
+struct Tracked {
+    buf: Vec[u8],
+}
+
+enum Runtime {
+    Live(Tracked, u32),
+    Null,
+}
+
+struct Inner {
+    runtime: Runtime,
+}
+
+struct System {
+    runtime: Runtime,
+    inner: Inner,
+    opt: Option[Tracked],
+}
+
+fn make_tracked(seed: u8) -> Tracked needs Alloc {
+    var b = Vec.[u8].with_capacity(8usize)
+    Vec.push(inout b, seed)
+    Vec.push(inout b, seed +% 1u8)
+    Tracked.{ buf: move b }
+}
+
+fn make_runtime(id: u32) -> Runtime needs Alloc {
+    Runtime.Live(make_tracked(u8.trunc(id)), id)
+}
+
+fn sys_is_live(in self: System) -> bool {
+    match self.runtime {
+        .Live(_, _) => true,
+        _ => false,
+    }
+}
+
+fn is_live_inout(inout self: System) -> bool {
+    match self.runtime {
+        .Live(_, _) => true,
+        _ => false,
+    }
+}
+
+fn live_id_guarded(in self: System, want: u32) -> u32 {
+    match self.runtime {
+        .Live(_, id) if id == want => id,
+        _ => 0u32,
+    }
+}
+
+fn is_inner_live(in self: System) -> bool {
+    match self.inner.runtime {
+        .Live(_, _) => true,
+        _ => false,
+    }
+}
+
+fn has_opt(in self: System) -> bool {
+    match self.opt {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+@flat
+struct Meta {
+    id: u32,
+    tag: u32,
+}
+
+enum MetaRuntime {
+    Live(Tracked, Meta),
+    Null,
+}
+
+struct MetaSys {
+    rt: MetaRuntime,
+}
+
+enum SyncRuntime {
+    Live(Atomic[u32], Tracked),
+    Null,
+}
+
+struct SyncSys {
+    rt: SyncRuntime,
+}
+
+fn check_vec_elem(in v: Vec[Runtime], idx: usize) -> u32 {
+    match v[idx] {
+        .Live(_, id) => id,
+        .Null => 0u32,
+    }
+}
+
+fn check_slice_elem(s: view [Runtime], idx: usize) -> u32 {
+    match s[idx] {
+        .Live(_, id) => id,
+        .Null => 0u32,
+    }
+}
+
+fn is_sync_live(in self: SyncSys) -> bool {
+    match self.rt {
+        .Live(_, _) => true,
+        .Null => false,
+    }
+}
+
+fn take_meta_and_reset(inout self: MetaSys) -> u32 {
+    match self.rt {
+        .Live(_, m) => {
+            self.rt = MetaRuntime.Null
+            m.id + m.tag
+        }
+        .Null => 0u32,
+    }
+}
+
+fn check_arr_elem(in arr: [Runtime; 2], idx: usize) -> u32 {
+    match arr[idx] {
+        .Live(_, id) => id,
+        .Null => 0u32,
+    }
+}
+
+fn call_check(in f: fn() -> bool) -> bool {
+    f()
+}
+
+// Capturing closure forces the native AST emitter path in addition to SSA LIR.
+fn is_live_ast(in self: System) -> bool {
+    call_check(|| {
+        match self.runtime {
+            .Live(_, _) => true,
+            _ => false,
+        }
+    })
+}
+
+fn main() needs Alloc {
+    // 1. Borrowing matches on in self, inout self, nested fields, Option, and closures do not drop live values. Each field drops once on exit.
+    var a1 = CountingAlloc.new(4096usize)
+    with Alloc = inout a1 {
+        var sys = System.{
+            runtime: make_runtime(42u32),
+            inner: Inner.{ runtime: make_runtime(7u32) },
+            opt: Option.Some(make_tracked(9u8)),
+        }
+        var live_hits: u32 = 0u32
+        for _ in 0u32..5u32 {
+            if sys_is_live(in sys) { live_hits = live_hits + 1u32 }
+        }
+        assert(live_hits == 5u32)
+        assert(is_live_inout(inout sys))
+        assert(live_id_guarded(in sys, 42u32) == 42u32)
+        assert(live_id_guarded(in sys, 99u32) == 0u32)
+        assert(is_inner_live(in sys))
+        assert(has_opt(in sys))
+        var ast_hits: u32 = 0u32
+        for _ in 0u32..5u32 {
+            if is_live_ast(in sys) { ast_hits = ast_hits + 1u32 }
+        }
+        assert(ast_hits == 5u32)
+    }
+    assert(a1.alloc_calls == 3usize)
+    assert(a1.free_calls == 3usize)
+    assert(a1.cur_live == 0usize)
+
+    // 2. Local variable borrowed by match stays live and usable, then drops once at scope exit.
+    var a2 = CountingAlloc.new(4096usize)
+    with Alloc = inout a2 {
+        let r = make_runtime(11u32)
+        let id1 = match r {
+            .Live(_, id) => id,
+            .Null => 0u32,
+        }
+        let id2 = match r {
+            .Live(_, id) => id,
+            .Null => 0u32,
+        }
+        assert(id1 == 11u32)
+        assert(id2 == 11u32)
+    }
+    assert(a2.alloc_calls == 1usize)
+    assert(a2.free_calls == 1usize)
+    assert(a2.cur_live == 0usize)
+
+    // 3. Matching an array element leaves it live during the match and drops it once at scope exit.
+    var a3 = CountingAlloc.new(4096usize)
+    with Alloc = inout a3 {
+        let arr: [Runtime; 2] = [make_runtime(21u32), Runtime.Null]
+        assert(check_arr_elem(in arr, 0usize) == 21u32)
+        assert(check_arr_elem(in arr, 0usize) == 21u32)
+        assert(check_arr_elem(in arr, 1usize) == 0u32)
+    }
+    assert(a3.alloc_calls == 1usize)
+    assert(a3.free_calls == 1usize)
+    assert(a3.cur_live == 0usize)
+
+    // 4. Genuine rvalue temporary drops exactly once when match exits.
+    var a4 = CountingAlloc.new(4096usize)
+    with Alloc = inout a4 {
+        let ok = match make_runtime(55u32) {
+            .Live(_, id) => id == 55u32,
+            .Null => false,
+        }
+        assert(ok)
+    }
+    assert(a4.alloc_calls == 1usize)
+    assert(a4.free_calls == 1usize)
+    assert(a4.cur_live == 0usize)
+
+    // 5. Explicit `match move r` consumes and drops exactly once.
+    var a5 = CountingAlloc.new(4096usize)
+    with Alloc = inout a5 {
+        let r = make_runtime(66u32)
+        let ok = match move r {
+            .Live(_, id) => id == 66u32,
+            .Null => false,
+        }
+        assert(ok)
+    }
+    assert(a5.alloc_calls == 1usize)
+    assert(a5.free_calls == 1usize)
+    assert(a5.cur_live == 0usize)
+
+    // 6. Owning match binding non-Copy payload consumes local and drops payload once.
+    var a6 = CountingAlloc.new(4096usize)
+    with Alloc = inout a6 {
+        let r = make_runtime(77u32)
+        let n = match r {
+            .Live(t, id) => u32.trunc(Vec.len(t.buf)) + id,
+            .Null => 0u32,
+        }
+        assert(n == 79u32)
+    }
+    assert(a6.alloc_calls == 1usize)
+    assert(a6.free_calls == 1usize)
+    assert(a6.cur_live == 0usize)
+
+    // 7. Borrowing match on Vec[Runtime][i] and view [Runtime][i] leaves elements live until scope exit.
+    var a7 = CountingAlloc.new(4096usize)
+    with Alloc = inout a7 {
+        var v = Vec.[Runtime].with_capacity(2usize)
+        Vec.push(inout v, make_runtime(31u32))
+        Vec.push(inout v, Runtime.Null)
+        assert(check_vec_elem(in v, 0usize) == 31u32)
+        assert(check_vec_elem(in v, 1usize) == 0u32)
+        let s = Vec.as_slice(v)
+        assert(check_slice_elem(s, 0usize) == 31u32)
+        assert(check_slice_elem(s, 0usize) == 31u32)
+        assert(check_slice_elem(s, 1usize) == 0u32)
+    }
+    assert(a7.alloc_calls == 2usize)
+    assert(a7.free_calls == 2usize)
+    assert(a7.cur_live == 0usize)
+
+    // 8. Borrowing match on a tuple field leaves the tuple element live until scope exit.
+    var a8 = CountingAlloc.new(4096usize)
+    with Alloc = inout a8 {
+        let pair = (make_runtime(33u32), 5u32)
+        let id1 = match pair.0 {
+            .Live(_, id) => id,
+            .Null => 0u32,
+        }
+        let id2 = match pair.0 {
+            .Live(_, id) => id,
+            .Null => 0u32,
+        }
+        assert(id1 == 33u32)
+        assert(id2 == 33u32)
+        assert(pair.1 == 5u32)
+    }
+    assert(a8.alloc_calls == 1usize)
+    assert(a8.free_calls == 1usize)
+    assert(a8.cur_live == 0usize)
+
+    // 9. Borrowing match on an interior-mutable non-Copy enum field on in self leaves it live until scope exit.
+    var a9 = CountingAlloc.new(4096usize)
+    with Alloc = inout a9 {
+        let sync_sys = SyncSys.{
+            rt: SyncRuntime.Live(Atomic.[u32].new(1u32), make_tracked(4u8)),
+        }
+        assert(is_sync_live(in sync_sys))
+        assert(is_sync_live(in sync_sys))
+        assert(is_sync_live(in sync_sys))
+    }
+    assert(a9.alloc_calls == 1usize)
+    assert(a9.free_calls == 1usize)
+    assert(a9.cur_live == 0usize)
+
+    // 10. Mutating inout self inside a MatchBorrow arm body after binding a @flat Copy payload drops the old value once.
+    var a10 = CountingAlloc.new(4096usize)
+    with Alloc = inout a10 {
+        var meta_sys = MetaSys.{
+            rt: MetaRuntime.Live(make_tracked(8u8), Meta.{ id: 40u32, tag: 2u32 }),
+        }
+        assert(take_meta_and_reset(inout meta_sys) == 42u32)
+        assert(take_meta_and_reset(inout meta_sys) == 0u32)
+    }
+    assert(a10.alloc_calls == 1usize)
+    assert(a10.free_calls == 1usize)
+    assert(a10.cur_live == 0usize)
+
+    io.println("match-borrow-ok")
+}
+)stria";
+
+    const auto srcPath = guard.path() / "match_borrow_drop.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kSrc));
+
+    // Bootstrap strict C11 (-Wall -Wextra -Wpedantic -Werror + ASan/UBSan).
+    const auto bootCPath = guard.path() / "match_borrow_boot.c";
+    const ProcResult bootEmit = runCommand({STRIA_BIN_PATH, "emit-c", srcPath.string(), "-o", bootCPath.string()});
+    ASSERT_EQ(bootEmit.exitCode, 0) << "bootstrap emit-c:\n" << bootEmit.stderrText;
+    compileAndVerifyStrictC11(bootCPath, guard.path(), "match_borrow_boot", {}, 0, "match-borrow-ok\n");
+
+    // Multi-module qualified enum variant patterns (`dep.Runtime.Live(...)`) classify borrowing and owning matches
+    // cleanly.
+    const auto modDir = guard.path() / "qual_mod";
+    ASSERT_TRUE(StriaTest::writeTextFile(modDir / "dep.stria", R"stria(module dep
+pub struct Tracked {
+    buf: Vec[u8],
+}
+pub enum Runtime {
+    Live(Tracked, u32),
+    Null,
+}
+pub fn make_runtime(id: u32) -> Runtime needs Alloc {
+    var b = Vec.[u8].with_capacity(4usize)
+    Vec.push(inout b, 1u8)
+    Runtime.Live(Tracked.{ buf: move b }, id)
+}
+)stria"));
+    const auto qualOkPath = modDir / "main_ok.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(qualOkPath, R"stria(module main_ok
+import std/io as io
+import dep as dep
+struct Holder {
+    rt: dep.Runtime,
+}
+fn read_id(in self: Holder) -> u32 {
+    match self.rt {
+        dep.Runtime.Live(_, id) => id,
+        dep.Runtime.Null => 0u32,
+    }
+}
+fn main() needs Alloc {
+    let h = Holder.{ rt: dep.make_runtime(88u32) }
+    assert(read_id(in h) == 88u32)
+    assert(read_id(in h) == 88u32)
+    io.println("qual-ok")
+}
+)stria"));
+    const auto qualBadPath = modDir / "main_bad.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(qualBadPath, R"stria(module main_bad
+import dep as dep
+struct Holder {
+    rt: dep.Runtime,
+}
+fn bad(in self: Holder) -> usize {
+    match self.rt {
+        dep.Runtime.Live(t, _) => Vec.len(t.buf),
+        dep.Runtime.Null => 0usize,
+    }
+}
+)stria"));
+    const ProcResult qualBootRun = runCommand({STRIA_BIN_PATH, "run", qualOkPath.string()});
+    ASSERT_EQ(qualBootRun.exitCode, 0) << "bootstrap qual run:\n" << qualBootRun.stderrText;
+    EXPECT_EQ(qualBootRun.stdoutText, "qual-ok\n");
+    const ProcResult qualBootBad = runCommand({STRIA_BIN_PATH, "check", qualBadPath.string(), "--json"});
+    EXPECT_NE(qualBootBad.exitCode, 0) << qualBootBad.stdoutText;
+    EXPECT_NE(qualBootBad.stdoutText.find("\"code\":\"E_SEMA_PARTIAL_MOVE\""), std::string::npos)
+        << qualBootBad.stdoutText;
+
+#if defined(__linux__) && defined(__x86_64__)
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto stdDir = (std::filesystem::path(STRIA_SOURCE_DIR) / "std").string();
+
+    // Self-hosted strict C11 (-Wall -Wextra -Wpedantic -Werror + ASan/UBSan).
+    const auto selfCPath = guard.path() / "match_borrow_self.c";
+    const ProcResult selfEmit = StriaTest::runCommandWithEnv(
+        {selfHost->native.string(), "emit-c", srcPath.string(), "-o", selfCPath.string()}, {{"STRIA_STD_DIR", stdDir}});
+    ASSERT_EQ(selfEmit.exitCode, 0) << "self-host emit-c:\n" << selfEmit.stderrText;
+    compileAndVerifyStrictC11(selfCPath, guard.path(), "match_borrow_self", {}, 0, "match-borrow-ok\n");
+
+    // Self-hosted multi-module qualified enum variant pattern parity.
+    const ProcResult qualSelfRun = StriaTest::runCommandWithEnv({selfHost->native.string(), "run", qualOkPath.string()},
+                                                                {{"STRIA_STD_DIR", stdDir}});
+    ASSERT_EQ(qualSelfRun.exitCode, 0) << "self-host qual run:\n" << qualSelfRun.stderrText;
+    EXPECT_EQ(qualSelfRun.stdoutText, "qual-ok\n");
+    const ProcResult qualSelfBad = StriaTest::runCommandWithEnv(
+        {selfHost->native.string(), "check", qualBadPath.string(), "--json"}, {{"STRIA_STD_DIR", stdDir}});
+    EXPECT_NE(qualSelfBad.exitCode, 0) << qualSelfBad.stdoutText;
+    EXPECT_NE(qualSelfBad.stdoutText.find("\"code\":\"E_SEMA_PARTIAL_MOVE\""), std::string::npos)
+        << qualSelfBad.stdoutText;
+
+    // Self-hosted native x86-64 ELF64 (LIR + AST) run.
+    const auto natBin = guard.path() / "match_borrow_drop_native";
+    const ProcResult natBuild = StriaTest::runCommandWithEnv(
+        {selfHost->native.string(), "build-native", srcPath.string(), "-o", natBin.string()},
+        {{"PATH", ""}, {"STRIA_STD_DIR", stdDir}});
+    ASSERT_EQ(natBuild.exitCode, 0) << "native build:\n" << natBuild.stderrText;
+
+    const ProcResult natRun = runCommand({natBin.string()});
+    ASSERT_EQ(natRun.exitCode, 0) << "native run:\n" << natRun.stderrText;
+    EXPECT_TRUE(natRun.stderrText.empty()) << natRun.stderrText;
+    EXPECT_EQ(natRun.stdoutText, "match-borrow-ok\n");
+
+    // Verify AArch64 native emission succeeds cleanly on borrowing match over a droppable enum field.
+    constexpr std::string_view kA64Src = R"stria(module match_borrow_a64
+struct Tracked { buf: Vec[u8] }
+enum Runtime { Live(Tracked, u32), Null }
+struct System { runtime: Runtime }
+fn sys_is_live(in self: System) -> bool {
+    match self.runtime {
+        .Live(_, _) => true,
+        _ => false,
+    }
+}
+fn main() -> i32 needs Alloc {
+    let sys = System.{ runtime: Runtime.Live(Tracked.{ buf: Vec.[u8].new() }, 42u32) }
+    if sys_is_live(in sys) { 0 } else { 1 }
+}
+)stria";
+    const auto a64SrcPath = guard.path() / "match_borrow_a64.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(a64SrcPath, kA64Src));
+    const auto a64Bin = guard.path() / "match_borrow_drop_a64";
+    const ProcResult a64Build =
+        StriaTest::runCommandWithEnv({selfHost->native.string(), "build-native", "--target=aarch64-linux-elf",
+                                      a64SrcPath.string(), "-o", a64Bin.string()},
+                                     {{"PATH", ""}, {"STRIA_STD_DIR", stdDir}});
+    ASSERT_EQ(a64Build.exitCode, 0) << "aarch64 build:\n" << a64Build.stderrText;
+
+    // Verify RVSDG query parity and zero DropValue in `sys_is_live`.
+    const ProcResult irBoot = StriaTest::runCommandWithEnv(
+        {STRIA_BIN_PATH, "query", "ir", srcPath.string(), "sys_is_live", "--json"}, {{"STRIA_STD_DIR", stdDir}});
+    const ProcResult irSelf = StriaTest::runCommandWithEnv(
+        {selfHost->native.string(), "query", "ir", srcPath.string(), "sys_is_live", "--json"},
+        {{"STRIA_STD_DIR", stdDir}});
+    ASSERT_EQ(irBoot.exitCode, 0) << irBoot.stderrText;
+    ASSERT_EQ(irSelf.exitCode, 0) << irSelf.stderrText;
+    ASSERT_FALSE(irBoot.stdoutText.empty());
+    EXPECT_NE(irBoot.stdoutText.find("\"sys_is_live\""), std::string::npos) << irBoot.stdoutText;
+    EXPECT_EQ(irBoot.stdoutText, irSelf.stdoutText);
+    EXPECT_EQ(irBoot.stdoutText.find("\"DropValue\""), std::string::npos) << irBoot.stdoutText;
+    EXPECT_EQ(irBoot.stdoutText.find("\"OpaqueExpr\""), std::string::npos) << irBoot.stdoutText;
+#endif
+}
+
 } // namespace
