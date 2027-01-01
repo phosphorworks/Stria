@@ -11,6 +11,7 @@ import emit_native_simd
 import lir
 import rvsdg_native
 import sema
+import sema_model
 import token
 import types
 import x86_64
@@ -576,6 +577,7 @@ fn emit_lir_inst(
     saved_bytes: i32,
     fma_a_slot: i32,
     fma_b_slot: i32,
+    fma_soft_slot: i32,
     call_slice_base_slot: i32,
     utf8_buf_slot: i32,
 ) needs Alloc {
@@ -1463,7 +1465,7 @@ fn emit_lir_inst(
         if is_f32 { x86_64.movss_mx(inout em.cb, x86_64.RBP, fma_b_slot, bx) } else { x86_64.movsd_mx(inout em.cb, x86_64.RBP, fma_b_slot, bx) }
         let cx = load_xmm_operand(inout em, f, s2, is_f32, x86_64.XMM0, saved_bytes)
         if cx != x86_64.XMM0 { x86_64.movaps_xx(inout em.cb, x86_64.XMM0, cx) }
-        emit_native_simd.emit_scalar_float_fma_from_slots(inout em, is_f32, fma_a_slot, fma_b_slot)
+        emit_native_simd.emit_scalar_float_fma_from_slots_with_scratch(inout em, is_f32, fma_a_slot, fma_b_slot, fma_soft_slot)
         store_xmm_dst(inout em, f, dst, is_f32, x86_64.XMM0, saved_bytes)
         return
     }
@@ -2764,11 +2766,14 @@ pub fn emit_lir_function(
     }
     var fma_a_slot: i32 = 0
     var fma_b_slot: i32 = 0
+    var fma_soft_slot: i32 = 0
     if has_fma {
         frame_bytes = emit_native_model.align_up_u32(frame_bytes + 8u32, 8u32)
         fma_a_slot = 0 - i32.trunc(frame_bytes)
         frame_bytes = emit_native_model.align_up_u32(frame_bytes + 8u32, 8u32)
         fma_b_slot = 0 - i32.trunc(frame_bytes)
+        frame_bytes = emit_native_model.align_up_u32(frame_bytes + 72u32, 8u32)
+        fma_soft_slot = 0 - i32.trunc(frame_bytes)
     }
     var utf8_buf_slot: i32 = 0
     if has_utf8_push {
@@ -2904,11 +2909,12 @@ pub fn emit_lir_function(
             let next_i = f.inst_next[usize.from(cur)]
             emit_lir_inst(
                 inout em, f, sr, cur, blk_labels, epilogue_lbl, next_blk, saved_bytes,
-                fma_a_slot, fma_b_slot, call_slice_base_slot, utf8_buf_slot,
+                fma_a_slot, fma_b_slot, fma_soft_slot, call_slice_base_slot, utf8_buf_slot,
             )
             cur = next_i
         }
     }
+    assert(em.cur_frame_bytes == frame_bytes)
 
     // Epilogue restores callee-saved registers and tears down the frame.
     x86_64.bind_label(inout em.cb, epilogue_lbl)
@@ -2928,4 +2934,51 @@ pub fn emit_lir_function(
     x86_64.pop_r(inout em.cb, x86_64.RBP)
     x86_64.ret(inout em.cb)
     x86_64.align_code(inout em.cb, 16u32)
+}
+
+test "emit_lir_function pre-allocates f32 and f64 LI_FFMA software scratch without growing cur_frame_bytes" {
+    let sr = sema_model.make_sema_result(0usize, 0u32)
+    let inline_info = rvsdg_native.InlineAnalysis.{ cands: Vec.[u8].new(), node_costs: Vec.[u32].new() }
+    var em = emit_native_model.new_native_emitter_for_os(sr, inline_info, emit_native_model.TARGET_OS_LINUX)
+    let fn_lbl = x86_64.new_label(inout em.cb)
+    Vec.push(inout em.fn_labels, fn_lbl)
+
+    // Two f64 FMAs and one f32 FMA share one 72-byte pre-allocated scratch slot plus fma_a and fma_b (88 bytes total).
+    var f = lir.new_func(0u32, lir.LIR_RET_DEFAULT)
+    let entry = lir.new_block(inout f, 0u32)
+    Vec.push(inout f.rpo_order, entry)
+
+    let a64 = lir.new_vreg(inout f, lir.VCLASS_XMM, 64u8, false)
+    let b64 = lir.new_vreg(inout f, lir.VCLASS_XMM, 64u8, false)
+    let c64 = lir.new_vreg(inout f, lir.VCLASS_XMM, 64u8, false)
+    let d64 = lir.new_vreg(inout f, lir.VCLASS_XMM, 64u8, false)
+    let e64 = lir.new_vreg(inout f, lir.VCLASS_XMM, 64u8, false)
+    let a32 = lir.new_vreg(inout f, lir.VCLASS_XMM, 32u8, false)
+    let b32 = lir.new_vreg(inout f, lir.VCLASS_XMM, 32u8, false)
+    let c32 = lir.new_vreg(inout f, lir.VCLASS_XMM, 32u8, false)
+    let d32 = lir.new_vreg(inout f, lir.VCLASS_XMM, 32u8, false)
+
+    f.vreg_phys[usize.from(a64)] = x86_64.XMM3
+    f.vreg_phys[usize.from(b64)] = x86_64.XMM4
+    f.vreg_phys[usize.from(c64)] = x86_64.XMM5
+    f.vreg_phys[usize.from(d64)] = x86_64.XMM6
+    f.vreg_phys[usize.from(e64)] = x86_64.XMM7
+    f.vreg_phys[usize.from(a32)] = x86_64.XMM8
+    f.vreg_phys[usize.from(b32)] = x86_64.XMM9
+    f.vreg_phys[usize.from(c32)] = x86_64.XMM10
+    f.vreg_phys[usize.from(d32)] = x86_64.XMM11
+
+    let _ = lir.append_inst(inout f, entry, lir.LI_PARAM_XMM, a64, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_PARAM_XMM, b64, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 1u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_PARAM_XMM, c64, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 2u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_PARAM_XMM, a32, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 3u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_PARAM_XMM, b32, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 4u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_PARAM_XMM, c32, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 5u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_FFMA, d64, a64, b64, c64, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_FFMA, e64, d64, b64, c64, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_FFMA, d32, a32, b32, c32, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_RET, lir.INVALID_VREG, e64, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+
+    emit_lir_function(inout em, inout f, sr)
+    assert(em.cur_frame_bytes == 88u32)
 }
