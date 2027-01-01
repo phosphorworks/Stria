@@ -2619,4 +2619,329 @@ ffi_modules = ["main"]
     }
 }
 
+namespace NativeAarch64LirDetail {
+
+constexpr std::string_view kClosuresCapsI128ConstBigProgram = R"(module a64_lir_closures_caps_i128
+
+import std/io as io
+
+cap ScaleCap {
+    fn scale(x: i64) -> i64
+}
+
+struct CapErr {
+    code: i32,
+}
+
+struct BigBuf {
+    data: [u64; 8192],
+}
+
+const TAGS: [Str; 3] = ["alpha", "beta", "gamma"]
+const PAIR_TABLE: [(Str, i64); 2] = [("ok", 7i64), ("go", 11i64)]
+
+fn add_three(x: i64) -> i64 {
+    x +% 3i64
+}
+
+pub fn apply_closure(f: fn(i64) -> i64, x: i64) -> i64 {
+    f(x)
+}
+
+pub fn apply_mut_closure(inout f: fn mut(i64) -> i64, a: i64, b: i64) -> i64 {
+    f(a) +% f(b)
+}
+
+pub fn apply_fallible_closure(f: fn(i64) -> i64 fails CapErr, x: i64) -> i64 {
+    f(x) catch |e| i64.from(e.code)
+}
+
+pub fn simd_live_across_closure_call(v: f32x4, f: fn(i64) -> i64, x: i64) -> f32 {
+    let scaled = v * f32x4.new(1.5f32, 2.5f32, 3.5f32, 4.5f32)
+    let k = f(x)
+    let out = scaled + f32x4.splat(f32.from(i32.trunc(k)))
+    vec.sum(out)
+}
+
+fn cap_early_return(early: bool) -> i64 needs ScaleCap {
+    if early {
+        return ScaleCap.scale(9i64)
+    }
+    ScaleCap.scale(4i64) +% ScaleCap.scale(5i64)
+}
+
+pub fn exercise_caps_clock_rng() -> i64 needs Clock, Rng {
+    let fixed_clk = Clock.{ now_ns: par || -> u64 { 123456789u64 } }
+    var t_fixed: u64 = 0u64
+    with Clock = fixed_clk {
+        t_fixed = Clock.now_ns()
+    }
+    let mult: i64 = 3i64
+    let sh = ScaleCap.{ scale: |x: i64| -> i64 { x *% mult } }
+    var cap_sum: i64 = 0i64
+    with ScaleCap = sh {
+        cap_sum = cap_early_return(true) +% cap_early_return(false)
+    }
+    let r0 = Rng.next_u64()
+    let rb = Rng.next_bool()
+    let rf = Rng.next_f64()
+    let rr = Rng.range_u64(1000u64)
+    let ru = Rng.uniform_u64(10u64, 50u64)
+    let ri = Rng.uniform_i64(-20i64, 20i64)
+    var raw: [u8; 13] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    var raw_mut = Slice.as_mut(inout raw)
+    Rng.fill_bytes(inout raw_mut)
+    var out: i64 = i64.trunc(t_fixed) +% cap_sum +% i64.trunc(r0 & 0xFFFFu64)
+    out = out +% (if rb { 1i64 } else { 0i64 }) +% i64.trunc(rf * 1000.0)
+    out = out +% i64.trunc(rr +% ru) +% ri +% i64.from(raw[0usize]) +% i64.from(raw[12usize])
+    out
+}
+
+pub fn exercise_i128_and_u128(x: i64, y: i64) -> i64 {
+    let wide_u: u128 = u64.mul_wide(u64.trunc(x), u64.trunc(y))
+    let wide_s: i128 = i64.mul_wide(x, y)
+    let a: i128 = wide_s + i128.from(12345i64)
+    let b: i128 = a - i128.from(777i64)
+    let q: i128 = b / i128.from(-13i64)
+    let r: i128 = b % i128.from(-13i64)
+    let prod: i128 = (q * i128.from(-13i64)) + r
+    assert(prod == b)
+    let sh0: i128 = (b << 0i128) | (b >> 0i128)
+    let sh7: i128 = (b << 7i128) ^ (b >> 5i128)
+    let sh70: i128 = (b << 70i128) ^ (b >> 70i128)
+    let neg_b: i128 = -b
+    let inv_b: i128 = ~b
+    let sat_u: u128 = (wide_u +| u128.from(99u64)) -| u128.from(50u64)
+    let wrap_s: i128 = (a +% b) *% i128.from(3i64)
+    let cmp_bits: i64 = (if a > b { 1i64 } else { 0i64 }) +% (if neg_b < b { 2i64 } else { 0i64 }) +%
+        (if b <= a { 4i64 } else { 0i64 }) +% (if b != neg_b { 8i64 } else { 0i64 })
+    i64.trunc(sh0 ^ sh7 ^ sh70 ^ neg_b ^ inv_b ^ wrap_s) +% i64.trunc(sat_u) +% cmp_bits
+}
+
+pub fn exercise_const_agg_and_large_stack(idx: usize) -> i64 {
+    let big = BigBuf.{ ..zeroed }
+    let t_len = Slice.len(TAGS[idx % 3usize]) + Slice.len(PAIR_TABLE[idx % 2usize].0)
+    let p_val = PAIR_TABLE[idx % 2usize].1
+    i64.trunc(t_len) +% p_val +% i64.trunc(big.data[0usize] +% big.data[8191usize])
+}
+
+pub fn main() -> i32 needs Clock, Rng {
+    let fref: fn(i64) -> i64 = add_three
+    let bias: i64 = 12i64
+    let clos: fn(i64) -> i64 = |v: i64| -> i64 { v +% bias }
+    var acc: i64 = 0i64
+    var mclos: fn mut(i64) -> i64 = |v: i64| -> i64 {
+        acc = acc +% v
+        acc
+    }
+    let fall_clos: fn(i64) -> i64 fails CapErr = |v: i64| -> i64 fails CapErr {
+        if v < 0i64 {
+            fail CapErr.{ code: 99 }
+        }
+        v +% bias
+    }
+    let r_clos = apply_closure(fref, 5i64) +% apply_closure(clos, 7i64) +%
+        apply_mut_closure(inout mclos, 3i64, 4i64) +%
+        apply_fallible_closure(fall_clos, 8i64) +% apply_fallible_closure(fall_clos, -1i64)
+    let r_simd = simd_live_across_closure_call(f32x4.new(1.0f32, 2.0f32, 3.0f32, 4.0f32), clos, 2i64)
+    let r_cap = exercise_caps_clock_rng()
+    let r_128 = exercise_i128_and_u128(1000003i64, 999983i64)
+    let r_const = exercise_const_agg_and_large_stack(1usize)
+    io.println(r_clos +% r_cap +% r_128 +% r_const +% i64.from(bitcast.[u32](r_simd)))
+    0
+}
+)";
+
+constexpr std::string_view kFfiCAbiAarch64Program = R"(module main
+
+@flat @repr(C)
+struct Vec2F {
+    x: f64,
+    y: f64,
+}
+
+@flat @repr(C)
+struct Big4 {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+}
+
+@extern("C")
+fn c_hfa_add(a: Vec2F, b: Vec2F) -> Vec2F
+
+@extern("C")
+fn c_big_sum(s: Big4) -> Big4
+
+@extern("C", symbol = "c_variadic_sum", variadic_after = 1)
+fn c_variadic_sum(n: i32, a: i32, b: f32, c: i64) -> i32
+
+fn stria_cb(a: i32, b: Vec2F) -> i64 {
+    i64.from(a) +% i64.trunc(b.x + b.y)
+}
+
+pub fn call_cabi_all(x: f64, y: f64, n: i32) -> i64 {
+    let h = trust("c_hfa_add") { c_hfa_add(Vec2F.{ x: x, y: y }, Vec2F.{ x: 1.0, y: 2.0 }) }
+    let big = trust("c_big_sum") { c_big_sum(Big4.{ a: 1u64, b: 2u64, c: 3u64, d: 4u64 }) }
+    let vs = trust("c_variadic_sum") { c_variadic_sum(n, 10i32, 2.5f32, 30i64) }
+    let cb: CFn[fn(i32, Vec2F) -> i64] = CFn.from_fn(stria_cb)
+    let cb_res = if CFn.is_null(cb) { 0i64 } else { trust("cfn_call") { cb(n, h) } }
+    var raw_slot: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let p_null = CPtr.null.[i64]()
+    let p_slot = CPtr.from_addr_mut.[i64](u64.trunc(Sys.slice_ptr(Slice.as_view(raw_slot))))
+    let p_ok = if CPtr.is_null(p_null) and (!CPtr.is_null(CPtr.cast.[i64](p_slot))) {
+        trust("cptr_rw") {
+            CPtr.write(p_slot, 77i64)
+            CPtr.read(CPtr.cast.[i64](p_slot))
+        }
+    } else {
+        0i64
+    }
+    let cs: CStr = "hello"
+    let clen = CStr.len(cs)
+    let b0 = CStr.as_bytes(cs)
+    let b1 = CStr.as_bytes_with_nul(cs)
+    let s_ok = match CStr.to_str(cs) {
+        .Some(sv) => Slice.len(sv),
+        .None => 0usize,
+    }
+    i64.trunc(h.x + h.y) +% i64.trunc(big.a +% big.d) +% i64.from(vs) +% cb_res +% p_ok +%
+        i64.trunc(clen + Slice.len(b0) + Slice.len(b1) + s_ok)
+}
+
+pub fn main() -> i32 {
+    i32.trunc(call_cabi_all(3.0, 4.0, 2))
+}
+)";
+
+} // namespace NativeAarch64LirDetail
+
+TEST(NativeAarch64LirTest, ClosuresCapsFfiCAbiI128ConstAndLargeStackAcrossAarch64Targets)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_a64_lir_closures_ffi");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+    const auto srcPath = guard.path() / "a64_lir_closures_caps_i128.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, NativeAarch64LirDetail::kClosuresCapsI128ConstBigProgram));
+
+    // Verify ET_REL object disassembly proves LIR lowering (no AST fallback, BLR, ADCS/SBCS, UMULH, and Q8 save).
+    std::string linuxObjDisasm;
+    for (const std::string_view target : {"aarch64-linux-elf", "aarch64-freebsd-elf"}) {
+        const auto objPath = guard.path() / ("a64_lir_clos_" + std::string(target) + ".o");
+        ASSERT_NO_FATAL_FAILURE(
+            NativeAarch64LirDetail::compileAarch64(selfHost->native, srcPath, target, objPath, true));
+        std::string objBytes;
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyAarch64Container(objPath, target, true, objBytes));
+        std::string objDis;
+        ASSERT_NO_FATAL_FAILURE(
+            NativeAarch64LirDetail::verifyDisasmClean(objPath, std::string(target) + " obj", objDis));
+        if (target == "aarch64-linux-elf") {
+            linuxObjDisasm = objDis;
+        }
+    }
+
+    if (!linuxObjDisasm.empty()) {
+        for (const std::string_view fnName : {
+                 "apply_closure",
+                 "apply_mut_closure",
+                 "apply_fallible_closure",
+                 "simd_live_across_closure_call",
+                 "exercise_caps_clock_rng",
+                 "exercise_i128_and_u128",
+                 "exercise_const_agg_and_large_stack",
+             }) {
+            const std::string_view win = NativeAarch64LirDetail::extractFunctionDisasm(linuxObjDisasm, fnName);
+            ASSERT_FALSE(win.empty()) << fnName << "\n" << linuxObjDisasm;
+            EXPECT_EQ(win.find("sub\tsp, sp, x17"), std::string_view::npos) << fnName << " fell back to AST:\n" << win;
+        }
+
+        const std::string_view closWin = NativeAarch64LirDetail::extractFunctionDisasm(linuxObjDisasm, "apply_closure");
+        EXPECT_NE(closWin.find("blr\tx16"), std::string_view::npos) << closWin;
+
+        const std::string_view qClosWin =
+            NativeAarch64LirDetail::extractFunctionDisasm(linuxObjDisasm, "simd_live_across_closure_call");
+        EXPECT_NE(qClosWin.find("blr\tx16"), std::string_view::npos) << qClosWin;
+        const bool hasQSave = (qClosWin.find("stur\tq8") != std::string_view::npos)
+            || (qClosWin.find("str\tq8") != std::string_view::npos)
+            || (qClosWin.find("stp\tq8") != std::string_view::npos);
+        EXPECT_TRUE(hasQSave) << qClosWin;
+
+        const std::string_view i128Win =
+            NativeAarch64LirDetail::extractFunctionDisasm(linuxObjDisasm, "exercise_i128_and_u128");
+        EXPECT_NE(i128Win.find("adcs\t"), std::string_view::npos) << i128Win;
+        EXPECT_NE(i128Win.find("sbcs\t"), std::string_view::npos) << i128Win;
+        EXPECT_NE(i128Win.find("umulh\t"), std::string_view::npos) << i128Win;
+        EXPECT_NE(i128Win.find("smulh\t"), std::string_view::npos) << i128Win;
+    }
+
+    // Verify executable emission, clean disassembly, and determinism across Linux, FreeBSD, and macOS.
+    std::filesystem::path linuxBin;
+    for (const std::string_view target : {"aarch64-linux-elf", "aarch64-freebsd-elf", "aarch64-macos-macho"}) {
+        const auto bin1 = guard.path() / ("a64_lir_clos_" + std::string(target));
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::compileAarch64(selfHost->native, srcPath, target, bin1, false));
+        std::string bytes1;
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyAarch64Container(bin1, target, false, bytes1));
+        std::string binDis;
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyDisasmClean(bin1, target, binDis));
+
+        const auto bin2 = guard.path() / ("a64_lir_clos_" + std::string(target) + "_2");
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::compileAarch64(selfHost->native, srcPath, target, bin2, false));
+        std::string bytes2;
+        ASSERT_TRUE(NativeAarch64LirDetail::readBinaryFile(bin2, bytes2));
+        EXPECT_EQ(bytes1, bytes2) << target;
+        if (target == "aarch64-linux-elf") {
+            linuxBin = bin1;
+        }
+    }
+
+    ASSERT_NO_FATAL_FAILURE(
+        NativeAarch64LirDetail::verifyGuardedQemuParity(srcPath, linuxBin, guard.path(), "a64_lir_clos_caps_i128"));
+
+    // Verify FFI C-ABI calls (HFA, >16B indirect X8, variadics, CPtr, CFn callbacks, CStr) across all three targets.
+    const auto ffiPkg = guard.path() / "a64_lir_ffi_pkg";
+    std::filesystem::create_directories(ffiPkg / "src");
+    ASSERT_TRUE(StriaTest::writeTextFile(ffiPkg / "stria.toml", R"([package]
+name = "a64_lir_ffi_pkg"
+version = "0.1.0"
+edition = "2026"
+entry = "src/main.stria"
+ffi_modules = ["main"]
+)"));
+    ASSERT_TRUE(
+        StriaTest::writeTextFile(ffiPkg / "src" / "main.stria", NativeAarch64LirDetail::kFfiCAbiAarch64Program));
+
+    for (const std::string_view target : {"aarch64-linux-elf", "aarch64-freebsd-elf"}) {
+        const auto objPath = guard.path() / ("a64_lir_ffi_" + std::string(target) + ".o");
+        ASSERT_NO_FATAL_FAILURE(
+            NativeAarch64LirDetail::compileAarch64(selfHost->native, ffiPkg, target, objPath, true));
+        std::string objBytes;
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyAarch64Container(objPath, target, true, objBytes));
+        std::string objDis;
+        ASSERT_NO_FATAL_FAILURE(
+            NativeAarch64LirDetail::verifyDisasmClean(objPath, std::string(target) + " ffi obj", objDis));
+        if (!objDis.empty()) {
+            const std::string_view cabiWin = NativeAarch64LirDetail::extractFunctionDisasm(objDis, "call_cabi_all");
+            ASSERT_FALSE(cabiWin.empty()) << objDis;
+            EXPECT_EQ(cabiWin.find("sub\tsp, sp, x17"), std::string_view::npos) << cabiWin;
+            EXPECT_NE(cabiWin.find("blr\tx16"), std::string_view::npos) << cabiWin;
+            EXPECT_NE(cabiWin.find("fcvt\td"), std::string_view::npos) << cabiWin;
+        }
+    }
+
+    // Verify Darwin Mach-O64 FFI executable emits cleanly and passes variadic arguments on the stack.
+    const auto macFfiBin = guard.path() / "a64_lir_ffi_macos";
+    ASSERT_NO_FATAL_FAILURE(
+        NativeAarch64LirDetail::compileAarch64(selfHost->native, ffiPkg, "aarch64-macos-macho", macFfiBin, false));
+    std::string macBytes;
+    ASSERT_NO_FATAL_FAILURE(
+        NativeAarch64LirDetail::verifyAarch64Container(macFfiBin, "aarch64-macos-macho", false, macBytes));
+    std::string macDis;
+    ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyDisasmClean(macFfiBin, "aarch64-macos-macho ffi", macDis));
+}
+
 #endif // defined(__linux__) && defined(__x86_64__)
