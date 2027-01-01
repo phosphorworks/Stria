@@ -3293,9 +3293,8 @@ TEST(NativeAarch64LirTest, ConcurrencyMatricesAutoVecShaderDispatchAndSretStrEqA
             NativeAarch64LirDetail::extractFunctionDisasm(linuxObjDisasm, "exercise_scope_and_threads");
         EXPECT_NE(concWin.find("stlr\t"), std::string_view::npos) << concWin;
         EXPECT_NE(concWin.find("ldar\t"), std::string_view::npos) << concWin;
-        // Verify direct lambda f32x2 (STUR D0) and f32x3 (3x32-bit lane store from V0) return handling.
-        EXPECT_NE(concWin.find("stur\td0,"), std::string_view::npos) << concWin;
-        EXPECT_NE(concWin.find("v0.s[1]"), std::string_view::npos) << concWin;
+        // Verify lambdas returning f32x2 and f32x3 use the unified LIR sret ABI (x8).
+        EXPECT_NE(concWin.find("add\tx8,"), std::string_view::npos) << concWin;
 
         const std::string_view matWin =
             NativeAarch64LirDetail::extractFunctionDisasm(linuxObjDisasm, "exercise_matrices_and_subsimd");
