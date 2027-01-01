@@ -1263,4 +1263,381 @@ fn main(args: view [Str]) needs Alloc {
 #endif
 }
 
+TEST(EmitCTest, FallibleNeverCatchAndTryParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_never_catch");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    constexpr const char* kSrc = R"stria(module never_catch_test
+
+enum ErrA { A1 }
+enum ErrB { B1 }
+
+type DistinctCode = distinct u32
+
+cap FailCap {
+    fn fail_cap(code: u32) -> Never fails u32
+}
+
+fn always_fail_u32(code: u32) -> Never fails u32 {
+    fail code
+}
+
+fn always_fail_cap_u32(code: u32) -> Never fails u32 {
+    fail code
+}
+
+fn always_fail_str(tag: Str) -> Never needs Alloc fails String {
+    fail String.from_str(tag)
+}
+
+fn always_fail_a() -> Never fails ErrA {
+    fail ErrA.A1
+}
+
+fn maybe_fail_distinct(do_fail: bool, c: u32) -> DistinctCode fails u32 {
+    if do_fail {
+        fail c
+    }
+    DistinctCode.new(c +% 10u32)
+}
+
+fn catch_value_u32(c: u32) -> u32 {
+    let v: u32 = always_fail_u32(c) catch |e| {
+        e +% 1u32
+    }
+    v
+}
+
+fn catch_bare_expr(c: u32) -> u32 {
+    always_fail_u32(c) catch |e| e +% 7u32
+}
+
+fn catch_with_trace(c: u32) -> u32 {
+    var mark: u32 = 0x5a5a5a5au32
+    let res: u32 = always_fail_u32(c) catch |e, trace| {
+        if ErrorTrace.len(trace) > 0usize { e +% 1u32 } else { e }
+    }
+    mark = mark ^ 0x6b6b6b6bu32
+    if mark == 0u32 { 0u32 } else { res }
+}
+
+fn catch_value_owning(c: u32) -> String needs Alloc {
+    always_fail_u32(c) catch |e| {
+        String.fmt("err={}", e)
+    }
+}
+
+fn catch_lir_string(c: u32) -> String needs Alloc {
+    always_fail_u32(c) catch |_| {
+        String.from_str("lir-str")
+    }
+}
+
+fn catch_move_err_bare() -> String needs Alloc {
+    always_fail_str("delta") catch |e| e
+}
+
+fn catch_move_err_block() -> String needs Alloc {
+    always_fail_str("epsilon") catch |e| {
+        e
+    }
+}
+
+fn catch_owning_err_named() -> usize needs Alloc {
+    always_fail_str("alpha") catch |e| {
+        String.len(e)
+    }
+}
+
+fn catch_owning_err_discard() -> usize needs Alloc {
+    always_fail_str("beta") catch |_| {
+        77usize
+    }
+}
+
+fn catch_return_stmt(c: u32) -> u32 {
+    always_fail_u32(c) catch |e| {
+        return e +% 5u32
+    }
+}
+
+fn catch_return_val(c: u32) -> u32 {
+    let x: u32 = always_fail_u32(c) catch |e| {
+        return e +% 6u32
+    }
+    x +% 100u32
+}
+
+fn catch_owning_err_return() -> usize needs Alloc {
+    always_fail_str("gamma") catch |e| {
+        return String.len(e) + 10usize
+    }
+}
+
+fn catch_refail(c: u32) -> Never fails u32 {
+    always_fail_u32(c) catch |e| {
+        fail e +% 3u32
+    }
+}
+
+fn catch_break(c: u32) -> u32 {
+    var out: u32 = 0u32
+    loop {
+        always_fail_u32(c) catch |e| {
+            out = e +% 2u32
+            break
+        }
+    }
+    out
+}
+
+fn catch_discard(c: u32) -> u32 {
+    var side: u32 = 0u32
+    always_fail_u32(c) catch |e| {
+        side = e +% 4u32
+    }
+    side
+}
+
+fn catch_in_if(flag: bool) -> u32 {
+    if flag {
+        always_fail_u32(31u32) catch |e| e
+    } else {
+        32u32
+    }
+}
+
+fn catch_in_match(tag: u32) -> u32 {
+    match tag {
+        0u32 => always_fail_u32(41u32) catch |e| e,
+        _ => 42u32,
+    }
+}
+
+fn catch_in_defer(inout acc: u32) {
+    defer {
+        always_fail_u32(51u32) catch |e| {
+            acc = acc +% e
+        }
+    }
+}
+
+fn catch_distinct_lhs(do_fail: bool, c: u32) -> u32 {
+    let d: DistinctCode = maybe_fail_distinct(do_fail, c) catch |e| DistinctCode.new(e +% 1u32)
+    DistinctCode.raw(d)
+}
+
+fn try_never_tail(c: u32, inout log_acc: u32) -> Never fails u32 {
+    var tag: u32 = 0x13572460u32
+    tag = tag +% 8u32
+    errdefer {
+        log_acc = log_acc +% 100u32
+    }
+    always_fail_u32(c +% tag)?
+}
+
+fn try_never_in_val_fn(c: u32) -> u32 fails u32 {
+    var tag: u32 = 0x24681350u32
+    tag = tag +% 7u32
+    let v: u32 = always_fail_u32(c +% tag)?
+    v +% 999u32
+}
+
+fn try_never_widen() -> Never fails ErrA | ErrB {
+    always_fail_a()?
+}
+
+fn try_never_in_if(do_fail: bool, c: u32) -> u32 fails u32 {
+    var tag: u32 = 0x35792460u32
+    tag = tag +% 6u32
+    if do_fail {
+        always_fail_u32(c +% tag)?
+    } else {
+        5u32
+    }
+}
+
+fn closure_never_catch(c: u32) -> u32 {
+    let base: u32 = 30u32
+    let f = |x: u32| -> Never fails u32 { fail x +% base }
+    f(c) catch |e| {
+        e +% 1u32
+    }
+}
+
+fn closure_never_catch_owning(c: u32) -> String needs Alloc {
+    let base: u32 = 40u32
+    let f = |x: u32| -> Never fails u32 { fail x +% base }
+    f(c) catch |e| {
+        String.fmt("cls={}", e)
+    }
+}
+
+fn cap_never_catch(c: u32) -> String needs Alloc, FailCap {
+    FailCap.fail_cap(c) catch |e| {
+        String.fmt("cap={}", e)
+    }
+}
+
+fn main() needs Alloc {
+    let owned = catch_value_owning(7u32)
+    let lir_str = catch_lir_string(3u32)
+    let moved_bare = catch_move_err_bare()
+    let moved_blk = catch_move_err_block()
+    let cls_owned = closure_never_catch_owning(6u32)
+    var cap_owned = String.new()
+    with FailCap = FailCap.{ fail_cap: always_fail_cap_u32 } {
+        cap_owned = cap_never_catch(55u32)
+    }
+    let refail_v = catch_refail(10u32) catch |e| { e }
+    var acc: u32 = 0u32
+    let try_tail_v = try_never_tail(11u32, inout acc) catch |e| { e }
+    let try_val_v = try_never_in_val_fn(12u32) catch |e| { e }
+    let widen_v: u32 = try_never_widen() catch |e| match e {
+        ErrA(_) => 91u32,
+        ErrB(_) => 92u32,
+    }
+    let if_fail_v = try_never_in_if(true, 77u32) catch |e| e
+    let if_ok_v = try_never_in_if(false, 77u32) catch |e| e
+    var defer_acc: u32 = 0u32
+    catch_in_defer(inout defer_acc)
+
+    io.println(catch_value_u32(42u32))
+    io.println(catch_bare_expr(10u32))
+    io.println(catch_with_trace(19u32))
+    io.println(String.as_str(owned))
+    io.println(String.as_str(lir_str))
+    io.println(String.as_str(moved_bare))
+    io.println(String.as_str(moved_blk))
+    io.println(String.as_str(cls_owned))
+    io.println(String.as_str(cap_owned))
+    io.println(catch_owning_err_named())
+    io.println(catch_owning_err_discard())
+    io.println(catch_return_stmt(10u32))
+    io.println(catch_return_val(10u32))
+    io.println(catch_owning_err_return())
+    io.println(refail_v)
+    io.println(catch_break(20u32))
+    io.println(catch_discard(9u32))
+    io.println(catch_in_if(true))
+    io.println(catch_in_if(false))
+    io.println(catch_in_match(0u32))
+    io.println(catch_in_match(1u32))
+    io.println(defer_acc)
+    io.println(catch_distinct_lhs(true, 60u32))
+    io.println(catch_distinct_lhs(false, 60u32))
+    io.println(try_tail_v)
+    io.println(acc)
+    io.println(try_val_v)
+    io.println(widen_v)
+    io.println(if_fail_v)
+    io.println(if_ok_v)
+    io.println(closure_never_catch(8u32))
+}
+)stria";
+
+    const auto srcPath = guard.path() / "never_catch.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kSrc));
+    constexpr std::string_view kExpectedC11Stdout =
+        "43\n17\n20\nerr=7\nlir-str\ndelta\nepsilon\ncls=46\ncap="
+        "55\n5\n77\n15\n16\n15\n13\n22\n13\n31\n32\n41\n42\n51\n"
+        "61\n70\n324478067\n100\n610800483\n91\n897131699\n5\n39\n";
+
+    auto verifyCompiler = [&](const std::string& striaBin, const std::string& tag) {
+        const auto cFile = guard.path() / (tag + "_never_catch.c");
+        const ProcResult emitRes = runCommand({striaBin, "emit-c", srcPath.string(), "-o", cFile.string()});
+        ASSERT_EQ(emitRes.exitCode, 0) << tag << " emit-c:\n" << emitRes.stderrText;
+        EXPECT_TRUE(emitRes.stderrText.empty()) << tag << " emit-c:\n" << emitRes.stderrText;
+
+        const std::string cSrc = readWholeTextFile(cFile);
+        ASSERT_FALSE(cSrc.empty()) << tag;
+
+        const std::string catchValBody = findFunctionBody(cSrc, "fn_catch_value_u32(");
+        const std::string tryTailBody = findFunctionBody(cSrc, "fn_try_never_tail(");
+        ASSERT_FALSE(catchValBody.empty()) << tag;
+        ASSERT_FALSE(tryTailBody.empty()) << tag;
+        EXPECT_NE(catchValBody.find("stria_trap(\"unreachable\")"), std::string::npos) << tag << ":\n" << catchValBody;
+        EXPECT_NE(tryTailBody.find("stria_trap(\"unreachable\")"), std::string::npos) << tag << ":\n" << tryTailBody;
+
+        ASSERT_NO_FATAL_FAILURE(compileAndVerifyStrictC11(cFile, guard.path(), tag, {}, 0, kExpectedC11Stdout));
+    };
+
+    ASSERT_NO_FATAL_FAILURE(verifyCompiler(STRIA_BIN_PATH, "bootstrap"));
+
+    // Verify bare catch handler consumes affine locals in both bootstrap and self-hosted sema.
+    const auto uamPath = guard.path() / "catch_uam.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(uamPath, R"stria(module catch_uam_test
+
+fn always_fail() -> Never fails u32 {
+    fail 1u32
+}
+
+fn bad() -> String needs Alloc {
+    let s = String.from_str("hi")
+    let out = always_fail() catch |_| s
+    let _ = String.len(s)
+    out
+}
+
+fn main() needs Alloc {
+    let _ = bad()
+}
+)stria"));
+
+    const ProcResult bootUam = runCommand({STRIA_BIN_PATH, "check", uamPath.string()});
+    EXPECT_NE(bootUam.exitCode, 0);
+    EXPECT_NE(bootUam.stderrText.find("E_SEMA_USE_AFTER_MOVE"), std::string::npos) << bootUam.stderrText;
+
+#if defined(__linux__) && defined(__x86_64__)
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    ASSERT_NO_FATAL_FAILURE(verifyCompiler(selfHost->native.string(), "selfhost"));
+
+    const ProcResult selfUam = runCommand({selfHost->native.string(), "check", uamPath.string()});
+    EXPECT_NE(selfUam.exitCode, 0);
+    EXPECT_NE(selfUam.stderrText.find("E_SEMA_USE_AFTER_MOVE"), std::string::npos) << selfUam.stderrText;
+
+    const auto natBin = guard.path() / "never_catch_native";
+    const auto stdDir = (std::filesystem::path(STRIA_SOURCE_DIR) / "std").string();
+    const ProcResult natBuild = StriaTest::runCommandWithEnv(
+        {selfHost->native.string(), "build-native", srcPath.string(), "-o", natBin.string()},
+        {{"PATH", ""}, {"STRIA_STD_DIR", stdDir}});
+    ASSERT_EQ(natBuild.exitCode, 0) << "native build:\n" << natBuild.stderrText;
+
+    const ProcResult natRun = runCommand({natBin.string()});
+    ASSERT_EQ(natRun.exitCode, 0) << "native run:\n" << natRun.stderrText;
+    EXPECT_TRUE(natRun.stderrText.empty()) << natRun.stderrText;
+    // The native ELF64 backend leaves ErrorTrace empty, so catch_with_trace prints 19 instead of 20.
+    constexpr std::string_view kExpectedNativeStdout =
+        "43\n17\n19\nerr=7\nlir-str\ndelta\nepsilon\ncls=46\ncap="
+        "55\n5\n77\n15\n16\n15\n13\n22\n13\n31\n32\n41\n42\n51\n"
+        "61\n70\n324478067\n100\n610800483\n91\n897131699\n5\n39\n";
+    EXPECT_EQ(natRun.stdoutText, kExpectedNativeStdout);
+
+    // Verify that Mem2Reg folds the mutable tags in all three Never-try functions through LIR lowering.
+    if (StriaTest::hasExecutableInPath("objdump")) {
+        const ProcResult disRes = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
+                                              "--adjust-vma=0x400000", natBin.string()});
+        ASSERT_EQ(disRes.exitCode, 0) << disRes.stderrText;
+        const std::string_view dis = disRes.stdoutText;
+        EXPECT_NE(dis.find("0x13572468"), std::string_view::npos) << "try_never_tail did not lower via LIR";
+        EXPECT_EQ(dis.find("0x13572460"), std::string_view::npos) << "unfolded try_never_tail probe remained";
+        EXPECT_NE(dis.find("0x24681357"), std::string_view::npos) << "try_never_in_val_fn did not lower via LIR";
+        EXPECT_EQ(dis.find("0x24681350"), std::string_view::npos) << "unfolded try_never_in_val_fn probe remained";
+        EXPECT_NE(dis.find("0x35792466"), std::string_view::npos) << "try_never_in_if did not lower via LIR";
+        EXPECT_EQ(dis.find("0x35792460"), std::string_view::npos) << "unfolded try_never_in_if probe remained";
+
+        const size_t startPos = dis.find("0x5a5a5a5a");
+        ASSERT_NE(startPos, std::string_view::npos) << "missing catch_with_trace start sentinel";
+        const size_t endPos = dis.find("0x6b6b6b6b", startPos);
+        ASSERT_NE(endPos, std::string_view::npos) << "missing catch_with_trace end sentinel";
+        const std::string_view catchWin = dis.substr(startPos, endPos - startPos);
+        EXPECT_NE(catchWin.find("\tud2"), std::string_view::npos) << "missing ud2 in catch_with_trace:\n" << catchWin;
+    }
+#endif
+}
+
 } // namespace

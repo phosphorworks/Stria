@@ -4118,7 +4118,9 @@ private:
         m_cb.bLabel(m_epilogueLabel);
 
         m_cb.bindLabel(okLbl);
-        if (!isUnitOrNever(ty)) {
+        if (unwrapDistinct(ty) == kNeverType) {
+            m_cb.brk0();
+        } else if (!isUnitOrNever(ty)) {
             m_cb.computeFpAddr(kX16, resPtrSlot);
             m_cb.ldr64(kX16, kX16, 0U);
             emitAddConst(kX16, calleeErrOff);
@@ -4155,7 +4157,9 @@ private:
 
         // Ok path.
         const uint32_t poff = resultPayloadOffset(okTy, ci.errType);
-        if (hasVal) {
+        if (okTy == kNeverType) {
+            m_cb.brk0();
+        } else if (hasVal) {
             m_cb.computeFpAddr(kX16, resPtrSlot);
             m_cb.ldr64(kX9, kX16, 0U);
             emitAddConst(kX9, poff);

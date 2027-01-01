@@ -2765,6 +2765,9 @@ private:
             }
             const RvsdgNodeId tn = m_graph.addNode(region, RvsdgOp::Try, ty, sp, id, {m_state, iv}, 0, errTy, 0, 0);
             m_state = tn;
+            if (ty == kNeverType) {
+                m_graph.regionTerminates[region] = 1;
+            }
             return tn;
         }
         case NodeKind::CatchExpr: {
@@ -2809,6 +2812,9 @@ private:
                                 static_cast<uint64_t>(ci.errType), catchReg, ci.errLocalId, 0);
             m_graph.regionOwnerNodes[catchReg] = catchNode;
             m_state = catchNode;
+            if (ty == kNeverType) {
+                m_graph.regionTerminates[region] = 1;
+            }
             return catchNode;
         }
         case NodeKind::MatchExpr:

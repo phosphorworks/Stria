@@ -13758,7 +13758,7 @@ private:
                 return emitMoveOrExpr(inner, out, ind);
             }
             const std::string resVal = emitExpr(inner, out, ind);
-            if (resVal.empty() || m_sema.nodeTypes[inner] == kNeverType) {
+            if (resVal.empty()) {
                 return {};
             }
             const std::string resTmp = freshTmp();
@@ -13779,7 +13779,12 @@ private:
             out << "return " << outRes << ";\n";
             indent(out, ind);
             out << "}\n";
-            if (ty == kUnitType || ty == kNeverType) {
+            if (ty == kNeverType) {
+                indent(out, ind);
+                out << "stria_trap(\"unreachable\");\n";
+                return {};
+            }
+            if (ty == kUnitType) {
                 return "((stria_unit){0})";
             }
             return "(" + resTmp + ".u.ok)";
@@ -13794,7 +13799,7 @@ private:
             indent(out, ind);
             out << "size_t " << wmTmp << " = stria_trace_mark();\n";
             const std::string callVal = emitExpr(lhs, out, ind);
-            if (callVal.empty() || okTy == kNeverType) {
+            if (callVal.empty()) {
                 indent(out, ind);
                 out << "stria_trace_reset(" << wmTmp << ");\n";
                 return {};
@@ -13806,13 +13811,16 @@ private:
             if (hasVal) {
                 outVal = freshTmp();
                 indent(out, ind);
-                out << cType(ty) << " " << outVal << ";\n";
+                out << cType(ty) << " " << outVal << " = {0};\n";
             }
             indent(out, ind);
             out << "if (!" << resTmp << ".is_err) {\n";
             indent(out, ind + 1);
             out << "stria_trace_reset(" << wmTmp << ");\n";
-            if (hasVal) {
+            if (okTy == kNeverType) {
+                indent(out, ind + 1);
+                out << "stria_trap(\"unreachable\");\n";
+            } else if (hasVal) {
                 indent(out, ind + 1);
                 out << outVal << " = " << resTmp << ".u.ok;\n";
             }
@@ -13857,6 +13865,9 @@ private:
                 RangeDetail::invalidateMutatedInBlock(m_range, m_ast, m_sema, handler, hasClosuresCatch);
             } else {
                 RangeDetail::invalidateMutatedInExpr(m_range, m_ast, m_sema, handler, hasClosuresCatch);
+            }
+            if (ty == kNeverType) {
+                return {};
             }
             return hasVal ? outVal : "((stria_unit){0})";
         }
