@@ -288,6 +288,7 @@ pub const IFLAG_SAT: u8 = 32u8
 pub const IFLAG_FLOAT: u8 = 64u8
 pub const IFLAG_IMMUTABLE: u8 = 128u8
 pub const IFLAG_RODATA_STR: u8 = 128u8
+pub const IFLAG_RODATA_TABLE: u8 = 64u8
 
 // Virtual register width sentinel for 256-bit AVX2 YMM registers (32 bytes).
 pub const VWIDTH_256: u8 = 255u8
@@ -587,6 +588,12 @@ pub struct LirFunc {
     // Decoded string literal pool for LI_RODATA_ADDR with IFLAG_RODATA_STR.
     str_lit_pool: Vec[String],
 
+    // Constant lookup table byte pool for LI_RODATA_ADDR with IFLAG_RODATA_TABLE.
+    rodata_table_bytes: Vec[u8],
+    rodata_table_starts: Vec[u32],
+    rodata_table_lens: Vec[u32],
+    rodata_table_aligns: Vec[u32],
+
     // Auto-vectorized loop metadata table indexed by LI_VEC_FOR_CORE inst_imm.
     vec_for_infos: Vec[LirVecForInfo],
 
@@ -660,6 +667,10 @@ pub fn new_func(fn_idx: u32, ret_abi: u8) -> LirFunc needs Alloc {
         stack_alloc_aligns: Vec.[u32].new(),
         stack_alloc_offsets: Vec.[i32].new(),
         str_lit_pool: Vec.[String].new(),
+        rodata_table_bytes: Vec.[u8].new(),
+        rodata_table_starts: Vec.[u32].new(),
+        rodata_table_lens: Vec.[u32].new(),
+        rodata_table_aligns: Vec.[u32].new(),
         vec_for_infos: Vec.[LirVecForInfo].new(),
         dbg_var_lids: Vec.[u32].new(),
         dbg_var_slots: Vec.[u32].new(),
@@ -700,6 +711,22 @@ pub fn inst_count(in f: LirFunc) -> usize {
 pub fn add_str_lit(inout f: LirFunc, s: String) -> u32 needs Alloc {
     let id = u32.trunc(Vec.len(f.str_lit_pool))
     Vec.push(inout f.str_lit_pool, move s)
+    id
+}
+
+pub fn add_rodata_table(inout f: LirFunc, bytes: view [u8], align: u32) -> u32 needs Alloc {
+    add_rodata_table_range(inout f, bytes, 0usize, Slice.len(bytes), align)
+}
+
+pub fn add_rodata_table_range(inout f: LirFunc, bytes: view [u8], start: usize, len: usize, align: u32) -> u32 needs Alloc {
+    let id = u32.trunc(Vec.len(f.rodata_table_starts))
+    let dst_start = u32.trunc(Vec.len(f.rodata_table_bytes))
+    for i in 0usize..len {
+        Vec.push(inout f.rodata_table_bytes, bytes[start + i])
+    }
+    Vec.push(inout f.rodata_table_starts, dst_start)
+    Vec.push(inout f.rodata_table_lens, u32.trunc(len))
+    Vec.push(inout f.rodata_table_aligns, if align == 0u32 { 1u32 } else { align })
     id
 }
 
@@ -1512,6 +1539,17 @@ fn verify_regclass_inst(in f: LirFunc, ii: usize) -> bool {
         if (dst == INVALID_VREG) or (f.vreg_class[usize.from(dst)] != VCLASS_GP) { return false }
         if (f.inst_flags[ii] & IFLAG_RODATA_STR) != 0u8 {
             return usize.from(f.inst_aux[ii]) < Vec.len(f.str_lit_pool)
+        }
+        if (f.inst_flags[ii] & IFLAG_RODATA_TABLE) != 0u8 {
+            let tid = usize.from(f.inst_aux[ii])
+            if tid >= Vec.len(f.rodata_table_starts) { return false }
+            let st = usize.from(f.rodata_table_starts[tid])
+            let ln = usize.from(f.rodata_table_lens[tid])
+            let al = f.rodata_table_aligns[tid]
+            if (al != 1u32) and (al != 2u32) and (al != 4u32) and (al != 8u32) and (al != 16u32) {
+                return false
+            }
+            return (st <= Vec.len(f.rodata_table_bytes)) and (ln <= (Vec.len(f.rodata_table_bytes) - st))
         }
         return true
     }
@@ -2859,4 +2897,30 @@ test "verify_lir validates sys, numeric, slice, mem, io, and tailcall ops" {
     // Reject missing dst on SLOP_COPY.
     f.inst_dst[usize.from(sl_i)] = INVALID_VREG
     assert(!verify_lir(f))
+}
+
+test "lir verifies IFLAG_RODATA_TABLE pool entries and rejects malformed metadata" {
+    var f = new_func(0u32, LIR_RET_DEFAULT)
+    let entry = new_block(inout f, 0u32)
+    let raw: [u8; 8] = [10u8, 0u8, 0u8, 0u8, 20u8, 0u8, 0u8, 0u8]
+    let tid = add_rodata_table(inout f, Slice.as_view(raw), 4u32)
+    let tid2 = add_rodata_table_range(inout f, Slice.as_view(raw), 4usize, 4usize, 4u32)
+    assert(tid == 0u32)
+    assert(tid2 == 1u32)
+    let vp = new_vreg(inout f, VCLASS_GP, 64u8, false)
+    let ri = append_inst(inout f, entry, LI_RODATA_ADDR, vp, INVALID_VREG, INVALID_VREG, INVALID_VREG, 0u64, tid, IFLAG_RODATA_TABLE)
+    let _ = append_inst(inout f, entry, LI_RET, INVALID_VREG, vp, INVALID_VREG, INVALID_VREG, 0u64, 0u32, 0u8)
+    assert(verify_lir(f))
+
+    // Reject out-of-bounds table index.
+    f.inst_aux[usize.from(ri)] = 9u32
+    assert(!verify_lir(f))
+    f.inst_aux[usize.from(ri)] = tid
+    assert(verify_lir(f))
+
+    // Reject invalid alignment.
+    f.rodata_table_aligns[usize.from(tid)] = 3u32
+    assert(!verify_lir(f))
+    f.rodata_table_aligns[usize.from(tid)] = 4u32
+    assert(verify_lir(f))
 }

@@ -10061,6 +10061,372 @@ fn main() -> i32 {
     EXPECT_NE(bBad.stderrText.find("E_EMIT_NATIVE"), std::string::npos) << bBad.stderrText;
 }
 
+TEST(NativeLirBackendTest, MatchFoldingJumpTableBranchFusionAndHeapScalarizeParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_lir_match_branch_heap");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const std::string stdDir = (std::filesystem::path(STRIA_SOURCE_DIR) / "std").string();
+    const auto srcPath = guard.path() / "match_branch_heap.stria";
+    const auto cBin = guard.path() / "match_branch_heap_c11";
+    const auto natBin = guard.path() / "match_branch_heap_nat";
+    const auto dbgBin = guard.path() / "match_branch_heap_dbg";
+
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, R"stria(module match_branch_heap
+
+enum Kind {
+    K0, K1, K2, K3, K4, K5, K6, K7,
+    K8, K9, K10, K11, K12, K13, K14, K15,
+    K16, K17, K18, K19, K20, K21, K22, K23,
+    K24, K25, K26, K27, K28, K29, K30, K31,
+    K32, K33, K34, K35, K36, K37, K38, K39,
+    K40, K41, K42, K43, K44, K45, K46, K47,
+    K48, K49, K50, K51, K52, K53, K54, K55,
+    K56, K57, K58, K59, K60, K61, K62, K63,
+    K64, K65, K66, K67, K68, K69, K70, K71,
+}
+
+fn kind_id(k: Kind) -> i32 {
+    match k {
+        .K0 => 0, .K1 => 1, .K2 => 2, .K3 => 3, .K4 => 4, .K5 => 5, .K6 => 6, .K7 => 7,
+        .K8 => 8, .K9 => 9, .K10 => 10, .K11 => 11, .K12 => 12, .K13 => 13, .K14 => 14, .K15 => 15,
+        .K16 => 16, .K17 => 17, .K18 => 18, .K19 => 19, .K20 => 20, .K21 => 21, .K22 => 22, .K23 => 23,
+        .K24 => 24, .K25 => 25, .K26 => 26, .K27 => 27, .K28 => 28, .K29 => 29, .K30 => 30, .K31 => 31,
+        .K32 => 32, .K33 => 33, .K34 => 34, .K35 => 35, .K36 => 36, .K37 => 37, .K38 => 38, .K39 => 39,
+        .K40 => 40, .K41 => 41, .K42 => 42, .K43 => 43, .K44 => 44, .K45 => 45, .K46 => 46, .K47 => 47,
+        .K48 => 48, .K49 => 49, .K50 => 50, .K51 => 51, .K52 => 52, .K53 => 53, .K54 => 54, .K55 => 55,
+        .K56 => 56, .K57 => 57, .K58 => 58, .K59 => 59, .K60 => 60, .K61 => 61, .K62 => 62, .K63 => 63,
+        .K64 => 64, .K65 => 65, .K66 => 66, .K67 => 67, .K68 => 68, .K69 => 69, .K70 => 70, .K71 => 71,
+    }
+}
+
+fn kind_offset(k: Kind) -> i32 {
+    match k {
+        .K0 => 100, .K1 => 101, .K2 => 102, .K3 => 103, .K4 => 104, .K5 => 105, .K6 => 106, .K7 => 107,
+        .K8 => 108, .K9 => 109, .K10 => 110, .K11 => 111, .K12 => 112, .K13 => 113, .K14 => 114, .K15 => 115,
+        .K16 => 116, .K17 => 117, .K18 => 118, .K19 => 119, .K20 => 120, .K21 => 121, .K22 => 122, .K23 => 123,
+        .K24 => 124, .K25 => 125, .K26 => 126, .K27 => 127, .K28 => 128, .K29 => 129, .K30 => 130, .K31 => 131,
+        .K32 => 132, .K33 => 133, .K34 => 134, .K35 => 135, .K36 => 136, .K37 => 137, .K38 => 138, .K39 => 139,
+        .K40 => 140, .K41 => 141, .K42 => 142, .K43 => 143, .K44 => 144, .K45 => 145, .K46 => 146, .K47 => 147,
+        .K48 => 148, .K49 => 149, .K50 => 150, .K51 => 151, .K52 => 152, .K53 => 153, .K54 => 154, .K55 => 155,
+        .K56 => 156, .K57 => 157, .K58 => 158, .K59 => 159, .K60 => 160, .K61 => 161, .K62 => 162, .K63 => 163,
+        .K64 => 164, .K65 => 165, .K66 => 166, .K67 => 167, .K68 => 168, .K69 => 169, .K70 => 170, .K71 => 171,
+    }
+}
+
+fn kind_weight_f64(k: Kind) -> f64 {
+    match k {
+        .K0 => 1.5, .K1 => -2.25, .K2 => 3.0, .K3 => 0.5, .K4 => 4.75, .K5 => -1.0, .K6 => 2.0, .K7 => 8.5,
+        _ => 0.25,
+    }
+}
+
+fn dense_switch_nonconst(tag: i32, x: i32) -> i32 {
+    match tag {
+        -3 => x + 11,
+        -2 => x * 3 - 5,
+        -1 => x ^ 0x55,
+        0 => x + 29,
+        2 => x * 5 + 1,
+        3 => (x >> 1) + 7,
+        4 => x - 19,
+        5 => x * 7 + 3,
+        _ => x + 101,
+    }
+}
+
+fn sum_kinds(ks: view [Kind], guard_v: u32) -> i64 {
+    if guard_v == 0x7171_7171u32 { return 0i64 }
+    var acc: i64 = 0
+    for i in 0usize..Slice.len(ks) {
+        acc = acc + i64.from(kind_id(ks[i])) + i64.from(kind_offset(ks[i]))
+    }
+    if guard_v == 0x7272_7272u32 { return 1i64 }
+    acc
+}
+
+@flat
+struct Coord {
+    x: i32,
+    y: i32,
+}
+
+fn grid_can_step(grid: view [u8], w: i32, h: i32, from: Coord, to: Coord) -> bool {
+    if (to.x < 0) or (to.x >= w) or (to.y < 0) or (to.y >= h) {
+        return false
+    }
+    let idx = usize.from(to.y * w + to.x)
+    let cur = usize.from(from.y * w + from.x)
+    (grid[idx] == 0u8) and (grid[cur] != 2u8) and ((from.x != to.x) or (from.y != to.y))
+}
+
+fn float_branch_nan_mask(a: f64, b: f64, c: f32, d: f32) -> i32 {
+    var mask = 0
+    if (a < b) and (c <= d) { mask = mask | 1 }
+    if !((a < b) or (c > d)) { mask = mask | 2 }
+    if (a == b) or (c != d) { mask = mask | 4 }
+    if (a >= b) and !(c < d) { mask = mask | 8 }
+    mask
+}
+
+@flat
+struct HeapEntry {
+    prio: i32,
+    idx: i32,
+}
+
+fn heap_sift_up(inout heap: Vec[HeapEntry], start: usize) {
+    var pos = start
+    loop {
+        if pos == 0usize { break }
+        let parent = (pos - 1usize) >> 1usize
+        let cur = heap[pos]
+        let pe = heap[parent]
+        if cur.prio >= pe.prio { break }
+        heap[pos] = pe
+        heap[parent] = cur
+        pos = parent
+    }
+}
+
+fn heap_pop(inout heap: Vec[HeapEntry]) -> HeapEntry {
+    let top = heap[0usize]
+    let n = Vec.len(heap)
+    let last = heap[n - 1usize]
+    let _ = Vec.pop(inout heap)
+    let new_n = Vec.len(heap)
+    if new_n > 0usize {
+        var pos = 0usize
+        loop {
+            let left = (pos << 1usize) + 1usize
+            if left >= new_n { break }
+            var best = left
+            let right = left + 1usize
+            if (right < new_n) and (heap[right].prio < heap[left].prio) {
+                best = right
+            }
+            if last.prio <= heap[best].prio { break }
+            heap[pos] = heap[best]
+            pos = best
+        }
+        heap[pos] = last
+    }
+    top
+}
+
+fn main() -> i32 needs Alloc {
+    var ks = Vec.[Kind].new()
+    Vec.push(inout ks, .K0)
+    Vec.push(inout ks, .K7)
+    Vec.push(inout ks, .K35)
+    Vec.push(inout ks, .K71)
+    let ks_sum = sum_kinds(Vec.as_slice(ks), 1u32)
+    let w_sum = i64.trunc((kind_weight_f64(.K0) + kind_weight_f64(.K1) + kind_weight_f64(.K7) + kind_weight_f64(.K71)) * 100.0)
+
+    var sw_acc: i64 = 0
+    for t in -5..8 {
+        sw_acc = sw_acc + i64.from(dense_switch_nonconst(t, t * 2 + 13))
+    }
+
+    var grid = Vec.[u8].new()
+    for _ in 0usize..16usize { Vec.push(inout grid, 0u8) }
+    grid[6usize] = 1u8
+    let step_ok = grid_can_step(Vec.as_slice(grid), 4, 4, Coord.{ x: 1, y: 1 }, Coord.{ x: 1, y: 2 })
+    let step_oob = grid_can_step(Vec.as_slice(grid), 4, 4, Coord.{ x: 1, y: 1 }, Coord.{ x: -1, y: 1 })
+    let step_wall = grid_can_step(Vec.as_slice(grid), 4, 4, Coord.{ x: 1, y: 1 }, Coord.{ x: 2, y: 1 })
+
+    let nan64 = 0.0 / 0.0
+    let nan32 = 0.0f32 / 0.0f32
+    let m0 = float_branch_nan_mask(1.0, 2.0, 1.0f32, 2.0f32)
+    let m1 = float_branch_nan_mask(nan64, 2.0, 1.0f32, 2.0f32)
+    let m2 = float_branch_nan_mask(2.0, 1.0, nan32, 1.0f32)
+    let m3 = float_branch_nan_mask(-0.0, 0.0, -0.0f32, 0.0f32)
+
+    var heap = Vec.[HeapEntry].new()
+    let prios: [i32; 8] = [42, 7, 19, 3, 25, 11, 1, 30]
+    for i in 0usize..8usize {
+        Vec.push(inout heap, HeapEntry.{ prio: prios[i], idx: i32.trunc(i) })
+        heap_sift_up(inout heap, i)
+    }
+    var heap_chk: i64 = 0
+    for i in 0usize..8usize {
+        let e = heap_pop(inout heap)
+        heap_chk = heap_chk * 31i64 + i64.from(e.prio * 10 + e.idx)
+    }
+
+    io.println(ks_sum)
+    io.println(w_sum)
+    io.println(sw_acc)
+    io.println(if step_ok { 1 } else { 0 })
+    io.println(if step_oob { 1 } else { 0 })
+    io.println(if step_wall { 1 } else { 0 })
+    io.println(m0 * 1000 + m1 * 100 + m2 * 10 + m3)
+    io.println(heap_chk)
+    0
+}
+)stria"));
+
+    const ProcResult bC = runCommandWithEnv({selfHost->native.string(), "build", srcPath.string(), "-o", cBin.string()},
+                                            {{"STRIA_STD_DIR", stdDir}});
+    ASSERT_EQ(bC.exitCode, 0) << bC.stderrText;
+    const ProcResult bNat = runCommandWithEnv(
+        {selfHost->native.string(), "build-native", "--no-cache", srcPath.string(), "-o", natBin.string()},
+        {{"STRIA_STD_DIR", stdDir}, {"PATH", std::string("")}});
+    ASSERT_EQ(bNat.exitCode, 0) << bNat.stderrText;
+    const ProcResult bDbg = runCommandWithEnv(
+        {selfHost->native.string(), "build-native", "--no-cache", "-g", srcPath.string(), "-o", dbgBin.string()},
+        {{"STRIA_STD_DIR", stdDir}, {"PATH", std::string("")}});
+    ASSERT_EQ(bDbg.exitCode, 0) << bDbg.stderrText;
+
+    const ProcResult rC = runCommand({cBin.string()});
+    const ProcResult rNat = runCommand({natBin.string()});
+    const ProcResult rDbg = runCommand({dbgBin.string()});
+    ASSERT_EQ(rC.exitCode, 0) << rC.stderrText;
+    ASSERT_EQ(rNat.exitCode, 0) << rNat.stderrText;
+    ASSERT_EQ(rDbg.exitCode, 0) << rDbg.stderrText;
+    EXPECT_TRUE(rC.stderrText.empty()) << rC.stderrText;
+    EXPECT_TRUE(rNat.stderrText.empty()) << rNat.stderrText;
+    EXPECT_TRUE(rDbg.stderrText.empty()) << rDbg.stderrText;
+    EXPECT_FALSE(rC.stdoutText.empty());
+    EXPECT_EQ(rNat.stdoutText, rC.stdoutText);
+    EXPECT_EQ(rDbg.stdoutText, rC.stdoutText);
+
+    // Verify optimized native binary uses jump-table dispatch for dense_switch_nonconst and folds kind_id/kind_offset.
+    if (StriaTest::hasGnuObjdump()) {
+        const std::string dis = disassembleNativeBinary(natBin);
+        ASSERT_FALSE(dis.empty());
+        EXPECT_NE(dis.find("jmp    r10"), std::string::npos) << "expected x86-64 dense switch jump table jmp r10";
+        const std::string_view sumWin = extractWindowBetweenSentinels(dis, "0x71717171", "0x72727272");
+        ASSERT_FALSE(sumWin.empty()) << "missing standalone sum_kinds window";
+        EXPECT_EQ(sumWin.find(",0x47"), std::string_view::npos) << "72-arm enum match was not folded:\n" << sumWin;
+    }
+
+    // Verify a general loop calling a helper that clears inout Vec still reloads len and traps OOB.
+    const auto capTrapSrc = guard.path() / "loop_clear_trap.stria";
+    const auto capTrapBin = guard.path() / "loop_clear_trap_nat";
+    ASSERT_TRUE(StriaTest::writeTextFile(capTrapSrc, R"stria(module loop_clear_trap
+
+fn clear_vec(inout v: Vec[u8]) {
+    Vec.clear(inout v)
+}
+
+fn main() -> i32 needs Alloc {
+    var v = Vec.[u8].with_capacity(4usize)
+    Vec.resize(inout v, 4usize, 9u8)
+    var i = 0usize
+    loop {
+        if i >= 4usize { break }
+        clear_vec(inout v)
+        io.println(v[i])
+        i = i + 1usize
+    }
+    0
+}
+)stria"));
+    const ProcResult bCap = runCommandWithEnv(
+        {selfHost->native.string(), "build-native", "--no-cache", capTrapSrc.string(), "-o", capTrapBin.string()},
+        {{"STRIA_STD_DIR", stdDir}, {"PATH", std::string("")}});
+    ASSERT_EQ(bCap.exitCode, 0) << bCap.stderrText;
+    const ProcResult rCap = runCommand({capTrapBin.string()});
+    EXPECT_NE(rCap.exitCode, 0) << "loop_clear_trap did not trap (stdout: " << rCap.stdoutText << ")";
+    EXPECT_NE(rCap.stderrText.find("bounds"), std::string::npos) << rCap.stderrText;
+
+    // Verify a general loop with CPtr.write or a CPtr helper does not hoist a Vec header across the write.
+    const auto cptrProj = guard.path() / "loop_cptr_proj";
+    ASSERT_TRUE(StriaTest::writeTextFile(
+        cptrProj / "stria.toml",
+        "[package]\nname = \"loop_cptr_proj\"\nversion = \"0.1.0\"\nffi_modules = [\"main\"]\n"));
+    ASSERT_TRUE(StriaTest::writeTextFile(cptrProj / "src" / "main.stria", R"stria(module main
+
+fn write_byte_via_cptr(p: CPtr[mut u8], idx: usize, val: u8) {
+    trust("write byte through cptr") {
+        CPtr.write(CPtr.add(p, idx), val)
+    }
+}
+
+fn read_after_cptr_call(inout v: Vec[u8], p: CPtr[mut u8], guard_v: u32) -> u64 {
+    if guard_v == 0x7373_7373u32 { return 0u64 }
+    var acc: u64 = 0u64
+    var i = 0usize
+    loop {
+        if i >= 4usize { break }
+        write_byte_via_cptr(p, i, u8.trunc(i + 10usize))
+        acc = acc + u64.from(v[i]) + u64.from(Vec.len(v))
+        i = i + 1usize
+    }
+    if guard_v == 0x7474_7474u32 { return 1u64 }
+    acc
+}
+
+fn read_after_direct_cptr_write(inout v: Vec[u8], p: CPtr[mut u8], guard_v: u32) -> u64 {
+    if guard_v == 0x7575_7575u32 { return 0u64 }
+    var acc: u64 = 0u64
+    var i = 0usize
+    loop {
+        if i >= 4usize { break }
+        trust("write byte directly") {
+            CPtr.write(CPtr.add(p, i), u8.trunc(i + 20usize))
+        }
+        acc = acc + u64.from(v[i]) + u64.from(Vec.len(v))
+        i = i + 1usize
+    }
+    if guard_v == 0x7676_7676u32 { return 1u64 }
+    acc
+}
+
+fn main() -> i32 needs Alloc {
+    var v = Vec.[u8].with_capacity(4usize)
+    Vec.resize(inout v, 4usize, 1u8)
+    let p = CPtr.from_addr_mut.[u8](u64.trunc(Sys.slice_ptr(Vec.as_slice(v))))
+    io.println(read_after_cptr_call(inout v, p, 1u32))
+    io.println(read_after_direct_cptr_write(inout v, p, 1u32))
+    0
+}
+)stria"));
+    const auto cptrCBin = guard.path() / "loop_cptr_c11";
+    const auto cptrNatBin = guard.path() / "loop_cptr_nat";
+    const ProcResult bCptrC = runCommandWithEnv(
+        {selfHost->native.string(), "build", cptrProj.string(), "-o", cptrCBin.string()}, {{"STRIA_STD_DIR", stdDir}});
+    ASSERT_EQ(bCptrC.exitCode, 0) << bCptrC.stderrText;
+    const ProcResult bCptrNat = runCommandWithEnv(
+        {selfHost->native.string(), "build-native", "--no-cache", cptrProj.string(), "-o", cptrNatBin.string()},
+        {{"STRIA_STD_DIR", stdDir}, {"PATH", std::string("")}});
+    ASSERT_EQ(bCptrNat.exitCode, 0) << bCptrNat.stderrText;
+    const ProcResult rCptrC = runCommand({cptrCBin.string()});
+    const ProcResult rCptrNat = runCommand({cptrNatBin.string()});
+    ASSERT_EQ(rCptrC.exitCode, 0) << rCptrC.stderrText;
+    ASSERT_EQ(rCptrNat.exitCode, 0) << rCptrNat.stderrText;
+    EXPECT_TRUE(rCptrC.stderrText.empty()) << rCptrC.stderrText;
+    EXPECT_TRUE(rCptrNat.stderrText.empty()) << rCptrNat.stderrText;
+    EXPECT_EQ(rCptrNat.stdoutText, rCptrC.stdoutText);
+    EXPECT_EQ(rCptrNat.stdoutText, "62\n102\n");
+    if (StriaTest::hasGnuObjdump()) {
+        const std::string cptrDis = disassembleNativeBinary(cptrNatBin);
+        ASSERT_FALSE(cptrDis.empty());
+        auto countLenReloads = [](std::string_view win) {
+            size_t cnt = 0U;
+            size_t pos = 0U;
+            while ((pos = win.find("+0x8]", pos)) != std::string_view::npos) {
+                ++cnt;
+                pos += 5U;
+            }
+            return cnt;
+        };
+        const std::string_view callWin = extractWindowBetweenSentinels(cptrDis, "0x73737373", "0x74747474");
+        ASSERT_FALSE(callWin.empty()) << "missing read_after_cptr_call window";
+        EXPECT_GE(countLenReloads(callWin), 2U) << "expected Vec.len reloads inside CPtr call loop:\n" << callWin;
+        const std::string_view directWin = extractWindowBetweenSentinels(cptrDis, "0x75757575", "0x76767676");
+        ASSERT_FALSE(directWin.empty()) << "missing read_after_direct_cptr_write window";
+        EXPECT_GE(countLenReloads(directWin), 2U) << "expected Vec.len reloads inside direct CPtr.write loop:\n"
+                                                  << directWin;
+    }
+}
+
 #endif // defined(__linux__) && defined(__x86_64__)
 
 } // namespace NativeLirBackendDetail
