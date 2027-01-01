@@ -15,6 +15,8 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <ios>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -7380,6 +7382,352 @@ pub fn main() -> i32 needs Alloc {
         const ProcResult rRes = runCommand({tBin.string()});
         EXPECT_NE(rRes.exitCode, 0) << name << " expected OOB trap";
         EXPECT_NE(rRes.stderrText.find("index out of bounds"), std::string::npos) << name << ": " << rRes.stderrText;
+    }
+}
+
+TEST(NativeLirBackendTest, LirZeroCopyBorrowBitcastAndSimdCopyParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto compilers = StriaTest::detectCCompilers();
+    if (compilers.empty()) {
+        GTEST_SKIP() << "no C compiler found";
+    }
+    const auto selfHost = StriaTest::ensureSelfHostNative(compilers[0]);
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto tmpDir = StriaTest::makeUniqueTempDir("stria_lir_zero_copy_stlf_");
+    ASSERT_FALSE(tmpDir.empty());
+    const StriaTest::TempDirGuard guard(tmpDir);
+
+    constexpr std::string_view kSrc = R"(module lir_zero_copy_stlf
+
+import std/io as io
+
+@flat @zero_pad
+struct Sgr {
+    text: [u8; 16],
+    len: usize,
+}
+
+fn make_sgr_entry(tag: u8, len: usize) -> Sgr {
+    var s = Sgr.{ ..zeroed }
+    for i in 0usize..16usize {
+        s.text[i] = tag +% u8.trunc(i)
+    }
+    s.len = len
+    s
+}
+
+// Borrows an immutable view [Sgr] element across u8x16.store without copying Sgr or s.text.
+fn emit_sgr_ro(sgr_tbl: view [Sgr], idx: usize, inout dst: view mut [u8], pos_in: usize) -> usize {
+    if Slice.len(sgr_tbl) == 0x6161_6161usize {
+        return 0usize
+    }
+    var mp: u32 = 0x1020_3040u32
+    let mq: u32 = mp ^ 0x0102_0304u32
+    let s = sgr_tbl[idx]
+    let v = u8x16.load(Slice.as_view(s.text), 0usize)
+    u8x16.store(inout dst, pos_in, v)
+    pos_in +% s.len +% usize.from(mq)
+}
+
+// Loads four 16-byte rows from a local [u8; 64] without duplicating the 64-byte array per load.
+fn store_block64(in init_blk: [u8; 64], inout dst: view mut [u8], stride: usize) -> u64 {
+    if stride == 0x6262_6262usize {
+        return 0u64
+    }
+    var mp: u32 = 0x1020_3040u32
+    let mq: u32 = mp ^ 0x0102_0304u32
+    var blk: [u8; 64] = init_blk
+    var d_off: usize = 0usize
+    u8x16.store(inout dst, d_off, u8x16.load(blk, 0usize))
+    d_off = d_off +% stride
+    u8x16.store(inout dst, d_off, u8x16.load(blk, 16usize))
+    d_off = d_off +% stride
+    u8x16.store(inout dst, d_off, u8x16.load(blk, 32usize))
+    d_off = d_off +% stride
+    u8x16.store(inout dst, d_off, u8x16.load(blk, 48usize))
+    u64.from(dst[0usize]) +% (u64.from(dst[stride *% 3usize +% 15usize]) << 8u64) +% u64.from(mq)
+}
+
+// Packs two 64-bit scalars directly into 128-bit SIMD vectors without stack spills.
+fn pack_u64_pair_bitcast(d0: u64, d1: u64) -> u64 {
+    if d0 == 0x6363_6363u64 {
+        return 0u64
+    }
+    var mp: u32 = 0x1020_3040u32
+    let mq: u32 = mp ^ 0x0102_0304u32
+    let v: u8x16 = bitcast.[u8x16]([d0, d1])
+    let f: f64x2 = bitcast.[f64x2]([f64.from(d0 & 255u64), f64.from(d1 & 255u64)])
+    let s0 = u64.from(vec.extract(v, 0usize)) +% (u64.from(vec.extract(v, 8usize)) << 8u64) +%
+        (u64.from(vec.extract(v, 15usize)) << 16u64)
+    let fsum = u64.trunc(vec.extract(f, 0usize) + vec.extract(f, 1usize))
+    s0 +% (fsum << 24u64) +% u64.from(mq)
+}
+
+@flat
+struct U32Quad {
+    vals: [u32; 4],
+    tag: u32,
+}
+
+fn view_let_u32_field(q: U32Quad) -> u32 {
+    let sl = Slice.as_view(q.vals)
+    sl[0usize] +% sl[3usize] +% q.tag
+}
+
+// Loads a 128-bit SIMD vector directly from an immutable array parameter via bitcast.
+fn bitcast_arr16_direct(in a: [u8; 16]) -> u64 {
+    let v: u8x16 = bitcast.[u8x16](a)
+    u64.from(vec.extract(v, 0usize)) +% (u64.from(vec.extract(v, 15usize)) << 8u64)
+}
+
+// Verifies value-copy isolation when mutating local arrays, view mut tables, and escaping slices.
+fn aliasing_soundness_checks(inout mut_tbl: view mut [Sgr]) -> u64 {
+    var arr: [Sgr; 2] = [make_sgr_entry(0x20u8, 11usize), make_sgr_entry(0x40u8, 9usize)]
+    let s_loc = arr[0usize]
+    arr[0usize].len = 99usize
+    arr[0usize].text[0usize] = 0x5Au8
+    let v_loc = u8x16.load(Slice.as_view(s_loc.text), 0usize)
+    assert(s_loc.len == 11usize)
+    assert(s_loc.text[0usize] == 0x20u8)
+    assert(vec.extract(v_loc, 0usize) == 0x20u8)
+
+    let s_mut = mut_tbl[0usize]
+    mut_tbl[0usize].len = 77usize
+    mut_tbl[0usize].text[0usize] = 0x7Eu8
+    let v_mut = u8x16.load(Slice.as_view(s_mut.text), 0usize)
+    assert(s_mut.len == 12usize)
+    assert(s_mut.text[0usize] == 0x30u8)
+    assert(vec.extract(v_mut, 0usize) == 0x30u8)
+
+    var esc_arr: [Sgr; 2] = [make_sgr_entry(0x60u8, 7usize), make_sgr_entry(0x70u8, 8usize)]
+    let s_esc = esc_arr[0usize]
+    let sl = Slice.as_view(s_esc.text)
+    esc_arr[0usize].text[0usize] = 0x33u8
+    assert(sl[0usize] == 0x60u8)
+
+    var blk: [u8; 64] = [
+        1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+        17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8, 32u8,
+        33u8, 34u8, 35u8, 36u8, 37u8, 38u8, 39u8, 40u8, 41u8, 42u8, 43u8, 44u8, 45u8, 46u8, 47u8, 48u8,
+        49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 58u8, 59u8, 60u8, 61u8, 62u8, 63u8, 64u8,
+    ]
+    let snap = blk
+    blk[0usize] = 0xFFu8
+    blk[48usize] = 0xEEu8
+    let r0 = u8x16.load(snap, 0usize)
+    let r3 = u8x16.load(snap, 48usize)
+    assert(vec.extract(r0, 0usize) == 1u8)
+    assert(vec.extract(r3, 0usize) == 49u8)
+    u64.from(s_loc.len) +% (u64.from(s_mut.len) << 8u64) +% (u64.from(sl[0usize]) << 16u64) +%
+        (u64.from(vec.extract(r3, 15usize)) << 24u64)
+}
+
+// Preserves upper 128 bits of live f32x8 vectors across 64-byte SIMD memcpy and 128-bit pair bitcast.
+fn ymm_preserved_across_simd_copy_and_bitcast(in src64: [u8; 64], d0: u64, d1: u64, a: f32x8, b: f32x8) -> u64 {
+    let keep0 = a + b
+    let keep1 = (a * f32x8.splat(2.0f32)) - b
+    var copy64: [u8; 64] = src64
+    let v: u8x16 = bitcast.[u8x16]([d0, d1])
+    let c0 = u64.from(copy64[0usize]) +% u64.from(copy64[63usize]) +% u64.from(vec.extract(v, 9usize))
+    let total = keep0 + keep1
+    let hi_sum = vec.extract(total, 4usize) + vec.extract(total, 5usize) + vec.extract(total, 6usize) +
+        vec.extract(total, 7usize)
+    let lo_sum = vec.extract(total, 0usize) + vec.extract(total, 1usize) + vec.extract(total, 2usize) +
+        vec.extract(total, 3usize)
+    (u64.from(bitcast.[u32](hi_sum)) +% (u64.from(bitcast.[u32](lo_sum)) << 32u64)) ^ c0
+}
+
+// Verifies let bindings captured by parallel loops keep materialization and snapshot isolation.
+fn par_capture_pair_and_snap(d0: u64, d1: u64) -> u64 {
+    let pair: [u64; 2] = [d0, d1]
+    let v: u8x16 = bitcast.[u8x16](pair)
+    var out_a: [u64; 2] = [0u64, 0u64]
+    independent for inout x in out_a {
+        x = pair[0usize] +% pair[1usize]
+    }
+    var blk: [u8; 64] = [
+        1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+        17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8, 32u8,
+        33u8, 34u8, 35u8, 36u8, 37u8, 38u8, 39u8, 40u8, 41u8, 42u8, 43u8, 44u8, 45u8, 46u8, 47u8, 48u8,
+        49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 58u8, 59u8, 60u8, 61u8, 62u8, 63u8, 64u8,
+    ]
+    let snap = blk
+    let row0 = u8x16.load(snap, 0usize)
+    blk[0usize] = 0xEEu8
+    var out_b: [u64; 2] = [0u64, 0u64]
+    independent for inout y in out_b {
+        y = u64.from(snap[0usize]) +% u64.from(snap[15usize])
+    }
+    assert(out_b[0usize] == 17u64)
+    assert(out_b[1usize] == 17u64)
+    out_a[0usize] +% out_a[1usize] +% out_b[0usize] +% u64.from(vec.extract(v, 0usize)) +% u64.from(vec.extract(row0, 0usize))
+}
+
+pub fn main() -> i32 needs Alloc {
+    var tbl: [Sgr; 4] = [
+        make_sgr_entry(0x10u8, 10usize),
+        make_sgr_entry(0x20u8, 11usize),
+        make_sgr_entry(0x30u8, 12usize),
+        make_sgr_entry(0x40u8, 13usize),
+    ]
+    var dst = Vec.[u8].with_capacity(128usize)
+    for _ in 0usize..128usize {
+        Vec.push(inout dst, 0u8)
+    }
+    var dst_sl = Vec.as_mut_slice(inout dst)
+    let p1_raw = emit_sgr_ro(Slice.as_view(tbl), 1usize, inout dst_sl, 0usize)
+    let p1 = p1_raw -% 0x1122_3344usize
+    let p2 = emit_sgr_ro(Slice.as_view(tbl), 3usize, inout dst_sl, p1)
+    let h_quad = view_let_u32_field(U32Quad.{ vals: [10u32, 20u32, 30u32, 40u32], tag: 5u32 })
+
+    var blk64: [u8; 64] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    for i in 0usize..64usize {
+        blk64[i] = u8.trunc((i *% 3usize) +% 7usize)
+    }
+    var blk_dst = Vec.[u8].with_capacity(64usize)
+    for _ in 0usize..64usize {
+        Vec.push(inout blk_dst, 0u8)
+    }
+    var blk_dst_sl = Vec.as_mut_slice(inout blk_dst)
+    let h_blk = store_block64(in blk64, inout blk_dst_sl, 16usize)
+    let h_pack = pack_u64_pair_bitcast(0x0102_0304_0506_0708u64, 0x1112_1314_1516_1718u64)
+    let arr16: [u8; 16] = [5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8, 18u8, 19u8, 20u8]
+    let h_arr = bitcast_arr16_direct(in arr16)
+
+    var mut_tbl: [Sgr; 2] = [make_sgr_entry(0x30u8, 12usize), make_sgr_entry(0x50u8, 14usize)]
+    var mut_sl = Slice.as_mut(inout mut_tbl)
+    let h_alias = aliasing_soundness_checks(inout mut_sl)
+
+    let va = f32x8.new(1.0f32, 2.0f32, 3.0f32, 4.0f32, 10.5f32, 20.5f32, 30.5f32, 40.5f32)
+    let vb = f32x8.new(0.25f32, 0.5f32, 0.75f32, 1.0f32, 100.0f32, 200.0f32, 300.0f32, 400.0f32)
+    let h_ymm = ymm_preserved_across_simd_copy_and_bitcast(in blk64, 0xA1B2_C3D4_E5F6_0718u64, 0x192A_3B4C_5D6E_7F80u64, va, vb)
+    let h_par = par_capture_pair_and_snap(0x0102_0304_0506_0708u64, 0x1112_1314_1516_1718u64)
+
+    io.println(p1)
+    io.println(p2)
+    io.println(dst[0usize])
+    io.println(dst[11usize])
+    io.println(h_blk)
+    io.println(h_pack)
+    io.println(h_arr)
+    io.println(h_alias)
+    io.println(h_ymm)
+    io.println(h_quad)
+    io.println(h_par)
+    0
+}
+)";
+
+    const auto srcPath = tmpDir / "zero_copy_stlf.stria";
+    const auto cPath = tmpDir / "zero_copy_stlf.c";
+    const auto cBin = tmpDir / "zero_copy_stlf_c11";
+    const auto natBin = tmpDir / "zero_copy_stlf_nat";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kSrc));
+
+    const ProcResult emitC =
+        runCommandWithEnv({selfHost->native.string(), "emit-c", srcPath.string(), "-o", cPath.string()},
+                          {{"STRIA_STD_DIR", stdDirString()}});
+    ASSERT_EQ(emitC.exitCode, 0) << emitC.stderrText;
+    std::string buildErr;
+    ASSERT_TRUE(StriaSelfHost::buildStandaloneProgram(cPath, compilers[0], cBin, buildErr)) << buildErr;
+
+    const ProcResult buildNat = runCommandWithEnv(
+        {selfHost->native.string(), "build-native", "--no-cache", srcPath.string(), "-o", natBin.string()},
+        {{"STRIA_STD_DIR", stdDirString()}, {"PATH", ""}});
+    ASSERT_EQ(buildNat.exitCode, 0) << buildNat.stderrText;
+
+    const ProcResult runC = runCommand({cBin.string()});
+    const ProcResult runNat = runCommand({natBin.string()});
+    ASSERT_EQ(runC.exitCode, 0) << runC.stderrText;
+    ASSERT_EQ(runNat.exitCode, 0) << runNat.stderrText;
+    EXPECT_TRUE(runC.stderrText.empty()) << runC.stderrText;
+    EXPECT_TRUE(runNat.stderrText.empty()) << runNat.stderrText;
+    EXPECT_FALSE(runC.stdoutText.empty());
+    EXPECT_EQ(runNat.stdoutText, runC.stdoutText);
+
+    // Verify bootstrap and self-host RVSDG query IR parity on read-only Slice.as_view(q.vals).
+    const ProcResult irBoot =
+        runCommandWithEnv({STRIA_BIN_PATH, "query", "ir", srcPath.string(), "view_let_u32_field", "--json"},
+                          {{"STRIA_STD_DIR", stdDirString()}});
+    const ProcResult irSelf =
+        runCommandWithEnv({selfHost->native.string(), "query", "ir", srcPath.string(), "view_let_u32_field", "--json"},
+                          {{"STRIA_STD_DIR", stdDirString()}, {"PATH", ""}});
+    ASSERT_EQ(irBoot.exitCode, 0) << irBoot.stderrText;
+    ASSERT_EQ(irSelf.exitCode, 0) << irSelf.stderrText;
+    EXPECT_EQ(irSelf.stdoutText, irBoot.stdoutText);
+    EXPECT_NE(irSelf.stdoutText.find("\"SliceFromArray\""), std::string::npos);
+    EXPECT_EQ(irSelf.stdoutText.find("\"OpaqueExpr\""), std::string::npos);
+
+    if (StriaTest::hasGnuObjdump()) {
+        const std::string dis = disassembleNativeBinary(natBin);
+        ASSERT_FALSE(dis.empty());
+
+        const std::string_view sgrWin = extractWindowBetweenSentinels(dis, "0x61616161", "\tret");
+        ASSERT_FALSE(sgrWin.empty());
+        expectLirMem2RegConstFold(sgrWin, "emit_sgr_ro");
+        EXPECT_NE(sgrWin.find("\tmovdqu "), std::string_view::npos) << sgrWin;
+        EXPECT_EQ(sgrWin.find("movdqu xmm14,"), std::string_view::npos)
+            << "expected zero stack copy of Sgr or s.text in emit_sgr_ro:\n"
+            << sgrWin;
+        EXPECT_EQ(sgrWin.find("XMMWORD PTR [rbp"), std::string_view::npos)
+            << "expected zero rbp SIMD copy in emit_sgr_ro:\n"
+            << sgrWin;
+
+        const std::string_view blkWin = extractWindowBetweenSentinels(dis, "0x62626262", "\tret");
+        ASSERT_FALSE(blkWin.empty());
+        expectLirMem2RegConstFold(blkWin, "store_block64");
+        size_t movdquXmm14Loads = 0;
+        for (size_t pos = blkWin.find("movdqu xmm14,"); pos != std::string_view::npos;
+             pos = blkWin.find("movdqu xmm14,", pos + 13U)) {
+            ++movdquXmm14Loads;
+        }
+        // Only the single initial 64-byte copy (4 x 16B) should copy blk, never the 4 u8x16.load sites.
+        EXPECT_EQ(movdquXmm14Loads, 4U) << "expected exactly 4 SIMD copy loads for initial blk copy:\n" << blkWin;
+
+        const std::string_view packWin = extractWindowBetweenSentinels(dis, "0x63636363", "\tret");
+        ASSERT_FALSE(packWin.empty());
+        expectLirMem2RegConstFold(packWin, "pack_u64_pair_bitcast");
+        EXPECT_NE(packWin.find("\tmovq "), std::string_view::npos) << packWin;
+        EXPECT_NE(packWin.find("\tpunpcklqdq "), std::string_view::npos) << packWin;
+        EXPECT_EQ(packWin.find("PTR [rbp"), std::string_view::npos)
+            << "expected zero rbp stack traffic in pack_u64_pair_bitcast:\n"
+            << packWin;
+        EXPECT_EQ(packWin.find("PTR [rsp"), std::string_view::npos)
+            << "expected zero rsp stack traffic in pack_u64_pair_bitcast:\n"
+            << packWin;
+    }
+
+    // Verify AArch64 LIR codegen decodes cleanly without unknown instructions, .word, or x18.
+    const auto a64Bin = tmpDir / "zero_copy_stlf_a64";
+    const ProcResult bA64 = runCommandWithEnv({selfHost->native.string(), "build-native", "--no-cache", "--target",
+                                               "aarch64-linux-elf", srcPath.string(), "-o", a64Bin.string()},
+                                              {{"STRIA_STD_DIR", stdDirString()}, {"PATH", ""}});
+    ASSERT_EQ(bA64.exitCode, 0) << bA64.stderrText;
+    if (StriaTest::hasExecutableInPath("llvm-objdump")) {
+        std::string elfBytes;
+        ASSERT_TRUE(StriaSelfHost::readFileBytes(a64Bin, elfBytes));
+        ASSERT_GE(elfBytes.size(), 32U);
+        uint64_t entry = 0U;
+        for (size_t i = 0U; i < 8U; ++i) {
+            entry |= static_cast<uint64_t>(static_cast<uint8_t>(elfBytes[24U + i])) << (i * 8U);
+        }
+        std::ostringstream addrArg;
+        addrArg << "--start-address=0x" << std::hex << entry;
+        const ProcResult dis = runCommand({"llvm-objdump", "-d", addrArg.str(), a64Bin.string()});
+        ASSERT_EQ(dis.exitCode, 0) << dis.stderrText;
+        EXPECT_EQ(dis.stdoutText.find("<unknown>"), std::string::npos);
+        EXPECT_EQ(dis.stdoutText.find(".word"), std::string::npos);
+        EXPECT_EQ(dis.stdoutText.find("\tx18"), std::string::npos);
+        EXPECT_EQ(dis.stdoutText.find(", x18"), std::string::npos);
+        EXPECT_EQ(dis.stdoutText.find("[x18"), std::string::npos);
+        EXPECT_NE(dis.stdoutText.find(".d[1]"), std::string::npos);
     }
 }
 
