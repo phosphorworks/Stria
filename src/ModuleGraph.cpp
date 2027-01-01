@@ -3,6 +3,7 @@
 
 #include "ModuleGraph.h"
 
+#include "BuildCache.h"
 #include "Lockfile.h"
 #include "Parser.h"
 
@@ -71,9 +72,8 @@ std::filesystem::path resolveStdDir()
             return canonicalOrSelf(p);
         }
     }
-    std::error_code ec;
-    const auto exePath = std::filesystem::read_symlink("/proc/self/exe", ec);
-    if (!ec && !exePath.empty()) {
+    if (const auto rawExe = currentExecutablePath(); rawExe.has_value() && !rawExe->empty()) {
+        const auto exePath = canonicalOrSelf(*rawExe);
         const auto exeDir = exePath.parent_path();
         const auto shareStd = exeDir / ".." / "share" / "stria" / "std";
         if (dirExists(shareStd)) {

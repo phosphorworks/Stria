@@ -8,6 +8,8 @@
 #include <cstdint>
 #include <expected>
 #include <limits>
+#include <locale>
+#include <sstream>
 #include <string>
 #include <string_view>
 
@@ -88,6 +90,32 @@ inline constexpr size_t kInvalidPos = static_cast<size_t>(-1);
     return acc;
 }
 
+[[nodiscard]] inline double parseDecimalF64Fallback(const std::string& clean)
+{
+    std::istringstream ss(clean);
+    ss.imbue(std::locale::classic());
+    double val = 0.0;
+    if (!(ss >> val) || !ss.eof()) {
+        return 0.0;
+    }
+    return val;
+}
+
+template<typename FloatT = double>
+[[nodiscard]] inline double parseDecimalF64(const std::string& clean)
+{
+    if constexpr (requires(const char* first, const char* last, FloatT& out) { std::from_chars(first, last, out); }) {
+        FloatT val = 0.0;
+        const auto [ptr, ec] = std::from_chars(clean.data(), clean.data() + clean.size(), val);
+        if (ec == std::errc{} && ptr == clean.data() + clean.size()) {
+            return static_cast<double>(val);
+        }
+        return 0.0;
+    } else {
+        return parseDecimalF64Fallback(clean);
+    }
+}
+
 [[nodiscard]] inline double parseF64Literal(std::string_view raw)
 {
     std::string clean;
@@ -100,17 +128,17 @@ inline constexpr size_t kInvalidPos = static_cast<size_t>(-1);
         if (ch == 'f' || ch == 'F') {
             break;
         }
+        const bool isDigit = (ch >= '0' && ch <= '9');
+        const bool isAllowed = isDigit || ch == '.' || ch == 'e' || ch == 'E' || ch == '+' || ch == '-';
+        if (!isAllowed) {
+            return 0.0;
+        }
         clean.push_back(ch);
     }
-    if (clean.empty()) {
+    if (clean.empty() || clean.front() == '+') {
         return 0.0;
     }
-    double val = 0.0;
-    const auto [ptr, ec] = std::from_chars(clean.data(), clean.data() + clean.size(), val);
-    if (ec != std::errc{} || ptr == clean.data()) {
-        return 0.0;
-    }
-    return val;
+    return parseDecimalF64(clean);
 }
 
 [[nodiscard]] inline std::string unquoteStringLit(std::string_view raw)
