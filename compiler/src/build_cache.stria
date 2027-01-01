@@ -13,7 +13,6 @@ import std/algo as algo
 import std/encoding/hex as hex
 import std/fs/path as fpath
 import std/hash/sha256 as sha256
-import std/os/linux as linux
 import std/os/posix as posix
 import std/rand/entropy as entropy
 import std/text/str as tstr
@@ -85,7 +84,7 @@ fn rand_u64() -> u64 {
         r = (r << 8u64) | u64.from(seed.bytes[i])
     }
     if !ok {
-        r = r ^ bitcast.[u64](linux.clock_monotonic_ns())
+        r = r ^ bitcast.[u64](os.clock_monotonic_ns())
     }
     r
 }
@@ -165,35 +164,22 @@ pub fn sha256_hex(data: view [u8]) -> String needs Alloc {
 }
 
 fn read_bounded_file_impl(file_path: Str, max_bytes: usize, no_follow: bool) -> Option[String] needs Alloc {
-    let flags = if no_follow {
-        linux.O_RDONLY | linux.O_CLOEXEC | linux.O_NONBLOCK | linux.O_NOFOLLOW
-    } else {
-        linux.O_RDONLY | linux.O_CLOEXEC | linux.O_NONBLOCK
-    }
-    var fd: i32 = -1
-    loop {
-        fd = linux.openat(linux.AT_FDCWD, file_path, flags, 0u32)
-        if fd != -linux.EINTR {
-            break
-        }
-    }
+    let fd = os.fd_open_rdonly(file_path, no_follow)
     if fd < 0 {
         return Option.[String].None
     }
-    let (sz, mode) = linux.fstat_size_and_mode(fd)
-    if (sz < 0i64) or ((mode & linux.S_IFMT) != linux.S_IFREG) or (u64.trunc(sz) > u64.from(max_bytes)) {
-        let _ = linux.close(fd)
+    let (is_reg, sz, _) = os.fd_fstat_reg(fd)
+    if (!is_reg) or (u64.trunc(sz) > u64.from(max_bytes)) {
+        let _ = os.fd_close(fd)
         return Option.[String].None
     }
     var out = Vec.[u8].with_capacity(usize.trunc(sz))
     var buf = HashReadBuf.{ ..zeroed }
     loop {
-        let nr = linux.read(fd, Slice.as_mut(inout buf.bytes))
-        if nr == -i64.from(linux.EINTR) {
-            continue
-        }
+        var dst = Slice.as_mut(inout buf.bytes)
+        let nr = os.fd_read(fd, inout dst)
         if nr < 0i64 {
-            let _ = linux.close(fd)
+            let _ = os.fd_close(fd)
             return Option.[String].None
         }
         if nr == 0i64 {
@@ -201,12 +187,12 @@ fn read_bounded_file_impl(file_path: Str, max_bytes: usize, no_follow: bool) -> 
         }
         let got = usize.trunc(nr)
         if got > (max_bytes - Vec.len(out)) {
-            let _ = linux.close(fd)
+            let _ = os.fd_close(fd)
             return Option.[String].None
         }
         Vec.extend_from_slice(inout out, Slice.sub(Slice.as_view(buf.bytes), 0usize, got))
     }
-    let _ = linux.close(fd)
+    let _ = os.fd_close(fd)
     Option.[String].Some(String.from_str(Vec.as_slice(out)))
 }
 
@@ -227,10 +213,8 @@ fn sha256_fd_hex(fd: i32, max_bytes: u64) -> Option[String] needs Alloc {
     var buf = HashReadBuf.{ ..zeroed }
     var total_read: u64 = 0u64
     loop {
-        let nr = linux.read(fd, Slice.as_mut(inout buf.bytes))
-        if nr == -i64.from(linux.EINTR) {
-            continue
-        }
+        var dst = Slice.as_mut(inout buf.bytes)
+        let nr = os.fd_read(fd, inout dst)
         if nr < 0i64 {
             return Option.[String].None
         }
@@ -249,28 +233,17 @@ fn sha256_fd_hex(fd: i32, max_bytes: u64) -> Option[String] needs Alloc {
 }
 
 fn sha256_file_hex_impl(file_path: Str, no_follow: bool) -> Option[String] needs Alloc {
-    let flags = if no_follow {
-        linux.O_RDONLY | linux.O_CLOEXEC | linux.O_NONBLOCK | linux.O_NOFOLLOW
-    } else {
-        linux.O_RDONLY | linux.O_CLOEXEC | linux.O_NONBLOCK
-    }
-    var fd: i32 = -1
-    loop {
-        fd = linux.openat(linux.AT_FDCWD, file_path, flags, 0u32)
-        if fd != -linux.EINTR {
-            break
-        }
-    }
+    let fd = os.fd_open_rdonly(file_path, no_follow)
     if fd < 0 {
         return Option.[String].None
     }
-    let (sz, mode) = linux.fstat_size_and_mode(fd)
-    if (sz < 0i64) or ((mode & linux.S_IFMT) != linux.S_IFREG) or (u64.trunc(sz) > MAX_HASH_FILE_BYTES) {
-        let _ = linux.close(fd)
+    let (is_reg, sz, _) = os.fd_fstat_reg(fd)
+    if (!is_reg) or (u64.trunc(sz) > MAX_HASH_FILE_BYTES) {
+        let _ = os.fd_close(fd)
         return Option.[String].None
     }
     let res = sha256_fd_hex(fd, MAX_HASH_FILE_BYTES)
-    let _ = linux.close(fd)
+    let _ = os.fd_close(fd)
     res
 }
 
@@ -285,48 +258,32 @@ pub fn sha256_file_hex_nofollow(file_path: Str) -> Option[String] needs Alloc {
 }
 
 pub fn sha256_embed_file_hex(file_path: Str) -> Option[String] needs Alloc {
-    let flags = linux.O_RDONLY | linux.O_CLOEXEC | linux.O_NONBLOCK | linux.O_NOFOLLOW
-    var fd: i32 = -1
-    loop {
-        fd = linux.openat(linux.AT_FDCWD, file_path, flags, 0u32)
-        if fd != -linux.EINTR {
-            break
-        }
-    }
+    let fd = os.fd_open_rdonly(file_path, true)
     if fd < 0 {
         return Option.[String].None
     }
-    let (sz, mode) = linux.fstat_size_and_mode(fd)
-    if (sz < 0i64) or ((mode & linux.S_IFMT) != linux.S_IFREG) or (u64.trunc(sz) > MAX_EMBED_HASH_BYTES) {
-        let _ = linux.close(fd)
+    let (is_reg, sz, _) = os.fd_fstat_reg(fd)
+    if (!is_reg) or (u64.trunc(sz) > MAX_EMBED_HASH_BYTES) {
+        let _ = os.fd_close(fd)
         return Option.[String].None
     }
     let res = sha256_fd_hex(fd, MAX_EMBED_HASH_BYTES)
-    let _ = linux.close(fd)
+    let _ = os.fd_close(fd)
     res
 }
 
 fn sha256_binary_memoized(file_path: Str, cache_dir: Str, slot_name: Str) -> Option[String] needs Alloc {
-    let fd = linux.openat(linux.AT_FDCWD, file_path, linux.O_RDONLY | linux.O_CLOEXEC | linux.O_NONBLOCK, 0u32)
+    let fd = os.fd_open_rdonly(file_path, false)
     if fd < 0 {
         return Option.[String].None
     }
-    let st = linux.fstat_identity(fd)
-    if (st.rc != 0) or ((st.mode & linux.S_IFMT) != linux.S_IFREG) or (st.size <= 0i64) or
-        (u64.trunc(st.size) > MAX_HASH_FILE_BYTES) {
-        let _ = linux.close(fd)
-        return Option.[String].None
+    let identity = match os.fd_fstat_identity_str(fd, MAX_HASH_FILE_BYTES) {
+        .Some(id_str) => move id_str,
+        .None => {
+            let _ = os.fd_close(fd)
+            return Option.[String].None
+        }
     }
-    let identity = String.fmt(
-        "{}:{}:{}:{}:{}:{}:{}",
-        st.dev,
-        st.ino,
-        st.size,
-        st.mtime_sec,
-        st.mtime_nsec,
-        st.ctime_sec,
-        st.ctime_nsec,
-    )
     var fp_path = String.new()
     if Slice.len(cache_dir) > 0usize {
         let sub = fpath.join(cache_dir, "fp")
@@ -339,7 +296,7 @@ fn sha256_binary_memoized(file_path: Str, cache_dir: Str, slot_name: Str) -> Opt
                     (String.as_str(lines[0usize]) == FP_SCHEMA) and
                     (String.as_str(lines[1usize]) == String.as_str(identity)) and
                     is_hex64_lower(String.as_str(lines[2usize])) {
-                    let _ = linux.close(fd)
+                    let _ = os.fd_close(fd)
                     return Option.[String].Some(String.from_str(String.as_str(lines[2usize])))
                 }
             }
@@ -347,7 +304,7 @@ fn sha256_binary_memoized(file_path: Str, cache_dir: Str, slot_name: Str) -> Opt
         }
     }
     let maybe_digest = sha256_fd_hex(fd, MAX_HASH_FILE_BYTES)
-    let _ = linux.close(fd)
+    let _ = os.fd_close(fd)
     let digest = match move maybe_digest {
         .Some(d) => move d,
         .None => { return Option.[String].None }
@@ -359,14 +316,26 @@ fn sha256_binary_memoized(file_path: Str, cache_dir: Str, slot_name: Str) -> Opt
     Option.[String].Some(move digest)
 }
 
-// Computes the SHA-256 digest of the running compiler binary (/proc/self/exe).
+// Computes the SHA-256 digest of the running compiler binary.
 // Returns None when unreadable so callers fail closed and bypass the cache.
 pub fn running_compiler_fingerprint() -> Option[String] needs Alloc {
-    sha256_file_hex("/proc/self/exe")
+    match target.os {
+        .Linux => sha256_file_hex("/proc/self/exe"),
+        _ => match os.exe_path() {
+            .Some(p) => sha256_file_hex(String.as_str(p)),
+            .None => Option.[String].None,
+        },
+    }
 }
 
 pub fn running_compiler_fingerprint_cached(cache_dir: Str) -> Option[String] needs Alloc {
-    sha256_binary_memoized("/proc/self/exe", cache_dir, "compiler_exe")
+    match target.os {
+        .Linux => sha256_binary_memoized("/proc/self/exe", cache_dir, "compiler_exe"),
+        _ => match os.exe_path() {
+            .Some(p) => sha256_binary_memoized(String.as_str(p), cache_dir, "compiler_exe"),
+            .None => Option.[String].None,
+        },
+    }
 }
 
 // Returns true when CLI flags or STRIA_NO_CACHE=1 disable caching.
@@ -1334,19 +1303,18 @@ fn write_executable_atomic(file_path: Str, data: view [u8]) -> bool needs Alloc 
     if !os.ensure_parent_dirs(file_path) {
         return false
     }
-    let flags = linux.O_WRONLY | linux.O_CREAT | linux.O_EXCL | linux.O_NOFOLLOW | linux.O_CLOEXEC
-    let pid = i64.from(linux.getpid())
+    let pid = os.get_pid()
     var fd: i32 = -1
     var tmp_path = String.new()
     for attempt in 0u32..32u32 {
         let cand = String.fmt("{}.tmp.{}.{}.{}", file_path, pid, attempt, rand_u64())
-        let open_rc = linux.openat(linux.AT_FDCWD, String.as_str(cand), flags, 0x1EDu32) // 0755 masked by umask
+        let (open_rc, is_eexist) = os.fd_open_create_excl(String.as_str(cand), 0x1EDu32) // 0755 masked by umask
         if open_rc >= 0 {
             fd = open_rc
             tmp_path = move cand
             break
         }
-        if open_rc != -linux.EEXIST {
+        if !is_eexist {
             return false
         }
     }
@@ -1358,12 +1326,12 @@ fn write_executable_atomic(file_path: Str, data: view [u8]) -> bool needs Alloc 
     let _ = (posix.write_all(fd, data) catch |_| {
         ok = false
     })
-    let closed = linux.close(fd) == 0
+    let closed = os.fd_close(fd) == 0
     if !(ok and closed) {
         let _ = os.remove_file(tmp_s)
         return false
     }
-    if linux.renameat2(linux.AT_FDCWD, tmp_s, linux.AT_FDCWD, file_path, 0u32) != 0 {
+    if !os.rename_atomic(tmp_s, file_path) {
         let _ = os.remove_file(tmp_s)
         return false
     }
@@ -1841,26 +1809,26 @@ pub fn collect_depfile_inputs(
 }
 
 fn touch_file_mtime(file_path: Str) -> bool {
-    let fd = linux.openat(linux.AT_FDCWD, file_path, linux.O_RDWR | linux.O_CLOEXEC | linux.O_NONBLOCK, 0u32)
+    let fd = os.fd_open_rdwr(file_path)
     if fd < 0 {
         return false
     }
-    let (sz, mode) = linux.fstat_size_and_mode(fd)
-    if (sz < 0i64) or ((mode & linux.S_IFMT) != linux.S_IFREG) {
-        let _ = linux.close(fd)
+    let (is_reg, sz, _) = os.fd_fstat_reg(fd)
+    if !is_reg {
+        let _ = os.fd_close(fd)
         return false
     }
     var ok = false
     if sz > 0i64 {
         var one: [u8; 1] = [0u8]
         var mv = Slice.as_mut(inout one)
-        if linux.pread(fd, inout mv, 0i64) == 1i64 {
-            ok = linux.pwrite(fd, Slice.as_view(one), 0i64) == 1i64
+        if os.fd_pread(fd, inout mv, 0i64) == 1i64 {
+            ok = os.fd_pwrite(fd, Slice.as_view(one), 0i64) == 1i64
         }
     } else {
-        ok = linux.ftruncate(fd, 0i64) == 0
+        ok = os.fd_ftruncate(fd, 0i64) == 0
     }
-    let _ = linux.close(fd)
+    let _ = os.fd_close(fd)
     ok
 }
 
@@ -1877,7 +1845,7 @@ pub fn refresh_stale_output_mtimes(
     var max_dep_ns: i64 = 0i64
     let n = Vec.len(deps)
     for i in 0usize..n {
-        let (rc, _, _, mtime_ns) = linux.stat_info(String.as_str(deps[i]), true)
+        let (rc, _, _, mtime_ns) = os.stat_info(String.as_str(deps[i]), true)
         if (rc == 0) and ((!has_max) or (mtime_ns > max_dep_ns)) {
             max_dep_ns = mtime_ns
             has_max = true
@@ -1887,19 +1855,19 @@ pub fn refresh_stale_output_mtimes(
         return
     }
     if Slice.len(out_path) > 0usize {
-        let (rc, _, _, out_ns) = linux.stat_info(out_path, true)
+        let (rc, _, _, out_ns) = os.stat_info(out_path, true)
         if (rc == 0) and (out_ns < max_dep_ns) {
             let _ = touch_file_mtime(out_path)
         }
     }
     if has_header and (Slice.len(header_path) > 0usize) {
-        let (rc, _, _, hdr_ns) = linux.stat_info(header_path, true)
+        let (rc, _, _, hdr_ns) = os.stat_info(header_path, true)
         if (rc == 0) and (hdr_ns < max_dep_ns) {
             let _ = touch_file_mtime(header_path)
         }
     }
     if has_cpp_header and (Slice.len(cpp_header_path) > 0usize) {
-        let (rc, _, _, cpp_hdr_ns) = linux.stat_info(cpp_header_path, true)
+        let (rc, _, _, cpp_hdr_ns) = os.stat_info(cpp_header_path, true)
         if (rc == 0) and (cpp_hdr_ns < max_dep_ns) {
             let _ = touch_file_mtime(cpp_header_path)
         }

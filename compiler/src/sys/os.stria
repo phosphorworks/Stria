@@ -7,6 +7,7 @@ import std/fs/ops as fs
 import std/fs/path as path
 @target(os = .FreeBSD)
 import std/os/freebsd as freebsd
+@target(os = .Linux)
 import std/os/linux as linux
 @target(os = .MacOS)
 import std/os/macos as macos
@@ -153,7 +154,7 @@ pub fn read_embed_file(p: Str, max_bytes: usize) -> ReadEmbedResult needs Alloc 
                     EMBED_READ_NOT_FOUND
                 } else if fd == -freebsd.EISDIR {
                     EMBED_READ_IS_DIR
-                } else if fd == -freebsd.ELOOP {
+                } else if (fd == -freebsd.ELOOP) or (fd == -freebsd.EMLINK) {
                     EMBED_READ_NOT_FILE
                 } else {
                     EMBED_READ_IO_ERR
@@ -343,8 +344,258 @@ pub fn is_dir(path: Str) -> bool {
     fs.is_dir(path)
 }
 
+pub fn fd_open_rdonly(p: Str, no_follow: bool) -> i32 {
+    match target.os {
+        .Linux => {
+            let flags = if no_follow {
+                linux.O_RDONLY | linux.O_CLOEXEC | linux.O_NONBLOCK | linux.O_NOFOLLOW
+            } else {
+                linux.O_RDONLY | linux.O_CLOEXEC | linux.O_NONBLOCK
+            }
+            var fd: i32 = -1
+            loop {
+                fd = linux.openat(linux.AT_FDCWD, p, flags, 0u32)
+                if fd != -linux.EINTR {
+                    break
+                }
+            }
+            fd
+        }
+        .FreeBSD => {
+            let flags = if no_follow {
+                freebsd.O_RDONLY | freebsd.O_CLOEXEC | freebsd.O_NONBLOCK | freebsd.O_NOFOLLOW
+            } else {
+                freebsd.O_RDONLY | freebsd.O_CLOEXEC | freebsd.O_NONBLOCK
+            }
+            var fd: i32 = -1
+            loop {
+                fd = freebsd.openat(freebsd.AT_FDCWD, p, flags, 0u32)
+                if fd != -freebsd.EINTR {
+                    break
+                }
+            }
+            fd
+        }
+        _ => -1,
+    }
+}
+
+pub fn fd_open_rdwr(p: Str) -> i32 {
+    match target.os {
+        .Linux => linux.openat(linux.AT_FDCWD, p, linux.O_RDWR | linux.O_CLOEXEC | linux.O_NONBLOCK, 0u32),
+        .FreeBSD => freebsd.openat(freebsd.AT_FDCWD, p, freebsd.O_RDWR | freebsd.O_CLOEXEC | freebsd.O_NONBLOCK, 0u32),
+        _ => -1,
+    }
+}
+
+pub fn fd_open_write_trunc(p: Str, no_follow: bool, mode: u32) -> i32 {
+    match target.os {
+        .Linux => {
+            let flags = if no_follow {
+                linux.O_WRONLY | linux.O_CREAT | linux.O_TRUNC | linux.O_NOFOLLOW | linux.O_CLOEXEC
+            } else {
+                linux.O_WRONLY | linux.O_CREAT | linux.O_TRUNC | linux.O_CLOEXEC
+            }
+            linux.openat(linux.AT_FDCWD, p, flags, mode)
+        }
+        .FreeBSD => {
+            let flags = if no_follow {
+                freebsd.O_WRONLY | freebsd.O_CREAT | freebsd.O_TRUNC | freebsd.O_NOFOLLOW | freebsd.O_CLOEXEC
+            } else {
+                freebsd.O_WRONLY | freebsd.O_CREAT | freebsd.O_TRUNC | freebsd.O_CLOEXEC
+            }
+            freebsd.openat(freebsd.AT_FDCWD, p, flags, mode)
+        }
+        _ => -1,
+    }
+}
+
+pub fn fd_open_create_excl(p: Str, mode: u32) -> (i32, bool) {
+    match target.os {
+        .Linux => {
+            let flags = linux.O_WRONLY | linux.O_CREAT | linux.O_EXCL | linux.O_NOFOLLOW | linux.O_CLOEXEC
+            let rc = linux.openat(linux.AT_FDCWD, p, flags, mode)
+            (rc, rc == -linux.EEXIST)
+        }
+        .FreeBSD => {
+            let flags = freebsd.O_WRONLY | freebsd.O_CREAT | freebsd.O_EXCL | freebsd.O_NOFOLLOW | freebsd.O_CLOEXEC
+            let rc = freebsd.openat(freebsd.AT_FDCWD, p, flags, mode)
+            (rc, rc == -freebsd.EEXIST)
+        }
+        _ => (-1, false),
+    }
+}
+
+pub fn fd_read(fd: i32, inout buf: view mut [u8]) -> i64 {
+    match target.os {
+        .Linux => {
+            loop {
+                let nr = linux.read_mut(fd, inout buf)
+                if nr != -i64.from(linux.EINTR) {
+                    return nr
+                }
+            }
+        }
+        .FreeBSD => {
+            loop {
+                let nr = freebsd.read_mut(fd, inout buf)
+                if nr != -i64.from(freebsd.EINTR) {
+                    return nr
+                }
+            }
+        }
+        _ => -1i64,
+    }
+}
+
+pub fn fd_pread(fd: i32, inout buf: view mut [u8], offset: i64) -> i64 {
+    match target.os {
+        .Linux => linux.pread(fd, inout buf, offset),
+        .FreeBSD => freebsd.pread(fd, inout buf, offset),
+        _ => -1i64,
+    }
+}
+
+pub fn fd_pwrite(fd: i32, data: view [u8], offset: i64) -> i64 {
+    match target.os {
+        .Linux => linux.pwrite(fd, data, offset),
+        .FreeBSD => freebsd.pwrite(fd, data, offset),
+        _ => -1i64,
+    }
+}
+
+pub fn fd_ftruncate(fd: i32, length: i64) -> i32 {
+    match target.os {
+        .Linux => linux.ftruncate(fd, length),
+        .FreeBSD => freebsd.ftruncate(fd, length),
+        _ => -1,
+    }
+}
+
+pub fn fd_fchmod(fd: i32, mode: u32) -> i32 {
+    match target.os {
+        .Linux => linux.fchmod(fd, mode),
+        .FreeBSD => freebsd.fchmod(fd, mode),
+        _ => -1,
+    }
+}
+
+pub fn fd_close(fd: i32) -> i32 {
+    match target.os {
+        .Linux => linux.close(fd),
+        .FreeBSD => freebsd.close(fd),
+        _ => -1,
+    }
+}
+
+pub fn fd_fstat_reg(fd: i32) -> (bool, i64, u32) {
+    match target.os {
+        .Linux => {
+            let (sz, mode) = linux.fstat_size_and_mode(fd)
+            ((sz >= 0i64) and ((mode & linux.S_IFMT) == linux.S_IFREG), sz, mode)
+        }
+        .FreeBSD => {
+            let (sz, mode) = freebsd.fstat_size_and_mode(fd)
+            ((sz >= 0i64) and ((mode & freebsd.S_IFMT) == freebsd.S_IFREG), sz, mode)
+        }
+        _ => (false, -1i64, 0u32),
+    }
+}
+
+pub fn fd_fstat_identity_str(fd: i32, max_bytes: u64) -> Option[String] needs Alloc {
+    match target.os {
+        .Linux => {
+            let st = linux.fstat_identity(fd)
+            if (st.rc != 0) or ((st.mode & linux.S_IFMT) != linux.S_IFREG) or (st.size <= 0i64) or
+                (u64.trunc(st.size) > max_bytes) {
+                return Option.[String].None
+            }
+            let identity = String.fmt(
+                "{}:{}:{}:{}:{}:{}:{}",
+                st.dev,
+                st.ino,
+                st.size,
+                st.mtime_sec,
+                st.mtime_nsec,
+                st.ctime_sec,
+                st.ctime_nsec,
+            )
+            Option.[String].Some(move identity)
+        }
+        .FreeBSD => {
+            let st = freebsd.fstat_identity(fd)
+            if (st.rc != 0) or ((st.mode & freebsd.S_IFMT) != freebsd.S_IFREG) or (st.size <= 0i64) or
+                (u64.trunc(st.size) > max_bytes) {
+                return Option.[String].None
+            }
+            let identity = String.fmt(
+                "{}:{}:{}:{}:{}:{}:{}",
+                st.dev,
+                st.ino,
+                st.size,
+                st.mtime_sec,
+                st.mtime_nsec,
+                st.ctime_sec,
+                st.ctime_nsec,
+            )
+            Option.[String].Some(move identity)
+        }
+        _ => Option.[String].None,
+    }
+}
+
+pub fn stat_info(p: Str, follow_symlinks: bool) -> (i32, u32, i64, i64) {
+    match target.os {
+        .Linux => linux.stat_info(p, follow_symlinks),
+        .FreeBSD => freebsd.stat_info(p, follow_symlinks),
+        _ => (-1, 0u32, 0i64, 0i64),
+    }
+}
+
+pub fn get_pid() -> i64 {
+    match target.os {
+        .Linux => i64.from(linux.getpid()),
+        .FreeBSD => i64.from(freebsd.getpid()),
+        _ => 0i64,
+    }
+}
+
+pub fn mkdir_excl(p: Str, mode: u32) -> (bool, bool) {
+    match target.os {
+        .Linux => {
+            let rc = linux.mkdirat(linux.AT_FDCWD, p, mode)
+            (rc == 0, rc == -linux.EEXIST)
+        }
+        .FreeBSD => {
+            let rc = freebsd.mkdirat(freebsd.AT_FDCWD, p, mode)
+            (rc == 0, rc == -freebsd.EEXIST)
+        }
+        _ => (false, false),
+    }
+}
+
+pub fn rename_atomic(from: Str, to: Str) -> bool {
+    match target.os {
+        .Linux => linux.renameat2(linux.AT_FDCWD, from, linux.AT_FDCWD, to, 0u32) == 0,
+        .FreeBSD => freebsd.renameat(freebsd.AT_FDCWD, from, freebsd.AT_FDCWD, to) == 0,
+        _ => false,
+    }
+}
+
+pub fn symlink_path(target_p: Str, link_p: Str) -> bool {
+    match target.os {
+        .Linux => linux.symlinkat(target_p, linux.AT_FDCWD, link_p) == 0,
+        .FreeBSD => freebsd.symlinkat(target_p, freebsd.AT_FDCWD, link_p) == 0,
+        _ => false,
+    }
+}
+
 pub fn get_env(name: Str) -> Option[String] needs Alloc {
-    linux.read_env(name)
+    match target.os {
+        .Linux => linux.read_env(name),
+        .FreeBSD => freebsd.read_env(name),
+        _ => Option.[String].None,
+    }
 }
 
 pub fn exe_path() -> Option[String] needs Alloc {
@@ -353,11 +604,26 @@ pub fn exe_path() -> Option[String] needs Alloc {
         var buf = Vec.[u8].with_capacity(buf_cap)
         Vec.resize(inout buf, buf_cap, 0u8)
         var s = Vec.as_mut_slice(inout buf)
-        let n = linux.readlink_self(inout s)
+        let n = match target.os {
+            .Linux => linux.readlink_self(inout s),
+            .FreeBSD => freebsd.read_exe_path(inout s),
+            _ => -1i64,
+        }
         if n < 0i64 {
+            let retry_oom = match target.os {
+                .FreeBSD => (n == -i64.from(freebsd.ENOMEM)) and (buf_cap < 65536usize),
+                _ => false,
+            }
+            if retry_oom {
+                buf_cap = buf_cap * 2usize
+                continue
+            }
             return Option.[String].None
         }
         let nu = usize.trunc(n)
+        if nu == 0usize {
+            return Option.[String].None
+        }
         if nu < buf_cap {
             let res = String.from_str(Slice.sub(Vec.as_slice(buf), 0usize, nu))
             return Option.[String].Some(move res)
@@ -375,13 +641,21 @@ pub fn cwd() -> Option[String] needs Alloc {
         var buf = Vec.[u8].with_capacity(buf_cap)
         Vec.resize(inout buf, buf_cap, 0u8)
         var s = Vec.as_mut_slice(inout buf)
-        let n = linux.getcwd(inout s)
+        let n = match target.os {
+            .Linux => linux.getcwd(inout s),
+            .FreeBSD => freebsd.getcwd(inout s),
+            _ => -1i64,
+        }
         if n >= 0i64 {
             let res = String.from_str(Slice.sub(Vec.as_slice(buf), 0usize, usize.trunc(n)))
             return Option.[String].Some(move res)
         }
-        // Retry with a larger buffer only on -ERANGE (-34).
-        if (n != -34i64) or (buf_cap >= 65536usize) {
+        let erange = match target.os {
+            .Linux => -i64.from(linux.ERANGE),
+            .FreeBSD => -i64.from(freebsd.ERANGE),
+            _ => -34i64,
+        }
+        if (n != erange) or (buf_cap >= 65536usize) {
             return Option.[String].None
         }
         buf_cap = buf_cap * 2usize
@@ -409,7 +683,8 @@ fn stdin_refill(inout r: StdinReader) -> bool {
     if r.eof {
         return false
     }
-    let nr = linux.read(0, Slice.as_mut(inout r.buf.bytes))
+    var dst = Slice.as_mut(inout r.buf.bytes)
+    let nr = fd_read(0, inout dst)
     if nr <= 0i64 {
         r.eof = true
         r.pos = 0usize
@@ -523,36 +798,34 @@ pub fn write_file(path: Str, data: Str) -> bool {
 }
 
 pub fn write_file_nofollow(path: Str, data: view [u8]) -> bool {
-    let flags = linux.O_WRONLY | linux.O_CREAT | linux.O_TRUNC | linux.O_NOFOLLOW | linux.O_CLOEXEC
-    let fd = linux.openat(linux.AT_FDCWD, path, flags, 0x1A4u32) // 0644
+    let fd = fd_open_write_trunc(path, true, 0x1A4u32) // 0644
     if fd < 0 {
         return false
     }
     let ok = write_all_fd(fd, data)
-    let closed = linux.close(fd) == 0
+    let closed = fd_close(fd) == 0
     ok and closed
 }
 
 pub fn write_executable_file(path: Str, data: view [u8]) -> bool {
-    let flags = linux.O_WRONLY | linux.O_CREAT | linux.O_TRUNC | linux.O_CLOEXEC
-    let fd = linux.openat(linux.AT_FDCWD, path, flags, 0x1EDu32) // 0755
+    let fd = fd_open_write_trunc(path, false, 0x1EDu32) // 0755
     if fd < 0 {
         return false
     }
     var ok = write_all_fd(fd, data)
     if ok {
-        let st = linux.fstat_size_and_mode(fd)
-        if st.0 < 0i64 {
+        let (is_reg, _, cur_mode) = fd_fstat_reg(fd)
+        if !is_reg {
             ok = false
         } else {
             // Mirror umask-filtered read bits onto execute bits so existing files also become executable.
-            let mode = (st.1 & 0x0FFFu32) | ((st.1 & 0x0124u32) >> 2u32)
-            if linux.fchmod(fd, mode) != 0 {
+            let mode = (cur_mode & 0x0FFFu32) | ((cur_mode & 0x0124u32) >> 2u32)
+            if fd_fchmod(fd, mode) != 0 {
                 ok = false
             }
         }
     }
-    let closed = linux.close(fd) == 0
+    let closed = fd_close(fd) == 0
     ok and closed
 }
 
@@ -570,7 +843,11 @@ pub fn path_exists_follow(path: Str) -> bool {
 }
 
 pub fn stat_dev_ino(path: Str) -> (i32, u64, u64) {
-    linux.stat_dev_ino(path, true)
+    match target.os {
+        .Linux => linux.stat_dev_ino(path, true),
+        .FreeBSD => freebsd.stat_dev_ino(path, true),
+        _ => (-1, 0u64, 0u64),
+    }
 }
 
 pub fn is_symlink(path: Str) -> bool {
@@ -600,8 +877,19 @@ pub fn is_dir_lstat(path: Str) -> bool {
 }
 
 pub fn is_executable(path: Str) -> bool {
-    let (rc, mode, _, _) = linux.stat_info(path, true)
-    (rc == 0) and ((mode & linux.S_IFMT) == linux.S_IFREG) and (linux.faccessat(linux.AT_FDCWD, path, linux.X_OK) == 0)
+    match target.os {
+        .Linux => {
+            let (rc, mode, _, _) = linux.stat_info(path, true)
+            (rc == 0) and ((mode & linux.S_IFMT) == linux.S_IFREG) and
+                (linux.faccessat(linux.AT_FDCWD, path, linux.X_OK) == 0)
+        }
+        .FreeBSD => {
+            let (rc, mode, _, _) = freebsd.stat_info(path, true)
+            (rc == 0) and ((mode & freebsd.S_IFMT) == freebsd.S_IFREG) and
+                (freebsd.faccessat(freebsd.AT_FDCWD, path, freebsd.X_OK, 0) == 0)
+        }
+        _ => false,
+    }
 }
 
 pub fn clock_monotonic_ns() -> i64 {
@@ -617,7 +905,7 @@ fn rand_u64() -> u64 {
         r = (r << 8u64) | u64.from(seed.bytes[i])
     }
     if !ok {
-        r = r ^ bitcast.[u64](linux.clock_monotonic_ns())
+        r = r ^ bitcast.[u64](clock_monotonic_ns())
     }
     r
 }
@@ -680,7 +968,11 @@ pub fn read_link(p: Str) -> Option[String] needs Alloc {
         var buf = Vec.[u8].with_capacity(buf_cap)
         Vec.resize(inout buf, buf_cap, 0u8)
         var s = Vec.as_mut_slice(inout buf)
-        let n = linux.readlinkat(linux.AT_FDCWD, p, inout s)
+        let n = match target.os {
+            .Linux => linux.readlinkat(linux.AT_FDCWD, p, inout s),
+            .FreeBSD => freebsd.readlinkat(freebsd.AT_FDCWD, p, inout s),
+            _ => -1i64,
+        }
         if n < 0i64 {
             return Option.[String].None
         }
@@ -830,15 +1122,15 @@ pub fn make_temp_dir_in(parent_dir: Str, prefix: Str) -> Option[String] needs Al
     if !mkdir_all(parent_dir) {
         return Option.[String].None
     }
-    let pid = i64.from(linux.getpid())
+    let pid = get_pid()
     for attempt in 0u32..32u32 {
         let leaf = String.fmt("{}_{}_{}_{}", prefix, pid, attempt, rand_u64())
         let cand = path.join(parent_dir, String.as_str(leaf))
-        let rc = linux.mkdirat(linux.AT_FDCWD, String.as_str(cand), 0x1C0u32) // 0700
-        if rc == 0 {
+        let (ok_mk, is_eexist) = mkdir_excl(String.as_str(cand), 0x1C0u32) // 0700
+        if ok_mk {
             return Option.[String].Some(move cand)
         }
-        if rc != -linux.EEXIST {
+        if !is_eexist {
             return Option.[String].None
         }
     }
@@ -858,22 +1150,21 @@ pub fn write_file_atomic(file_path: Str, data: Str) -> bool needs Alloc {
         }
         .None => {},
     }
-    let (st_rc, st_mode, _, _) = linux.stat_info(file_path, true)
-    let preserve_perms = (st_rc == 0) and ((st_mode & linux.S_IFMT) == linux.S_IFREG)
-    let flags = linux.O_WRONLY | linux.O_CREAT | linux.O_EXCL | linux.O_NOFOLLOW | linux.O_CLOEXEC
-    let pid = i64.from(linux.getpid())
+    let (st_rc, st_mode, _, _) = stat_info(file_path, true)
+    let preserve_perms = (st_rc == 0) and ((st_mode & 0xF000u32) == 0x8000u32)
+    let pid = get_pid()
 
     var fd: i32 = -1
     var tmp_path = String.new()
     for attempt in 0u32..32u32 {
         let cand = String.fmt("{}.tmp.{}.{}.{}", file_path, pid, attempt, rand_u64())
-        let open_rc = linux.openat(linux.AT_FDCWD, String.as_str(cand), flags, 0x1A4u32) // 0644
+        let (open_rc, is_eexist) = fd_open_create_excl(String.as_str(cand), 0x1A4u32) // 0644
         if open_rc >= 0 {
             fd = open_rc
             tmp_path = move cand
             break
         }
-        if open_rc != -linux.EEXIST {
+        if !is_eexist {
             return false
         }
     }
@@ -884,14 +1175,14 @@ pub fn write_file_atomic(file_path: Str, data: Str) -> bool needs Alloc {
     let tmp_s = String.as_str(tmp_path)
     let ok = write_all_fd(fd, data)
     if ok and preserve_perms {
-        let _ = linux.fchmod(fd, st_mode & 0x01FFu32)
+        let _ = fd_fchmod(fd, st_mode & 0x01FFu32)
     }
-    let closed = linux.close(fd) == 0
+    let closed = fd_close(fd) == 0
     if !(ok and closed) {
         let _ = remove_file(tmp_s)
         return false
     }
-    if linux.renameat2(linux.AT_FDCWD, tmp_s, linux.AT_FDCWD, file_path, 0u32) != 0 {
+    if !rename_atomic(tmp_s, file_path) {
         let _ = remove_file(tmp_s)
         return false
     }
@@ -912,15 +1203,15 @@ pub fn make_temp_dir(prefix: Str) -> Option[String] needs Alloc {
         .Some(v) => if String.len(v) > 0usize { move v } else { String.from_str("/tmp") },
         .None => String.from_str("/tmp"),
     }
-    let pid = i64.from(linux.getpid())
+    let pid = get_pid()
     for attempt in 0u32..32u32 {
         let leaf = String.fmt("{}_{}_{}_{}", prefix, pid, attempt, rand_u64())
         let cand = path.join(String.as_str(base), String.as_str(leaf))
-        let rc = linux.mkdirat(linux.AT_FDCWD, String.as_str(cand), 0x1C0u32) // 0700
-        if rc == 0 {
+        let (ok_mk, is_eexist) = mkdir_excl(String.as_str(cand), 0x1C0u32) // 0700
+        if ok_mk {
             return Option.[String].Some(move cand)
         }
-        if rc != -linux.EEXIST {
+        if !is_eexist {
             return Option.[String].None
         }
     }
@@ -1185,7 +1476,7 @@ test "pure stria os layer handles files env cwd exe and exact float parsing" {
             let keep_file = path.join(String.as_str(target_dir), "keep.txt")
             assert(write_file_atomic(String.as_str(keep_file), "keep"))
             let link_path = path.join(root_s, "dir_link")
-            assert(linux.symlinkat(String.as_str(target_dir), linux.AT_FDCWD, String.as_str(link_path)) == 0)
+            assert(symlink_path(String.as_str(target_dir), String.as_str(link_path)))
             assert(remove_dir_all(String.as_str(link_path)))
             assert(!path_exists_lstat(String.as_str(link_path)))
             assert(file_exists(String.as_str(keep_file)))
