@@ -2658,6 +2658,407 @@ fn emit_lir_simd_inst(
     }
 }
 
+// Emits x86-64 instructions for LI_ATOMIC_OP, LI_SYS_ATOMIC_OP, LI_ARC_OP, and LI_WEAK_LOCK_OP.
+fn emit_lir_sync_inst(
+    inout em: emit_native_model.NativeEmitter,
+    in f: lir.LirFunc,
+    in sr: sema.SemaResult,
+    ci: usize,
+    saved_bytes: i32,
+    has_simd256: bool,
+) needs Alloc {
+    let op = f.inst_op[ci]
+    let dst = f.inst_dst[ci]
+    let s0 = f.inst_src0[ci]
+    let s1 = f.inst_src1[ci]
+    let s2 = f.inst_src2[ci]
+    let imm = f.inst_imm[ci]
+    let aux = f.inst_aux[ci]
+    let rt = em.rt
+
+    if op == lir.LI_ATOMIC_OP {
+        if aux == lir.ATOP_SPIN_LOOP_HINT {
+            x86_64.pause(inout em.cb)
+            return
+        }
+        if aux == lir.ATOP_COMPILER_FENCE {
+            return
+        }
+        if aux == lir.ATOP_FENCE {
+            if imm == 4u64 {
+                x86_64.mfence(inout em.cb)
+            }
+            return
+        }
+        let elem_ty = u32.trunc(imm)
+        let esz = emit_native_model.type_size(sr.types, elem_ty)
+        if aux == lir.ATOP_LOAD {
+            let pr = load_gp_operand(inout em, f, s0, x86_64.R10, saved_bytes)
+            emit_native_model.emit_load_scalar_gp(inout em, sr.types, elem_ty, x86_64.R11, pr, 0)
+            store_gp_dst(inout em, f, dst, x86_64.R11, saved_bytes)
+            return
+        }
+        if (aux == lir.ATOP_STORE) or (aux == lir.ATOP_SWAP) {
+            let pr = load_gp_operand(inout em, f, s0, x86_64.R10, saved_bytes)
+            if pr != x86_64.R10 { x86_64.mov_rr64(inout em.cb, x86_64.R10, pr) }
+            let vr = load_gp_operand(inout em, f, s1, x86_64.R11, saved_bytes)
+            if vr != x86_64.R11 { x86_64.mov_rr64(inout em.cb, x86_64.R11, vr) }
+            x86_64.mov_rr64(inout em.cb, x86_64.RDI, x86_64.R10)
+            x86_64.mov_rr64(inout em.cb, x86_64.RAX, x86_64.R11)
+            if esz == 1u64 {
+                x86_64.xchg_rm8(inout em.cb, x86_64.RAX, x86_64.RDI, 0)
+            } else if esz == 2u64 {
+                x86_64.xchg_rm16(inout em.cb, x86_64.RAX, x86_64.RDI, 0)
+            } else if esz == 4u64 {
+                x86_64.xchg_rm32(inout em.cb, x86_64.RAX, x86_64.RDI, 0)
+            } else {
+                x86_64.xchg_rm64(inout em.cb, x86_64.RAX, x86_64.RDI, 0)
+            }
+            if aux == lir.ATOP_SWAP {
+                emit_native_model.emit_normalize_int_rax(inout em, sr.types, elem_ty)
+                store_gp_dst(inout em, f, dst, x86_64.RAX, saved_bytes)
+            }
+            return
+        }
+        if (aux == lir.ATOP_FETCH_ADD) or (aux == lir.ATOP_FETCH_SUB) {
+            let pr = load_gp_operand(inout em, f, s0, x86_64.R10, saved_bytes)
+            if pr != x86_64.R10 { x86_64.mov_rr64(inout em.cb, x86_64.R10, pr) }
+            let vr = load_gp_operand(inout em, f, s1, x86_64.R11, saved_bytes)
+            if vr != x86_64.R11 { x86_64.mov_rr64(inout em.cb, x86_64.R11, vr) }
+            x86_64.mov_rr64(inout em.cb, x86_64.RDI, x86_64.R10)
+            x86_64.mov_rr64(inout em.cb, x86_64.RSI, x86_64.R11)
+            if aux == lir.ATOP_FETCH_SUB {
+                x86_64.neg_r64(inout em.cb, x86_64.RSI)
+            }
+            if esz == 1u64 {
+                x86_64.lock_xadd_mr8(inout em.cb, x86_64.RDI, 0, x86_64.RSI)
+            } else if esz == 2u64 {
+                x86_64.lock_xadd_mr16(inout em.cb, x86_64.RDI, 0, x86_64.RSI)
+            } else if esz == 4u64 {
+                x86_64.lock_xadd_mr32(inout em.cb, x86_64.RDI, 0, x86_64.RSI)
+            } else {
+                x86_64.lock_xadd_mr64(inout em.cb, x86_64.RDI, 0, x86_64.RSI)
+            }
+            x86_64.mov_rr64(inout em.cb, x86_64.RAX, x86_64.RSI)
+            emit_native_model.emit_normalize_int_rax(inout em, sr.types, elem_ty)
+            store_gp_dst(inout em, f, dst, x86_64.RAX, saved_bytes)
+            return
+        }
+        if (aux >= lir.ATOP_FETCH_AND) and (aux <= lir.ATOP_FETCH_MAX) {
+            let pr = load_gp_operand(inout em, f, s0, x86_64.R10, saved_bytes)
+            if pr != x86_64.R10 { x86_64.mov_rr64(inout em.cb, x86_64.R10, pr) }
+            let vr = load_gp_operand(inout em, f, s1, x86_64.R11, saved_bytes)
+            if vr != x86_64.R11 { x86_64.mov_rr64(inout em.cb, x86_64.R11, vr) }
+            x86_64.mov_rr64(inout em.cb, x86_64.RDI, x86_64.R10)
+            x86_64.mov_rr64(inout em.cb, x86_64.R8, x86_64.R11)
+            let is_mm = (aux == lir.ATOP_FETCH_MIN) or (aux == lir.ATOP_FETCH_MAX)
+            if is_mm {
+                emit_native_model.emit_normalize_int_reg(inout em, sr.types, elem_ty, x86_64.R8)
+            }
+            emit_native_model.emit_load_scalar_gp(inout em, sr.types, elem_ty, x86_64.RAX, x86_64.RDI, 0)
+            let retry_lbl = x86_64.new_label(inout em.cb)
+            x86_64.bind_label(inout em.cb, retry_lbl)
+            if is_mm {
+                emit_native_model.emit_normalize_int_rax(inout em, sr.types, elem_ty)
+            }
+            x86_64.mov_rr64(inout em.cb, x86_64.RCX, x86_64.RAX)
+            if aux == lir.ATOP_FETCH_AND {
+                x86_64.and_rr64(inout em.cb, x86_64.RCX, x86_64.R8)
+            } else if aux == lir.ATOP_FETCH_OR {
+                x86_64.or_rr64(inout em.cb, x86_64.RCX, x86_64.R8)
+            } else if aux == lir.ATOP_FETCH_XOR {
+                x86_64.xor_rr64(inout em.cb, x86_64.RCX, x86_64.R8)
+            } else {
+                let is_signed = types.is_signed_int(sr.types, elem_ty)
+                let cc = if aux == lir.ATOP_FETCH_MIN {
+                    if is_signed { x86_64.CC_L } else { x86_64.CC_B }
+                } else {
+                    if is_signed { x86_64.CC_G } else { x86_64.CC_A }
+                }
+                x86_64.cmp_rr64(inout em.cb, x86_64.R8, x86_64.RAX)
+                x86_64.cmovcc64(inout em.cb, cc, x86_64.RCX, x86_64.R8)
+            }
+            if esz == 1u64 {
+                x86_64.lock_cmpxchg_mr8(inout em.cb, x86_64.RDI, 0, x86_64.RCX)
+            } else if esz == 2u64 {
+                x86_64.lock_cmpxchg_mr16(inout em.cb, x86_64.RDI, 0, x86_64.RCX)
+            } else if esz == 4u64 {
+                x86_64.lock_cmpxchg_mr32(inout em.cb, x86_64.RDI, 0, x86_64.RCX)
+            } else {
+                x86_64.lock_cmpxchg_mr64(inout em.cb, x86_64.RDI, 0, x86_64.RCX)
+            }
+            x86_64.jcc_label(inout em.cb, x86_64.CC_NE, retry_lbl)
+            emit_native_model.emit_normalize_int_rax(inout em, sr.types, elem_ty)
+            store_gp_dst(inout em, f, dst, x86_64.RAX, saved_bytes)
+            return
+        }
+        // ATOP_CMPXCHG loads s0 into R10 and s1 into R11 before writing RCX for s2.
+        let pr = load_gp_operand(inout em, f, s0, x86_64.R10, saved_bytes)
+        if pr != x86_64.R10 { x86_64.mov_rr64(inout em.cb, x86_64.R10, pr) }
+        let er = load_gp_operand(inout em, f, s1, x86_64.R11, saved_bytes)
+        if er != x86_64.R11 { x86_64.mov_rr64(inout em.cb, x86_64.R11, er) }
+        let dr = load_gp_operand(inout em, f, s2, x86_64.RCX, saved_bytes)
+        if dr != x86_64.RCX { x86_64.mov_rr64(inout em.cb, x86_64.RCX, dr) }
+        x86_64.mov_rr64(inout em.cb, x86_64.RDI, x86_64.R10)
+        x86_64.mov_rr64(inout em.cb, x86_64.RAX, x86_64.R11)
+        if esz == 1u64 {
+            x86_64.lock_cmpxchg_mr8(inout em.cb, x86_64.RDI, 0, x86_64.RCX)
+        } else if esz == 2u64 {
+            x86_64.lock_cmpxchg_mr16(inout em.cb, x86_64.RDI, 0, x86_64.RCX)
+        } else if esz == 4u64 {
+            x86_64.lock_cmpxchg_mr32(inout em.cb, x86_64.RDI, 0, x86_64.RCX)
+        } else {
+            x86_64.lock_cmpxchg_mr64(inout em.cb, x86_64.RDI, 0, x86_64.RCX)
+        }
+        x86_64.setcc(inout em.cb, x86_64.CC_E, x86_64.RAX)
+        x86_64.movzx_r64_r8(inout em.cb, x86_64.RAX, x86_64.RAX)
+        store_gp_dst(inout em, f, dst, x86_64.RAX, saved_bytes)
+        return
+    }
+
+    if op == lir.LI_SYS_ATOMIC_OP {
+        if aux == lir.SYSAT_LOAD_U32_ACQ {
+            let ar = load_gp_operand(inout em, f, s0, x86_64.RAX, saved_bytes)
+            if ar != x86_64.RAX { x86_64.mov_rr64(inout em.cb, x86_64.RAX, ar) }
+            emit_native_ops.emit_sys_atomic_load_u32_acq_rax(inout em)
+            store_gp_dst(inout em, f, dst, x86_64.RAX, saved_bytes)
+            return
+        }
+        let ar = load_gp_operand(inout em, f, s0, x86_64.R10, saved_bytes)
+        if ar != x86_64.R10 { x86_64.mov_rr64(inout em.cb, x86_64.R10, ar) }
+        let vr = load_gp_operand(inout em, f, s1, x86_64.R11, saved_bytes)
+        if vr != x86_64.R11 { x86_64.mov_rr64(inout em.cb, x86_64.R11, vr) }
+        x86_64.mov_rr64(inout em.cb, x86_64.RDI, x86_64.R10)
+        x86_64.mov_rr32(inout em.cb, x86_64.RSI, x86_64.R11)
+        x86_64.test_rr64(inout em.cb, x86_64.RDI, x86_64.RDI)
+        emit_native_model.emit_jcc_cold_sys_addr(inout em, x86_64.CC_E)
+        x86_64.mov_rr64(inout em.cb, x86_64.RAX, x86_64.RDI)
+        x86_64.and_ri64(inout em.cb, x86_64.RAX, 3)
+        emit_native_model.emit_jcc_cold_sys_addr(inout em, x86_64.CC_NE)
+        if aux == lir.SYSAT_STORE_U32_REL {
+            x86_64.mov_mr32(inout em.cb, x86_64.RDI, 0, x86_64.RSI)
+        } else {
+            x86_64.lock_xadd_mr32(inout em.cb, x86_64.RDI, 0, x86_64.RSI)
+            x86_64.mov_rr32(inout em.cb, x86_64.RAX, x86_64.RSI)
+            store_gp_dst(inout em, f, dst, x86_64.RAX, saved_bytes)
+        }
+        return
+    }
+
+    if has_simd256 {
+        x86_64.vzeroupper(inout em.cb)
+    }
+
+    if op == lir.LI_ARC_OP {
+        if aux == lir.ARCOP_CHECK_NONNULL {
+            let cr = load_gp_operand(inout em, f, s0, x86_64.R10, saved_bytes)
+            x86_64.test_rr64(inout em.cb, cr, cr)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_E, rt.trap_concurrency)
+            return
+        }
+        if aux == lir.ARCOP_IS_UNIQUE {
+            let cr = load_gp_operand(inout em, f, s0, x86_64.RDI, saved_bytes)
+            if cr != x86_64.RDI { x86_64.mov_rr64(inout em.cb, x86_64.RDI, cr) }
+            x86_64.call_label(inout em.cb, rt.arc_is_unique)
+            store_gp_dst(inout em, f, dst, x86_64.RAX, saved_bytes)
+            return
+        }
+        if (aux == lir.ARCOP_STRONG_COUNT) or (aux == lir.ARCOP_WEAK_COUNT) or (aux == lir.ARCOP_WEAK_WEAK_COUNT) {
+            let pr = load_gp_operand(inout em, f, s0, x86_64.R10, saved_bytes)
+            x86_64.mov_rm64(inout em.cb, x86_64.RDI, pr, 0)
+            let hlbl = if aux == lir.ARCOP_STRONG_COUNT {
+                rt.arc_strong_count
+            } else if aux == lir.ARCOP_WEAK_COUNT {
+                rt.arc_weak_count
+            } else {
+                rt.weak_weak_count
+            }
+            x86_64.call_label(inout em.cb, hlbl)
+            store_gp_dst(inout em, f, dst, x86_64.RAX, saved_bytes)
+            return
+        }
+        if (aux == lir.ARCOP_CLONE) or (aux == lir.ARCOP_DOWNGRADE) or (aux == lir.ARCOP_WEAK_CLONE) {
+            let out_s = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+            let r0 = load_gp_operand(inout em, f, s0, x86_64.R10, saved_bytes)
+            x86_64.mov_mr64(inout em.cb, x86_64.RBP, out_s, r0)
+            let r1 = load_gp_operand(inout em, f, s1, x86_64.R11, saved_bytes)
+            x86_64.mov_rm64(inout em.cb, x86_64.RDI, r1, 0)
+            let hlbl = if aux == lir.ARCOP_CLONE {
+                rt.arc_clone
+            } else if aux == lir.ARCOP_DOWNGRADE {
+                rt.arc_downgrade
+            } else {
+                rt.weak_clone
+            }
+            x86_64.call_label(inout em.cb, hlbl)
+            x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RBP, out_s)
+            x86_64.mov_mr64(inout em.cb, x86_64.RCX, 0, x86_64.RAX)
+            return
+        }
+        if aux == lir.ARCOP_WEAK_UPGRADE {
+            let out_s = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+            let r0 = load_gp_operand(inout em, f, s0, x86_64.R10, saved_bytes)
+            x86_64.mov_mr64(inout em.cb, x86_64.RBP, out_s, r0)
+            let r1 = load_gp_operand(inout em, f, s1, x86_64.R11, saved_bytes)
+            x86_64.mov_rm64(inout em.cb, x86_64.RDI, r1, 0)
+            x86_64.call_label(inout em.cb, rt.weak_upgrade)
+            x86_64.mov_rm64(inout em.cb, x86_64.RDX, x86_64.RBP, out_s)
+            let up_none = x86_64.new_label(inout em.cb)
+            let up_done = x86_64.new_label(inout em.cb)
+            x86_64.test_rr64(inout em.cb, x86_64.RAX, x86_64.RAX)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_E, up_none)
+            x86_64.mov_ri32(inout em.cb, x86_64.RCX, 1u32)
+            x86_64.mov_mr8(inout em.cb, x86_64.RDX, 0, x86_64.RCX)
+            x86_64.mov_mr64(inout em.cb, x86_64.RDX, 8, x86_64.RAX)
+            x86_64.jmp_label(inout em.cb, up_done)
+            x86_64.bind_label(inout em.cb, up_none)
+            x86_64.xor_rr32(inout em.cb, x86_64.RCX, x86_64.RCX)
+            x86_64.mov_mr8(inout em.cb, x86_64.RDX, 0, x86_64.RCX)
+            x86_64.mov_mr64(inout em.cb, x86_64.RDX, 8, x86_64.RCX)
+            x86_64.bind_label(inout em.cb, up_done)
+            return
+        }
+        if aux == lir.ARCOP_NEW {
+            let arc_ty = u32.trunc(imm)
+            let inner_ty = emit_native_model.unwrap_distinct(sr.types, sr.types.arc_boxes[usize.from(types.payload_of(sr.types, arc_ty))])
+            let ial = emit_native_model.type_align(sr.types, inner_ty)
+            let isz = emit_native_model.type_size(sr.types, inner_ty)
+            let out_s = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+            let r0 = load_gp_operand(inout em, f, s0, x86_64.R10, saved_bytes)
+            x86_64.mov_mr64(inout em.cb, x86_64.RBP, out_s, r0)
+            var src_s: i32 = 0
+            if s1 != lir.INVALID_VREG {
+                src_s = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+                let r1 = load_gp_operand(inout em, f, s1, x86_64.R11, saved_bytes)
+                x86_64.mov_mr64(inout em.cb, x86_64.RBP, src_s, r1)
+            }
+            if ial > 16u64 {
+                x86_64.mov_ri64(inout em.cb, x86_64.RDI, 24u64 + (ial - 1u64) + isz)
+            } else {
+                x86_64.mov_ri64(inout em.cb, x86_64.RDI, 16u64 + isz)
+            }
+            x86_64.call_label(inout em.cb, rt.alloc)
+            x86_64.mov_rm64(inout em.cb, x86_64.RDX, x86_64.RBP, out_s)
+            x86_64.mov_mr64(inout em.cb, x86_64.RDX, 0, x86_64.RAX)
+            x86_64.mov_ri64(inout em.cb, x86_64.RCX, 1u64)
+            x86_64.mov_mr64(inout em.cb, x86_64.RAX, 0, x86_64.RCX)
+            x86_64.mov_mr64(inout em.cb, x86_64.RAX, 8, x86_64.RCX)
+            if ial > 16u64 {
+                x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RAX, 24)
+                x86_64.mov_ri64(inout em.cb, x86_64.RCX, ial - 1u64)
+                x86_64.add_rr64(inout em.cb, x86_64.RDI, x86_64.RCX)
+                x86_64.mov_ri64(inout em.cb, x86_64.RCX, ~(ial - 1u64))
+                x86_64.and_rr64(inout em.cb, x86_64.RDI, x86_64.RCX)
+                x86_64.mov_mr64(inout em.cb, x86_64.RAX, 16, x86_64.RDI)
+                if (!emit_native_model.is_unit_or_never(sr.types, inner_ty)) and (s1 != lir.INVALID_VREG) {
+                    x86_64.mov_rm64(inout em.cb, x86_64.RSI, x86_64.RBP, src_s)
+                    emit_native_model.emit_copy_bytes(inout em, x86_64.RDI, x86_64.RSI, isz)
+                }
+            } else if (!emit_native_model.is_unit_or_never(sr.types, inner_ty)) and (s1 != lir.INVALID_VREG) {
+                x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RAX, 16)
+                x86_64.mov_rm64(inout em.cb, x86_64.RSI, x86_64.RBP, src_s)
+                emit_native_model.emit_copy_bytes(inout em, x86_64.RDI, x86_64.RSI, isz)
+            }
+            return
+        }
+        // ARCOP_TRY_UNWRAP atomically consumes an ArcBox into Option[T].
+        let arc_ty = u32.trunc(imm)
+        let inner_ty = emit_native_model.unwrap_distinct(sr.types, sr.types.arc_boxes[usize.from(types.payload_of(sr.types, arc_ty))])
+        let isz = emit_native_model.type_size(sr.types, inner_ty)
+        let ial = emit_native_model.type_align(sr.types, inner_ty)
+        let eff_al = if ial < 1u64 { 1u64 } else { ial }
+        let poff_u = emit_native_model.align_up_u64(1u64, eff_al)
+        let opt_sz = emit_native_model.align_up_u64(poff_u + isz, eff_al)
+        let poff = i32.trunc(poff_u)
+        let out_s = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+        let cb_s = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+        let r0 = load_gp_operand(inout em, f, s0, x86_64.R10, saved_bytes)
+        x86_64.mov_mr64(inout em.cb, x86_64.RBP, out_s, r0)
+        let r1 = load_gp_operand(inout em, f, s1, x86_64.R11, saved_bytes)
+        if r1 != x86_64.R11 { x86_64.mov_rr64(inout em.cb, x86_64.R11, r1) }
+        x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.R11, 0)
+        x86_64.mov_mr64(inout em.cb, x86_64.RBP, cb_s, x86_64.RCX)
+        x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+        x86_64.mov_mr64(inout em.cb, x86_64.R11, 0, x86_64.RAX)
+        x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, out_s)
+        emit_native_model.emit_zero_bytes(inout em, x86_64.RDI, opt_sz)
+        let tu_done = x86_64.new_label(inout em.cb)
+        let tu_fail = x86_64.new_label(inout em.cb)
+        x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RBP, cb_s)
+        x86_64.test_rr64(inout em.cb, x86_64.RCX, x86_64.RCX)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_E, tu_done)
+        x86_64.mov_ri64(inout em.cb, x86_64.RAX, 1u64)
+        x86_64.xor_rr32(inout em.cb, x86_64.RDX, x86_64.RDX)
+        x86_64.lock_cmpxchg_mr64(inout em.cb, x86_64.RCX, 0, x86_64.RDX)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_NE, tu_fail)
+        x86_64.mfence(inout em.cb)
+        x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, out_s)
+        x86_64.mov_ri32(inout em.cb, x86_64.RDX, 1u32)
+        x86_64.mov_mr8(inout em.cb, x86_64.RDI, 0, x86_64.RDX)
+        if !emit_native_model.is_unit_or_never(sr.types, inner_ty) {
+            if poff != 0 {
+                x86_64.add_ri64(inout em.cb, x86_64.RDI, poff)
+            }
+            x86_64.mov_rm64(inout em.cb, x86_64.RSI, x86_64.RBP, cb_s)
+            if ial > 16u64 {
+                x86_64.mov_rm64(inout em.cb, x86_64.RSI, x86_64.RSI, 16)
+            } else {
+                x86_64.add_ri64(inout em.cb, x86_64.RSI, 16)
+            }
+            emit_native_model.emit_copy_bytes(inout em, x86_64.RDI, x86_64.RSI, isz)
+        }
+        x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RBP, cb_s)
+        x86_64.mov_ri64(inout em.cb, x86_64.RAX, 0xFFFFFFFFFFFFFFFFu64)
+        x86_64.lock_xadd_mr64(inout em.cb, x86_64.RCX, 8, x86_64.RAX)
+        x86_64.cmp_ri64(inout em.cb, x86_64.RAX, 1)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_NE, tu_done)
+        x86_64.mfence(inout em.cb)
+        x86_64.mov_rr64(inout em.cb, x86_64.RDI, x86_64.RCX)
+        x86_64.call_label(inout em.cb, rt.free)
+        x86_64.jmp_label(inout em.cb, tu_done)
+        x86_64.bind_label(inout em.cb, tu_fail)
+        emit_native_data.emit_drop_at_slot(inout em, sr, arc_ty, cb_s)
+        x86_64.bind_label(inout em.cb, tu_done)
+        return
+    }
+
+    // LI_WEAK_LOCK_OP allocates, locks, or unlocks a WeakLock control block.
+    if aux == lir.WLOP_NEW {
+        let wl_ty = u32.trunc(imm)
+        let inner_ty = emit_native_model.unwrap_distinct(sr.types, sr.types.weak_locks[usize.from(types.payload_of(sr.types, wl_ty))])
+        let isz = emit_native_model.type_size(sr.types, inner_ty)
+        let out_s = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+        let r0 = load_gp_operand(inout em, f, s0, x86_64.R10, saved_bytes)
+        x86_64.mov_mr64(inout em.cb, x86_64.RBP, out_s, r0)
+        var src_s: i32 = 0
+        if s1 != lir.INVALID_VREG {
+            src_s = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+            let r1 = load_gp_operand(inout em, f, s1, x86_64.R11, saved_bytes)
+            x86_64.mov_mr64(inout em.cb, x86_64.RBP, src_s, r1)
+        }
+        x86_64.mov_ri64(inout em.cb, x86_64.RDI, 16u64 + isz)
+        x86_64.call_label(inout em.cb, rt.alloc)
+        x86_64.mov_rm64(inout em.cb, x86_64.RDX, x86_64.RBP, out_s)
+        x86_64.mov_mr64(inout em.cb, x86_64.RDX, 0, x86_64.RAX)
+        x86_64.xor_rr32(inout em.cb, x86_64.RCX, x86_64.RCX)
+        x86_64.mov_mr64(inout em.cb, x86_64.RAX, 0, x86_64.RCX)
+        x86_64.mov_mr64(inout em.cb, x86_64.RAX, 8, x86_64.RCX)
+        if (!emit_native_model.is_unit_or_never(sr.types, inner_ty)) and (s1 != lir.INVALID_VREG) {
+            x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RAX, 16)
+            x86_64.mov_rm64(inout em.cb, x86_64.RSI, x86_64.RBP, src_s)
+            emit_native_model.emit_copy_bytes(inout em, x86_64.RDI, x86_64.RSI, isz)
+        }
+        return
+    }
+    let ir = load_gp_operand(inout em, f, s0, x86_64.RDI, saved_bytes)
+    if ir != x86_64.RDI { x86_64.mov_rr64(inout em.cb, x86_64.RDI, ir) }
+    if aux == lir.WLOP_LOCK {
+        x86_64.call_label(inout em.cb, rt.weak_lock_lock)
+    } else {
+        x86_64.call_label(inout em.cb, rt.weak_lock_unlock)
+    }
+}
+
 fn emit_lir_inst(
     inout em: emit_native_model.NativeEmitter,
     in f: lir.LirFunc,
@@ -2698,6 +3099,10 @@ fn emit_lir_inst(
     }
     if (op >= lir.LI_SIMD_SPLAT) and (op <= lir.LI_SIMD_ROUND) {
         emit_lir_simd_inst(inout em, f, ci, saved_bytes, simd_fma_a_slot, simd_fma_b_slot, simd_fma_soft_slot, simd_tmp_slot, has_simd256)
+        return
+    }
+    if (op == lir.LI_ATOMIC_OP) or (op == lir.LI_SYS_ATOMIC_OP) or (op == lir.LI_ARC_OP) or (op == lir.LI_WEAK_LOCK_OP) {
+        emit_lir_sync_inst(inout em, f, sr, ci, saved_bytes, has_simd256)
         return
     }
     if has_simd256 and
@@ -6065,7 +6470,7 @@ pub fn emit_lir_function(
                 (op == lir.LI_INT_CHECKED_OP) or (op == lir.LI_INT_DIV_OP) or (op == lir.LI_INT_MUL_WIDE) or
                 (op == lir.LI_CAST_TRY_FROM) or (op == lir.LI_IO_PRINT) or (op == lir.LI_SLICE_OP) or
                 (op == lir.LI_CONT_EXT_OP) or (op == lir.LI_MEM_OP) or (op == lir.LI_SYSCALL) or
-                (op == lir.LI_SYS_OP) {
+                (op == lir.LI_SYS_OP) or (op == lir.LI_ARC_OP) or (op == lir.LI_WEAK_LOCK_OP) {
                 has_dynamic_frame = true
             }
             if op == lir.LI_CALL_DIRECT {

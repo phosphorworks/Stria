@@ -7380,6 +7380,480 @@ pub fn main() -> i32 needs Alloc {
     }
 }
 
+TEST(NativeLirBackendTest, LirAtomicArcWeakLockErrorTraceAndDisasmParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty());
+
+    const auto tmpDir = StriaTest::makeUniqueTempDir("stria_lir_sync_parity");
+    ASSERT_FALSE(tmpDir.empty());
+    const StriaTest::TempDirGuard guard(tmpDir);
+
+    static constexpr std::string_view kSrc = R"(
+module lir_sync_parity
+
+import std/io as io
+import std/mem as mem
+import std/sync/mutex as mutex
+import std/sync/rwlock as rwlock
+
+struct SharedCounter {
+    v: Atomic[u32],
+    acc: Atomic[i64],
+}
+
+struct OwnedBundle {
+    arc: ArcBox[Vec[u32]],
+    hits: Atomic[u32],
+}
+
+fn read_counter_leaf(in c: SharedCounter) -> u32 {
+    Atomic.load(c.v, .acquire)
+}
+
+fn exercise_atomics_and_in_struct(in c: SharedCounter, in sl: view [Atomic[u32]]) -> u64 {
+    let sent_tag: u32 = Atomic.load(c.v, .relaxed) ^ 0x6262_6262u32
+    var p: u32 = 0x1020_3040u32
+    let q: u32 = p ^ 0x0102_0304u32
+    var ab = Atomic.[bool].new(false)
+    let b0 = Atomic.swap(ab, true, .acq_rel)
+    let b1 = Atomic.compare_exchange(ab, true, false, .seq_cst, .acquire)
+    var a8 = Atomic.[u8].new(0x0Fu8)
+    let o8 = Atomic.fetch_or(a8, 0xF0u8, .acq_rel)
+    let x8 = Atomic.fetch_xor(a8, 0xAAu8, .acq_rel)
+    let a8_and = Atomic.fetch_and(a8, 0x0Fu8, .relaxed)
+    var a16 = Atomic.[i16].new(-10i16)
+    let mn16 = Atomic.fetch_min(a16, -25i16, .acq_rel)
+    let mx16 = Atomic.fetch_max(a16, 40i16, .acq_rel)
+    var a32 = Atomic.[u32].new(100u32)
+    let p_add = Atomic.fetch_add(a32, 23u32, .seq_cst)
+    let p_sub = Atomic.fetch_sub(a32, 13u32, .acq_rel)
+    let cas_ok = Atomic.compare_exchange(a32, 110u32, 250u32, .acq_rel, .acquire)
+    let cas_no = Atomic.compare_exchange_weak(a32, 110u32, 999u32, .relaxed, .relaxed)
+    Atomic.store(a32, 300u32, .release)
+    Atomic.fence(.seq_cst)
+    Atomic.compiler_fence(.acq_rel)
+    Atomic.spin_loop_hint()
+    let prev_c = Atomic.fetch_add(c.v, 7u32, .seq_cst)
+    let prev_acc = Atomic.fetch_add(c.acc, -5i64, .acq_rel)
+    let s0 = Atomic.fetch_add(sl[0usize], 11u32, .relaxed)
+    let s1 = Atomic.load(sl[1usize], .acquire)
+    let c_now = read_counter_leaf(c)
+    var out: u64 = u64.from(sent_tag) +% u64.from(q)
+    out = out +% (if (!b0) and b1 { 1u64 } else { 0u64 })
+    out = out +% u64.from(o8) +% u64.from(x8) +% u64.from(a8_and)
+    out = out +% u64.trunc(i64.from(mn16) +% i64.from(mx16))
+    out = out +% u64.from(p_add) +% u64.from(p_sub) +% u64.from(Atomic.load(a32, .acquire))
+    out = out +% (if cas_ok and (!cas_no) { 1000u64 } else { 0u64 })
+    out = out +% u64.from(prev_c) +% u64.trunc(prev_acc) +% u64.from(s0 +% s1 +% c_now)
+    out
+}
+
+fn hot_arc_with_ref_loop(in a: ArcBox[SharedCounter], n: usize) -> u64 {
+    if n == 0x6363_6363usize {
+        return 0u64
+    }
+    var p: u32 = 0x1020_3040u32
+    let q: u32 = p ^ 0x0102_0304u32
+    var sum: u64 = u64.from(q)
+    for i in 0usize..n {
+        let step = ArcBox.with_ref(a, |in sc: SharedCounter| -> u64 {
+            if (i & 3usize) == 3usize {
+                return u64.from(Atomic.load(sc.v, .relaxed))
+            }
+            let prev = Atomic.fetch_add(sc.v, 1u32, .relaxed)
+            sum = sum +% 1u64
+            u64.from(prev)
+        })
+        sum = sum +% step
+    }
+    sum
+}
+
+fn exercise_arc_weak_and_overaligned() -> u64 needs Alloc {
+    var total: u64 = 0u64
+    var xs = Vec.[u32].with_capacity(4usize)
+    Vec.push(inout xs, 10u32)
+    Vec.push(inout xs, 20u32)
+    Vec.push(inout xs, 30u32)
+    var a = ArcBox.[Vec[u32]].new(move xs)
+    assert(ArcBox.strong_count(a) == 1usize)
+    assert(ArcBox.weak_count(a) == 0usize)
+
+    // Unique ArcBox allows in-place with_mut and runs defer with live param access.
+    let m1 = ArcBox.with_mut(inout a, |inout v: Vec[u32]| -> usize {
+        defer { v[1usize] = v[1usize] +% 4u32 }
+        if Vec.len(v) == 0usize {
+            return 0usize
+        }
+        v[0usize] = v[0usize] +% 5u32
+        Vec.len(v)
+    })
+    match m1 {
+        .Some(ln) => { total = total +% u64.from(ln) }
+        .None => assert(false),
+    }
+    let m1_early = ArcBox.with_mut(inout a, |inout v: Vec[u32]| -> usize {
+        defer { v[2usize] = v[2usize] +% 6u32 }
+        if Vec.len(v) >= 3usize {
+            return Vec.len(v)
+        }
+        0usize
+    })
+    match m1_early {
+        .Some(ln) => { total = total +% u64.from(ln) }
+        .None => assert(false),
+    }
+
+    let b = ArcBox.clone(a)
+    assert(ArcBox.ptr_eq(a, b))
+    assert(ArcBox.strong_count(a) == 2usize)
+
+    // Shared ArcBox returns None on with_mut and fails try_unwrap cleanly.
+    let m2 = ArcBox.with_mut(inout a, |inout v: Vec[u32]| -> usize { Vec.len(v) })
+    match m2 {
+        .Some(_) => assert(false),
+        .None => { total = total +% 7u64 }
+    }
+    match ArcBox.try_unwrap(move b) {
+        .Some(_) => assert(false),
+        .None => { total = total +% 11u64 }
+    }
+    assert(ArcBox.strong_count(a) == 1usize)
+
+    // WeakBox downgrade, clone, ptr_eq, upgrade, and post-drop None behavior.
+    let w0 = WeakBox.[Vec[u32]].new()
+    assert(WeakBox.strong_count(w0) == 0usize)
+    let w1 = ArcBox.downgrade(a)
+    let w2 = WeakBox.clone(w1)
+    assert(WeakBox.ptr_eq(w1, w2))
+    assert(!WeakBox.ptr_eq(w0, w1))
+    assert(ArcBox.weak_count(a) == 2usize)
+    assert(WeakBox.weak_count(w1) == 2usize)
+    match WeakBox.upgrade(w1) {
+        .Some(up) => {
+            let s = ArcBox.with_ref(up, |in v: Vec[u32]| -> u64 {
+                u64.from(v[0usize] +% v[1usize] +% v[2usize])
+            })
+            total = total +% s
+        }
+        .None => assert(false),
+    }
+
+    // Nested ArcBox inside struct and Vec drops cleanly.
+    var bundles = Vec.[OwnedBundle].new()
+    Vec.push(inout bundles, OwnedBundle.{ arc: ArcBox.clone(a), hits: Atomic.[u32].new(3u32) })
+    let bh = Atomic.fetch_add(bundles[0usize].hits, 2u32, .relaxed)
+    total = total +% u64.from(bh)
+    Vec.clear(inout bundles)
+
+    // Over-aligned 32-byte f32x8 payload inside ArcBox.
+    let av = ArcBox.[f32x8].new(f32x8.new(1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32))
+    let av_sum = ArcBox.with_ref(av, |in vf: f32x8| -> f32 { vec.sum(vf) })
+    total = total +% u64.from(bitcast.[u32](av_sum))
+
+    // Sole remaining strong handle succeeds on try_unwrap.
+    match ArcBox.try_unwrap(move a) {
+        .Some(owned_v) => {
+            total = total +% u64.from(owned_v[0usize] +% owned_v[2usize])
+        }
+        .None => assert(false),
+    }
+    assert(WeakBox.strong_count(w2) == 0usize)
+    match WeakBox.upgrade(w2) {
+        .Some(_) => assert(false),
+        .None => { total = total +% 19u64 }
+    }
+    total
+}
+
+fn weak_lock_early_return(in wl: WeakLock[Vec[u32]], early: bool) -> u64 needs Alloc {
+    var out: u64 = 0u64
+    weak_section (wl) {
+        out = 1u64
+    } upgrade |inout xs| {
+        defer { Vec.push(inout xs, 77u32) }
+        Vec.push(inout xs, 42u32)
+        if early {
+            return u64.from(Vec.len(xs)) +% 100u64
+        }
+        out = out +% u64.from(Vec.len(xs))
+    }
+    out
+}
+
+fn weak_lock_sum(in wl: WeakLock[Vec[u32]]) -> u64 {
+    var total: u64 = 0u64
+    weak_section (wl) {
+        total = 0u64
+    } upgrade |inout xs| {
+        for i in 0usize..Vec.len(xs) {
+            total = total +% u64.from(xs[i])
+        }
+    }
+    total
+}
+
+fn exercise_weak_lock_mutex_rwlock_trace(t: ErrorTrace) -> u64 needs Alloc {
+    ErrorTrace.print(t)
+    let _ = ErrorTrace.len(t)
+    var acc: u64 = 0u64
+    var init_v = Vec.[u32].new()
+    Vec.push(inout init_v, 9u32)
+    let wl = WeakLock.[Vec[u32]].new(move init_v)
+    acc = acc +% weak_lock_early_return(wl, true)
+    acc = acc +% weak_lock_early_return(wl, false)
+    acc = acc +% weak_lock_sum(wl)
+
+    let m = mutex.Mutex.[i64].new(10i64)
+    let mv = mutex.Mutex.with_lock.[i64](in m, |inout x| {
+        x = x +% 15i64
+        x
+    })
+    let rw = rwlock.RwLock.[i64].new(20i64)
+    let _ = rwlock.RwLock.write.[i64](in rw, |inout x| {
+        x = x +% 7i64
+        x
+    })
+    let rv = rwlock.RwLock.read.[i64](in rw, |x| x)
+    acc +% u64.trunc(mv +% rv)
+}
+
+fn run_all_under_ta(t: ErrorTrace) -> u64 needs Alloc {
+    let sc = SharedCounter.{ v: Atomic.[u32].new(2u32), acc: Atomic.[i64].new(50i64) }
+    var arr: [Atomic[u32]; 2] = [Atomic.[u32].new(3u32), Atomic.[u32].new(4u32)]
+    let r0 = exercise_atomics_and_in_struct(sc, Slice.as_view(arr))
+    let arc_sc = ArcBox.[SharedCounter].new(SharedCounter.{ v: Atomic.[u32].new(1u32), acc: Atomic.[i64].new(0i64) })
+    let r1 = hot_arc_with_ref_loop(arc_sc, 16usize)
+    let r2 = exercise_arc_weak_and_overaligned()
+    let r3 = exercise_weak_lock_mutex_rwlock_trace(t)
+    r0 ^ r1 ^ r2 ^ r3
+}
+
+fn maybe_fail(flag: bool) -> u64 fails u32 {
+    if flag { fail 9u32 }
+    1u64
+}
+
+pub fn main() -> i32 needs Alloc {
+    var ta = mem.TestingAllocator.with_capacity(131072usize, 1024usize)
+    var res: u64 = 0u64
+    let _ = maybe_fail(true) catch |_, tr| {
+        with Alloc = ta {
+            res = run_all_under_ta(tr)
+        }
+        0u64
+    }
+    assert(!mem.TestingAllocator.has_leaks(in ta))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    io.println(res)
+    0
+}
+)";
+
+    const auto srcPath = tmpDir / "sync_parity.stria";
+    const auto cPath = tmpDir / "sync_parity.c";
+    const auto cBin = tmpDir / "sync_parity_c11";
+    const auto natBin = tmpDir / "sync_parity_native";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kSrc));
+
+    const ProcResult emitC =
+        runCommandWithEnv({selfHost->native.string(), "emit-c", srcPath.string(), "-o", cPath.string()},
+                          {{"STRIA_STD_DIR", stdDirString()}});
+    ASSERT_EQ(emitC.exitCode, 0) << emitC.stderrText;
+    std::string buildErr;
+    ASSERT_TRUE(StriaSelfHost::buildStandaloneProgram(cPath, compilers[0], cBin, buildErr)) << buildErr;
+
+    const ProcResult buildNat = runCommandWithEnv(
+        {selfHost->native.string(), "build-native", "--no-cache", srcPath.string(), "-o", natBin.string()},
+        {{"STRIA_STD_DIR", stdDirString()}, {"PATH", ""}});
+    ASSERT_EQ(buildNat.exitCode, 0) << buildNat.stderrText;
+
+    const ProcResult runC = runCommand({cBin.string()});
+    const ProcResult runNat = runCommand({natBin.string()});
+    ASSERT_EQ(runC.exitCode, 0) << runC.stderrText;
+    ASSERT_EQ(runNat.exitCode, 0) << runNat.stderrText;
+    EXPECT_TRUE(runNat.stderrText.empty()) << runNat.stderrText;
+    EXPECT_FALSE(runC.stdoutText.empty());
+    EXPECT_EQ(runNat.stdoutText, runC.stdoutText);
+
+    if (StriaTest::hasExecutableInPath("objdump")) {
+        const std::string dis = disassembleNativeBinary(natBin);
+        ASSERT_FALSE(dis.empty());
+
+        // Verify the atomic function lowers through LIR with hardware atomic instructions.
+        const std::string_view atomWin = extractWindowBetweenSentinels(dis, "0x62626262", "\tret");
+        ASSERT_FALSE(atomWin.empty());
+        expectLirMem2RegConstFold(atomWin, "exercise_atomics_and_in_struct");
+        EXPECT_NE(atomWin.find("\tlock xadd "), std::string_view::npos) << atomWin;
+        EXPECT_NE(atomWin.find("\tlock cmpxchg "), std::string_view::npos) << atomWin;
+        EXPECT_NE(atomWin.find("\txchg "), std::string_view::npos) << atomWin;
+        EXPECT_NE(atomWin.find("\tmfence"), std::string_view::npos) << atomWin;
+        EXPECT_NE(atomWin.find("\tpause"), std::string_view::npos) << atomWin;
+
+        // Verify the ArcBox.with_ref loop lowers through LIR without indirect closure calls.
+        const std::string_view arcWin = extractWindowBetweenSentinels(dis, "0x63636363", "\tret");
+        ASSERT_FALSE(arcWin.empty());
+        expectLirMem2RegConstFold(arcWin, "hot_arc_with_ref_loop");
+        EXPECT_NE(arcWin.find("\tlock xadd "), std::string_view::npos) << arcWin;
+        EXPECT_EQ(arcWin.find("\tcall "), std::string_view::npos) << arcWin;
+    }
+}
+
+TEST(NativeLirBackendTest, LirSysAtomicAndQueryIrSyncParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty());
+
+    const auto tmpDir = StriaTest::makeUniqueTempDir("stria_lir_sys_atomic");
+    ASSERT_FALSE(tmpDir.empty());
+    const StriaTest::TempDirGuard guard(tmpDir);
+
+    const auto pkgDir = tmpDir / "pkg";
+    ASSERT_TRUE(StriaTest::writeTextFile(pkgDir / "stria.toml", R"(
+[package]
+name = "sys_atom_pkg"
+version = "0.1.0"
+entry = "src/main.stria"
+ffi_modules = ["main"]
+)"));
+
+    static constexpr std::string_view kPkgSrc = R"(
+module main
+
+import std/io as io
+
+struct Holder {
+    cell: Atomic[u32],
+}
+
+fn sys_atomic_ops(in h: Holder) -> u32 {
+    let addr = Sys.atomic_u32_addr(h.cell)
+    if addr == 0x6464_6464u64 {
+        return 0u32
+    }
+    var p: u32 = 0x1020_3040u32
+    let q: u32 = p ^ 0x0102_0304u32
+    Sys.atomic_store_u32_rel(addr, 17u32)
+    let prev = Sys.atomic_fetch_add_u32_seq_cst(addr, 25u32)
+    let now = Sys.atomic_load_u32_acq(addr)
+    q +% prev +% now
+}
+
+fn all_sync_ir_ops(in h: Holder, x: i32) -> i32 needs Alloc {
+    let cur_cell = Atomic.load(h.cell, .acquire)
+    let addr = Sys.atomic_u32_addr(h.cell)
+    let old = Sys.atomic_fetch_add_u32_seq_cst(addr, 1u32)
+    let a = ArcBox.[i32].new(x)
+    let c = ArcBox.clone(a)
+    let r = ArcBox.with_ref(a, |in v: i32| -> i32 { v +% 2 })
+    var wl = WeakLock.[i32].new(r)
+    var out: i32 = 0
+    weak_section (wl) { } upgrade |inout d| {
+        d = d +% 3
+        out = d
+    }
+    let _ = ArcBox.try_unwrap(move c)
+    out +% i32.trunc(old +% cur_cell)
+}
+
+pub fn main() -> i32 needs Alloc {
+    let h = Holder.{ cell: Atomic.[u32].new(0u32) }
+    let r0 = sys_atomic_ops(h)
+    let r1 = all_sync_ir_ops(h, 9)
+    io.println(r0)
+    io.println(r1)
+    0
+}
+)";
+    ASSERT_TRUE(StriaTest::writeTextFile(pkgDir / "src" / "main.stria", kPkgSrc));
+
+    const auto cPath = tmpDir / "sys_atom.c";
+    const auto cBin = tmpDir / "sys_atom_c11";
+    const auto natBin = tmpDir / "sys_atom_native";
+
+    const ProcResult emitC =
+        runCommandWithEnv({selfHost->native.string(), "emit-c", pkgDir.string(), "-o", cPath.string()},
+                          {{"STRIA_STD_DIR", stdDirString()}});
+    ASSERT_EQ(emitC.exitCode, 0) << emitC.stderrText;
+    std::string buildErr;
+    ASSERT_TRUE(StriaSelfHost::buildStandaloneProgram(cPath, compilers[0], cBin, buildErr)) << buildErr;
+
+    const ProcResult buildNat = runCommandWithEnv(
+        {selfHost->native.string(), "build-native", "--no-cache", pkgDir.string(), "-o", natBin.string()},
+        {{"STRIA_STD_DIR", stdDirString()}, {"PATH", ""}});
+    ASSERT_EQ(buildNat.exitCode, 0) << buildNat.stderrText;
+
+    const ProcResult runC = runCommand({cBin.string()});
+    const ProcResult runNat = runCommand({natBin.string()});
+    ASSERT_EQ(runC.exitCode, 0) << runC.stderrText;
+    ASSERT_EQ(runNat.exitCode, 0) << runNat.stderrText;
+    EXPECT_TRUE(runC.stderrText.empty()) << runC.stderrText;
+    EXPECT_TRUE(runNat.stderrText.empty()) << runNat.stderrText;
+    EXPECT_FALSE(runC.stdoutText.empty());
+    EXPECT_EQ(runNat.stdoutText, runC.stdoutText);
+
+    if (StriaTest::hasExecutableInPath("objdump")) {
+        const std::string dis = disassembleNativeBinary(natBin);
+        ASSERT_FALSE(dis.empty());
+        const std::string_view sysWin = extractWindowBetweenSentinels(dis, "0x64646464", "\tret");
+        ASSERT_FALSE(sysWin.empty());
+        expectLirMem2RegConstFold(sysWin, "sys_atomic_ops");
+        EXPECT_NE(sysWin.find("\tlock xadd "), std::string_view::npos) << sysWin;
+    }
+
+    // Verify bootstrap and self-hosted query ir --json match identically on sync RVSDG ops.
+    const ProcResult irBoot =
+        runCommandWithEnv({STRIA_BIN_PATH, "query", "ir", pkgDir.string(), "all_sync_ir_ops", "--json"},
+                          {{"STRIA_STD_DIR", stdDirString()}});
+    const ProcResult irSelf =
+        runCommandWithEnv({selfHost->native.string(), "query", "ir", pkgDir.string(), "all_sync_ir_ops", "--json"},
+                          {{"STRIA_STD_DIR", stdDirString()}});
+    ASSERT_EQ(irBoot.exitCode, 0) << irBoot.stderrText;
+    ASSERT_EQ(irSelf.exitCode, 0) << irSelf.stderrText;
+    EXPECT_EQ(irSelf.stdoutText, irBoot.stdoutText);
+    for (const char* token : {"\"AtomicOp\"", "\"SysAtomicOp\"", "\"ArcOp\"", "\"ArcWith\"", "\"WeakLock\""}) {
+        EXPECT_NE(irSelf.stdoutText.find(token), std::string::npos) << "missing " << token;
+    }
+    EXPECT_EQ(irBoot.stdoutText.find("\"OpaqueExpr\""), std::string::npos) << irBoot.stdoutText;
+    EXPECT_EQ(irBoot.stdoutText.find("\"OpaqueStmt\""), std::string::npos) << irBoot.stdoutText;
+    EXPECT_EQ(irSelf.stdoutText.find("\"OpaqueExpr\""), std::string::npos) << irSelf.stdoutText;
+    EXPECT_EQ(irSelf.stdoutText.find("\"OpaqueStmt\""), std::string::npos) << irSelf.stdoutText;
+
+    // Verify null and misaligned Sys.atomic_* addresses trap cleanly.
+    const std::pair<const char*, const char*> trapCases[] = {
+        {"sys_atomic_null_load", "module main\npub fn main() -> i32 { i32.trunc(Sys.atomic_load_u32_acq(0u64)) }\n"},
+        {"sys_atomic_misaligned_store",
+         "module main\npub fn main() -> i32 {\n    Sys.atomic_store_u32_rel(1u64, 5u32)\n    0\n}\n"},
+    };
+    for (const auto& [name, code] : trapCases) {
+        const auto tPkg = tmpDir / name;
+        ASSERT_TRUE(StriaTest::writeTextFile(tPkg / "stria.toml", R"(
+[package]
+name = "trap_sys_atom"
+version = "0.1.0"
+entry = "src/main.stria"
+ffi_modules = ["main"]
+)"));
+        ASSERT_TRUE(StriaTest::writeTextFile(tPkg / "src" / "main.stria", code));
+        const auto tBin = tmpDir / (std::string(name) + "_nat");
+        const ProcResult bRes = runCommandWithEnv(
+            {selfHost->native.string(), "build-native", "--no-cache", tPkg.string(), "-o", tBin.string()},
+            {{"STRIA_STD_DIR", stdDirString()}, {"PATH", ""}});
+        ASSERT_EQ(bRes.exitCode, 0) << name << ": " << bRes.stderrText;
+        const ProcResult rRes = runCommand({tBin.string()});
+        EXPECT_NE(rRes.exitCode, 0) << name << " expected address validation trap";
+        EXPECT_NE(rRes.stderrText.find("invalid raw address"), std::string::npos) << name << ": " << rRes.stderrText;
+    }
+}
+
 #endif // defined(__linux__) && defined(__x86_64__)
 
 } // namespace NativeLirBackendDetail
