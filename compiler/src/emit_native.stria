@@ -26995,6 +26995,7 @@ test "emit_native lowers eligible function through SSA LIR and tracks lir_lowere
         allow_vec_push: false,
         allow_drop_and_rt_ops: false,
         allow_table_fmt_scratch: false,
+        allow_sys_and_builtins: false,
         has_with_alloc: false,
         with_alloc_tramp_count: 0usize,
     }
@@ -27010,6 +27011,7 @@ test "emit_native lowers eligible function through SSA LIR and tracks lir_lowere
         allow_vec_push: true,
         allow_drop_and_rt_ops: true,
         allow_table_fmt_scratch: false,
+        allow_sys_and_builtins: false,
         has_with_alloc: false,
         with_alloc_tramp_count: 0usize,
     }
@@ -27042,6 +27044,79 @@ test "emit_native lowers eligible function through SSA LIR and tracks lir_lowere
         }
     }
     assert(saw_clear_opt)
+}
+
+test "emit_native gates sys, builtins, indexed place-refs, contracts, and tailcalls per target" {
+    var sm = source.new()
+    var strings = intern.new()
+    var diags = diag.new()
+    var pool = ast.new()
+
+    let src = "module std/os/linux\nconst BANNER: Str = \"hello\"\nstruct Inner { v: u32 }\nstruct Outer { items: Vec[Inner] }\nstruct Packet { magic: u32_be }\n@compute(wg = (1, 1, 1), fp = .exact)\nfn noop_kern() {}\nfn swap_u32(inout a: u32, inout b: u32) { mem_swap(inout a, inout b) }\nfn packet_size_fn(p: Packet) -> u32 {\n    let _ = p\n    1u32\n}\nfn reflect_and_spirv_fn() -> usize {\n    let flds = fields_of.[Inner]()\n    let spv = Shader.spirv(noop_kern)\n    Slice.len(flds) +% Slice.len(spv)\n}\nfn bump_idx_field(inout o: Outer, idx: usize) {\n    let r_old = mem_replace(inout o.items[idx].v, 9u32)\n    o.items[idx].v = o.items[idx].v +% r_old\n}\nfn numeric_and_endian_fn(x: u32, y: u32, f: f64) -> u64 {\n    let b0 = u32.ilog2(x | 1u32)\n    let b1 = u32.next_power_of_two(x & 1023u32)\n    let b2 = u32.rotl(x, 3u32) ^ u32.rotr(y, 5u32) ^ u32.bswap(x)\n    let chk = u32.checked_add(x, y) ?? 0u32\n    let dc = u32.div_ceil(x, y | 1u32)\n    let mw = u32.mul_wide(x, y)\n    let cls = f64.is_finite(f)\n    let rnd = f64.floor(f)\n    let sat = f64.to_i64_sat(rnd)\n    let tf = u16.try_from(x) ?? 0u16\n    let be = u32_be.from(x)\n    let nat = u32_be.to_native(be)\n    u64.from(b0) +% u64.from(b1) +% u64.from(b2) +% u64.from(chk) +% u64.from(dc) +% mw +% u64.from(tf) +% u64.from(nat) +% (if cls { u64.trunc(sat) } else { 0u64 })\n}\nfn slice_and_cont_fn(inout v: Vec[u8]) -> usize needs Alloc {\n    var dst: [u8; 4] = [0u8, 0u8, 0u8, 0u8]\n    var dst_sl = Slice.as_mut(inout dst)\n    let src_arr: [u8; 4] = [1u8, 2u8, 3u8, 4u8]\n    Slice.fill(inout dst_sl, 7u8)\n    let n = Slice.copy(inout dst_sl, Slice.as_view(src_arr))\n    Slice.copy_at(inout dst_sl, 1usize, Slice.as_view(src_arr), 0usize, 2usize)\n    Slice.copy_within(inout dst_sl, 0usize, 2usize, 2usize)\n    let f0 = Slice.first(Slice.as_view(dst)) ?? 0u8\n    let l0 = Slice.last(Slice.as_view(dst)) ?? 0u8\n    let g0 = Slice.get(Slice.as_view(dst), 1usize) ?? 0u8\n    let (lh, rh) = Slice.split_at(Slice.as_view(dst), 2usize)\n    let _ = Vec.try_push(inout v, f0 +% l0 +% g0)\n    let vf = Vec.first(v) ?? 0u8\n    let vl = Vec.last(v) ?? 0u8\n    let vg = Vec.get(v, 0usize) ?? 0u8\n    Vec.shrink_to_fit(inout v)\n    var s = String.from_str(BANNER)\n    String.truncate(inout s, 3usize)\n    let _ = String.pop(inout s)\n    String.shrink_to_fit(inout s)\n    let bs = String.into_bytes(move s)\n    let _ = String.from_utf8(move bs)\n    var opt_a: Option[u32] = .Some(3u32)\n    let t0 = Option.take(inout opt_a) ?? 0u32\n    let r0 = Option.replace(inout opt_a, 4u32) ?? 0u32\n    var p: u32 = 10u32\n    var q: u32 = 20u32\n    swap_u32(inout p, inout q)\n    var sum: usize = n +% Slice.len(lh) +% Slice.len(rh) +% usize.from(vf +% vl +% vg) +% usize.from(t0 +% r0 +% p +% q)\n    for elem in Slice.as_view(dst) { sum = sum +% usize.from(elem) }\n    let lv: usize = loop {\n        if sum > 0usize { break sum }\n        break 1usize\n    }\n    lv\n}\nfn contract_fn(x: i32) -> i32\n    requires(x >= 0)\n    ensures(result >= x)\n{\n    x +% 1\n}\n@tailcall\nfn tco_sum(n: u64, acc: u64) -> u64 {\n    if n == 0u64 { return acc }\n    tco_sum(n - 1u64, acc +% n)\n}\nfn sys_and_str_fn(a: Str) -> i64 {\n    let mv: i64 = match a {\n        \"aa\" => 1i64,\n        _ => 0i64,\n    }\n    let pid = Sys.syscall0(39i64)\n    let p0 = Sys.slice_ptr(a)\n    let cs: CStr = \"ok\"\n    let cp = Sys.cstr_ptr(cs)\n    let sf = Sys.signal_flag_check(2i32)\n    pid +% mv +% (p0 ^ cp) +% (if sf { 1i64 } else { 0i64 })\n}\nfn main() -> i32 needs Alloc {\n    var o = Outer.{ items: Vec.[Inner].new() }\n    Vec.push(inout o.items, Inner.{ v: 1u32 })\n    bump_idx_field(inout o, 0usize)\n    var bv = Vec.[u8].new()\n    let a = numeric_and_endian_fn(9u32, 3u32, 2.5)\n    let b = slice_and_cont_fn(inout bv)\n    let c = contract_fn(4)\n    let d = tco_sum(10u64, 0u64)\n    let e = sys_and_str_fn(\"aa\")\n    let f = packet_size_fn(Packet.{ magic: u32_be.from(1u32) })\n    let g = reflect_and_spirv_fn()\n    i32.trunc(a +% u64.from(b) +% u64.from(u32.trunc(c)) +% d +% u64.trunc(e) +% u64.from(f) +% u64.from(g))\n}\n"
+    var prog = modules.program_from_single_source("lir_sys_gate.stria", src, false, inout sm, inout strings, inout pool, inout diags)
+    prog.modules[0usize].is_std = true
+    assert(!diag.has_errors(diags))
+    let sr = sema.check_program(inout pool, prog, inout strings, inout diags)
+    assert(!diag.has_errors(diags))
+    let rm = rvsdg.build_and_optimize(pool, strings, sr)
+    let dce = emit_native_dce.compute_dce_reachability(pool, sr, emit_native_dce.DCE_MODE_EXECUTABLE)
+    let inline_info = emit_native_inline.compute_combined_inline_analysis(pool, sr, strings, dce)
+    var em = emit_native_model.new_native_emitter_for_os(sr, inline_info, emit_native_model.TARGET_OS_LINUX)
+    let fn_count = Vec.len(sr.fns)
+    for fi in 0usize..fn_count {
+        em.fn_ret_abi[fi] = emit_native_model.classify_fn_ret_abi(sr, fi, false)
+    }
+    for ri in 0usize..Vec.len(rm.functions) {
+        let rfi = usize.from(rm.functions[ri].fn_idx)
+        if rfi < fn_count {
+            em.fn_to_rvsdg_idx[rfi] = u32.trunc(ri)
+        }
+    }
+    var checked_fns: u32 = 0u32
+    for fi in 0usize..fn_count {
+        if !sr.fns[fi].has_body { continue }
+        let nm = intern.get(strings, sr.fns[fi].name)
+        if (nm == "swap_u32") or (nm == "packet_size_fn") or (nm == "reflect_and_spirv_fn") or
+            (nm == "bump_idx_field") or (nm == "numeric_and_endian_fn") or (nm == "slice_and_cont_fn") or
+            (nm == "contract_fn") or (nm == "tco_sum") or (nm == "sys_and_str_fn") {
+            assert(rvsdg_to_lir.try_emit_function_via_lir(inout em, pool, sr, rm, strings, fi))
+            checked_fns = checked_fns + 1u32
+        }
+    }
+    assert(checked_fns == 9u32)
+
+    let a64_sys_off = rvsdg_to_lir.LirTargetContext.{
+        fn_to_rvsdg_idx: Vec.as_slice(em.fn_to_rvsdg_idx),
+        fn_ret_abi: Vec.as_slice(em.fn_ret_abi),
+        const_rodata_offs: Vec.as_slice(em.const_rodata_offs),
+        rodata: Vec.as_slice(em.rodata),
+        inline_candidates: Vec.as_slice(em.inline_candidates),
+        emit_debug_info: false,
+        sret_in_gp0: false,
+        max_gp_arg_regs: 8u32,
+        allow_vec_push: true,
+        allow_drop_and_rt_ops: true,
+        allow_table_fmt_scratch: true,
+        allow_sys_and_builtins: false,
+        has_with_alloc: false,
+        with_alloc_tramp_count: 0usize,
+    }
+    var gated_fns: u32 = 0u32
+    for fi in 0usize..fn_count {
+        if !sr.fns[fi].has_body { continue }
+        let nm = intern.get(strings, sr.fns[fi].name)
+        if (nm == "swap_u32") or (nm == "packet_size_fn") or (nm == "reflect_and_spirv_fn") or
+            (nm == "bump_idx_field") or (nm == "numeric_and_endian_fn") or (nm == "slice_and_cont_fn") or
+            (nm == "contract_fn") or (nm == "tco_sum") or (nm == "sys_and_str_fn") {
+            let gated_a64 = match rvsdg_to_lir.build_optimized_lir_for_target(a64_sys_off, pool, sr, rm, strings, fi) {
+                .None => true,
+                .Some(_) => false,
+            }
+            assert(gated_a64)
+            gated_fns = gated_fns + 1u32
+        }
+    }
+    assert(gated_fns == 9u32)
 }
 
 fn elf_contains_ascii(in bytes: view [u8], needle: Str) -> bool {

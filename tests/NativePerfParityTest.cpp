@@ -9034,16 +9034,15 @@ fn check_div_u32(x: u32, d: u32, q: u32, r: u32) -> u64 {
     0u64
 }
 
-fn magic_div_rem_u32_window(x: u32) -> u64 {
-    var m: u64 = 0x51a7d333u64
+fn magic_div_rem_u32_window(x: u32, tag: u64) -> u64 {
+    let m0 = tag ^ 0x51a7d333u64
     let q3 = x / 3u32
     let r3 = x % 3u32
     let q7 = x / 7u32
     let r7 = x % 7u32
     let qh = x / 0x80000001u32
     let rh = x % 0x80000001u32
-    m = m ^ 0x51a7d333u64
-    (u64.from(q3) +% u64.from(r3) +% u64.from(q7) +% u64.from(r7) +% u64.from(qh) +% u64.from(rh)) ^ m
+    ((u64.from(q3) +% u64.from(r3) +% u64.from(q7) +% u64.from(r7) +% u64.from(qh) +% u64.from(rh)) +% m0) ^ 0x51a7d333u64
 }
 
 fn verify_u32_all_divisors(x: u32) -> u64 {
@@ -9091,24 +9090,26 @@ fn verify_narrow_div_rem() -> u64 {
     bad
 }
 
-fn sse_abs_f32_window(x: f32) -> f32 {
-    var m: u64 = 0x51a7e444u64
+fn sse_abs_f32_window(x: f32, tag: u64) -> f32 {
+    if tag == 0x51a7e444u64 { return 0.0f32 }
     let a0 = bitcast.[f32](bitcast.[u32](x) & 0x7FFFFFFFu32)
     let a1 = bitcast.[f32](0x7FFFFFFFu32 & bitcast.[u32](x))
     let a2 = f32.from_bits(f32.to_bits(x) & 0x7FFFFFFFu32)
     let a3 = f32.abs(x)
-    m = m ^ 0x51a7e444u64
-    a0 + a1 + a2 + a3 + f32.from(m)
+    let s = a0 + a1 + a2 + a3
+    if (tag +% 1u64) == 0x51a7e444u64 { return 1.0f32 }
+    s
 }
 
-fn sse_abs_f64_window(x: f64) -> f64 {
-    var m: u64 = 0x51a7f555u64
+fn sse_abs_f64_window(x: f64, tag: u64) -> f64 {
+    if tag == 0x51a7f555u64 { return 0.0 }
     let a0 = bitcast.[f64](bitcast.[u64](x) & 0x7FFFFFFFFFFFFFFFu64)
     let a1 = bitcast.[f64](0x7FFFFFFFFFFFFFFFu64 & bitcast.[u64](x))
     let a2 = f64.from_bits(f64.to_bits(x) & 0x7FFFFFFFFFFFFFFFu64)
     let a3 = f64.abs(x)
-    m = m ^ 0x51a7f555u64
-    a0 + a1 + a2 + a3 + f64.from(m)
+    let s = a0 + a1 + a2 + a3
+    if (tag +% 1u64) == 0x51a7f555u64 { return 1.0 }
+    s
 }
 
 fn check_f32_abs_bits(raw: u32) -> u32 {
@@ -9155,7 +9156,7 @@ fn main() -> i32 {
     for i in 0usize..28usize {
         let x = xs[i]
         bad = bad + verify_u32_all_divisors(x)
-        sum = sum +% magic_div_rem_u32_window(x)
+        sum = sum +% magic_div_rem_u32_window(x, bad)
     }
     // Check tightest remainder points near 2^32 for d=7 (4294967291 = 7*613566755 + 6) and d=3.
     bad = bad + verify_u32_all_divisors(4294967290u32)
@@ -9177,8 +9178,8 @@ fn main() -> i32 {
         bad = bad + check_f64_abs_bits(f64_cases[i])
     }
 
-    let w32 = sse_abs_f32_window(-1.5f32)
-    let w64 = sse_abs_f64_window(-2.25)
+    let w32 = sse_abs_f32_window(-1.5f32 + f32.from(bad), bad)
+    let w64 = sse_abs_f64_window(-2.25 + f64.from(bad), bad)
     io.println(bad)
     io.println(sum)
     io.println(i64.trunc(w32 * 4.0f32))

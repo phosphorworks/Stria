@@ -594,6 +594,14 @@ pub fn const_fold_and_simplify_tracked(inout f: lir.LirFunc) -> bool needs Alloc
                 }
             }
 
+            // Elide LI_ASSERT when condition is a known nonzero constant.
+            if (op == lir.LI_ASSERT) and (s0 != lir.INVALID_VREG) and (usize.from(s0) < Vec.len(is_ci)) and
+                (is_ci[usize.from(s0)] != 0u8) and (ci_val[usize.from(s0)] != 0u64) {
+                lir.unlink_inst(inout f, cur)
+                cur = next
+                continue
+            }
+
             // Elide redundant bitmask before LI_TRUNC when the mask preserves all low dst_w bits.
             if (op == lir.LI_TRUNC) and (dst != lir.INVALID_VREG) and (s0 != lir.INVALID_VREG) {
                 let dw = f.vreg_width[usize.from(dst)]
@@ -724,6 +732,25 @@ pub fn const_fold_and_simplify_tracked(inout f: lir.LirFunc) -> bool needs Alloc
                         turn_into_const_i(inout f, ci, res)
                         is_ci[usize.from(dst)] = 1u8
                         ci_val[usize.from(dst)] = res
+                        cur = next
+                        continue
+                    }
+                }
+                if (op == lir.LI_CMP) and ((f.inst_flags[ci] & lir.IFLAG_SIGNED) == 0u8) {
+                    let cc_u = u8.trunc(f.inst_aux[ci])
+                    if c1 and (v1 == 0u64) and ((cc_u == lir.CMP_GE) or (cc_u == lir.CMP_LT)) {
+                        let rv = if cc_u == lir.CMP_GE { 1u64 } else { 0u64 }
+                        turn_into_const_i(inout f, ci, rv)
+                        is_ci[usize.from(dst)] = 1u8
+                        ci_val[usize.from(dst)] = rv
+                        cur = next
+                        continue
+                    }
+                    if c0 and (v0 == 0u64) and ((cc_u == lir.CMP_LE) or (cc_u == lir.CMP_GT)) {
+                        let rv = if cc_u == lir.CMP_LE { 1u64 } else { 0u64 }
+                        turn_into_const_i(inout f, ci, rv)
+                        is_ci[usize.from(dst)] = 1u8
+                        ci_val[usize.from(dst)] = rv
                         cur = next
                         continue
                     }
@@ -1098,7 +1125,13 @@ struct GvnKey {
     prev_idx: i32,
 }
 
-fn is_gvn_eligible(op: u16, flags: u8) -> bool {
+fn is_gvn_eligible_inst(in f: lir.LirFunc, ci: usize) -> bool {
+    let op = f.inst_op[ci]
+    let flags = f.inst_flags[ci]
+    if op == lir.LI_INT_BITOP {
+        let sub = f.inst_aux[ci]
+        return (sub != lir.BITOP_ILOG2) and (sub != lir.BITOP_NEXT_POW2)
+    }
     if (op == lir.LI_CONST_I) or (op == lir.LI_CONST_F32) or (op == lir.LI_CONST_F64) or
         (op == lir.LI_ADD) or (op == lir.LI_SUB) or (op == lir.LI_MUL) or (op == lir.LI_DIV) or (op == lir.LI_REM) or
         (op == lir.LI_WRAP_ADD) or (op == lir.LI_WRAP_SUB) or (op == lir.LI_WRAP_MUL) or
@@ -1106,12 +1139,12 @@ fn is_gvn_eligible(op: u16, flags: u8) -> bool {
         (op == lir.LI_NEG) or (op == lir.LI_BIT_AND) or (op == lir.LI_BIT_OR) or (op == lir.LI_BIT_XOR) or
         (op == lir.LI_BIT_NOT) or (op == lir.LI_SHL) or (op == lir.LI_SHR) or (op == lir.LI_CMP) or
         (op == lir.LI_NOT) or (op == lir.LI_EXTEND) or (op == lir.LI_TRUNC) or (op == lir.LI_SELECT) or
-        (op == lir.LI_INT_BITOP) or (op == lir.LI_FADD) or (op == lir.LI_FSUB) or (op == lir.LI_FMUL) or
+        (op == lir.LI_FADD) or (op == lir.LI_FSUB) or (op == lir.LI_FMUL) or
         (op == lir.LI_FDIV) or (op == lir.LI_FNEG) or (op == lir.LI_FABS) or (op == lir.LI_FSQRT) or
         (op == lir.LI_FMIN) or (op == lir.LI_FMAX) or (op == lir.LI_FFMA) or (op == lir.LI_FCMP) or
         (op == lir.LI_INT_TO_FLOAT) or (op == lir.LI_FLOAT_TO_INT) or (op == lir.LI_FLOAT_TO_FLOAT) or
         (op == lir.LI_BITCAST_GP_TO_XMM) or (op == lir.LI_BITCAST_XMM_TO_GP) or (op == lir.LI_LEA_SIB) or
-        (op == lir.LI_RODATA_ADDR) {
+        (op == lir.LI_RODATA_ADDR) or (op == lir.LI_INT_MUL_WIDE) or (op == lir.LI_FLOAT_CLASSIFY) {
         return true
     }
     if ((op == lir.LI_LOAD) or (op == lir.LI_LOAD_SIB)) and ((flags & lir.IFLAG_IMMUTABLE) != 0u8) {
@@ -1187,7 +1220,7 @@ fn gvn_visit_block(
         if f.inst_src2[ci] != lir.INVALID_VREG {
             f.inst_src2[ci] = gvn_resolve_vreg(repl, f.inst_src2[ci])
         }
-        if op == lir.LI_CALL_DIRECT {
+        if lir.uses_call_desc(op) {
             let cdi = usize.from(f.inst_aux[ci])
             let as_ = usize.from(f.call_arg_start[cdi])
             let ac = usize.from(f.call_arg_count[cdi])
@@ -1197,7 +1230,7 @@ fn gvn_visit_block(
         }
 
         let dst = f.inst_dst[ci]
-        if (dst != lir.INVALID_VREG) and is_gvn_eligible(op, f.inst_flags[ci]) {
+        if (dst != lir.INVALID_VREG) and is_gvn_eligible_inst(f, ci) {
             var s0 = f.inst_src0[ci]
             var s1 = f.inst_src1[ci]
             if is_gvn_commutative(op) and (s1 < s0) {
@@ -1309,12 +1342,13 @@ fn is_licm_safe_op(op: u16, flags: u8) -> bool {
         (op == lir.LI_BIT_OR) or (op == lir.LI_BIT_XOR) or (op == lir.LI_BIT_NOT) or
         (op == lir.LI_SHL) or (op == lir.LI_SHR) or (op == lir.LI_CMP) or (op == lir.LI_NOT) or
         (op == lir.LI_EXTEND) or (op == lir.LI_TRUNC) or (op == lir.LI_SELECT) or
-        (op == lir.LI_INT_BITOP) or (op == lir.LI_FADD) or (op == lir.LI_FSUB) or
+        (op == lir.LI_FADD) or (op == lir.LI_FSUB) or
         (op == lir.LI_FMUL) or (op == lir.LI_FDIV) or (op == lir.LI_FNEG) or (op == lir.LI_FABS) or
         (op == lir.LI_FSQRT) or (op == lir.LI_FMIN) or (op == lir.LI_FMAX) or (op == lir.LI_FFMA) or
         (op == lir.LI_FCMP) or (op == lir.LI_INT_TO_FLOAT) or (op == lir.LI_FLOAT_TO_INT) or
         (op == lir.LI_FLOAT_TO_FLOAT) or (op == lir.LI_BITCAST_GP_TO_XMM) or
-        (op == lir.LI_BITCAST_XMM_TO_GP) or (op == lir.LI_LEA_SIB) or (op == lir.LI_RODATA_ADDR) {
+        (op == lir.LI_BITCAST_XMM_TO_GP) or (op == lir.LI_LEA_SIB) or (op == lir.LI_RODATA_ADDR) or
+        (op == lir.LI_INT_MUL_WIDE) or (op == lir.LI_FLOAT_CLASSIFY) {
         return true
     }
     if ((op == lir.LI_ADD) or (op == lir.LI_SUB) or (op == lir.LI_MUL) or (op == lir.LI_NEG)) and
@@ -1327,6 +1361,10 @@ fn is_licm_safe_op(op: u16, flags: u8) -> bool {
 fn is_licm_safe_inst(in f: lir.LirFunc, ci: usize) -> bool {
     let op = f.inst_op[ci]
     let flags = f.inst_flags[ci]
+    if op == lir.LI_INT_BITOP {
+        let sub = f.inst_aux[ci]
+        return (sub != lir.BITOP_ILOG2) and (sub != lir.BITOP_NEXT_POW2)
+    }
     if is_licm_safe_op(op, flags) {
         return true
     }
@@ -1685,6 +1723,83 @@ const RF_LT_MAX: u8 = 1u8
 const RF_GT_MIN: u8 = 2u8
 const RF_GT_ZERO: u8 = 4u8
 const RF_NE_ZERO: u8 = 8u8
+const RF_NONNEG: u8 = 16u8
+
+fn vreg_is_nonneg(in f: lir.LirFunc, in rfacts: Vec[RangeFact], v: u32, depth: u32) -> bool {
+    if (v == lir.INVALID_VREG) or (depth > 4u32) { return false }
+    if range_facts_have(rfacts, v, RF_NONNEG | RF_GT_ZERO) { return true }
+    let vi = usize.from(v)
+    if vi >= Vec.len(f.vreg_def_inst) { return false }
+    if f.vreg_signed[vi] == 0u8 { return true }
+    let di = f.vreg_def_inst[vi]
+    if (di == lir.INVALID_INST) or (f.inst_dead[usize.from(di)] != 0u8) { return false }
+    let d = usize.from(di)
+    let op = f.inst_op[d]
+    if op == lir.LI_CONST_I {
+        let w = f.vreg_width[vi]
+        let shift = 64u8 - w
+        let sv = bitcast.[i64](f.inst_imm[d] << u64.from(shift)) >> u64.from(shift)
+        return sv >= 0i64
+    }
+    if op == lir.LI_COPY {
+        let src = f.inst_src0[d]
+        if (src != lir.INVALID_VREG) and (f.vreg_signed[usize.from(src)] == f.vreg_signed[vi]) {
+            return vreg_is_nonneg(f, rfacts, src, depth + 1u32)
+        }
+        return false
+    }
+    if op == lir.LI_EXTEND {
+        let src = f.inst_src0[d]
+        if (src != lir.INVALID_VREG) and (f.vreg_signed[usize.from(src)] == 0u8) and
+            (f.vreg_width[usize.from(src)] < f.vreg_width[vi]) {
+            return true
+        }
+        if (src != lir.INVALID_VREG) and (f.vreg_signed[usize.from(src)] != 0u8) {
+            return vreg_is_nonneg(f, rfacts, src, depth + 1u32)
+        }
+    }
+    if (op == lir.LI_DIV) and ((f.inst_flags[d] & lir.IFLAG_SIGNED) != 0u8) {
+        let a = f.inst_src0[d]
+        let b = f.inst_src1[d]
+        let (bc, bv) = match_i64_const(f, b)
+        let b_pos = (bc and (bv > 0i64)) or range_facts_have(rfacts, b, RF_GT_ZERO)
+        return b_pos and vreg_is_nonneg(f, rfacts, a, depth + 1u32)
+    }
+    if op == lir.LI_SELECT {
+        let c = f.inst_src0[d]
+        let a = f.inst_src1[d]
+        let b = f.inst_src2[d]
+        let a_nn = vreg_is_nonneg(f, rfacts, a, depth + 1u32)
+        let b_nn = vreg_is_nonneg(f, rfacts, b, depth + 1u32)
+        if a_nn and b_nn { return true }
+        if (c != lir.INVALID_VREG) and (usize.from(c) < Vec.len(f.vreg_def_inst)) {
+            let cdi = f.vreg_def_inst[usize.from(c)]
+            if (cdi != lir.INVALID_INST) and (f.inst_dead[usize.from(cdi)] == 0u8) and
+                (f.inst_op[usize.from(cdi)] == lir.LI_CMP) and ((f.inst_flags[usize.from(cdi)] & lir.IFLAG_SIGNED) != 0u8) {
+                let cc = u8.trunc(f.inst_aux[usize.from(cdi)])
+                let cl = f.inst_src0[usize.from(cdi)]
+                let cr = f.inst_src1[usize.from(cdi)]
+                let (rc, rv) = match_i64_const(f, cr)
+                let (lc, lv) = match_i64_const(f, cl)
+                if b_nn and (cl == a) and rc and (rv >= 0i64) and ((cc == lir.CMP_GE) or (cc == lir.CMP_GT)) {
+                    return true
+                }
+                if a_nn and (cl == b) and rc and ((rv >= 0i64) or ((cc == lir.CMP_LE) and (rv == -1i64))) and
+                    ((cc == lir.CMP_LT) or (cc == lir.CMP_LE)) {
+                    return true
+                }
+                if b_nn and (cr == a) and lc and ((lv >= 0i64) or ((cc == lir.CMP_LT) and (lv == -1i64))) and
+                    ((cc == lir.CMP_LE) or (cc == lir.CMP_LT)) {
+                    return true
+                }
+                if a_nn and (cr == b) and lc and (lv >= 0i64) and ((cc == lir.CMP_GT) or (cc == lir.CMP_GE)) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
 
 fn range_facts_have(in rfacts: Vec[RangeFact], v: u32, bit: u8) -> bool {
     let n = Vec.len(rfacts)
@@ -2190,24 +2305,28 @@ fn bce_visit_block(
                         Vec.push(inout rfacts, RangeFact.{ vreg: lhs, mask: RF_LT_MAX })
                         Vec.push(inout rfacts, RangeFact.{ vreg: rhs, mask: RF_GT_MIN })
                         if lhs_c and (lhs_v >= 0i64) {
-                            Vec.push(inout rfacts, RangeFact.{ vreg: rhs, mask: RF_GT_ZERO | RF_NE_ZERO })
+                            Vec.push(inout rfacts, RangeFact.{ vreg: rhs, mask: RF_GT_ZERO | RF_NE_ZERO | RF_NONNEG })
                         }
                     } else if eff_cc == lir.CMP_GT {
                         Vec.push(inout rfacts, RangeFact.{ vreg: lhs, mask: RF_GT_MIN })
                         Vec.push(inout rfacts, RangeFact.{ vreg: rhs, mask: RF_LT_MAX })
                         if rhs_c and (rhs_v >= 0i64) {
-                            Vec.push(inout rfacts, RangeFact.{ vreg: lhs, mask: RF_GT_ZERO | RF_NE_ZERO })
+                            Vec.push(inout rfacts, RangeFact.{ vreg: lhs, mask: RF_GT_ZERO | RF_NE_ZERO | RF_NONNEG })
                         }
                     } else if eff_cc == lir.CMP_GE {
                         if rhs_c and (rhs_v > 0i64) {
-                            Vec.push(inout rfacts, RangeFact.{ vreg: lhs, mask: RF_GT_ZERO | RF_NE_ZERO | RF_GT_MIN })
+                            Vec.push(inout rfacts, RangeFact.{ vreg: lhs, mask: RF_GT_ZERO | RF_NE_ZERO | RF_GT_MIN | RF_NONNEG })
+                        } else if rhs_c and (rhs_v == 0i64) {
+                            Vec.push(inout rfacts, RangeFact.{ vreg: lhs, mask: RF_NONNEG })
                         }
                     } else if eff_cc == lir.CMP_LE {
                         if lhs_c and (lhs_v > 0i64) {
-                            Vec.push(inout rfacts, RangeFact.{ vreg: rhs, mask: RF_GT_ZERO | RF_NE_ZERO | RF_GT_MIN })
+                            Vec.push(inout rfacts, RangeFact.{ vreg: rhs, mask: RF_GT_ZERO | RF_NE_ZERO | RF_GT_MIN | RF_NONNEG })
+                        } else if lhs_c and (lhs_v == 0i64) {
+                            Vec.push(inout rfacts, RangeFact.{ vreg: rhs, mask: RF_NONNEG })
                         }
                     } else if eff_cc == lir.CMP_NE {
-                        let nz_mask = if !is_sgn { RF_NE_ZERO | RF_GT_ZERO | RF_GT_MIN } else { RF_NE_ZERO }
+                        let nz_mask = if !is_sgn { RF_NE_ZERO | RF_GT_ZERO | RF_GT_MIN | RF_NONNEG } else { RF_NE_ZERO }
                         if rhs_c and (rhs_v == 0i64) {
                             Vec.push(inout rfacts, RangeFact.{ vreg: lhs, mask: nz_mask })
                         } else if lhs_c and (lhs_v == 0i64) {
@@ -2374,6 +2493,80 @@ fn bce_visit_block(
             if (idx_v != lir.INVALID_VREG) and (f.vreg_signed[usize.from(idx_v)] == 0u8) and
                 (f.vreg_width[usize.from(idx_v)] == 64u8) {
                 Vec.push(inout rfacts, RangeFact.{ vreg: idx_v, mask: RF_LT_MAX })
+            }
+            cur = next
+            continue
+        }
+
+        // Fold LI_CMP when dominating range facts prove the comparison constant.
+        if (op == lir.LI_CMP) and ((f.inst_flags[ci] & lir.IFLAG_SIGNED) != 0u8) {
+            let cc = u8.trunc(f.inst_aux[ci])
+            let cl = f.inst_src0[ci]
+            let cr = f.inst_src1[ci]
+            let (rc, rv) = match_i64_const(f, cr)
+            let (lc, lv) = match_i64_const(f, cl)
+            if ((cc == lir.CMP_GE) and rc and (rv == 0i64) and vreg_is_nonneg(f, rfacts, cl, 0u32)) or
+                ((cc == lir.CMP_LE) and lc and (lv == 0i64) and vreg_is_nonneg(f, rfacts, cr, 0u32)) or
+                ((cc == lir.CMP_GT) and rc and (rv == 0i64) and range_facts_have(rfacts, cl, RF_GT_ZERO)) or
+                ((cc == lir.CMP_NE) and rc and (rv == 0i64) and range_facts_have(rfacts, cl, RF_NE_ZERO)) {
+                turn_into_const_i(inout f, ci, 1u64)
+                cur = next
+                continue
+            }
+        }
+
+        // Propagate range facts from LI_ASSERT and delete proven-true assertions.
+        if op == lir.LI_ASSERT {
+            let cond_v = f.inst_src0[ci]
+            let (cc_ok, cc_val) = match_i64_const(f, cond_v)
+            if cc_ok and (cc_val != 0i64) {
+                lir.unlink_inst(inout f, cur)
+                cur = next
+                continue
+            }
+            if (cond_v != lir.INVALID_VREG) and (usize.from(cond_v) < Vec.len(f.vreg_def_inst)) {
+                let cdi = f.vreg_def_inst[usize.from(cond_v)]
+                if (cdi != lir.INVALID_INST) and (f.inst_dead[usize.from(cdi)] == 0u8) and
+                    (f.inst_op[usize.from(cdi)] == lir.LI_CMP) {
+                    let is_sgn_a = (f.inst_flags[usize.from(cdi)] & lir.IFLAG_SIGNED) != 0u8
+                    let cca = u8.trunc(f.inst_aux[usize.from(cdi)])
+                    let al = f.inst_src0[usize.from(cdi)]
+                    let ar = f.inst_src1[usize.from(cdi)]
+                    let (arc, arv) = match_i64_const(f, ar)
+                    let (alc, alv) = match_i64_const(f, al)
+                    if cca == lir.CMP_GT {
+                        Vec.push(inout rfacts, RangeFact.{ vreg: al, mask: RF_GT_MIN })
+                        Vec.push(inout rfacts, RangeFact.{ vreg: ar, mask: RF_LT_MAX })
+                        if arc and (arv >= 0i64) {
+                            Vec.push(inout rfacts, RangeFact.{ vreg: al, mask: RF_GT_ZERO | RF_NE_ZERO | RF_NONNEG })
+                        }
+                    } else if cca == lir.CMP_LT {
+                        Vec.push(inout rfacts, RangeFact.{ vreg: al, mask: RF_LT_MAX })
+                        Vec.push(inout rfacts, RangeFact.{ vreg: ar, mask: RF_GT_MIN })
+                        if alc and (alv >= 0i64) {
+                            Vec.push(inout rfacts, RangeFact.{ vreg: ar, mask: RF_GT_ZERO | RF_NE_ZERO | RF_NONNEG })
+                        }
+                    } else if cca == lir.CMP_GE {
+                        if arc and (arv > 0i64) {
+                            Vec.push(inout rfacts, RangeFact.{ vreg: al, mask: RF_GT_ZERO | RF_NE_ZERO | RF_GT_MIN | RF_NONNEG })
+                        } else if arc and (arv == 0i64) {
+                            Vec.push(inout rfacts, RangeFact.{ vreg: al, mask: RF_NONNEG })
+                        }
+                    } else if cca == lir.CMP_LE {
+                        if alc and (alv > 0i64) {
+                            Vec.push(inout rfacts, RangeFact.{ vreg: ar, mask: RF_GT_ZERO | RF_NE_ZERO | RF_GT_MIN | RF_NONNEG })
+                        } else if alc and (alv == 0i64) {
+                            Vec.push(inout rfacts, RangeFact.{ vreg: ar, mask: RF_NONNEG })
+                        }
+                    } else if cca == lir.CMP_NE {
+                        let nz_m = if !is_sgn_a { RF_NE_ZERO | RF_GT_ZERO | RF_GT_MIN | RF_NONNEG } else { RF_NE_ZERO }
+                        if arc and (arv == 0i64) {
+                            Vec.push(inout rfacts, RangeFact.{ vreg: al, mask: nz_m })
+                        } else if alc and (alv == 0i64) {
+                            Vec.push(inout rfacts, RangeFact.{ vreg: ar, mask: nz_m })
+                        }
+                    }
+                }
             }
             cur = next
             continue
@@ -2682,7 +2875,9 @@ pub fn if_convert_pure_diamonds(inout f: lir.LirFunc, in cfg: CfgDomInfo) needs 
 // Copy Propagation and Dead Code Elimination (DCE)
 // ============================================================================
 
-fn can_dce_inst(op: u16, flags: u8) -> bool {
+fn can_dce_inst(in f: lir.LirFunc, ci: usize) -> bool {
+    let op = f.inst_op[ci]
+    let flags = f.inst_flags[ci]
     if lir.is_terminator_op(op) or (op == lir.LI_STORE) or (op == lir.LI_STORE_SIB) or
         (op == lir.LI_BOUNDS_CHECK) or (op == lir.LI_CALL_DIRECT) or (op == lir.LI_CALL_RET2) or
         (op == lir.LI_CALL_RET3) or (op == lir.LI_MEMCPY) or (op == lir.LI_MEMZERO) or
@@ -2694,8 +2889,18 @@ fn can_dce_inst(op: u16, flags: u8) -> bool {
         (op == lir.LI_WITH_SCRATCH_EXIT) or (op == lir.LI_BUMP_ARENA_NEW) or
         (op == lir.LI_TEMP_VEC_RESERVE) or (op == lir.LI_TEMP_VEC_PUSH) or
         (op == lir.LI_TEMP_APPEND) or (op == lir.LI_TEMP_PUSH_CHAR) or
-        (op == lir.LI_VEC_CONTAINER_OP) or (op == lir.LI_TABLE_OP) {
+        (op == lir.LI_VEC_CONTAINER_OP) or (op == lir.LI_TABLE_OP) or
+        (op == lir.LI_RODATA_SLICE) or (op == lir.LI_INT_CHECKED_OP) or (op == lir.LI_INT_DIV_OP) or
+        (op == lir.LI_CAST_TRY_FROM) or (op == lir.LI_IO_PRINT) or (op == lir.LI_SLICE_OP) or
+        (op == lir.LI_CONT_EXT_OP) or (op == lir.LI_MEM_OP) or (op == lir.LI_SYSCALL) or
+        (op == lir.LI_SYS_OP) {
         return false
+    }
+    if op == lir.LI_INT_BITOP {
+        let sub = f.inst_aux[ci]
+        if (sub == lir.BITOP_ILOG2) or (sub == lir.BITOP_NEXT_POW2) {
+            return false
+        }
     }
     if ((op == lir.LI_ADD) or (op == lir.LI_SUB) or (op == lir.LI_MUL) or (op == lir.LI_DIV) or
         (op == lir.LI_REM) or (op == lir.LI_NEG) or (op == lir.LI_SHL) or (op == lir.LI_SHR)) and
@@ -2771,7 +2976,7 @@ pub fn copy_prop_and_dce(inout f: lir.LirFunc) needs Alloc {
                 f.inst_src2[ci] = r2
                 use_cnt[usize.from(r2)] = use_cnt[usize.from(r2)] + 1u32
             }
-            if op == lir.LI_CALL_DIRECT {
+            if lir.uses_call_desc(op) {
                 let cdi = usize.from(f.inst_aux[ci])
                 let as_ = usize.from(f.call_arg_start[cdi])
                 let ac = usize.from(f.call_arg_count[cdi])
@@ -2811,7 +3016,7 @@ pub fn copy_prop_and_dce(inout f: lir.LirFunc) needs Alloc {
             let prev = f.inst_prev[ci]
             let dst = f.inst_dst[ci]
             if (dst != lir.INVALID_VREG) and (use_cnt[usize.from(dst)] == 0u32) and
-                can_dce_inst(f.inst_op[ci], f.inst_flags[ci]) {
+                can_dce_inst(f, ci) {
                 Vec.push(inout worklist, cur)
             }
             cur = prev
@@ -2834,7 +3039,7 @@ pub fn copy_prop_and_dce(inout f: lir.LirFunc) needs Alloc {
                         if use_cnt[s0i] == 0u32 {
                             let di = f.vreg_def_inst[s0i]
                             if (di != lir.INVALID_INST) and (f.inst_dead[usize.from(di)] == 0u8) and
-                                can_dce_inst(f.inst_op[usize.from(di)], f.inst_flags[usize.from(di)]) {
+                                can_dce_inst(f, usize.from(di)) {
                                 Vec.push(inout worklist, di)
                             }
                         }
@@ -2847,7 +3052,7 @@ pub fn copy_prop_and_dce(inout f: lir.LirFunc) needs Alloc {
                         if use_cnt[s1i] == 0u32 {
                             let di = f.vreg_def_inst[s1i]
                             if (di != lir.INVALID_INST) and (f.inst_dead[usize.from(di)] == 0u8) and
-                                can_dce_inst(f.inst_op[usize.from(di)], f.inst_flags[usize.from(di)]) {
+                                can_dce_inst(f, usize.from(di)) {
                                 Vec.push(inout worklist, di)
                             }
                         }
@@ -2860,7 +3065,7 @@ pub fn copy_prop_and_dce(inout f: lir.LirFunc) needs Alloc {
                         if use_cnt[s2i] == 0u32 {
                             let di = f.vreg_def_inst[s2i]
                             if (di != lir.INVALID_INST) and (f.inst_dead[usize.from(di)] == 0u8) and
-                                can_dce_inst(f.inst_op[usize.from(di)], f.inst_flags[usize.from(di)]) {
+                                can_dce_inst(f, usize.from(di)) {
                                 Vec.push(inout worklist, di)
                             }
                         }
@@ -2902,7 +3107,7 @@ fn prune_unused_block_params_opt(inout f: lir.LirFunc, keep_lcssa: bool) needs A
                     use_cnt[usize.from(s1)] = use_cnt[usize.from(s1)] + 1u32
                 }
                 if s2 != lir.INVALID_VREG { use_cnt[usize.from(s2)] = use_cnt[usize.from(s2)] + 1u32 }
-                if op == lir.LI_CALL_DIRECT {
+                if lir.uses_call_desc(op) {
                     let cdi = usize.from(f.inst_aux[ci])
                     let as_ = usize.from(f.call_arg_start[cdi])
                     let ac = usize.from(f.call_arg_count[cdi])
@@ -3027,7 +3232,7 @@ fn prune_unused_block_params_opt(inout f: lir.LirFunc, keep_lcssa: bool) needs A
                     f.inst_src1[ci] = repl[usize.from(f.inst_src1[ci])]
                 }
                 if f.inst_src2[ci] != lir.INVALID_VREG { f.inst_src2[ci] = repl[usize.from(f.inst_src2[ci])] }
-                if op == lir.LI_CALL_DIRECT {
+                if lir.uses_call_desc(op) {
                     let cdi = usize.from(f.inst_aux[ci])
                     let as_ = usize.from(f.call_arg_start[cdi])
                     let ac = usize.from(f.call_arg_count[cdi])
@@ -3254,7 +3459,9 @@ pub fn promote_local_stack_slots(inout f: lir.LirFunc, in cfg: CfgDomInfo) needs
                 (op == lir.LI_MEMCPY_DYN) or (op == lir.LI_MEMSET_DYN) or (op == lir.LI_MEMCMP_EQ) or
                 (op == lir.LI_FMT_VAL) or (op == lir.LI_BUMP_ARENA_NEW) or (op == lir.LI_TEMP_VEC_RESERVE) or
                 (op == lir.LI_TEMP_VEC_PUSH) or (op == lir.LI_TEMP_APPEND) or (op == lir.LI_TEMP_PUSH_CHAR) or
-                (op == lir.LI_VEC_CONTAINER_OP) or (op == lir.LI_TABLE_OP)) {
+                (op == lir.LI_VEC_CONTAINER_OP) or (op == lir.LI_TABLE_OP) or (op == lir.LI_FLOAT_ROUND) or
+                (op == lir.LI_IO_PRINT) or (op == lir.LI_SLICE_OP) or (op == lir.LI_CONT_EXT_OP) or
+                (op == lir.LI_MEM_OP) or (op == lir.LI_SYSCALL) or (op == lir.LI_SYS_OP)) {
                 fn_has_loop_call = true
             }
 
@@ -3265,7 +3472,7 @@ pub fn promote_local_stack_slots(inout f: lir.LirFunc, in cfg: CfgDomInfo) needs
             if s1_aid != lir.INVALID_INST { alloc_ok[usize.from(s1_aid)] = 0u8 }
             if s2_aid != lir.INVALID_INST { alloc_ok[usize.from(s2_aid)] = 0u8 }
 
-            if op == lir.LI_CALL_DIRECT {
+            if lir.uses_call_desc(op) {
                 let cdi = usize.from(f.inst_aux[ci])
                 let as_ = usize.from(f.call_arg_start[cdi])
                 let ac = usize.from(f.call_arg_count[cdi])
@@ -3665,7 +3872,7 @@ fn thread_empty_jump_blocks_tracked(inout f: lir.LirFunc) -> bool needs Alloc {
             }
             let s2 = f.inst_src2[ci]
             if (s2 != lir.INVALID_VREG) and (usize.from(s2) < nv) { use_cnt[usize.from(s2)] = use_cnt[usize.from(s2)] + 1u32 }
-            if op == lir.LI_CALL_DIRECT {
+            if lir.uses_call_desc(op) {
                 let cdi = usize.from(f.inst_aux[ci])
                 let cas = usize.from(f.call_arg_start[cdi])
                 let cac = usize.from(f.call_arg_count[cdi])
@@ -4020,7 +4227,7 @@ fn rotate_top_tested_loops_tracked(inout f: lir.LirFunc, inout cfg: CfgDomInfo) 
                             need_lcssa[k] = 1u8
                         }
                     }
-                    if (!bad_outside) and (op == lir.LI_CALL_DIRECT) {
+                    if (!bad_outside) and lir.uses_call_desc(op) {
                         let cdi = usize.from(f.inst_aux[ci])
                         let cas = usize.from(f.call_arg_start[cdi])
                         let cac = usize.from(f.call_arg_count[cdi])
@@ -4113,7 +4320,7 @@ fn rotate_top_tested_loops_tracked(inout f: lir.LirFunc, inout cfg: CfgDomInfo) 
                         f.inst_src1[ci] = remap_vreg_from_pair(f.inst_src1[ci], lcssa_old, lcssa_new)
                     }
                     f.inst_src2[ci] = remap_vreg_from_pair(f.inst_src2[ci], lcssa_old, lcssa_new)
-                    if op == lir.LI_CALL_DIRECT {
+                    if lir.uses_call_desc(op) {
                         let cdi = usize.from(f.inst_aux[ci])
                         let cas = usize.from(f.call_arg_start[cdi])
                         let cac = usize.from(f.call_arg_count[cdi])
@@ -4163,7 +4370,7 @@ fn rotate_top_tested_loops_tracked(inout f: lir.LirFunc, inout cfg: CfgDomInfo) 
                         f.inst_src1[ci] = remap_vreg_from_pair(f.inst_src1[ci], hparams, bparams)
                     }
                     f.inst_src2[ci] = remap_vreg_from_pair(f.inst_src2[ci], hparams, bparams)
-                    if op == lir.LI_CALL_DIRECT {
+                    if lir.uses_call_desc(op) {
                         let cdi = usize.from(f.inst_aux[ci])
                         let cas = usize.from(f.call_arg_start[cdi])
                         let cac = usize.from(f.call_arg_count[cdi])
@@ -4396,7 +4603,12 @@ fn unswitch_zero_lt_loops_tracked(inout f: lir.LirFunc, inout cfg: CfgDomInfo) -
                             (op == lir.LI_BUMP_ARENA_NEW) or (op == lir.LI_TEMP_VEC_RESERVE) or
                             (op == lir.LI_TEMP_VEC_PUSH) or (op == lir.LI_TEMP_APPEND) or
                             (op == lir.LI_TEMP_PUSH_CHAR) or (op == lir.LI_VEC_CONTAINER_OP) or
-                            (op == lir.LI_TABLE_OP) {
+                            (op == lir.LI_TABLE_OP) or (op == lir.LI_RODATA_SLICE) or
+                            (op == lir.LI_INT_CHECKED_OP) or (op == lir.LI_INT_DIV_OP) or
+                            (op == lir.LI_FLOAT_ROUND) or (op == lir.LI_CAST_TRY_FROM) or
+                            (op == lir.LI_IO_PRINT) or (op == lir.LI_SLICE_OP) or
+                            (op == lir.LI_CONT_EXT_OP) or (op == lir.LI_MEM_OP) or
+                            (op == lir.LI_SYSCALL) or (op == lir.LI_SYS_OP) or (op == lir.LI_TAILCALL) {
                             ok_ops = false
                             break
                         }
@@ -4480,7 +4692,7 @@ fn unswitch_zero_lt_loops_tracked(inout f: lir.LirFunc, inout cfg: CfgDomInfo) -
                             outside_use = true
                             break
                         }
-                        if op == lir.LI_CALL_DIRECT {
+                        if lir.uses_call_desc(op) {
                             let cdi = usize.from(f.inst_aux[ci])
                             let cas = usize.from(f.call_arg_start[cdi])
                             let cac = usize.from(f.call_arg_count[cdi])
@@ -5673,4 +5885,68 @@ test "lir_opt coalesces const-len and off0..7 bounds checks respects barriers an
     // hoist_sub moves to guarded preheader (neither entry nor loop body), while blocked_sub stays in b2 after store.
     assert((f2.inst_blk[usize.from(hoist_sub)] != e2) and (f2.inst_blk[usize.from(hoist_sub)] != b2))
     assert(f2.inst_blk[usize.from(blocked_sub)] == b2)
+}
+
+test "lir_opt vreg_is_nonneg handles signed extend, copy, div, and select bounds soundly" {
+    var f = lir.new_func(0u32, 0u8)
+    let b0 = lir.new_block(inout f, 0u32)
+    let p_i32 = lir.new_vreg(inout f, lir.VCLASS_GP, 32u8, true)
+    let p_u32 = lir.new_vreg(inout f, lir.VCLASS_GP, 32u8, false)
+    let p_i64 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, true)
+    let p_u64 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let _ = lir.append_inst(inout f, b0, lir.LI_PARAM_GP, p_i32, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, b0, lir.LI_PARAM_GP, p_u32, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 1u32, 0u8)
+    let _ = lir.append_inst(inout f, b0, lir.LI_PARAM_GP, p_i64, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 2u32, 0u8)
+    let _ = lir.append_inst(inout f, b0, lir.LI_PARAM_GP, p_u64, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 3u32, 0u8)
+
+    // Signed i32 -> i64 extend without IFLAG_SRC_SIGNED must not be classified nonnegative.
+    let ext_sgn = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, true)
+    let _ = lir.append_inst(inout f, b0, lir.LI_EXTEND, ext_sgn, p_i32, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    // Unsigned u32 -> i64 extend is always nonnegative.
+    let ext_uns = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, true)
+    let _ = lir.append_inst(inout f, b0, lir.LI_EXTEND, ext_uns, p_u32, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    // Copy from unsigned u64 to signed i64 must not be classified nonnegative.
+    let copy_cross = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, true)
+    let _ = lir.append_inst(inout f, b0, lir.LI_COPY, copy_cross, p_u64, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    // Unsigned division stored in a signed vreg must not be classified nonnegative.
+    let c_two = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let _ = lir.append_inst(inout f, b0, lir.LI_CONST_I, c_two, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 2u64, 0u32, 0u8)
+    let udiv_v = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, true)
+    let _ = lir.append_inst(inout f, b0, lir.LI_DIV, udiv_v, p_u64, c_two, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    // Select(p_i64 < -5, 0, p_i64) can return -3 and must not be classified nonnegative.
+    let c_zero = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, true)
+    let c_neg5 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, true)
+    let c_neg1 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, true)
+    let _ = lir.append_inst(inout f, b0, lir.LI_CONST_I, c_zero, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, b0, lir.LI_CONST_I, c_neg5, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, bitcast.[u64](-5i64), 0u32, 0u8)
+    let _ = lir.append_inst(inout f, b0, lir.LI_CONST_I, c_neg1, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, bitcast.[u64](-1i64), 0u32, 0u8)
+    let cmp_bad = lir.new_vreg(inout f, lir.VCLASS_GP, 1u8, false)
+    let _ = lir.append_inst(inout f, b0, lir.LI_CMP, cmp_bad, p_i64, c_neg5, lir.INVALID_VREG, 0u64, u32.from(lir.CMP_LT), lir.IFLAG_SIGNED)
+    let sel_bad = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, true)
+    let _ = lir.append_inst(inout f, b0, lir.LI_SELECT, sel_bad, cmp_bad, c_zero, p_i64, 0u64, 0u32, 0u8)
+    // Select(p_i64 <= -1, 0, p_i64) is always >= 0.
+    let cmp_ok = lir.new_vreg(inout f, lir.VCLASS_GP, 1u8, false)
+    let _ = lir.append_inst(inout f, b0, lir.LI_CMP, cmp_ok, p_i64, c_neg1, lir.INVALID_VREG, 0u64, u32.from(lir.CMP_LE), lir.IFLAG_SIGNED)
+    let sel_ok = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, true)
+    let _ = lir.append_inst(inout f, b0, lir.LI_SELECT, sel_ok, cmp_ok, c_zero, p_i64, 0u64, 0u32, 0u8)
+    // Select(-1 < p_i64, p_i64, 0) is always >= 0, while Select(-5 < p_i64, p_i64, 0) is not.
+    let cmp_r_bad = lir.new_vreg(inout f, lir.VCLASS_GP, 1u8, false)
+    let _ = lir.append_inst(inout f, b0, lir.LI_CMP, cmp_r_bad, c_neg5, p_i64, lir.INVALID_VREG, 0u64, u32.from(lir.CMP_LT), lir.IFLAG_SIGNED)
+    let sel_r_bad = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, true)
+    let _ = lir.append_inst(inout f, b0, lir.LI_SELECT, sel_r_bad, cmp_r_bad, p_i64, c_zero, 0u64, 0u32, 0u8)
+    let cmp_r_ok = lir.new_vreg(inout f, lir.VCLASS_GP, 1u8, false)
+    let _ = lir.append_inst(inout f, b0, lir.LI_CMP, cmp_r_ok, c_neg1, p_i64, lir.INVALID_VREG, 0u64, u32.from(lir.CMP_LT), lir.IFLAG_SIGNED)
+    let sel_r_ok = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, true)
+    let _ = lir.append_inst(inout f, b0, lir.LI_SELECT, sel_r_ok, cmp_r_ok, p_i64, c_zero, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, b0, lir.LI_RET, lir.INVALID_VREG, sel_ok, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+
+    let empty_rf = Vec.[RangeFact].new()
+    assert(!vreg_is_nonneg(f, empty_rf, ext_sgn, 0u32))
+    assert(vreg_is_nonneg(f, empty_rf, ext_uns, 0u32))
+    assert(!vreg_is_nonneg(f, empty_rf, copy_cross, 0u32))
+    assert(!vreg_is_nonneg(f, empty_rf, udiv_v, 0u32))
+    assert(!vreg_is_nonneg(f, empty_rf, sel_bad, 0u32))
+    assert(vreg_is_nonneg(f, empty_rf, sel_ok, 0u32))
+    assert(!vreg_is_nonneg(f, empty_rf, sel_r_bad, 0u32))
+    assert(vreg_is_nonneg(f, empty_rf, sel_r_ok, 0u32))
 }
