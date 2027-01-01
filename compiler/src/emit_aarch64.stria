@@ -123,6 +123,7 @@ struct Aarch64Emitter {
     rvsdg_mod: Vec[rvsdg.RvsdgModule],
     fn_labels: Vec[u32],
     lam_labels: Vec[u32],
+    lam_needed: Vec[u8],
     with_alloc_tramp_alloc: Vec[u32],
     with_alloc_tramp_realloc: Vec[u32],
     with_alloc_tramp_free: Vec[u32],
@@ -835,7 +836,7 @@ fn compute_fp_addr(inout em: Aarch64Emitter, dst: u8, neg_off: u32) needs Alloc 
 
 fn is_unit_or_never(in pool: types.TypePool, ty: u32) -> bool {
     let k = types.kind_of(pool, types.unwrap_distinct(pool, ty))
-    (k == types.TK_UNIT) or (k == types.TK_NEVER) or (k == types.TK_ERROR)
+    (k == types.TK_UNIT) or (k == types.TK_NEVER) or (k == types.TK_ERROR) or (k == types.TK_ERROR_TRACE)
 }
 
 fn is_float(in pool: types.TypePool, ty: u32) -> bool {
@@ -2619,6 +2620,9 @@ fn emit_expr(
             a64_str64(inout em, X9, X16, 8u32)
         }
         let llbl = em.lam_labels[lam_id]
+        if lam_id < Vec.len(em.lam_needed) {
+            em.lam_needed[lam_id] = 1u8
+        }
         a64_adr_label(inout em, X9, llbl)
         compute_fp_addr(inout em, X16, clos_slot)
         a64_str64(inout em, X9, X16, 0u32)
@@ -7899,6 +7903,7 @@ fn emit_aarch64_core(
     for _ in 0usize..lam_count {
         let lbl = new_label(inout em)
         Vec.push(inout em.lam_labels, lbl)
+        Vec.push(inout em.lam_needed, 0u8)
     }
     for _ in 0usize..wa_count {
         let albl = new_label(inout em)
@@ -7963,6 +7968,18 @@ fn emit_aarch64_core(
         sig_flag_restore: new_label(inout em),
         drop_buf: new_label(inout em),
         drop_buf_stack: new_label(inout em),
+        trap_sys_addr: new_label(inout em),
+        trap_concurrency: new_label(inout em),
+        arc_clone: new_label(inout em),
+        arc_downgrade: new_label(inout em),
+        arc_strong_count: new_label(inout em),
+        arc_weak_count: new_label(inout em),
+        arc_is_unique: new_label(inout em),
+        weak_clone: new_label(inout em),
+        weak_upgrade: new_label(inout em),
+        weak_weak_count: new_label(inout em),
+        weak_lock_lock: new_label(inout em),
+        weak_lock_unlock: new_label(inout em),
     }
     var rt_state = lir_isel_a64.new_lir_runtime(
         rt_lbls,
@@ -8137,8 +8154,8 @@ fn emit_aarch64_core(
             allow_table_fmt_scratch: true,
             allow_sys_and_builtins: true,
             allow_simd: true,
-            allow_sync_ops: false,
-            target_os: if is_freebsd { emit_native_model.TARGET_OS_FREEBSD } else { emit_native_model.TARGET_OS_LINUX },
+            allow_sync_ops: true,
+            target_os: if target_os == TARGET_OS_LINUX { emit_native_model.TARGET_OS_LINUX } else { emit_native_model.TARGET_OS_FREEBSD },
             has_with_alloc: wa_count > 0usize,
             with_alloc_tramp_count: wa_count,
         }
@@ -8298,12 +8315,24 @@ fn emit_aarch64_core(
     }
 
     em.in_kernel = false
-    for li in 0usize..lam_count {
-        if (!sr.lambdas[li].in_test) and ((li >= Vec.len(dce.lambdas)) or (dce.lambdas[li] != 0u8)) {
+    var lam_emitted = Vec.[u8].with_capacity(lam_count)
+    Vec.resize(inout lam_emitted, lam_count, 0u8)
+    loop {
+        var did_emit = false
+        for li in 0usize..lam_count {
+            if (lam_emitted[li] != 0u8) or (li >= Vec.len(em.lam_needed)) or (em.lam_needed[li] == 0u8) {
+                continue
+            }
+            if sr.lambdas[li].in_test {
+                continue
+            }
+            lam_emitted[li] = 1u8
+            did_emit = true
             if !emit_lambda_function(inout em, pool, strings, sr, li, inout diags) {
                 return false
             }
         }
+        if !did_emit { break }
     }
     lir_isel_a64.emit_a64_lir_runtime_and_drops(inout em.cb, inout rt_state, sr.types)
     if rt_state.need_rt_alloc {
@@ -8362,6 +8391,7 @@ fn init_aarch64_emitter(
         rvsdg_mod: Vec.[rvsdg.RvsdgModule].new(),
         fn_labels: Vec.[u32].with_capacity(fn_count),
         lam_labels: Vec.[u32].with_capacity(Vec.len(sr.lambdas)),
+        lam_needed: Vec.[u8].with_capacity(Vec.len(sr.lambdas)),
         with_alloc_tramp_alloc: Vec.[u32].with_capacity(Vec.len(sr.with_alloc_binds)),
         with_alloc_tramp_realloc: Vec.[u32].with_capacity(Vec.len(sr.with_alloc_binds)),
         with_alloc_tramp_free: Vec.[u32].with_capacity(Vec.len(sr.with_alloc_binds)),
@@ -9017,4 +9047,58 @@ test "emit_aarch64 lowers 128-bit SIMD ops across all vector types via LIR" {
         }
         .None => { assert(false) }
     }
+}
+
+test "emit_aarch64 lowers Atomic, ArcBox, WeakBox, and WeakLock via LIR" {
+    var sm = source.new()
+    var strings = intern.new()
+    var diags = diag.new()
+    var pool = ast.new()
+
+    let src = "module arm_sync_lir\nstruct Pair { v: Atomic[u32], acc: Atomic[i64] }\n@align(32) struct Aligned32 { a: u64, b: u64, c: u64, d: u64 }\nfn atomics_all(in p: Pair) -> u64 {\n    var b = Atomic.[bool].new(false)\n    let b0 = Atomic.swap(b, true, .acq_rel)\n    var a8 = Atomic.[u8].new(0x0Fu8)\n    let o8 = Atomic.fetch_or(a8, 0xF0u8, .acq_rel)\n    var a16 = Atomic.[i16].new(-4i16)\n    let mn16 = Atomic.fetch_min(a16, -9i16, .acq_rel)\n    let mx16 = Atomic.fetch_max(a16, 12i16, .acq_rel)\n    let prev = Atomic.fetch_add(p.v, 5u32, .seq_cst)\n    let cas = Atomic.compare_exchange(p.v, prev +% 5u32, 99u32, .acq_rel, .acquire)\n    Atomic.store(p.acc, 7i64, .release)\n    Atomic.fence(.seq_cst)\n    Atomic.compiler_fence(.acq_rel)\n    Atomic.spin_loop_hint()\n    u64.from(o8) +% u64.trunc(i64.from(mn16) +% i64.from(mx16)) +% u64.from(prev) +% (if b0 or cas { 1u64 } else { 0u64 })\n}\nfn arc_and_weak() -> u64 needs Alloc {\n    var a = ArcBox.[Aligned32].new(Aligned32.{ a: 1u64, b: 2u64, c: 3u64, d: 4u64 })\n    let c = ArcBox.clone(a)\n    let w = ArcBox.downgrade(a)\n    let s = ArcBox.with_ref(c, |in x: Aligned32| -> u64 { x.a +% x.d })\n    let _ = ArcBox.try_unwrap(move c)\n    let u = match WeakBox.upgrade(w) {\n        .Some(up) => { ArcBox.with_ref(up, |in x: Aligned32| -> u64 { x.b +% x.c }) }\n        .None => 0u64\n    }\n    s +% u +% u64.from(ArcBox.strong_count(a)) +% u64.from(WeakBox.weak_count(w))\n}\nfn main() -> i32 needs Alloc {\n    let p = Pair.{ v: Atomic.[u32].new(1u32), acc: Atomic.[i64].new(0i64) }\n    let r = atomics_all(p) +% arc_and_weak()\n    i32.trunc(r)\n}\n"
+    let prog = modules.program_from_single_source("arm_sync_lir.stria", src, false, inout sm, inout strings, inout pool, inout diags)
+    assert(!diag.has_errors(diags))
+    let sr = sema.check_program(inout pool, prog, inout strings, inout diags)
+    assert(!diag.has_errors(diags))
+
+    var em = init_aarch64_emitter(pool, sr, TARGET_OS_LINUX, false, true)
+    var syms = Vec.[obj_formats.ObjectSymbol].new()
+    var entry_off: u32 = 0u32
+    assert(emit_aarch64_core(pool, strings, sr, TARGET_OS_LINUX, false, true, inout em, inout syms, inout entry_off, inout diags))
+    assert(!diag.has_errors(diags))
+    assert(em.lir_lowered_count == u32.trunc(Vec.len(sr.fns)))
+
+    let fbsd = emit_program_aarch64_freebsd_elf64(pool, strings, sr, inout diags)
+    assert(!diag.has_errors(diags))
+    assert(Vec.len(fbsd) >= 128usize)
+
+    match emit_program_aarch64_payload_for_os(pool, strings, sr, TARGET_OS_MACOS, false, inout diags) {
+        .Some(payload) => {
+            match obj_formats.build_macho64_executable(payload) {
+                .Some(macho) => {
+                    assert(Vec.len(macho) >= 128usize)
+                    assert(bin.read_u32_le(Vec.as_slice(macho), 0usize) == 0xFEEDFACFu32)
+                }
+                .None => { assert(false) }
+            }
+        }
+        .None => { assert(false) }
+    }
+
+    // Verify Linux WeakLock lowers through LIR cleanly.
+    var sm2 = source.new()
+    var strings2 = intern.new()
+    var diags2 = diag.new()
+    var pool2 = ast.new()
+    let wl_src = "module arm_weak_lock_lir\nfn main() -> i32 needs Alloc {\n    let wl = WeakLock.[i32].new(10)\n    var out: i32 = 0\n    weak_section (wl) { } upgrade |inout v| {\n        v = v +% 5\n        out = v\n    }\n    out\n}\n"
+    let wl_prog = modules.program_from_single_source("arm_weak_lock_lir.stria", wl_src, false, inout sm2, inout strings2, inout pool2, inout diags2)
+    assert(!diag.has_errors(diags2))
+    let wl_sr = sema.check_program(inout pool2, wl_prog, inout strings2, inout diags2)
+    assert(!diag.has_errors(diags2))
+    var wl_em = init_aarch64_emitter(pool2, wl_sr, TARGET_OS_LINUX, false, true)
+    var wl_syms = Vec.[obj_formats.ObjectSymbol].new()
+    var wl_entry: u32 = 0u32
+    assert(emit_aarch64_core(pool2, strings2, wl_sr, TARGET_OS_LINUX, false, true, inout wl_em, inout wl_syms, inout wl_entry, inout diags2))
+    assert(!diag.has_errors(diags2))
+    assert(wl_em.lir_lowered_count == u32.trunc(Vec.len(wl_sr.fns)))
 }
