@@ -1230,6 +1230,12 @@ fn emit_rt_alloc_stubs(inout em: Aarch64Emitter) needs Alloc {
     // rt_realloc(x0 = ptr, x1 = old_sz, x2 = new_sz, x3 = align) -> x0 = new_ptr
     let realloc_lbl = em.rt_realloc_lbl
     bind_label(inout em, realloc_lbl)
+    let has_old_ptr = new_label(inout em)
+    a64_cbnz(inout em, X0, has_old_ptr, true)
+    a64_mov_reg(inout em, X0, X2, true)
+    a64_mov_reg(inout em, X1, X3, true)
+    a64_b(inout em, alloc_lbl)
+    bind_label(inout em, has_old_ptr)
     a64_stp_pre(inout em, FP, LR, SP, -16)
     a64_mov_reg(inout em, FP, SP, true)
     a64_adrp_add_rw(inout em, X9, BSS_REALLOC_FN_OFF)
@@ -5610,25 +5616,51 @@ fn emit_table_grow(
     a64_str64(inout em, X9, X16, 0u32)
 
     let realloc_lbl = em.rt_realloc_lbl
-    // Realloc gens (offset 16, u32 each), sparse (offset 24, u32 each), dense (offset 32, u32 each), free_list (offset 40, u32 each).
-    for mi in 0u32..4u32 {
-        let moff = 16u32 + (mi * 8u32)
-        compute_fp_addr(inout em, X15, tbl_slot)
-        a64_ldr64(inout em, X15, X15, 0u32)
-        a64_ldr64(inout em, X0, X15, moff)
-        compute_fp_addr(inout em, X16, old_cap_slot)
-        a64_ldr64(inout em, X1, X16, 0u32)
-        a64_movz(inout em, X9, 4u16, 0u8, true)
-        a64_mul_reg(inout em, X1, X1, X9, true)
-        compute_fp_addr(inout em, X16, new_cap_slot)
-        a64_ldr64(inout em, X2, X16, 0u32)
-        a64_mul_reg(inout em, X2, X2, X9, true)
-        a64_movz(inout em, X3, 16u16, 0u8, true)
-        a64_bl(inout em, realloc_lbl)
-        compute_fp_addr(inout em, X15, tbl_slot)
-        a64_ldr64(inout em, X15, X15, 0u32)
-        a64_str64(inout em, X0, X15, moff)
-    }
+    // Realloc _gen at offset 32 (u32 each).
+    compute_fp_addr(inout em, X15, tbl_slot)
+    a64_ldr64(inout em, X15, X15, 0u32)
+    a64_ldr64(inout em, X0, X15, 32u32)
+    compute_fp_addr(inout em, X16, old_cap_slot)
+    a64_ldr64(inout em, X1, X16, 0u32)
+    a64_movz(inout em, X9, 4u16, 0u8, true)
+    a64_mul_reg(inout em, X1, X1, X9, true)
+    compute_fp_addr(inout em, X16, new_cap_slot)
+    a64_ldr64(inout em, X2, X16, 0u32)
+    a64_mul_reg(inout em, X2, X2, X9, true)
+    a64_movz(inout em, X3, 16u16, 0u8, true)
+    a64_bl(inout em, realloc_lbl)
+    compute_fp_addr(inout em, X15, tbl_slot)
+    a64_ldr64(inout em, X15, X15, 0u32)
+    a64_str64(inout em, X0, X15, 32u32)
+
+    // Realloc _alive at offset 40 (u8 each) and zero newly added bytes [old_cap..new_cap).
+    compute_fp_addr(inout em, X15, tbl_slot)
+    a64_ldr64(inout em, X15, X15, 0u32)
+    a64_ldr64(inout em, X0, X15, 40u32)
+    compute_fp_addr(inout em, X16, old_cap_slot)
+    a64_ldr64(inout em, X1, X16, 0u32)
+    compute_fp_addr(inout em, X16, new_cap_slot)
+    a64_ldr64(inout em, X2, X16, 0u32)
+    a64_movz(inout em, X3, 16u16, 0u8, true)
+    a64_bl(inout em, realloc_lbl)
+    compute_fp_addr(inout em, X15, tbl_slot)
+    a64_ldr64(inout em, X15, X15, 0u32)
+    a64_str64(inout em, X0, X15, 40u32)
+    compute_fp_addr(inout em, X16, old_cap_slot)
+    a64_ldr64(inout em, X9, X16, 0u32) // old_cap
+    compute_fp_addr(inout em, X16, new_cap_slot)
+    a64_ldr64(inout em, X10, X16, 0u32) // new_cap
+    let zlp = new_label(inout em)
+    let zdn = new_label(inout em)
+    bind_label(inout em, zlp)
+    a64_cmp_reg(inout em, X9, X10, true)
+    a64_bcond(inout em, COND_CS, zdn)
+    a64_add_reg(inout em, X11, X0, X9, true)
+    a64_str8(inout em, XZR, X11, 0u32)
+    a64_add_imm12(inout em, X9, X9, 1u16, true)
+    a64_b(inout em, zlp)
+    bind_label(inout em, zdn)
+
     // Realloc each SoA column buffer at offset 72 + ci*8.
     for ci in 0usize..nc {
         let cty = tpool.tables[tp].cols[ci].ty
@@ -5683,23 +5715,26 @@ fn emit_table_call(
         if c >= 1u32 {
             let cap_e = pool.a[usize.from(pool.lists[usize.from(s)])]
             if !emit_expr(inout em, pool, sr, strings, cap_e, true, inout diags) { return false }
-            let skip_grow = new_label(inout em)
-            a64_cbz(inout em, X0, skip_grow, true)
-            let tbl_ptr_slot = alloc_slot(inout em, 8u32, 16u32)
-            compute_fp_addr(inout em, X15, tslot)
-            compute_fp_addr(inout em, X16, tbl_ptr_slot)
-            a64_str64(inout em, X15, X16, 0u32)
-            let tbl_ty = types.unwrap_distinct(sr.types, ty)
-            emit_table_grow(inout em, sr.types, tbl_ty, tbl_ptr_slot, X0)
-            bind_label(inout em, skip_grow)
+            let nz_cap = new_label(inout em)
+            a64_cbnz(inout em, X0, nz_cap, true)
+            a64_movz(inout em, X0, 16u16, 0u8, true)
+            bind_label(inout em, nz_cap)
+        } else {
+            a64_movz(inout em, X0, 16u16, 0u8, true)
         }
+        let tbl_ptr_slot = alloc_slot(inout em, 8u32, 16u32)
+        compute_fp_addr(inout em, X15, tslot)
+        compute_fp_addr(inout em, X16, tbl_ptr_slot)
+        a64_str64(inout em, X15, X16, 0u32)
+        let tbl_ty = types.unwrap_distinct(sr.types, ty)
+        emit_table_grow(inout em, sr.types, tbl_ty, tbl_ptr_slot, X0)
         compute_fp_addr(inout em, X0, tslot)
         return true
     }
     if (tk == sema.TGT_TABLE_LEN) and (c >= 1u32) {
         let te = pool.a[usize.from(pool.lists[usize.from(s)])]
         if !emit_place_addr(inout em, pool, sr, strings, te, X9, inout diags) { return false }
-        a64_ldr64(inout em, X0, X9, 0u32)
+        a64_ldr64(inout em, X0, X9, 24u32) // _alive_count
         return true
     }
     if (tk == sema.TGT_TABLE_CAPACITY) and (c >= 1u32) {
@@ -5711,50 +5746,109 @@ fn emit_table_call(
     if (tk == sema.TGT_TABLE_IS_EMPTY) and (c >= 1u32) {
         let te = pool.a[usize.from(pool.lists[usize.from(s)])]
         if !emit_place_addr(inout em, pool, sr, strings, te, X9, inout diags) { return false }
-        a64_ldr64(inout em, X9, X9, 0u32)
+        a64_ldr64(inout em, X9, X9, 24u32) // _alive_count
         a64_cmp_imm12(inout em, X9, 0u16, true)
         a64_cset(inout em, X0, COND_EQ)
         return true
     }
     if (tk == sema.TGT_TABLE_CLEAR) and (c >= 1u32) {
+        em.need_rt_alloc = true
         let te = pool.a[usize.from(pool.lists[usize.from(s)])]
+        let tbl_slot = alloc_slot(inout em, 8u32, 16u32)
+        let idx_slot = alloc_slot(inout em, 8u32, 16u32)
+        let nfcap_slot = alloc_slot(inout em, 8u32, 16u32)
         if !emit_place_addr(inout em, pool, sr, strings, te, X9, inout diags) { return false }
-        // Bump generation (skipping 0) and push every live slot onto free_list, keeping slot_count intact to avoid ABA.
-        a64_ldr64(inout em, X10, X9, 0u32) // len
-        a64_ldr64(inout em, X11, X9, 32u32) // dense
-        a64_ldr64(inout em, X12, X9, 16u32) // gens
-        let done_lbl = new_label(inout em)
+        compute_fp_addr(inout em, X16, tbl_slot)
+        a64_str64(inout em, X9, X16, 0u32)
+        compute_fp_addr(inout em, X16, idx_slot)
+        a64_str64(inout em, XZR, X16, 0u32)
+
         let lp_lbl = new_label(inout em)
-        a64_movz(inout em, X13, 0u16, 0u8, true)
+        let next_lbl = new_label(inout em)
+        let push_free = new_label(inout em)
+        let done_lbl = new_label(inout em)
+        a64_ldr64(inout em, X10, X9, 40u32) // _alive
+        a64_cbz(inout em, X10, done_lbl, true)
+        a64_ldr64(inout em, X10, X9, 32u32) // _gen
+        a64_cbz(inout em, X10, done_lbl, true)
+
         bind_label(inout em, lp_lbl)
-        a64_cmp_reg(inout em, X13, X10, true)
+        compute_fp_addr(inout em, X16, tbl_slot)
+        a64_ldr64(inout em, X9, X16, 0u32)
+        compute_fp_addr(inout em, X16, idx_slot)
+        a64_ldr64(inout em, X10, X16, 0u32) // idx
+        a64_ldr64(inout em, X11, X9, 0u32) // len
+        a64_cmp_reg(inout em, X10, X11, true)
         a64_bcond(inout em, COND_CS, done_lbl)
+        a64_ldr64(inout em, X12, X9, 40u32) // _alive
+        a64_add_reg(inout em, X13, X12, X10, true)
+        a64_ldr8(inout em, X14, X13, 0u32)
+        a64_cbz(inout em, X14, next_lbl, false)
+        a64_str8(inout em, XZR, X13, 0u32)
+
+        // Bump _gen[idx] if < 0xFFFFFFFF and push idx onto _free.
+        a64_ldr64(inout em, X12, X9, 32u32) // _gen
         a64_movz(inout em, X14, 4u16, 0u8, true)
-        a64_mul_reg(inout em, X15, X13, X14, true)
-        a64_add_reg(inout em, X15, X11, X15, true)
-        a64_ldr32(inout em, X0, X15, 0u32) // slot_idx
-        a64_mul_reg(inout em, X15, X0, X14, true)
-        a64_add_reg(inout em, X15, X12, X15, true)
-        a64_ldr32(inout em, X16, X15, 0u32)
-        a64_add_imm12(inout em, X16, X16, 1u16, false)
-        let cgnz = new_label(inout em)
-        a64_cbnz(inout em, X16, cgnz, false)
-        a64_movz(inout em, X16, 1u16, 0u8, false)
-        bind_label(inout em, cgnz)
-        a64_str32(inout em, X16, X15, 0u32)
-        // Push slot_idx onto free_list[free_count++].
-        a64_ldr64(inout em, X15, X9, 48u32) // free_count
-        a64_ldr64(inout em, X16, X9, 40u32) // free_list
-        a64_mul_reg(inout em, X14, X15, X14, true)
-        a64_add_reg(inout em, X16, X16, X14, true)
-        a64_str32(inout em, X0, X16, 0u32)
-        a64_add_imm12(inout em, X15, X15, 1u16, true)
-        a64_str64(inout em, X15, X9, 48u32)
-        a64_add_imm12(inout em, X13, X13, 1u16, true)
+        a64_mul_reg(inout em, X15, X10, X14, true)
+        a64_add_reg(inout em, X12, X12, X15, true)
+        a64_ldr32(inout em, X13, X12, 0u32)
+        a64_mov_imm64(inout em, X15, 0xFFFFFFFFu64)
+        a64_cmp_reg(inout em, X13, X15, false)
+        a64_bcond(inout em, COND_CS, next_lbl)
+        a64_add_imm12(inout em, X13, X13, 1u16, false)
+        a64_str32(inout em, X13, X12, 0u32)
+
+        a64_ldr64(inout em, X11, X9, 56u32) // _free_len
+        a64_ldr64(inout em, X12, X9, 64u32) // _free_cap
+        a64_cmp_reg(inout em, X11, X12, true)
+        a64_bcond(inout em, COND_CC, push_free)
+        a64_add_reg(inout em, X13, X12, X12, true)
+        a64_movz(inout em, X15, 16u16, 0u8, true)
+        a64_cmp_reg(inout em, X13, X15, true)
+        a64_csel(inout em, X13, X15, X13, COND_CC, true)
+        compute_fp_addr(inout em, X16, nfcap_slot)
+        a64_str64(inout em, X13, X16, 0u32)
+        a64_ldr64(inout em, X0, X9, 48u32) // _free
+        a64_mul_reg(inout em, X1, X12, X14, true)
+        a64_mul_reg(inout em, X2, X13, X14, true)
+        a64_movz(inout em, X3, 16u16, 0u8, true)
+        let realloc_lbl = em.rt_realloc_lbl
+        a64_bl(inout em, realloc_lbl)
+        compute_fp_addr(inout em, X16, tbl_slot)
+        a64_ldr64(inout em, X9, X16, 0u32)
+        a64_str64(inout em, X0, X9, 48u32)
+        compute_fp_addr(inout em, X16, nfcap_slot)
+        a64_ldr64(inout em, X13, X16, 0u32)
+        a64_str64(inout em, X13, X9, 64u32)
+
+        bind_label(inout em, push_free)
+        compute_fp_addr(inout em, X16, tbl_slot)
+        a64_ldr64(inout em, X9, X16, 0u32)
+        compute_fp_addr(inout em, X16, idx_slot)
+        a64_ldr64(inout em, X10, X16, 0u32)
+        a64_ldr64(inout em, X11, X9, 56u32)
+        a64_ldr64(inout em, X12, X9, 48u32)
+        a64_movz(inout em, X14, 4u16, 0u8, true)
+        a64_mul_reg(inout em, X15, X11, X14, true)
+        a64_add_reg(inout em, X12, X12, X15, true)
+        a64_str32(inout em, X10, X12, 0u32)
+        a64_add_imm12(inout em, X11, X11, 1u16, true)
+        a64_str64(inout em, X11, X9, 56u32)
+
+        bind_label(inout em, next_lbl)
+        compute_fp_addr(inout em, X16, idx_slot)
+        a64_ldr64(inout em, X10, X16, 0u32)
+        a64_add_imm12(inout em, X10, X10, 1u16, true)
+        a64_str64(inout em, X10, X16, 0u32)
         a64_b(inout em, lp_lbl)
+
         bind_label(inout em, done_lbl)
-        a64_movz(inout em, X14, 0u16, 0u8, true)
-        a64_str64(inout em, X14, X9, 0u32) // len = 0
+        compute_fp_addr(inout em, X16, tbl_slot)
+        a64_ldr64(inout em, X9, X16, 0u32)
+        a64_str64(inout em, XZR, X9, 24u32) // _alive_count = 0
+        a64_ldr64(inout em, X10, X9, 16u32) // epoch++
+        a64_add_imm12(inout em, X10, X10, 1u16, true)
+        a64_str64(inout em, X10, X9, 16u32)
         return true
     }
     if (tk == sema.TGT_TABLE_RESERVE) and (c >= 2u32) {
@@ -5779,6 +5873,7 @@ fn emit_table_call(
         return true
     }
     if ((tk == sema.TGT_TABLE_INSERT) or (tk == sema.TGT_TABLE_PUSH)) and (c >= 2u32) {
+        let is_push = tk == sema.TGT_TABLE_PUSH
         let te = pool.a[usize.from(pool.lists[usize.from(s)])]
         let row_e = pool.a[usize.from(pool.lists[usize.from(s + 1u32)])]
         let tbl_ty = types.unwrap_distinct(sr.types, sr.node_types[usize.from(te)])
@@ -5787,6 +5882,8 @@ fn emit_table_call(
         let nc = Vec.len(sr.types.tables[tp].cols)
         let tbl_slot = alloc_slot(inout em, 8u32, 16u32)
         let row_slot = alloc_slot(inout em, type_size_u32(sr.types, row_ty), type_align_u32(sr.types, row_ty))
+        let slot_idx_slot = alloc_slot(inout em, 8u32, 16u32)
+        let id_slot = alloc_slot(inout em, 8u32, 16u32)
         if !emit_place_addr(inout em, pool, sr, strings, te, X9, inout diags) { return false }
         compute_fp_addr(inout em, X16, tbl_slot)
         a64_str64(inout em, X9, X16, 0u32)
@@ -5794,83 +5891,81 @@ fn emit_table_call(
         compute_fp_addr(inout em, X16, row_slot)
         emit_memcpy_const(inout em, X16, X0, type_size_u32(sr.types, row_ty))
 
-        // Grow if slot_count >= cap (or len >= cap).
+        let alloc_new = new_label(inout em)
+        let slot_ready = new_label(inout em)
+        if !is_push {
+            compute_fp_addr(inout em, X15, tbl_slot)
+            a64_ldr64(inout em, X15, X15, 0u32)
+            a64_ldr64(inout em, X9, X15, 56u32) // _free_len
+            a64_cbz(inout em, X9, alloc_new, true)
+            a64_sub_imm12(inout em, X9, X9, 1u16, true)
+            a64_str64(inout em, X9, X15, 56u32)
+            a64_ldr64(inout em, X12, X15, 48u32) // _free
+            a64_movz(inout em, X13, 4u16, 0u8, true)
+            a64_mul_reg(inout em, X14, X9, X13, true)
+            a64_add_reg(inout em, X12, X12, X14, true)
+            a64_ldr32(inout em, X10, X12, 0u32) // slot_idx
+            a64_ldr64(inout em, X12, X15, 32u32) // _gen
+            a64_mul_reg(inout em, X14, X10, X13, true)
+            a64_add_reg(inout em, X12, X12, X14, true)
+            a64_ldr32(inout em, X11, X12, 0u32) // gen
+            compute_fp_addr(inout em, X16, slot_idx_slot)
+            a64_str64(inout em, X10, X16, 0u32)
+            compute_fp_addr(inout em, X16, id_slot)
+            a64_str32(inout em, X10, X16, 0u32)
+            a64_str32(inout em, X11, X16, 4u32)
+            a64_b(inout em, slot_ready)
+        }
+
+        bind_label(inout em, alloc_new)
         let no_grow = new_label(inout em)
         compute_fp_addr(inout em, X15, tbl_slot)
         a64_ldr64(inout em, X15, X15, 0u32)
-        a64_ldr64(inout em, X9, X15, 56u32) // slot_count
+        a64_ldr64(inout em, X9, X15, 0u32) // len
         a64_ldr64(inout em, X10, X15, 8u32) // cap
-        a64_ldr64(inout em, X11, X15, 48u32) // free_count
-        let need_grow = new_label(inout em)
-        a64_ldr64(inout em, X12, X15, 0u32) // len
-        a64_cmp_reg(inout em, X12, X10, true)
-        a64_bcond(inout em, COND_CS, need_grow)
-        a64_cbnz(inout em, X11, no_grow, true)
         a64_cmp_reg(inout em, X9, X10, true)
         a64_bcond(inout em, COND_CC, no_grow)
-        bind_label(inout em, need_grow)
         a64_add_reg(inout em, X10, X10, X10, true)
-        a64_movz(inout em, X11, 8u16, 0u8, true)
+        a64_movz(inout em, X11, 16u16, 0u8, true)
         a64_cmp_reg(inout em, X10, X11, true)
         a64_csel(inout em, X10, X11, X10, COND_CC, true)
         emit_table_grow(inout em, sr.types, tbl_ty, tbl_slot, X10)
         bind_label(inout em, no_grow)
 
-        // Allocate slot_idx (in X10) and gen (in X11).
-        let slot_idx_slot = alloc_slot(inout em, 8u32, 16u32)
-        let id_slot = alloc_slot(inout em, 8u32, 16u32)
         compute_fp_addr(inout em, X15, tbl_slot)
         a64_ldr64(inout em, X15, X15, 0u32)
-        a64_ldr64(inout em, X9, X15, 48u32) // free_count
-        let fresh_slot = new_label(inout em)
-        let got_slot = new_label(inout em)
-        a64_cbz(inout em, X9, fresh_slot, true)
-        // Pop from free_list
-        a64_sub_imm12(inout em, X9, X9, 1u16, true)
-        a64_str64(inout em, X9, X15, 48u32)
-        a64_ldr64(inout em, X12, X15, 40u32) // free_list
-        a64_movz(inout em, X13, 4u16, 0u8, true)
-        a64_mul_reg(inout em, X14, X9, X13, true)
-        a64_add_reg(inout em, X12, X12, X14, true)
-        a64_ldr32(inout em, X10, X12, 0u32) // slot_idx
-        a64_ldr64(inout em, X12, X15, 16u32) // gens
-        a64_mul_reg(inout em, X14, X10, X13, true)
-        a64_add_reg(inout em, X12, X12, X14, true)
-        a64_ldr32(inout em, X11, X12, 0u32) // gen
-        a64_b(inout em, got_slot)
-        bind_label(inout em, fresh_slot)
-        a64_ldr64(inout em, X10, X15, 56u32) // slot_count
+        a64_ldr64(inout em, X10, X15, 0u32) // idx = len
         a64_add_imm12(inout em, X12, X10, 1u16, true)
-        a64_str64(inout em, X12, X15, 56u32)
+        a64_str64(inout em, X12, X15, 0u32)
         a64_movz(inout em, X11, 1u16, 0u8, true) // gen = 1
-        a64_ldr64(inout em, X12, X15, 16u32) // gens
+        a64_ldr64(inout em, X12, X15, 32u32) // _gen
         a64_movz(inout em, X13, 4u16, 0u8, true)
         a64_mul_reg(inout em, X14, X10, X13, true)
         a64_add_reg(inout em, X12, X12, X14, true)
         a64_str32(inout em, X11, X12, 0u32)
-        bind_label(inout em, got_slot)
-
-        // Save Id { index: u32 (X10), gen: u32 (X11) } into id_slot, and dense_idx = len into slot_idx_slot.
+        compute_fp_addr(inout em, X16, slot_idx_slot)
+        a64_str64(inout em, X10, X16, 0u32)
         compute_fp_addr(inout em, X16, id_slot)
         a64_str32(inout em, X10, X16, 0u32)
         a64_str32(inout em, X11, X16, 4u32)
-        a64_ldr64(inout em, X9, X15, 0u32) // dense_idx = len
-        compute_fp_addr(inout em, X16, slot_idx_slot)
-        a64_str64(inout em, X9, X16, 0u32)
-        // sparse[slot_idx] = dense_idx; dense[dense_idx] = slot_idx; len++
-        a64_movz(inout em, X13, 4u16, 0u8, true)
-        a64_ldr64(inout em, X12, X15, 24u32) // sparse
-        a64_mul_reg(inout em, X14, X10, X13, true)
-        a64_add_reg(inout em, X12, X12, X14, true)
-        a64_str32(inout em, X9, X12, 0u32)
-        a64_ldr64(inout em, X12, X15, 32u32) // dense
-        a64_mul_reg(inout em, X14, X9, X13, true)
-        a64_add_reg(inout em, X12, X12, X14, true)
-        a64_str32(inout em, X10, X12, 0u32)
-        a64_add_imm12(inout em, X9, X9, 1u16, true)
-        a64_str64(inout em, X9, X15, 0u32)
 
-        // Scatter row columns into each column buffer at dense_idx.
+        bind_label(inout em, slot_ready)
+        compute_fp_addr(inout em, X15, tbl_slot)
+        a64_ldr64(inout em, X15, X15, 0u32)
+        compute_fp_addr(inout em, X16, slot_idx_slot)
+        a64_ldr64(inout em, X10, X16, 0u32)
+        a64_ldr64(inout em, X11, X15, 40u32) // _alive
+        a64_add_reg(inout em, X11, X11, X10, true)
+        a64_movz(inout em, X12, 1u16, 0u8, false)
+        a64_str8(inout em, X12, X11, 0u32)
+        a64_ldr64(inout em, X12, X15, 24u32) // _alive_count++
+        a64_add_imm12(inout em, X12, X12, 1u16, true)
+        a64_str64(inout em, X12, X15, 24u32)
+        a64_ldr64(inout em, X12, X15, 16u32) // epoch++
+        a64_add_imm12(inout em, X12, X12, 1u16, true)
+        a64_str64(inout em, X12, X15, 16u32)
+
+        // Scatter row columns into each column buffer at slot_idx.
         for ci in 0usize..nc {
             let cty = sr.types.tables[tp].cols[ci].ty
             let csz = type_size_u32(sr.types, cty)
@@ -5878,9 +5973,9 @@ fn emit_table_call(
             compute_fp_addr(inout em, X15, tbl_slot)
             a64_ldr64(inout em, X15, X15, 0u32)
             a64_add_off(inout em, X15, 72u32 + (u32.trunc(ci) * 8u32))
-            a64_ldr64(inout em, X15, X15, 0u32) // col ptr
+            a64_ldr64(inout em, X15, X15, 0u32)
             compute_fp_addr(inout em, X16, slot_idx_slot)
-            a64_ldr64(inout em, X9, X16, 0u32) // dense_idx
+            a64_ldr64(inout em, X9, X16, 0u32)
             a64_mov_imm64(inout em, X10, u64.from(csz))
             a64_mul_reg(inout em, X9, X9, X10, true)
             a64_add_reg(inout em, X15, X15, X9, true)
@@ -5888,7 +5983,7 @@ fn emit_table_call(
             a64_add_off(inout em, X16, roff)
             emit_memcpy_const(inout em, X15, X16, csz)
         }
-        if tk == sema.TGT_TABLE_PUSH {
+        if is_push {
             compute_fp_addr(inout em, X16, slot_idx_slot)
             a64_ldr64(inout em, X0, X16, 0u32)
         } else {
@@ -5903,16 +5998,21 @@ fn emit_table_call(
         push_gp(inout em, X9)
         if !emit_expr(inout em, pool, sr, strings, id_e, true, inout diags) { return false }
         pop_gp(inout em, X9)
-        // Id at [X0]: u32 index at +0, u32 gen at +4.
-        a64_ldr32(inout em, X10, X0, 0u32) // index
+        a64_ldr32(inout em, X10, X0, 0u32) // slot
         a64_ldr32(inout em, X11, X0, 4u32) // gen
         let dead_lbl = new_label(inout em)
         let done_lbl = new_label(inout em)
         a64_cbz(inout em, X11, dead_lbl, false)
-        a64_ldr64(inout em, X12, X9, 56u32) // slot_count
+        a64_ldr64(inout em, X12, X9, 0u32) // len
         a64_cmp_reg(inout em, X10, X12, true)
         a64_bcond(inout em, COND_CS, dead_lbl)
-        a64_ldr64(inout em, X12, X9, 16u32) // gens
+        a64_ldr64(inout em, X12, X9, 40u32) // _alive
+        a64_cbz(inout em, X12, dead_lbl, true)
+        a64_add_reg(inout em, X13, X12, X10, true)
+        a64_ldr8(inout em, X13, X13, 0u32)
+        a64_cbz(inout em, X13, dead_lbl, false)
+        a64_ldr64(inout em, X12, X9, 32u32) // _gen
+        a64_cbz(inout em, X12, dead_lbl, true)
         a64_movz(inout em, X13, 4u16, 0u8, true)
         a64_mul_reg(inout em, X14, X10, X13, true)
         a64_add_reg(inout em, X12, X12, X14, true)
@@ -5937,7 +6037,7 @@ fn emit_table_call(
         let poff = u32.trunc(emit_native_model.option_payload_offset(sr.types, opt_ty))
         let opt_slot = alloc_slot(inout em, type_size_u32(sr.types, opt_ty), type_align_u32(sr.types, opt_ty))
         let tbl_slot = alloc_slot(inout em, 8u32, 16u32)
-        let dense_slot = alloc_slot(inout em, 8u32, 16u32)
+        let idx_slot = alloc_slot(inout em, 8u32, 16u32)
 
         compute_fp_addr(inout em, X16, opt_slot)
         emit_memzero_const(inout em, X16, type_size_u32(sr.types, opt_ty))
@@ -5948,14 +6048,20 @@ fn emit_table_call(
 
         compute_fp_addr(inout em, X9, tbl_slot)
         a64_ldr64(inout em, X9, X9, 0u32)
-        a64_ldr32(inout em, X10, X0, 0u32) // index
+        a64_ldr32(inout em, X10, X0, 0u32) // slot
         a64_ldr32(inout em, X11, X0, 4u32) // gen
         let done_lbl = new_label(inout em)
         a64_cbz(inout em, X11, done_lbl, false)
-        a64_ldr64(inout em, X12, X9, 56u32) // slot_count
+        a64_ldr64(inout em, X12, X9, 0u32) // len
         a64_cmp_reg(inout em, X10, X12, true)
         a64_bcond(inout em, COND_CS, done_lbl)
-        a64_ldr64(inout em, X12, X9, 16u32) // gens
+        a64_ldr64(inout em, X12, X9, 40u32) // _alive
+        a64_cbz(inout em, X12, done_lbl, true)
+        a64_add_reg(inout em, X13, X12, X10, true)
+        a64_ldr8(inout em, X13, X13, 0u32)
+        a64_cbz(inout em, X13, done_lbl, false)
+        a64_ldr64(inout em, X12, X9, 32u32) // _gen
+        a64_cbz(inout em, X12, done_lbl, true)
         a64_movz(inout em, X13, 4u16, 0u8, true)
         a64_mul_reg(inout em, X14, X10, X13, true)
         a64_add_reg(inout em, X12, X12, X14, true)
@@ -5963,12 +6069,8 @@ fn emit_table_call(
         a64_cmp_reg(inout em, X12, X11, false)
         a64_bcond(inout em, COND_NE, done_lbl)
 
-        // Live: dense_idx = sparse[index]
-        a64_ldr64(inout em, X12, X9, 24u32) // sparse
-        a64_add_reg(inout em, X12, X12, X14, true)
-        a64_ldr32(inout em, X12, X12, 0u32)
-        compute_fp_addr(inout em, X16, dense_slot)
-        a64_str64(inout em, X12, X16, 0u32)
+        compute_fp_addr(inout em, X16, idx_slot)
+        a64_str64(inout em, X10, X16, 0u32)
         compute_fp_addr(inout em, X16, opt_slot)
         a64_movz(inout em, X14, 1u16, 0u8, true)
         a64_str8(inout em, X14, X16, 0u32)
@@ -5981,7 +6083,7 @@ fn emit_table_call(
             a64_ldr64(inout em, X15, X15, 0u32)
             a64_add_off(inout em, X15, 72u32 + (u32.trunc(ci) * 8u32))
             a64_ldr64(inout em, X15, X15, 0u32)
-            compute_fp_addr(inout em, X16, dense_slot)
+            compute_fp_addr(inout em, X16, idx_slot)
             a64_ldr64(inout em, X10, X16, 0u32)
             a64_mov_imm64(inout em, X11, u64.from(csz))
             a64_mul_reg(inout em, X10, X10, X11, true)
@@ -5995,14 +6097,12 @@ fn emit_table_call(
         return true
     }
     if (tk == sema.TGT_TABLE_REMOVE) and (c >= 2u32) {
+        em.need_rt_alloc = true
         let te = pool.a[usize.from(pool.lists[usize.from(s)])]
         let id_e = pool.a[usize.from(pool.lists[usize.from(s + 1u32)])]
-        let tbl_ty = types.unwrap_distinct(sr.types, sr.node_types[usize.from(te)])
-        let tp = usize.from(types.payload_of(sr.types, tbl_ty))
-        let nc = Vec.len(sr.types.tables[tp].cols)
         let tbl_slot = alloc_slot(inout em, 8u32, 16u32)
-        let dense_slot = alloc_slot(inout em, 8u32, 16u32)
-        let last_slot = alloc_slot(inout em, 8u32, 16u32)
+        let idx_slot = alloc_slot(inout em, 8u32, 16u32)
+        let nfcap_slot = alloc_slot(inout em, 8u32, 16u32)
         if !emit_place_addr(inout em, pool, sr, strings, te, X9, inout diags) { return false }
         compute_fp_addr(inout em, X16, tbl_slot)
         a64_str64(inout em, X9, X16, 0u32)
@@ -6010,85 +6110,85 @@ fn emit_table_call(
 
         compute_fp_addr(inout em, X9, tbl_slot)
         a64_ldr64(inout em, X9, X9, 0u32)
-        a64_ldr32(inout em, X10, X0, 0u32) // index
+        a64_ldr32(inout em, X10, X0, 0u32) // slot
         a64_ldr32(inout em, X11, X0, 4u32) // gen
         let fail_lbl = new_label(inout em)
         let done_lbl = new_label(inout em)
+        let skip_free = new_label(inout em)
+        let push_free = new_label(inout em)
         a64_cbz(inout em, X11, fail_lbl, false)
-        a64_ldr64(inout em, X12, X9, 56u32) // slot_count
+        a64_ldr64(inout em, X12, X9, 0u32) // len
         a64_cmp_reg(inout em, X10, X12, true)
         a64_bcond(inout em, COND_CS, fail_lbl)
-        a64_ldr64(inout em, X12, X9, 16u32) // gens
-        a64_movz(inout em, X13, 4u16, 0u8, true)
-        a64_mul_reg(inout em, X14, X10, X13, true)
-        a64_add_reg(inout em, X12, X12, X14, true)
+        a64_ldr64(inout em, X12, X9, 40u32) // _alive
+        a64_cbz(inout em, X12, fail_lbl, true)
+        a64_add_reg(inout em, X13, X12, X10, true)
+        a64_ldr8(inout em, X14, X13, 0u32)
+        a64_cbz(inout em, X14, fail_lbl, false)
+        a64_ldr64(inout em, X12, X9, 32u32) // _gen
+        a64_cbz(inout em, X12, fail_lbl, true)
+        a64_movz(inout em, X14, 4u16, 0u8, true)
+        a64_mul_reg(inout em, X15, X10, X14, true)
+        a64_add_reg(inout em, X12, X12, X15, true)
         a64_ldr32(inout em, X15, X12, 0u32)
         a64_cmp_reg(inout em, X15, X11, false)
         a64_bcond(inout em, COND_NE, fail_lbl)
 
-        // Increment gens[index] (skipping 0 on 32-bit wraparound) so stale Ids fail.
-        a64_add_imm12(inout em, X15, X15, 1u16, false)
-        let rgnz = new_label(inout em)
-        a64_cbnz(inout em, X15, rgnz, false)
-        a64_movz(inout em, X15, 1u16, 0u8, false)
-        bind_label(inout em, rgnz)
-        a64_str32(inout em, X15, X12, 0u32)
-        // Push index onto free_list[free_count++].
-        a64_ldr64(inout em, X15, X9, 48u32) // free_count
-        a64_ldr64(inout em, X12, X9, 40u32) // free_list
-        a64_mul_reg(inout em, X11, X15, X13, true)
-        a64_add_reg(inout em, X12, X12, X11, true)
-        a64_str32(inout em, X10, X12, 0u32)
-        a64_add_imm12(inout em, X15, X15, 1u16, true)
-        a64_str64(inout em, X15, X9, 48u32)
+        // Clear _alive[slot], decrement _alive_count, increment epoch.
+        a64_str8(inout em, XZR, X13, 0u32)
+        a64_ldr64(inout em, X13, X9, 24u32)
+        a64_sub_imm12(inout em, X13, X13, 1u16, true)
+        a64_str64(inout em, X13, X9, 24u32)
+        a64_ldr64(inout em, X13, X9, 16u32)
+        a64_add_imm12(inout em, X13, X13, 1u16, true)
+        a64_str64(inout em, X13, X9, 16u32)
 
-        // dense_idx = sparse[index], last_idx = --len.
-        a64_ldr64(inout em, X12, X9, 24u32) // sparse
-        a64_add_reg(inout em, X12, X12, X14, true)
-        a64_ldr32(inout em, X10, X12, 0u32) // dense_idx
-        a64_ldr64(inout em, X11, X9, 0u32) // len
-        a64_sub_imm12(inout em, X11, X11, 1u16, true) // last_idx
-        a64_str64(inout em, X11, X9, 0u32)
-        compute_fp_addr(inout em, X16, dense_slot)
+        compute_fp_addr(inout em, X16, idx_slot)
         a64_str64(inout em, X10, X16, 0u32)
-        compute_fp_addr(inout em, X16, last_slot)
-        a64_str64(inout em, X11, X16, 0u32)
+        a64_mov_imm64(inout em, X13, 0xFFFFFFFFu64)
+        a64_cmp_reg(inout em, X15, X13, false)
+        a64_bcond(inout em, COND_CS, skip_free)
+        a64_add_imm12(inout em, X15, X15, 1u16, false)
+        a64_str32(inout em, X15, X12, 0u32)
 
-        // If dense_idx != last_idx, swap-remove dense/sparse and every column.
-        let no_swap = new_label(inout em)
-        a64_cmp_reg(inout em, X10, X11, true)
-        a64_bcond(inout em, COND_EQ, no_swap)
-        a64_ldr64(inout em, X12, X9, 32u32) // dense
-        a64_mul_reg(inout em, X14, X11, X13, true)
-        a64_add_reg(inout em, X15, X12, X14, true)
-        a64_ldr32(inout em, X15, X15, 0u32) // moved_slot = dense[last_idx]
-        a64_mul_reg(inout em, X14, X10, X13, true)
-        a64_add_reg(inout em, X12, X12, X14, true)
-        a64_str32(inout em, X15, X12, 0u32) // dense[dense_idx] = moved_slot
-        a64_ldr64(inout em, X12, X9, 24u32) // sparse
-        a64_mul_reg(inout em, X14, X15, X13, true)
-        a64_add_reg(inout em, X12, X12, X14, true)
-        a64_str32(inout em, X10, X12, 0u32) // sparse[moved_slot] = dense_idx
+        a64_ldr64(inout em, X11, X9, 56u32) // _free_len
+        a64_ldr64(inout em, X12, X9, 64u32) // _free_cap
+        a64_cmp_reg(inout em, X11, X12, true)
+        a64_bcond(inout em, COND_CC, push_free)
+        a64_add_reg(inout em, X13, X12, X12, true)
+        a64_movz(inout em, X15, 16u16, 0u8, true)
+        a64_cmp_reg(inout em, X13, X15, true)
+        a64_csel(inout em, X13, X15, X13, COND_CC, true)
+        compute_fp_addr(inout em, X16, nfcap_slot)
+        a64_str64(inout em, X13, X16, 0u32)
+        a64_ldr64(inout em, X0, X9, 48u32)
+        a64_mul_reg(inout em, X1, X12, X14, true)
+        a64_mul_reg(inout em, X2, X13, X14, true)
+        a64_movz(inout em, X3, 16u16, 0u8, true)
+        let realloc_lbl = em.rt_realloc_lbl
+        a64_bl(inout em, realloc_lbl)
+        compute_fp_addr(inout em, X16, tbl_slot)
+        a64_ldr64(inout em, X9, X16, 0u32)
+        a64_str64(inout em, X0, X9, 48u32)
+        compute_fp_addr(inout em, X16, nfcap_slot)
+        a64_ldr64(inout em, X13, X16, 0u32)
+        a64_str64(inout em, X13, X9, 64u32)
 
-        for ci in 0usize..nc {
-            let cty = sr.types.tables[tp].cols[ci].ty
-            let csz = type_size_u32(sr.types, cty)
-            compute_fp_addr(inout em, X15, tbl_slot)
-            a64_ldr64(inout em, X15, X15, 0u32)
-            a64_add_off(inout em, X15, 72u32 + (u32.trunc(ci) * 8u32))
-            a64_ldr64(inout em, X15, X15, 0u32)
-            compute_fp_addr(inout em, X16, dense_slot)
-            a64_ldr64(inout em, X10, X16, 0u32)
-            compute_fp_addr(inout em, X16, last_slot)
-            a64_ldr64(inout em, X11, X16, 0u32)
-            a64_mov_imm64(inout em, X9, u64.from(csz))
-            a64_mul_reg(inout em, X10, X10, X9, true)
-            a64_mul_reg(inout em, X11, X11, X9, true)
-            a64_add_reg(inout em, X16, X15, X10, true) // dst
-            a64_add_reg(inout em, X15, X15, X11, true) // src
-            emit_memcpy_const(inout em, X16, X15, csz)
-        }
-        bind_label(inout em, no_swap)
+        bind_label(inout em, push_free)
+        compute_fp_addr(inout em, X16, tbl_slot)
+        a64_ldr64(inout em, X9, X16, 0u32)
+        compute_fp_addr(inout em, X16, idx_slot)
+        a64_ldr64(inout em, X10, X16, 0u32)
+        a64_ldr64(inout em, X11, X9, 56u32)
+        a64_ldr64(inout em, X12, X9, 48u32)
+        a64_movz(inout em, X14, 4u16, 0u8, true)
+        a64_mul_reg(inout em, X15, X11, X14, true)
+        a64_add_reg(inout em, X12, X12, X15, true)
+        a64_str32(inout em, X10, X12, 0u32)
+        a64_add_imm12(inout em, X11, X11, 1u16, true)
+        a64_str64(inout em, X11, X9, 56u32)
+
+        bind_label(inout em, skip_free)
         a64_movz(inout em, X0, 1u16, 0u8, true)
         a64_b(inout em, done_lbl)
         bind_label(inout em, fail_lbl)
@@ -6116,6 +6216,7 @@ fn emit_table_call(
         a64_str64(inout em, X9, X16, 0u32)
 
         let lp_lbl = new_label(inout em)
+        let next_lbl = new_label(inout em)
         let done_lbl = new_label(inout em)
         bind_label(inout em, lp_lbl)
         compute_fp_addr(inout em, X15, tbl_slot)
@@ -6125,6 +6226,12 @@ fn emit_table_call(
         a64_ldr64(inout em, X9, X16, 0u32) // i
         a64_cmp_reg(inout em, X9, X10, true)
         a64_bcond(inout em, COND_CS, done_lbl)
+        // Skip tombstoned slots where _alive[i] == 0.
+        a64_ldr64(inout em, X11, X15, 40u32) // _alive
+        a64_cbz(inout em, X11, next_lbl, true)
+        a64_add_reg(inout em, X11, X11, X9, true)
+        a64_ldr8(inout em, X11, X11, 0u32)
+        a64_cbz(inout em, X11, next_lbl, false)
 
         // Prepare closure arguments: arg 0 is row index i, followed by selected columns.
         let ncols = Vec.len(sr.table_eaches[te_idx].cols)
@@ -6192,6 +6299,7 @@ fn emit_table_call(
         bind_label(inout em, fn_ok)
         a64_blr(inout em, X16)
 
+        bind_label(inout em, next_lbl)
         compute_fp_addr(inout em, X16, idx_slot)
         a64_ldr64(inout em, X9, X16, 0u32)
         a64_add_imm12(inout em, X9, X9, 1u16, true)
@@ -7792,14 +7900,25 @@ fn emit_aarch64_core(
         realloc: rr_lbl,
         free: rf_lbl,
         memcpy: new_label(inout em),
+        memmove: new_label(inout em),
         memset: new_label(inout em),
+        memcmp: new_label(inout em),
+        fill_elem: new_label(inout em),
         vec_reserve: new_label(inout em),
         vec_reserve_stack: new_label(inout em),
         vec_push_slot: new_label(inout em),
         vec_push_slot_stack: new_label(inout em),
+        vec_resize_scalar: new_label(inout em),
+        vec_resize_scalar_stack: new_label(inout em),
         string_append: new_label(inout em),
         string_append_stack: new_label(inout em),
         utf8_encode_cp: new_label(inout em),
+        fmt_u64: new_label(inout em),
+        fmt_i64: new_label(inout em),
+        fmt_f64: new_label(inout em),
+        temp_vec_reserve: new_label(inout em),
+        temp_vec_push_slot: new_label(inout em),
+        temp_append: new_label(inout em),
         drop_buf: new_label(inout em),
         drop_buf_stack: new_label(inout em),
     }
@@ -7968,7 +8087,7 @@ fn emit_aarch64_core(
             max_gp_arg_regs: 8u32,
             allow_vec_push: true,
             allow_drop_and_rt_ops: true,
-            allow_table_fmt_scratch: false,
+            allow_table_fmt_scratch: true,
             has_with_alloc: wa_count > 0usize,
             with_alloc_tramp_count: wa_count,
         }
@@ -8695,6 +8814,39 @@ test "emit_aarch64 lowers drop, Vec/String, defer/errdefer, with Alloc, and stac
     assert(em.need_rt_alloc)
     assert(stable_vec.StableVec.len(em.cb.rodata_fixups) >= 2usize)
     assert(stable_vec.StableVec.len(em.cb.rw_fixups) >= 2usize)
+
+    match emit_program_aarch64_payload_for_os(pool, strings, sr, TARGET_OS_MACOS, false, inout diags) {
+        .Some(payload) => {
+            match obj_formats.build_macho64_executable(payload) {
+                .Some(macho) => {
+                    assert(Vec.len(macho) >= 128usize)
+                    assert(bin.read_u32_le(Vec.as_slice(macho), 0usize) == 0xFEEDFACFu32)
+                }
+                .None => { assert(false) }
+            }
+        }
+        .None => { assert(false) }
+    }
+}
+
+test "emit_aarch64 lowers Table, fmt, Scratch, Vec container ops, assert, and Str eq via LIR" {
+    var sm = source.new()
+    var strings = intern.new()
+    var diags = diag.new()
+    var pool = ast.new()
+
+    let src = "module arm_table_fmt_lir\ntable Dummy { x: i32 }\ntable Item { val: i64, label: String }\nfn test_table() -> i64 needs Alloc {\n    var t = Table.[Item].new(2usize)\n    Table.reserve(inout t, 4usize)\n    let id0 = Table.insert(inout t, Item.{ val: 10i64, label: String.from_str(\"a\") })\n    let id1 = Table.insert(inout t, Item.{ val: 20i64, label: String.from_str(\"b\") })\n    assert(Table.is_alive(t, id0) and (id0 != id1))\n    var acc: i64 = 0i64\n    match Table.get(t, id1) {\n        .Some(row) => { acc = acc +% row.val }\n        .None => {}\n    }\n    assert(Table.remove(inout t, id0))\n    assert(!Table.is_alive(t, id0))\n    Table.clear(inout t)\n    acc\n}\nfn test_fmt_scratch(v: i64, f: f64) -> usize needs Alloc {\n    let s = String.fmt(\"v={} f={}\", v, f)\n    let eq = String.as_str(s) == \"v=-7 f=2.5\"\n    assert(eq)\n    var buf: [u8; 16] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]\n    var dst = Slice.as_mut(inout buf)\n    let flen = fmt.to(inout dst, \"n={}\", v) ?? 0usize\n    var arena = BumpArena.new(4096usize)\n    var out_len: usize = 0usize\n    with Scratch = inout arena {\n        var tv = TempVec.[i32].new()\n        TempVec.reserve(inout tv, 8usize)\n        TempVec.push(inout tv, 1)\n        TempVec.push(inout tv, 2)\n        TempVec.insert(inout tv, 1usize, 9)\n        let r0 = TempVec.remove(inout tv, 0usize)\n        let r1 = TempVec.swap_remove(inout tv, 0usize)\n        var ts = TempStr.fmt(\"r={}:{}\", r0, r1)\n        TempStr.push_char(inout ts, 33u32)\n        out_len = TempStr.len(ts)\n    }\n    out_len +% String.len(s) +% flen\n}\nfn test_vec_ops() -> i64 needs Alloc {\n    var v = Vec.[i32].new()\n    Vec.resize(inout v, 4usize, 3)\n    Vec.insert(inout v, 1usize, 7)\n    let a = Vec.remove(inout v, 0usize)\n    let b = Vec.swap_remove(inout v, 0usize)\n    let arr: [i32; 2] = [10, 20]\n    Vec.extend_from_slice(inout v, Slice.as_view(arr))\n    i64.from(a +% b) +% i64.from(Vec.len(v))\n}\nfn main() -> i32 needs Alloc {\n    let a = test_table()\n    let b = test_fmt_scratch(-7i64, 2.5)\n    let c = test_vec_ops()\n    i32.trunc(a +% i64.from(b) +% c)\n}\n"
+    let prog = modules.program_from_single_source("arm_table_fmt_lir.stria", src, false, inout sm, inout strings, inout pool, inout diags)
+    assert(!diag.has_errors(diags))
+    let sr = sema.check_program(inout pool, prog, inout strings, inout diags)
+    assert(!diag.has_errors(diags))
+
+    var em = init_aarch64_emitter(pool, sr, TARGET_OS_LINUX, false, true)
+    var syms = Vec.[obj_formats.ObjectSymbol].new()
+    var entry_off: u32 = 0u32
+    assert(emit_aarch64_core(pool, strings, sr, TARGET_OS_LINUX, false, true, inout em, inout syms, inout entry_off, inout diags))
+    assert(!diag.has_errors(diags))
+    assert(em.lir_lowered_count == u32.trunc(Vec.len(sr.fns)))
 
     match emit_program_aarch64_payload_for_os(pool, strings, sr, TARGET_OS_MACOS, false, inout diags) {
         .Some(payload) => {
