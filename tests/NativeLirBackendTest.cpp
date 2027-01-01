@@ -6687,6 +6687,699 @@ pub fn main() -> i32 {
     EXPECT_EQ(irSelf.stdoutText.find("\"OpaqueStmt\""), std::string::npos) << irSelf.stdoutText;
 }
 
+TEST(NativeLirBackendTest, LirSimdLeafInlineAndWindowBceDisasmAndTraps)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto compilers = StriaTest::detectCCompilers();
+    if (compilers.empty()) {
+        GTEST_SKIP() << "no C compiler found";
+    }
+    const auto selfHost = StriaTest::ensureSelfHostNative(compilers[0]);
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto tmpDir = StriaTest::makeUniqueTempDir("stria_lir_simd_inline_bce");
+    ASSERT_FALSE(tmpDir.empty());
+    const StriaTest::TempDirGuard guard(tmpDir);
+
+    constexpr std::string_view kSrc = R"(module simd_inline_bce
+
+import std/io as io
+
+fn soft_clip_leaf(v: f32x4, vceil: f32x4, c27: f32x4, c9: f32x4) -> f32x4 {
+    let x = v * vceil
+    let x2 = x * x
+    let num = x * (c27 + x2)
+    let den = c27 + (c9 * x2)
+    num / den
+}
+
+fn mix_clip_lim4_loop(src: view [f32], inout dst: view mut [f32], gain: f32, inv_ceil: f32) -> u64 {
+    if Slice.len(src) == 0x5454_5454usize {
+        return 0u64
+    }
+    var p: u32 = 0x1020_3040u32
+    let q: u32 = p ^ 0x0102_0304u32
+    let n = if Slice.len(src) < Slice.len(dst) { Slice.len(src) } else { Slice.len(dst) }
+    let lim4 = n & (~3usize)
+    let vgain = f32x4.splat(gain)
+    let vceil = f32x4.splat(inv_ceil)
+    let c27 = f32x4.splat(27.0f32)
+    let c9 = f32x4.splat(9.0f32)
+    var acc = f32x4.splat(0.0f32)
+    var i: usize = 0usize
+    loop {
+        if i >= lim4 {
+            break
+        }
+        let a = f32x4.load(src, i)
+        let b = f32x4.load(dst, i)
+        let mixed = (a * vgain) + b
+        let clipped = soft_clip_leaf(mixed, vceil, c27, c9)
+        f32x4.store(inout dst, i, clipped)
+        acc = acc + clipped
+        i = i +% 4usize
+    }
+    u64.from(bitcast.[u32](vec.sum(acc))) +% u64.from(q)
+}
+
+fn mix_add4_le_loop(inout buf: view mut [f32], scale: f32) -> u64 {
+    if Slice.len(buf) == 0x5656_5656usize {
+        return 0u64
+    }
+    var p: u32 = 0x1020_3040u32
+    let q: u32 = p ^ 0x0102_0304u32
+    let vscale = f32x4.splat(scale)
+    var acc = f32x4.splat(0.0f32)
+    var i: usize = 0usize
+    loop {
+        if (i + 4usize) > Slice.len(buf) {
+            break
+        }
+        let v = f32x4.load(buf, i) * vscale
+        f32x4.store(inout buf, i, v)
+        acc = acc + v
+        i = i + 4usize
+    }
+    u64.from(bitcast.[u32](vec.sum(acc))) +% u64.from(q)
+}
+
+fn mix_chunks_div4_loop(inout buf: view mut [f32], bias: f32) -> u64 {
+    if Slice.len(buf) == 0x5757_5757usize {
+        return 0u64
+    }
+    var p: u32 = 0x1020_3040u32
+    let q: u32 = p ^ 0x0102_0304u32
+    let chunks = Slice.len(buf) / 4usize
+    let vbias = f32x4.splat(bias)
+    var acc = f32x4.splat(0.0f32)
+    var k: usize = 0usize
+    loop {
+        if k >= chunks {
+            break
+        }
+        let off = k * 4usize
+        let v = f32x4.load(buf, off) + vbias
+        f32x4.store(inout buf, off, v)
+        acc = acc + v
+        k = k + 1usize
+    }
+    u64.from(bitcast.[u32](vec.sum(acc))) +% u64.from(q)
+}
+
+fn mix_lim8_paired_loop(inout buf: view mut [f32], delta: f32) -> u64 {
+    let n = Slice.len(buf)
+    let lim8 = n - (n % 8usize)
+    let vd = f32x4.splat(delta)
+    var acc = f32x4.splat(0.0f32)
+    var i: usize = 0usize
+    loop {
+        if i >= lim8 {
+            break
+        }
+        let lo = f32x4.load(buf, i) + vd
+        let hi = f32x4.load(buf, i +% 4usize) - vd
+        f32x4.store(inout buf, i, lo)
+        f32x4.store(inout buf, i +% 4usize, hi)
+        acc = acc + lo + hi
+        i = i +% 8usize
+    }
+    u64.from(bitcast.[u32](vec.sum(acc)))
+}
+
+pub fn main() -> i32 needs Alloc {
+    var src = Vec.[f32].with_capacity(64usize)
+    var dst = Vec.[f32].with_capacity(64usize)
+    for i in 0usize..67usize {
+        Vec.push(inout src, f32.from(i32.trunc(i)) * 0.0625f32 - 1.5f32)
+        Vec.push(inout dst, f32.from(i32.trunc(i)) * 0.03125f32 + 0.25f32)
+    }
+    var dst_sl = Vec.as_mut_slice(inout dst)
+    let h0 = mix_clip_lim4_loop(Vec.as_slice(src), inout dst_sl, 0.75f32, 0.5f32)
+    let h1 = mix_add4_le_loop(inout dst_sl, 1.25f32)
+    let h2 = mix_chunks_div4_loop(inout dst_sl, 0.125f32)
+    let h3 = mix_lim8_paired_loop(inout dst_sl, 0.0625f32)
+    io.println(h0)
+    io.println(h1)
+    io.println(h2)
+    io.println(h3)
+    io.println(bitcast.[u32](dst[0usize]))
+    io.println(bitcast.[u32](dst[31usize]))
+    io.println(bitcast.[u32](dst[63usize]))
+    0
+}
+)";
+
+    const auto srcPath = tmpDir / "simd_inline_bce.stria";
+    const auto cPath = tmpDir / "simd_inline_bce.c";
+    const auto cBin = tmpDir / "simd_inline_bce_c11";
+    const auto natBin = tmpDir / "simd_inline_bce_native";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kSrc));
+
+    const ProcResult emitC =
+        runCommandWithEnv({selfHost->native.string(), "emit-c", srcPath.string(), "-o", cPath.string()},
+                          {{"STRIA_STD_DIR", stdDirString()}});
+    ASSERT_EQ(emitC.exitCode, 0) << emitC.stderrText;
+    std::string buildErr;
+    ASSERT_TRUE(StriaSelfHost::buildStandaloneProgram(cPath, compilers[0], cBin, buildErr)) << buildErr;
+
+    const ProcResult buildNat = runCommandWithEnv(
+        {selfHost->native.string(), "build-native", "--no-cache", srcPath.string(), "-o", natBin.string()},
+        {{"STRIA_STD_DIR", stdDirString()}, {"PATH", ""}});
+    ASSERT_EQ(buildNat.exitCode, 0) << buildNat.stderrText;
+
+    const ProcResult runC = runCommand({cBin.string()});
+    const ProcResult runNat = runCommand({natBin.string()});
+    ASSERT_EQ(runC.exitCode, 0) << runC.stderrText;
+    ASSERT_EQ(runNat.exitCode, 0) << runNat.stderrText;
+    EXPECT_TRUE(runC.stderrText.empty()) << runC.stderrText;
+    EXPECT_TRUE(runNat.stderrText.empty()) << runNat.stderrText;
+    EXPECT_FALSE(runC.stdoutText.empty());
+    EXPECT_EQ(runNat.stdoutText, runC.stdoutText);
+
+    if (StriaTest::hasExecutableInPath("objdump")) {
+        const std::string dis = disassembleNativeBinary(natBin);
+        ASSERT_FALSE(dis.empty());
+
+        auto checkZeroExternalBranches = [](std::string_view fnWin, const char* fnName) {
+            uint64_t loAddr = ~uint64_t{0};
+            uint64_t hiAddr = 0;
+            std::vector<uint64_t> jumpTargets;
+            size_t pos = 0;
+            while (pos < fnWin.size()) {
+                size_t nl = fnWin.find('\n', pos);
+                if (nl == std::string_view::npos) {
+                    nl = fnWin.size();
+                }
+                const std::string_view line = fnWin.substr(pos, nl - pos);
+                pos = (nl < fnWin.size()) ? (nl + 1) : fnWin.size();
+                const size_t colon = line.find(':');
+                if (colon != std::string_view::npos) {
+                    size_t s = 0;
+                    while (s < colon && line[s] == ' ') {
+                        ++s;
+                    }
+                    if (s < colon) {
+                        uint64_t addr = 0;
+                        bool hexOk = true;
+                        for (size_t k = s; k < colon; ++k) {
+                            const char ch = line[k];
+                            uint64_t d = 0;
+                            if (ch >= '0' && ch <= '9') {
+                                d = static_cast<uint64_t>(ch - '0');
+                            } else if (ch >= 'a' && ch <= 'f') {
+                                d = static_cast<uint64_t>(ch - 'a' + 10);
+                            } else if (ch >= 'A' && ch <= 'F') {
+                                d = static_cast<uint64_t>(ch - 'A' + 10);
+                            } else {
+                                hexOk = false;
+                                break;
+                            }
+                            addr = (addr << 4) | d;
+                        }
+                        if (hexOk) {
+                            if (addr < loAddr) {
+                                loAddr = addr;
+                            }
+                            if (addr > hiAddr) {
+                                hiAddr = addr;
+                            }
+                        }
+                    }
+                }
+                const size_t jpos = line.find("\tj");
+                if (jpos != std::string_view::npos) {
+                    const size_t hx = line.find("0x", jpos);
+                    if (hx != std::string_view::npos) {
+                        uint64_t tgt = 0;
+                        for (size_t k = hx + 2; k < line.size(); ++k) {
+                            const char ch = line[k];
+                            if (ch >= '0' && ch <= '9') {
+                                tgt = (tgt << 4) | static_cast<uint64_t>(ch - '0');
+                            } else if (ch >= 'a' && ch <= 'f') {
+                                tgt = (tgt << 4) | static_cast<uint64_t>(ch - 'a' + 10);
+                            } else if (ch >= 'A' && ch <= 'F') {
+                                tgt = (tgt << 4) | static_cast<uint64_t>(ch - 'A' + 10);
+                            } else {
+                                break;
+                            }
+                        }
+                        jumpTargets.push_back(tgt);
+                    }
+                }
+            }
+            ASSERT_LT(loAddr, hiAddr) << fnName << ":\n" << fnWin;
+            EXPECT_FALSE(jumpTargets.empty()) << fnName << " expected rotated loop branch:\n" << fnWin;
+            for (uint64_t tgt : jumpTargets) {
+                EXPECT_GE(tgt, loAddr) << fnName << " jumped outside function (trap stub):\n" << fnWin;
+                EXPECT_LE(tgt, hiAddr + 16) << fnName << " jumped outside function (trap stub):\n" << fnWin;
+            }
+        };
+
+        // Verify mix_clip_lim4_loop inlines the leaf f32x4 helper with zero calls, zero spills, and zero OOB jumps.
+        const std::string_view clipWin = extractWindowBetweenSentinels(dis, "0x54545454", "\tret");
+        ASSERT_FALSE(clipWin.empty());
+        expectLirMem2RegConstFold(clipWin, "mix_clip_lim4_loop");
+        EXPECT_EQ(clipWin.find("\tcall "), std::string_view::npos) << clipWin;
+        EXPECT_EQ(clipWin.find("PTR [rbp"), std::string_view::npos) << clipWin;
+        EXPECT_EQ(clipWin.find("PTR [rsp"), std::string_view::npos) << clipWin;
+        EXPECT_NE(clipWin.find("\tdivps "), std::string_view::npos) << clipWin;
+        checkZeroExternalBranches(clipWin, "mix_clip_lim4_loop");
+
+        // Verify mix_add4_le_loop elides load and store window checks while keeping the sound i + 4usize overflow
+        // guard.
+        const std::string_view add4Win = extractWindowBetweenSentinels(dis, "0x56565656", "\tret");
+        ASSERT_FALSE(add4Win.empty());
+        expectLirMem2RegConstFold(add4Win, "mix_add4_le_loop");
+        EXPECT_EQ(add4Win.find("\tcall "), std::string_view::npos) << add4Win;
+        EXPECT_EQ(add4Win.find("PTR [rbp"), std::string_view::npos) << add4Win;
+        const size_t jaPos = add4Win.find("\tja ");
+        ASSERT_NE(jaPos, std::string_view::npos) << add4Win;
+        const size_t jmpBack = add4Win.find("\tjmp ", jaPos);
+        ASSERT_NE(jmpBack, std::string_view::npos) << add4Win;
+        const std::string_view add4Body = add4Win.substr(jaPos, jmpBack - jaPos);
+        EXPECT_NE(add4Body.find("\tmovdqu "), std::string_view::npos) << add4Body;
+        EXPECT_NE(add4Body.find("\tmulps "), std::string_view::npos) << add4Body;
+        EXPECT_EQ(add4Body.find("\tcmp "), std::string_view::npos)
+            << "expected zero OOB checks in mix_add4_le_loop body:\n"
+            << add4Body;
+        EXPECT_EQ(add4Body.find("\tjae "), std::string_view::npos)
+            << "expected zero OOB checks in mix_add4_le_loop body:\n"
+            << add4Body;
+        EXPECT_EQ(add4Body.find("\tjb "), std::string_view::npos)
+            << "expected zero OOB checks in mix_add4_le_loop body:\n"
+            << add4Body;
+
+        // Verify mix_chunks_div4_loop elides both load and store window checks for chunks = len / 4 with k * 4.
+        const std::string_view chunkWin = extractWindowBetweenSentinels(dis, "0x57575757", "\tret");
+        ASSERT_FALSE(chunkWin.empty());
+        expectLirMem2RegConstFold(chunkWin, "mix_chunks_div4_loop");
+        EXPECT_EQ(chunkWin.find("\tcall "), std::string_view::npos) << chunkWin;
+        EXPECT_EQ(chunkWin.find("PTR [rbp"), std::string_view::npos) << chunkWin;
+        checkZeroExternalBranches(chunkWin, "mix_chunks_div4_loop");
+    }
+
+    // Verify unproven window checks still trap with "index out of bounds".
+    const std::pair<const char*, const char*> trapCases[] = {
+        {"wrap_add4_oob",
+         "module t\nfn probe(s: view [f32], start: usize) -> f32 {\n"
+         "    if (start +% 4usize) <= Slice.len(s) {\n"
+         "        return vec.sum(f32x4.load(s, start))\n"
+         "    }\n    0.0f32\n}\n"
+         "pub fn main() -> i32 {\n"
+         "    let a: [f32; 8] = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32]\n"
+         "    i32.trunc(probe(Slice.as_view(a), 0xFFFF_FFFF_FFFF_FFFEusize))\n}\n"},
+        {"align2_win4_oob",
+         "module t\nfn probe(s: view [f32]) -> f32 {\n"
+         "    let lim2 = Slice.len(s) & (~1usize)\n"
+         "    var acc = 0.0f32\n    var i: usize = 0usize\n"
+         "    loop {\n        if i >= lim2 { break }\n"
+         "        acc = acc + vec.sum(f32x4.load(s, i))\n        i = i +% 2usize\n    }\n    acc\n}\n"
+         "pub fn main() -> i32 {\n"
+         "    let a: [f32; 6] = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32]\n"
+         "    i32.trunc(probe(Slice.as_view(a)))\n}\n"},
+        {"odd_start_lim4_oob",
+         "module t\nfn probe(s: view [f32]) -> f32 {\n"
+         "    let lim4 = Slice.len(s) & (~3usize)\n"
+         "    var acc = 0.0f32\n    var i: usize = 1usize\n"
+         "    loop {\n        if i >= lim4 { break }\n"
+         "        acc = acc + vec.sum(f32x4.load(s, i))\n        i = i +% 4usize\n    }\n    acc\n}\n"
+         "pub fn main() -> i32 {\n"
+         "    let a: [f32; 8] = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32]\n"
+         "    i32.trunc(probe(Slice.as_view(a)))\n}\n"},
+        {"mutated_vec_len_oob",
+         "module t\nfn probe(inout v: Vec[f32]) -> f32 {\n"
+         "    let lim4 = Vec.len(v) & (~3usize)\n"
+         "    var acc = 0.0f32\n    var i: usize = 0usize\n"
+         "    loop {\n        if i >= lim4 { break }\n"
+         "        Vec.truncate(inout v, 2usize)\n"
+         "        acc = acc + vec.sum(f32x4.load(v, i))\n        i = i +% 4usize\n    }\n    acc\n}\n"
+         "pub fn main() -> i32 needs Alloc {\n"
+         "    var v = Vec.[f32].with_capacity(8usize)\n"
+         "    for _ in 0usize..8usize { Vec.push(inout v, 1.0f32) }\n"
+         "    i32.trunc(probe(inout v))\n}\n"},
+        {"rem_or_zero_oob",
+         "module t\nfn probe(s: view [f32], d: usize) -> f32 {\n"
+         "    let n = Slice.len(s)\n"
+         "    let lim4 = (n -% rem_or(n, d, 12usize)) & (~3usize)\n"
+         "    var acc = 0.0f32\n    var i: usize = 0usize\n"
+         "    loop {\n        if i >= lim4 { break }\n"
+         "        acc = acc + vec.sum(f32x4.load(s, i))\n        i = i +% 4usize\n    }\n    acc\n}\n"
+         "pub fn main() -> i32 {\n"
+         "    let a: [f32; 8] = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32]\n"
+         "    i32.trunc(probe(Slice.as_view(a), 0usize))\n}\n"},
+        {"shl64_oob",
+         "module t\nfn probe(s: view [f32]) -> f32 {\n"
+         "    let n = Slice.len(s)\n"
+         "    let sh: usize = 64usize\n"
+         "    let lim = (n << sh) & n\n"
+         "    var acc = 0.0f32\n    var i: usize = 0usize\n"
+         "    loop {\n        if i >= lim { break }\n"
+         "        acc = acc + vec.sum(f32x4.load(s, i))\n        i = i +% 4usize\n    }\n    acc\n}\n"
+         "pub fn main() -> i32 {\n"
+         "    let a: [f32; 6] = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32]\n"
+         "    i32.trunc(probe(Slice.as_view(a)))\n}\n"},
+    };
+    for (const auto& [name, code] : trapCases) {
+        const auto tSrc = tmpDir / (std::string(name) + ".stria");
+        const auto tBin = tmpDir / (std::string(name) + "_nat");
+        ASSERT_TRUE(StriaTest::writeTextFile(tSrc, code));
+        const ProcResult bRes = runCommandWithEnv(
+            {selfHost->native.string(), "build-native", "--no-cache", tSrc.string(), "-o", tBin.string()},
+            {{"STRIA_STD_DIR", stdDirString()}, {"PATH", ""}});
+        ASSERT_EQ(bRes.exitCode, 0) << name << ": " << bRes.stderrText;
+        const ProcResult rRes = runCommand({tBin.string()});
+        EXPECT_NE(rRes.exitCode, 0) << name << " expected OOB trap";
+        EXPECT_NE(rRes.stderrText.find("index out of bounds"), std::string::npos) << name << ": " << rRes.stderrText;
+    }
+}
+
+TEST(NativeLirBackendTest, LirSimdFma3AndAvx256ParityAndDisasm)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto compilers = StriaTest::detectCCompilers();
+    if (compilers.empty()) {
+        GTEST_SKIP() << "no C compiler found";
+    }
+    const auto selfHost = StriaTest::ensureSelfHostNative(compilers[0]);
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto tmpDir = StriaTest::makeUniqueTempDir("stria_lir_simd_fma3_avx256");
+    ASSERT_FALSE(tmpDir.empty());
+    const StriaTest::TempDirGuard guard(tmpDir);
+
+    constexpr std::string_view kSrc = R"(module simd_fma3_avx256
+
+import std/io as io
+
+fn hot_fma128_loop(a: view [f32], b: view [f32], da: view [f64], db: view [f64]) -> u64 {
+    if Slice.len(a) == 0x5858_5858usize {
+        return 0u64
+    }
+    var p: u32 = 0x1020_3040u32
+    let q: u32 = p ^ 0x0102_0304u32
+    let n4 = (if Slice.len(a) < Slice.len(b) { Slice.len(a) } else { Slice.len(b) }) & (~3usize)
+    var acc4 = f32x4.splat(0.25f32)
+    var i: usize = 0usize
+    loop {
+        if i >= n4 {
+            break
+        }
+        acc4 = vec.fma(f32x4.load(a, i), f32x4.load(b, i), acc4)
+        i = i +% 4usize
+    }
+    let n2 = (if Slice.len(da) < Slice.len(db) { Slice.len(da) } else { Slice.len(db) }) & (~1usize)
+    var acc2 = f64x2.splat(0.5)
+    var j: usize = 0usize
+    loop {
+        if j >= n2 {
+            break
+        }
+        acc2 = vec.fma(f64x2.load(da, j), f64x2.load(db, j), acc2)
+        j = j +% 2usize
+    }
+    u64.from(bitcast.[u32](vec.sum(acc4))) ^ bitcast.[u64](vec.sum(acc2)) ^ u64.from(q)
+}
+
+fn scale_fma_f32x8(a: f32x8, b: f32x8, c: f32x8) -> f32x8 {
+    let t = vec.fma(a, b, c)
+    (t + a) * f32x8.splat(0.5f32)
+}
+
+fn hot_avx256_fma_loop(a: view [f32], b: view [f32], inout out: view mut [f32]) -> u64 {
+    if Slice.len(a) == 0x5959_5959usize {
+        return 0u64
+    }
+    var p: u32 = 0x1020_3040u32
+    let q: u32 = p ^ 0x0102_0304u32
+    let n_ab = if Slice.len(a) < Slice.len(b) { Slice.len(a) } else { Slice.len(b) }
+    let n = if n_ab < Slice.len(out) { n_ab } else { Slice.len(out) }
+    let lim8 = n & (~7usize)
+    var acc = f32x8.splat(0.0f32)
+    var i: usize = 0usize
+    loop {
+        if i >= lim8 {
+            break
+        }
+        let va = f32x8.load(a, i)
+        let vb = f32x8.load(b, i)
+        let r = scale_fma_f32x8(va, vb, acc)
+        f32x8.store(inout out, i, r)
+        acc = vec.fma(va, vb, acc)
+        i = i +% 8usize
+    }
+    u64.from(bitcast.[u32](vec.sum(acc))) +% u64.from(q)
+}
+
+fn high_pressure_16_ymm(base: f32x8) -> f32x8 {
+    let v0 = base + f32x8.new(1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32)
+    let v1 = v0 * f32x8.splat(1.25f32) + f32x8.splat(0.5f32)
+    let v2 = v1 - base
+    let v3 = vec.fma(v2, f32x8.splat(0.75f32), v0)
+    let v4 = v3 + f32x8.splat(2.0f32)
+    let v5 = v4 - v1
+    let v6 = v5 + f32x8.splat(-1.5f32)
+    let v7 = v6 + v2
+    let v8 = v7 - v3
+    let v9 = v8 + f32x8.splat(3.5f32)
+    let v10 = v9 + v4
+    let v11 = v10 - v5
+    let v12 = v11 + v6
+    let v13 = v12 - v7
+    let v14 = v13 + v8
+    let v15 = v14 - v9
+    (v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7) + (v8 + v9 + v10 + v11 + v12 + v13 + v14 + v15)
+}
+
+fn ast_avx256_interop(v: f32x8) -> f32x8 {
+    let bias: f32 = 1.5f32
+    let add_bias = |x: f32| -> f32 { x + bias }
+    v + f32x8.splat(add_bias(0.5f32))
+}
+
+fn exercise_avx256_float_ops(lane: usize, nan_f: f32, nan_d: f64) -> u64 {
+    let a = f32x8.new(-2.75f32, -0.0f32, 0.0f32, 1.5f32, 2.25f32, -3.5f32, 4.0f32, nan_f)
+    let b = f32x8.new(1.25f32, 0.0f32, -0.0f32, 2.5f32, -1.0f32, 3.5f32, 9.0f32, 5.0f32)
+    let mn = vec.min(a, b)
+    let mx = vec.max(a, b)
+    let neg_v = -b
+    let ab = vec.abs(neg_v)
+    let sq = vec.sqrt(ab + f32x8.splat(1.0f32))
+    let fl = vec.floor(a)
+    let ce = vec.ceil(b)
+    let tr = vec.trunc(b)
+    let rd = vec.round(b)
+    let sz_f = f32x8.new(0.0f32, -0.0f32, 1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32)
+    let sz_f2 = f32x8.new(-0.0f32, 0.0f32, -1.0f32, -2.0f32, -3.0f32, -4.0f32, -5.0f32, -6.0f32)
+    let rmin_f = vec.reduce_min(sz_f)
+    let rmax_f = vec.reduce_max(sz_f2)
+    let ex_dyn = vec.extract(sq, lane)
+    let ins_dyn = vec.insert(sq, lane, ex_dyn + 1.0f32)
+    let ins_c = vec.insert(ins_dyn, 5usize, 7.5f32)
+    let dot_f = vec.dot(ins_c, b)
+    let eq_f = if (b == b) and (!(b != b)) { 1u64 } else { 0u64 }
+
+    let d0 = f64x4.new(-1.5, -0.0, 4.0, nan_d)
+    let d1 = f64x4.new(2.25, 0.0, 9.0, 3.0)
+    let d_sw = d1.wzyx
+    let d_fma = vec.fma(d_sw, f64x4.splat(0.5), d1)
+    let d_mn = vec.min(d0, d1)
+    let d_mx = vec.max(d0, d1)
+    let d_sq = vec.sqrt(vec.abs(d_fma))
+    let d_rd = vec.floor(d1) + vec.ceil(d1) + vec.trunc(d1) + vec.round(d1)
+    let sz_d = f64x4.new(0.0, -0.0, 2.0, 3.0)
+    let sz_d2 = f64x4.new(-0.0, 0.0, -2.0, -3.0)
+    let rmin_d = vec.reduce_min(sz_d)
+    let rmax_d = vec.reduce_max(sz_d2)
+    let d_dot = vec.dot(d_sq, d_rd)
+
+    var h: u64 = eq_f
+    h = h ^ u64.from(bitcast.[u32](vec.extract(mn, 1usize)))
+    h = (h *% 131u64) ^ u64.from(bitcast.[u32](vec.extract(mx, 2usize)))
+    h = (h *% 131u64) ^ u64.from(bitcast.[u32](vec.extract(mn, 7usize)))
+    h = (h *% 131u64) ^ u64.from(bitcast.[u32](vec.extract(mx, 7usize)))
+    h = (h *% 131u64) ^ u64.from(bitcast.[u32](rmin_f))
+    h = (h *% 131u64) ^ u64.from(bitcast.[u32](rmax_f))
+    h = (h *% 131u64) ^ u64.from(bitcast.[u32](vec.sum(fl) + vec.sum(ce) + vec.sum(tr) + vec.sum(rd) + dot_f))
+    h = (h *% 131u64) ^ bitcast.[u64](vec.extract(d_mn, 1usize))
+    h = (h *% 131u64) ^ bitcast.[u64](vec.extract(d_mx, 3usize))
+    h = (h *% 131u64) ^ bitcast.[u64](rmin_d)
+    h = (h *% 131u64) ^ bitcast.[u64](rmax_d)
+    h = (h *% 131u64) ^ bitcast.[u64](d_dot + vec.sum(d_sq))
+    h
+}
+
+fn exercise_avx256_int_ops(lane: usize) -> u64 needs Alloc {
+    let i32a = i32x8.new(-2147483648, -5, 0, 7, 100, -200, 300, -400)
+    let i32b = i32x8.new(3, 4, -2, 5, 10, 20, -30, 40)
+    let i32_ab = vec.abs(i32a)
+    let i32_ops = ((i32a +% i32b) -% i32b) *% i32b
+    let i32_mm = vec.min(i32a, i32b) +% vec.max(i32a, i32b)
+    let u32a = u32x8.new(0xFFFF_FFF0u32, 10u32, 20u32, 30u32, 40u32, 50u32, 60u32, 70u32)
+    let u32b = u32x8.splat(25u32)
+    let u32_mm = vec.min(u32a, u32b) +% vec.max(u32a, u32b)
+    let mask32 = i32x8.new(-1, 0, -1, 0, -1, -1, 0, 0)
+    let sel32 = vec.select(mask32, i32_ab, i32_ops)
+    let bm32 = vec.bitmask(mask32)
+    let any32 = if vec.any(mask32) { 1u64 } else { 0u64 }
+    let all32 = if vec.all(mask32) { 2u64 } else { 0u64 }
+    let all32_t = if vec.all(i32x8.splat(-1)) { 4u64 } else { 0u64 }
+    let bc_f = bitcast.[f32x8](sel32)
+    let bc_i = bitcast.[i32x8](bc_f)
+
+    let u8a = u8x32.splat(250u8)
+    let u8b = u8x32.splat(10u8)
+    let u8_s = vec.min(u8a +| u8b, u8x32.splat(200u8)) -| u8b
+    let u8_m = vec.insert(u8_s, lane, 129u8)
+    let bm8 = vec.bitmask(u8_m)
+    let u8_eq = if (u8a == u8a) and (u8a != u8b) { 8u64 } else { 0u64 }
+    let u8_ex = vec.extract(u8_m, lane)
+
+    var vvec = Vec.[f32x8].with_capacity(2usize)
+    Vec.push(inout vvec, f32x8.splat(1.5f32))
+    Vec.push(inout vvec, f32x8.splat(2.5f32))
+    Vec.push(inout vvec, f32x8.splat(3.5f32))
+    let rem_v = Vec.remove(inout vvec, 1usize)
+
+    var h: u64 = u64.from(bm32) ^ u64.from(bm8) ^ any32 ^ all32 ^ all32_t ^ u8_eq
+    h = (h *% 131u64) ^ u64.from(bitcast.[u32](vec.sum(bc_i) +% vec.sum(i32_mm)))
+    h = (h *% 131u64) ^ u64.from(vec.sum(u32_mm) +% vec.reduce_min(u32a) +% vec.reduce_max(u32a))
+    h = (h *% 131u64) ^ u64.from(vec.sum(u8_s)) ^ u64.from(u8_ex)
+    h = (h *% 131u64) ^ u64.from(vec.reduce_min(u8_m)) ^ u64.from(vec.reduce_max(u8_m))
+    h = (h *% 131u64) ^ u64.from(bitcast.[u32](vec.sum(rem_v) + vec.sum(vvec[1usize])))
+    h
+}
+
+pub fn main() -> i32 needs Alloc {
+    var fa = Vec.[f32].with_capacity(64usize)
+    var fb = Vec.[f32].with_capacity(64usize)
+    var fout = Vec.[f32].with_capacity(64usize)
+    for i in 0usize..64usize {
+        Vec.push(inout fa, f32.from(i32.trunc(i)) * 0.125f32 + 0.5f32)
+        Vec.push(inout fb, f32.from(i32.trunc(i)) * 0.0625f32 - 1.0f32)
+        Vec.push(inout fout, 0.0f32)
+    }
+    var da = Vec.[f64].with_capacity(32usize)
+    var db = Vec.[f64].with_capacity(32usize)
+    for i in 0usize..32usize {
+        Vec.push(inout da, f64.from(i32.trunc(i)) * 0.25 + 1.0)
+        Vec.push(inout db, f64.from(i32.trunc(i)) * 0.125 - 0.5)
+    }
+    var fout_sl = Vec.as_mut_slice(inout fout)
+    let h_fma128 = hot_fma128_loop(Vec.as_slice(fa), Vec.as_slice(fb), Vec.as_slice(da), Vec.as_slice(db))
+    let h_avx256 = hot_avx256_fma_loop(Vec.as_slice(fa), Vec.as_slice(fb), inout fout_sl)
+    let hp = high_pressure_16_ymm(f32x8.new(1.0f32, -2.0f32, 3.0f32, -4.0f32, 5.0f32, -6.0f32, 7.0f32, -8.0f32))
+    let interop = ast_avx256_interop(hp)
+    let nan_f = bitcast.[f32](0x7FC0_0000u32)
+    let nan_d = bitcast.[f64](0x7FF8_0000_0000_0000u64)
+    let h_flt = exercise_avx256_float_ops(3usize, nan_f, nan_d)
+    let h_int = exercise_avx256_int_ops(2usize)
+    io.println(h_fma128)
+    io.println(h_avx256)
+    io.println(bitcast.[u32](vec.sum(hp)))
+    io.println(bitcast.[u32](vec.sum(interop)))
+    io.println(bitcast.[u32](fout[0usize]))
+    io.println(bitcast.[u32](fout[63usize]))
+    io.println(h_flt)
+    io.println(h_int)
+    0
+}
+)";
+
+    const auto srcPath = tmpDir / "simd_fma3_avx256.stria";
+    const auto cPath = tmpDir / "simd_fma3_avx256.c";
+    const auto cBin = tmpDir / "simd_fma3_avx256_c11";
+    const auto natBin = tmpDir / "simd_fma3_avx256_native";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kSrc));
+
+    const ProcResult emitC =
+        runCommandWithEnv({selfHost->native.string(), "emit-c", srcPath.string(), "-o", cPath.string()},
+                          {{"STRIA_STD_DIR", stdDirString()}});
+    ASSERT_EQ(emitC.exitCode, 0) << emitC.stderrText;
+    std::string buildErr;
+    ASSERT_TRUE(StriaSelfHost::buildStandaloneProgram(cPath, compilers[0], cBin, buildErr)) << buildErr;
+
+    const ProcResult buildNat = runCommandWithEnv(
+        {selfHost->native.string(), "build-native", "--no-cache", srcPath.string(), "-o", natBin.string()},
+        {{"STRIA_STD_DIR", stdDirString()}, {"PATH", ""}});
+    ASSERT_EQ(buildNat.exitCode, 0) << buildNat.stderrText;
+
+    const ProcResult runC = runCommand({cBin.string()});
+    const ProcResult runNat = runCommand({natBin.string()});
+    ASSERT_EQ(runC.exitCode, 0) << runC.stderrText;
+    ASSERT_EQ(runNat.exitCode, 0) << runNat.stderrText;
+    EXPECT_TRUE(runC.stderrText.empty()) << runC.stderrText;
+    EXPECT_TRUE(runNat.stderrText.empty()) << runNat.stderrText;
+    EXPECT_FALSE(runC.stdoutText.empty());
+    EXPECT_EQ(runNat.stdoutText, runC.stdoutText);
+
+    if (StriaTest::hasExecutableInPath("objdump")) {
+        const std::string dis = disassembleNativeBinary(natBin);
+        ASSERT_FALSE(dis.empty());
+
+        // 1. 128-bit FMA3 fast path uses register-resident vfmadd231ps / vfmadd231pd.
+        const std::string_view fma128Win = extractWindowBetweenSentinels(dis, "0x58585858", "\tret");
+        ASSERT_FALSE(fma128Win.empty());
+        expectLirMem2RegConstFold(fma128Win, "hot_fma128_loop");
+        EXPECT_NE(fma128Win.find("\tvfmadd231ps "), std::string_view::npos) << fma128Win;
+        EXPECT_NE(fma128Win.find("\tvfmadd231pd "), std::string_view::npos) << fma128Win;
+        // Verify zero stack spills between the CPUID branch and vfmadd231ps on the FMA3 fast path.
+        const size_t fmaPos = fma128Win.find("\tvfmadd231ps ");
+        ASSERT_NE(fmaPos, std::string_view::npos);
+        const std::string_view preFma = fma128Win.substr(0, fmaPos);
+        const size_t jePos = preFma.rfind("\tje ");
+        ASSERT_NE(jePos, std::string_view::npos) << fma128Win;
+        const std::string_view fastPath = preFma.substr(jePos);
+        EXPECT_EQ(fastPath.find("PTR [rbp"), std::string_view::npos)
+            << "expected zero stack spills on 128-bit FMA3 fast path:\n"
+            << fastPath;
+
+        // Verify the 256-bit AVX2 loop inlines the leaf helper with YMM FMA3, vzeroupper, zero calls, and zero spills.
+        const std::string_view avx256Win = extractWindowBetweenSentinels(dis, "0x59595959", "\tret");
+        ASSERT_FALSE(avx256Win.empty());
+        expectLirMem2RegConstFold(avx256Win, "hot_avx256_fma_loop");
+        EXPECT_NE(avx256Win.find("\tvmovdqu "), std::string_view::npos) << avx256Win;
+        EXPECT_NE(avx256Win.find("\tvfmadd231ps "), std::string_view::npos) << avx256Win;
+        EXPECT_NE(avx256Win.find("\tvzeroupper"), std::string_view::npos) << avx256Win;
+        EXPECT_EQ(avx256Win.find("\tcall "), std::string_view::npos) << avx256Win;
+        const size_t loopBackPos = avx256Win.find("\tjb ");
+        ASSERT_NE(loopBackPos, std::string_view::npos) << avx256Win;
+        const std::string_view avx256Loop = avx256Win.substr(0, loopBackPos);
+        EXPECT_NE(avx256Loop.find("\tvfmadd231ps "), std::string_view::npos) << avx256Loop;
+        EXPECT_EQ(avx256Loop.find("PTR [rbp"), std::string_view::npos)
+            << "expected zero rbp stack spills in hot_avx256_fma_loop body:\n"
+            << avx256Loop;
+        EXPECT_EQ(avx256Loop.find("PTR [rsp"), std::string_view::npos)
+            << "expected zero rsp stack spills in hot_avx256_fma_loop body:\n"
+            << avx256Loop;
+    }
+
+    // Verify 256-bit out-of-bounds load, dynamic extract, and dynamic insert trap with "index out of bounds".
+    const std::pair<const char*, const char*> trapCases256[] = {
+        {"avx256_load_oob",
+         "module t\npub fn main() -> i32 {\n"
+         "    let a: [f32; 8] = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32]\n"
+         "    i32.trunc(vec.sum(f32x8.load(Slice.as_view(a), 1usize)))\n}\n"},
+        {"avx256_extract_oob",
+         "module t\nfn ext(v: f32x8, k: usize) -> f32 { vec.extract(v, k) }\n"
+         "pub fn main() -> i32 { i32.trunc(ext(f32x8.splat(1.0f32), 8usize)) }\n"},
+        {"avx256_insert_oob",
+         "module t\nfn ins(v: f32x8, k: usize) -> f32x8 { vec.insert(v, k, 2.0f32) }\n"
+         "pub fn main() -> i32 { i32.trunc(vec.sum(ins(f32x8.splat(1.0f32), 8usize))) }\n"},
+    };
+    for (const auto& [name, code] : trapCases256) {
+        const auto tSrc = tmpDir / (std::string(name) + ".stria");
+        const auto tBin = tmpDir / (std::string(name) + "_nat");
+        ASSERT_TRUE(StriaTest::writeTextFile(tSrc, code));
+        const ProcResult bRes = runCommandWithEnv(
+            {selfHost->native.string(), "build-native", "--no-cache", tSrc.string(), "-o", tBin.string()},
+            {{"STRIA_STD_DIR", stdDirString()}, {"PATH", ""}});
+        ASSERT_EQ(bRes.exitCode, 0) << name << ": " << bRes.stderrText;
+        const ProcResult rRes = runCommand({tBin.string()});
+        EXPECT_NE(rRes.exitCode, 0) << name << " expected OOB trap";
+        EXPECT_NE(rRes.stderrText.find("index out of bounds"), std::string::npos) << name << ": " << rRes.stderrText;
+    }
+}
+
 #endif // defined(__linux__) && defined(__x86_64__)
 
 } // namespace NativeLirBackendDetail

@@ -192,6 +192,35 @@ pub const IFLAG_FLOAT: u8 = 64u8
 pub const IFLAG_IMMUTABLE: u8 = 128u8
 pub const IFLAG_RODATA_STR: u8 = 128u8
 
+// Virtual register width sentinel for 256-bit AVX2 YMM registers (32 bytes).
+pub const VWIDTH_256: u8 = 255u8
+
+pub fn is_simd_vreg_width(w: u8) -> bool {
+    (w == 128u8) or (w == VWIDTH_256)
+}
+
+pub fn vreg_byte_size(w: u8) -> u32 {
+    if w == VWIDTH_256 { return 32u32 }
+    if w == 128u8 { return 16u32 }
+    if w <= 8u8 { return 1u32 }
+    u32.from(w >> 3u8)
+}
+
+pub fn simd_lanes_for_width(ec: u32, w: u8) -> u32 {
+    let base = simd_elem_lanes(ec)
+    if w == VWIDTH_256 { base * 2u32 } else { base }
+}
+
+pub fn func_has_simd_256(in f: LirFunc) -> bool {
+    let nv = Vec.len(f.vreg_width)
+    for vi in 1usize..nv {
+        if f.vreg_width[vi] == VWIDTH_256 {
+            return true
+        }
+    }
+    false
+}
+
 // Call argument ABI kinds stored in call_arg_kind_pool.
 pub const CARG_GP: u8 = 0u8
 pub const CARG_F32: u8 = 1u8
@@ -1396,7 +1425,7 @@ fn verify_regclass_inst(in f: LirFunc, ii: usize) -> bool {
         let esz = aux & 0xFFFFu32
         let want_xmm = (aux >> 16u32) != 0u32
         if (esz != 1u32) and (esz != 2u32) and (esz != 4u32) and (esz != 8u32) and
-            (!((esz == 16u32) and want_xmm)) {
+            (!(((esz == 16u32) or (esz == 32u32)) and want_xmm)) {
             return false
         }
         let want_cls = if want_xmm { VCLASS_XMM } else { VCLASS_GP }
@@ -1475,7 +1504,7 @@ fn verify_regclass_inst(in f: LirFunc, ii: usize) -> bool {
         let esz = aux & 0xFFFFu32
         let want_xmm = (aux >> 16u32) != 0u32
         if (esz != 1u32) and (esz != 2u32) and (esz != 4u32) and (esz != 8u32) and
-            (!((esz == 16u32) and want_xmm)) {
+            (!(((esz == 16u32) or (esz == 32u32)) and want_xmm)) {
             return false
         }
         let want_cls = if want_xmm { VCLASS_XMM } else { VCLASS_GP }
@@ -1639,7 +1668,8 @@ fn verify_regclass_inst(in f: LirFunc, ii: usize) -> bool {
     if op == LI_SIMD_SPLAT {
         let ec = f.inst_aux[ii]
         if (ec > SELEM_U64) or (dst == INVALID_VREG) { return false }
-        if (f.vreg_class[usize.from(dst)] != VCLASS_XMM) or (f.vreg_width[usize.from(dst)] != 128u8) { return false }
+        let dw = f.vreg_width[usize.from(dst)]
+        if (f.vreg_class[usize.from(dst)] != VCLASS_XMM) or (!is_simd_vreg_width(dw)) { return false }
         if s0 == INVALID_VREG { return true }
         let want_cls = if simd_elem_is_float(ec) { VCLASS_XMM } else { VCLASS_GP }
         return f.vreg_class[usize.from(s0)] == want_cls
@@ -1647,10 +1677,11 @@ fn verify_regclass_inst(in f: LirFunc, ii: usize) -> bool {
     if op == LI_SIMD_CONSTRUCT {
         let cdi = usize.from(f.inst_aux[ii])
         if (dst == INVALID_VREG) or (cdi >= Vec.len(f.call_callee_fi)) { return false }
-        if (f.vreg_class[usize.from(dst)] != VCLASS_XMM) or (f.vreg_width[usize.from(dst)] != 128u8) { return false }
+        let dw = f.vreg_width[usize.from(dst)]
+        if (f.vreg_class[usize.from(dst)] != VCLASS_XMM) or (!is_simd_vreg_width(dw)) { return false }
         let ec = f.call_callee_fi[cdi]
         if ec > SELEM_U64 { return false }
-        let lanes = simd_elem_lanes(ec)
+        let lanes = simd_lanes_for_width(ec, dw)
         if f.call_arg_count[cdi] != lanes { return false }
         let want_cls = if simd_elem_is_float(ec) { VCLASS_XMM } else { VCLASS_GP }
         let as_ = usize.from(f.call_arg_start[cdi])
@@ -1663,15 +1694,16 @@ fn verify_regclass_inst(in f: LirFunc, ii: usize) -> bool {
     if op == LI_SIMD_LANE {
         let ec = f.inst_aux[ii]
         if (ec > SELEM_U64) or (dst == INVALID_VREG) or (s0 == INVALID_VREG) { return false }
-        if (f.vreg_class[usize.from(s0)] != VCLASS_XMM) or (f.vreg_width[usize.from(s0)] != 128u8) { return false }
-        if f.inst_imm[ii] >= u64.from(simd_elem_lanes(ec)) { return false }
+        let sw = f.vreg_width[usize.from(s0)]
+        if (f.vreg_class[usize.from(s0)] != VCLASS_XMM) or (!is_simd_vreg_width(sw)) { return false }
+        if f.inst_imm[ii] >= u64.from(simd_lanes_for_width(ec, sw)) { return false }
         let want_cls = if simd_elem_is_float(ec) { VCLASS_XMM } else { VCLASS_GP }
         return f.vreg_class[usize.from(dst)] == want_cls
     }
     if op == LI_SIMD_EXTRACT_DYN {
         let ec = f.inst_aux[ii]
         if (ec > SELEM_U64) or (dst == INVALID_VREG) or (s0 == INVALID_VREG) or (s1 == INVALID_VREG) { return false }
-        if (f.vreg_class[usize.from(s0)] != VCLASS_XMM) or (f.vreg_width[usize.from(s0)] != 128u8) { return false }
+        if (f.vreg_class[usize.from(s0)] != VCLASS_XMM) or (!is_simd_vreg_width(f.vreg_width[usize.from(s0)])) { return false }
         if f.vreg_class[usize.from(s1)] != VCLASS_GP { return false }
         let want_cls = if simd_elem_is_float(ec) { VCLASS_XMM } else { VCLASS_GP }
         return f.vreg_class[usize.from(dst)] == want_cls
@@ -1679,20 +1711,22 @@ fn verify_regclass_inst(in f: LirFunc, ii: usize) -> bool {
     if op == LI_SIMD_INSERT {
         let ec = f.inst_aux[ii]
         if (ec > SELEM_U64) or (dst == INVALID_VREG) or (s0 == INVALID_VREG) or (s1 == INVALID_VREG) { return false }
-        if (f.vreg_class[usize.from(dst)] != VCLASS_XMM) or (f.vreg_width[usize.from(dst)] != 128u8) { return false }
-        if (f.vreg_class[usize.from(s0)] != VCLASS_XMM) or (f.vreg_width[usize.from(s0)] != 128u8) { return false }
+        let dw = f.vreg_width[usize.from(dst)]
+        if (f.vreg_class[usize.from(dst)] != VCLASS_XMM) or (!is_simd_vreg_width(dw)) { return false }
+        if (f.vreg_class[usize.from(s0)] != VCLASS_XMM) or (f.vreg_width[usize.from(s0)] != dw) { return false }
         let want_cls = if simd_elem_is_float(ec) { VCLASS_XMM } else { VCLASS_GP }
         if f.vreg_class[usize.from(s1)] != want_cls { return false }
         if s2 != INVALID_VREG {
             return f.vreg_class[usize.from(s2)] == VCLASS_GP
         }
-        return f.inst_imm[ii] < u64.from(simd_elem_lanes(ec))
+        return f.inst_imm[ii] < u64.from(simd_lanes_for_width(ec, dw))
     }
     if op == LI_SIMD_SWIZZLE {
         let ec = f.inst_aux[ii]
         if (ec > SELEM_U64) or (dst == INVALID_VREG) or (s0 == INVALID_VREG) { return false }
-        return (f.vreg_class[usize.from(dst)] == VCLASS_XMM) and (f.vreg_width[usize.from(dst)] == 128u8) and
-            (f.vreg_class[usize.from(s0)] == VCLASS_XMM) and (f.vreg_width[usize.from(s0)] == 128u8)
+        let dw = f.vreg_width[usize.from(dst)]
+        return (f.vreg_class[usize.from(dst)] == VCLASS_XMM) and is_simd_vreg_width(dw) and
+            (f.vreg_class[usize.from(s0)] == VCLASS_XMM) and (f.vreg_width[usize.from(s0)] == dw)
     }
     if op == LI_SIMD_BINOP {
         let sub = f.inst_aux[ii]
@@ -1700,31 +1734,35 @@ fn verify_regclass_inst(in f: LirFunc, ii: usize) -> bool {
         if (sub > SBOP_MAX) or (ec > SELEM_U64) or (dst == INVALID_VREG) or (s0 == INVALID_VREG) or (s1 == INVALID_VREG) {
             return false
         }
-        return (f.vreg_class[usize.from(dst)] == VCLASS_XMM) and (f.vreg_width[usize.from(dst)] == 128u8) and
-            (f.vreg_class[usize.from(s0)] == VCLASS_XMM) and (f.vreg_width[usize.from(s0)] == 128u8) and
-            (f.vreg_class[usize.from(s1)] == VCLASS_XMM) and (f.vreg_width[usize.from(s1)] == 128u8)
+        let dw = f.vreg_width[usize.from(dst)]
+        return (f.vreg_class[usize.from(dst)] == VCLASS_XMM) and is_simd_vreg_width(dw) and
+            (f.vreg_class[usize.from(s0)] == VCLASS_XMM) and (f.vreg_width[usize.from(s0)] == dw) and
+            (f.vreg_class[usize.from(s1)] == VCLASS_XMM) and (f.vreg_width[usize.from(s1)] == dw)
     }
     if op == LI_SIMD_UNOP {
         let sub = f.inst_aux[ii]
         let ec = u32.trunc(f.inst_imm[ii])
         if (sub > SUOP_BIT_NOT) or (ec > SELEM_U64) or (dst == INVALID_VREG) or (s0 == INVALID_VREG) { return false }
-        return (f.vreg_class[usize.from(dst)] == VCLASS_XMM) and (f.vreg_width[usize.from(dst)] == 128u8) and
-            (f.vreg_class[usize.from(s0)] == VCLASS_XMM) and (f.vreg_width[usize.from(s0)] == 128u8)
+        let dw = f.vreg_width[usize.from(dst)]
+        return (f.vreg_class[usize.from(dst)] == VCLASS_XMM) and is_simd_vreg_width(dw) and
+            (f.vreg_class[usize.from(s0)] == VCLASS_XMM) and (f.vreg_width[usize.from(s0)] == dw)
     }
     if op == LI_SIMD_CMP_EQ {
         let ec = u32.trunc(f.inst_imm[ii])
         if (ec > SELEM_U64) or (dst == INVALID_VREG) or (s0 == INVALID_VREG) or (s1 == INVALID_VREG) { return false }
+        let sw = f.vreg_width[usize.from(s0)]
         return (f.vreg_class[usize.from(dst)] == VCLASS_GP) and
-            (f.vreg_class[usize.from(s0)] == VCLASS_XMM) and (f.vreg_width[usize.from(s0)] == 128u8) and
-            (f.vreg_class[usize.from(s1)] == VCLASS_XMM) and (f.vreg_width[usize.from(s1)] == 128u8)
+            (f.vreg_class[usize.from(s0)] == VCLASS_XMM) and is_simd_vreg_width(sw) and
+            (f.vreg_class[usize.from(s1)] == VCLASS_XMM) and (f.vreg_width[usize.from(s1)] == sw)
     }
     if op == LI_SIMD_REDUCE {
         let sub = f.inst_aux[ii]
         let ec = u32.trunc(f.inst_imm[ii])
         if (sub > SRED_ALL) or (ec > SELEM_U64) or (dst == INVALID_VREG) or (s0 == INVALID_VREG) { return false }
-        if (f.vreg_class[usize.from(s0)] != VCLASS_XMM) or (f.vreg_width[usize.from(s0)] != 128u8) { return false }
+        let sw = f.vreg_width[usize.from(s0)]
+        if (f.vreg_class[usize.from(s0)] != VCLASS_XMM) or (!is_simd_vreg_width(sw)) { return false }
         if sub == SRED_DOT {
-            if (s1 == INVALID_VREG) or (f.vreg_class[usize.from(s1)] != VCLASS_XMM) or (f.vreg_width[usize.from(s1)] != 128u8) {
+            if (s1 == INVALID_VREG) or (f.vreg_class[usize.from(s1)] != VCLASS_XMM) or (f.vreg_width[usize.from(s1)] != sw) {
                 return false
             }
         }
@@ -1736,28 +1774,31 @@ fn verify_regclass_inst(in f: LirFunc, ii: usize) -> bool {
         if (ec > SELEM_U64) or (dst == INVALID_VREG) or (s0 == INVALID_VREG) or (s1 == INVALID_VREG) or (s2 == INVALID_VREG) {
             return false
         }
-        return (f.vreg_class[usize.from(dst)] == VCLASS_XMM) and (f.vreg_width[usize.from(dst)] == 128u8) and
-            (f.vreg_class[usize.from(s0)] == VCLASS_XMM) and (f.vreg_width[usize.from(s0)] == 128u8) and
-            (f.vreg_class[usize.from(s1)] == VCLASS_XMM) and (f.vreg_width[usize.from(s1)] == 128u8) and
-            (f.vreg_class[usize.from(s2)] == VCLASS_XMM) and (f.vreg_width[usize.from(s2)] == 128u8)
+        let dw = f.vreg_width[usize.from(dst)]
+        return (f.vreg_class[usize.from(dst)] == VCLASS_XMM) and is_simd_vreg_width(dw) and
+            (f.vreg_class[usize.from(s0)] == VCLASS_XMM) and (f.vreg_width[usize.from(s0)] == dw) and
+            (f.vreg_class[usize.from(s1)] == VCLASS_XMM) and (f.vreg_width[usize.from(s1)] == dw) and
+            (f.vreg_class[usize.from(s2)] == VCLASS_XMM) and (f.vreg_width[usize.from(s2)] == dw)
     }
     if op == LI_SIMD_FMA {
         let ec = u32.trunc(f.inst_imm[ii])
         if ((!simd_elem_is_float(ec)) or (dst == INVALID_VREG) or (s0 == INVALID_VREG) or (s1 == INVALID_VREG) or (s2 == INVALID_VREG)) {
             return false
         }
-        return (f.vreg_class[usize.from(dst)] == VCLASS_XMM) and (f.vreg_width[usize.from(dst)] == 128u8) and
-            (f.vreg_class[usize.from(s0)] == VCLASS_XMM) and (f.vreg_width[usize.from(s0)] == 128u8) and
-            (f.vreg_class[usize.from(s1)] == VCLASS_XMM) and (f.vreg_width[usize.from(s1)] == 128u8) and
-            (f.vreg_class[usize.from(s2)] == VCLASS_XMM) and (f.vreg_width[usize.from(s2)] == 128u8)
+        let dw = f.vreg_width[usize.from(dst)]
+        return (f.vreg_class[usize.from(dst)] == VCLASS_XMM) and is_simd_vreg_width(dw) and
+            (f.vreg_class[usize.from(s0)] == VCLASS_XMM) and (f.vreg_width[usize.from(s0)] == dw) and
+            (f.vreg_class[usize.from(s1)] == VCLASS_XMM) and (f.vreg_width[usize.from(s1)] == dw) and
+            (f.vreg_class[usize.from(s2)] == VCLASS_XMM) and (f.vreg_width[usize.from(s2)] == dw)
     }
     if op == LI_SIMD_ROUND {
         let ec = u32.trunc(f.inst_imm[ii])
         if ((!simd_elem_is_float(ec)) or (f.inst_aux[ii] > FRND_ROUND) or (dst == INVALID_VREG) or (s0 == INVALID_VREG)) {
             return false
         }
-        return (f.vreg_class[usize.from(dst)] == VCLASS_XMM) and (f.vreg_width[usize.from(dst)] == 128u8) and
-            (f.vreg_class[usize.from(s0)] == VCLASS_XMM) and (f.vreg_width[usize.from(s0)] == 128u8)
+        let dw = f.vreg_width[usize.from(dst)]
+        return (f.vreg_class[usize.from(dst)] == VCLASS_XMM) and is_simd_vreg_width(dw) and
+            (f.vreg_class[usize.from(s0)] == VCLASS_XMM) and (f.vreg_width[usize.from(s0)] == dw)
     }
     if op == LI_CALL_RET3 {
         let prev = f.inst_prev[ii]

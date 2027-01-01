@@ -116,6 +116,21 @@ fn is_lir_simd_128(in tp: types.TypePool, ty: u32) -> bool {
     emit_native_model.is_simd_128(tp, ty)
 }
 
+fn is_lir_simd_256(in tp: types.TypePool, ty: u32) -> bool {
+    emit_native_model.is_simd_256(tp, ty)
+}
+
+fn is_lir_simd_vec(in tp: types.TypePool, ty: u32) -> bool {
+    emit_native_model.is_simd_128(tp, ty) or emit_native_model.is_simd_256(tp, ty)
+}
+
+fn simd_vreg_width(in tp: types.TypePool, ty: u32) -> u8 {
+    if emit_native_model.is_simd_256(tp, ty) {
+        return lir.VWIDTH_256
+    }
+    128u8
+}
+
 fn simd_elem_code(in tp: types.TypePool, ty: u32) -> u32 {
     let u = emit_native_model.unwrap_distinct(tp, ty)
     let sv = tp.simd_vecs[usize.from(types.payload_of(tp, u))]
@@ -133,7 +148,7 @@ fn simd_elem_code(in tp: types.TypePool, ty: u32) -> u32 {
 }
 
 fn is_lir_scalar(in tp: types.TypePool, ty: u32) -> bool {
-    is_lir_scalar_gp(tp, ty) or is_lir_scalar_float(tp, ty) or is_lir_simd_128(tp, ty)
+    is_lir_scalar_gp(tp, ty) or is_lir_scalar_float(tp, ty) or is_lir_simd_vec(tp, ty)
 }
 
 // Checks recursively that a type uses only native-supported concrete layouts.
@@ -504,6 +519,7 @@ fn scalar_type_meta(in tp: types.TypePool, ty: u32) -> (u8, u8, bool) {
     if k == types.TK_F32 { return (lir.VCLASS_XMM, 32u8, false) }
     if k == types.TK_F64 { return (lir.VCLASS_XMM, 64u8, false) }
     if is_lir_simd_128(tp, u) { return (lir.VCLASS_XMM, 128u8, false) }
+    if is_lir_simd_256(tp, u) { return (lir.VCLASS_XMM, lir.VWIDTH_256, false) }
     let w = u8.trunc(emit_native_model.int_bit_width(tp, u))
     let sgn = types.is_signed_int(tp, u)
     (lir.VCLASS_GP, w, sgn)
@@ -572,7 +588,7 @@ fn compute_field_path_offset(
             if fidx >= Vec.len(tp.tables[tbl_p].cols) { return (false, 0u64, types.TY_ERROR) }
             off = off + emit_native_model.table_row_col_offset(tp, u, fidx)
             cur_ty = tp.tables[tbl_p].cols[fidx].ty
-        } else if is_lir_simd_128(tp, u) {
+        } else if is_lir_simd_vec(tp, u) {
             let sv = tp.simd_vecs[usize.from(types.payload_of(tp, u))]
             if fidx >= usize.from(sv.lanes) { return (false, 0u64, types.TY_ERROR) }
             off = off + (u64.from(fidx) * emit_native_model.type_size(tp, sv.elem))
@@ -1389,7 +1405,7 @@ fn gate_check_region(
                 gc.ok = false
                 return
             }
-            if is_lir_simd_128(sr.types, ty) {
+            if is_lir_simd_vec(sr.types, ty) {
                 if !ctx.allow_simd {
                     gc.ok = false
                     return
@@ -1445,7 +1461,7 @@ fn gate_check_region(
             let rk = types.kind_of(sr.types, rt)
             let is_str_or_id_eq = ctx.allow_table_fmt_scratch and ((op == rvsdg.OP_EQ) or (op == rvsdg.OP_NE)) and
                 (((lk == types.TK_STR) and (rk == types.TK_STR)) or ((lk == types.TK_ID) and (rk == types.TK_ID)))
-            if is_lir_simd_128(sr.types, lt) {
+            if is_lir_simd_vec(sr.types, lt) {
                 if (!ctx.allow_simd) or ((op != rvsdg.OP_EQ) and (op != rvsdg.OP_NE)) or (lt != rt) {
                     gc.ok = false
                     return
@@ -1462,7 +1478,7 @@ fn gate_check_region(
                 gc.ok = false
                 return
             }
-            if is_lir_simd_128(sr.types, ty) {
+            if is_lir_simd_vec(sr.types, ty) {
                 let is_flt = lir.simd_elem_is_float(simd_elem_code(sr.types, ty))
                 let ok_su = ctx.allow_simd and (((op == rvsdg.OP_NEG) and is_flt) or ((op == rvsdg.OP_BIT_NOT) and (!is_flt)))
                 if !ok_su {
@@ -1474,7 +1490,7 @@ fn gate_check_region(
             continue
         }
         if (op == rvsdg.OP_FLOAT_SQRT) or (op == rvsdg.OP_FLOAT_MIN) or (op == rvsdg.OP_FLOAT_MAX) or (op == rvsdg.OP_FLOAT_FMA) {
-            if is_lir_simd_128(sr.types, ty) {
+            if is_lir_simd_vec(sr.types, ty) {
                 let is_flt = lir.simd_elem_is_float(simd_elem_code(sr.types, ty))
                 if (!ctx.allow_simd) or (((op == rvsdg.OP_FLOAT_SQRT) or (op == rvsdg.OP_FLOAT_FMA)) and (!is_flt)) {
                     gc.ok = false
@@ -1509,10 +1525,11 @@ fn gate_check_region(
                 return
             }
             let st = g.node_types[usize.from(g.input_pool[is_])]
-            let dst_simd = is_lir_simd_128(sr.types, ty)
-            let src_simd = is_lir_simd_128(sr.types, st)
+            let dst_simd = is_lir_simd_vec(sr.types, ty)
+            let src_simd = is_lir_simd_vec(sr.types, st)
             if dst_simd or src_simd {
-                if (op != rvsdg.OP_BITCAST) or (!ctx.allow_simd) or (!dst_simd) or (!src_simd) {
+                if (op != rvsdg.OP_BITCAST) or (!ctx.allow_simd) or (!dst_simd) or (!src_simd) or
+                    (is_lir_simd_128(sr.types, ty) != is_lir_simd_128(sr.types, st)) {
                     gc.ok = false
                     return
                 }
@@ -1524,7 +1541,7 @@ fn gate_check_region(
             continue
         }
         if op == rvsdg.OP_SIMD_CONSTRUCT {
-            if (!ctx.allow_simd) or (!is_lir_simd_128(sr.types, ty)) {
+            if (!ctx.allow_simd) or (!is_lir_simd_vec(sr.types, ty)) {
                 gc.ok = false
                 return
             }
@@ -1537,7 +1554,7 @@ fn gate_check_region(
             continue
         }
         if op == rvsdg.OP_SIMD_SPLAT {
-            if (!ctx.allow_simd) or (!is_lir_simd_128(sr.types, ty)) or (ic != 1u32) {
+            if (!ctx.allow_simd) or (!is_lir_simd_vec(sr.types, ty)) or (ic != 1u32) {
                 gc.ok = false
                 return
             }
@@ -1550,7 +1567,7 @@ fn gate_check_region(
                 return
             }
             let bt = emit_native_model.unwrap_distinct(sr.types, g.node_types[usize.from(g.input_pool[is_])])
-            if !is_lir_simd_128(sr.types, bt) {
+            if !is_lir_simd_vec(sr.types, bt) {
                 gc.ok = false
                 return
             }
@@ -1563,19 +1580,20 @@ fn gate_check_region(
             continue
         }
         if op == rvsdg.OP_SIMD_SWIZZLE {
-            if (!ctx.allow_simd) or (ic != 1u32) or (!is_lir_simd_128(sr.types, ty)) {
+            if (!ctx.allow_simd) or (ic != 1u32) or (!is_lir_simd_vec(sr.types, ty)) {
                 gc.ok = false
                 return
             }
             let bt = emit_native_model.unwrap_distinct(sr.types, g.node_types[usize.from(g.input_pool[is_])])
-            if !is_lir_simd_128(sr.types, bt) {
+            if (!is_lir_simd_vec(sr.types, bt)) or (is_lir_simd_128(sr.types, bt) != is_lir_simd_128(sr.types, ty)) {
                 gc.ok = false
                 return
             }
             let bsv = sr.types.simd_vecs[usize.from(types.payload_of(sr.types, bt))]
             let dsv = sr.types.simd_vecs[usize.from(types.payload_of(sr.types, u_ty))]
             let esz = emit_native_model.type_size(sr.types, bsv.elem)
-            if (bsv.lanes != dsv.lanes) or ((esz != 4u64) and (esz != 8u64)) or ((g.node_aux[ci] >> 16u32) != dsv.lanes) {
+            if (bsv.lanes != dsv.lanes) or ((dsv.lanes != 2u32) and (dsv.lanes != 4u32)) or
+                ((esz != 4u64) and (esz != 8u64)) or ((g.node_aux[ci] >> 16u32) != dsv.lanes) {
                 gc.ok = false
                 return
             }
@@ -1588,7 +1606,7 @@ fn gate_check_region(
                 return
             }
             let bt = emit_native_model.unwrap_distinct(sr.types, g.node_types[usize.from(g.input_pool[is_])])
-            if !is_lir_simd_128(sr.types, bt) {
+            if !is_lir_simd_vec(sr.types, bt) {
                 gc.ok = false
                 return
             }
@@ -1605,7 +1623,7 @@ fn gate_check_region(
             continue
         }
         if op == rvsdg.OP_SIMD_INSERT {
-            if (!ctx.allow_simd) or (ic != 3u32) or (!is_lir_simd_128(sr.types, ty)) or
+            if (!ctx.allow_simd) or (ic != 3u32) or (!is_lir_simd_vec(sr.types, ty)) or
                 (!is_lir_scalar_gp(sr.types, g.node_types[usize.from(g.input_pool[is_ + 1usize])])) {
                 gc.ok = false
                 return
@@ -1614,7 +1632,7 @@ fn gate_check_region(
             continue
         }
         if op == rvsdg.OP_SIMD_ABS {
-            if (!ctx.allow_simd) or (ic != 1u32) or (!is_lir_simd_128(sr.types, ty)) {
+            if (!ctx.allow_simd) or (ic != 1u32) or (!is_lir_simd_vec(sr.types, ty)) {
                 gc.ok = false
                 return
             }
@@ -1632,7 +1650,7 @@ fn gate_check_region(
                 return
             }
             let bt = emit_native_model.unwrap_distinct(sr.types, g.node_types[usize.from(g.input_pool[is_])])
-            if (!is_lir_simd_128(sr.types, bt)) or (!lir.simd_elem_is_float(simd_elem_code(sr.types, bt))) {
+            if (!is_lir_simd_vec(sr.types, bt)) or (!lir.simd_elem_is_float(simd_elem_code(sr.types, bt))) {
                 gc.ok = false
                 return
             }
@@ -1645,7 +1663,7 @@ fn gate_check_region(
                 return
             }
             let bt = emit_native_model.unwrap_distinct(sr.types, g.node_types[usize.from(g.input_pool[is_])])
-            if !is_lir_simd_128(sr.types, bt) {
+            if !is_lir_simd_vec(sr.types, bt) {
                 gc.ok = false
                 return
             }
@@ -1658,7 +1676,7 @@ fn gate_check_region(
                 return
             }
             let bt = emit_native_model.unwrap_distinct(sr.types, g.node_types[usize.from(g.input_pool[is_])])
-            if (!is_lir_simd_128(sr.types, bt)) or lir.simd_elem_is_float(simd_elem_code(sr.types, bt)) {
+            if (!is_lir_simd_vec(sr.types, bt)) or lir.simd_elem_is_float(simd_elem_code(sr.types, bt)) {
                 gc.ok = false
                 return
             }
@@ -1667,7 +1685,7 @@ fn gate_check_region(
         }
         if (op == rvsdg.OP_SIMD_SCALE) or (op == rvsdg.OP_SIMD_FLOOR) or (op == rvsdg.OP_SIMD_CEIL) or (op == rvsdg.OP_SIMD_ROUND) {
             let want_ic: u32 = if op == rvsdg.OP_SIMD_SCALE { 2u32 } else { 1u32 }
-            if (!ctx.allow_simd) or (ic != want_ic) or (!is_lir_simd_128(sr.types, ty)) or
+            if (!ctx.allow_simd) or (ic != want_ic) or (!is_lir_simd_vec(sr.types, ty)) or
                 (!lir.simd_elem_is_float(simd_elem_code(sr.types, ty))) {
                 gc.ok = false
                 return
@@ -1676,12 +1694,13 @@ fn gate_check_region(
             continue
         }
         if op == rvsdg.OP_SIMD_SELECT {
-            if (!ctx.allow_simd) or (ic != 3u32) or (!is_lir_simd_128(sr.types, ty)) {
+            if (!ctx.allow_simd) or (ic != 3u32) or (!is_lir_simd_vec(sr.types, ty)) {
                 gc.ok = false
                 return
             }
             let mt = emit_native_model.unwrap_distinct(sr.types, g.node_types[usize.from(g.input_pool[is_])])
-            if (!is_lir_simd_128(sr.types, mt)) or lir.simd_elem_is_float(simd_elem_code(sr.types, mt)) {
+            if (!is_lir_simd_vec(sr.types, mt)) or lir.simd_elem_is_float(simd_elem_code(sr.types, mt)) or
+                (is_lir_simd_128(sr.types, mt) != is_lir_simd_128(sr.types, ty)) {
                 gc.ok = false
                 return
             }
@@ -1689,7 +1708,7 @@ fn gate_check_region(
             continue
         }
         if op == rvsdg.OP_SIMD_LOAD {
-            if (!ctx.allow_simd) or (ic != 3u32) or (!is_lir_simd_128(sr.types, ty)) {
+            if (!ctx.allow_simd) or (ic != 3u32) or (!is_lir_simd_vec(sr.types, ty)) {
                 gc.ok = false
                 return
             }
@@ -1712,7 +1731,7 @@ fn gate_check_region(
             let vty = g.node_types[usize.from(g.input_pool[is_ + 3usize])]
             let ok_b = is_lir_slice(sr.types, bty) or is_lir_vec_or_temp(sr.types, bty) or is_lir_array(sr.types, bty)
             if (!ok_b) or (!is_lir_scalar_gp(sr.types, g.node_types[usize.from(g.input_pool[is_ + 2usize])])) or
-                (!is_lir_simd_128(sr.types, vty)) {
+                (!is_lir_simd_vec(sr.types, vty)) {
                 gc.ok = false
                 return
             }
@@ -3590,7 +3609,7 @@ fn emit_const_zero_vreg(inout f: lir.LirFunc, blk: u32, in tp: types.TypePool, t
     let (vc, w, sgn) = scalar_type_meta(tp, ty)
     let v = lir.new_vreg(inout f, vc, w, sgn)
     let op = if vc == lir.VCLASS_XMM {
-        if w == 128u8 {
+        if lir.is_simd_vreg_width(w) {
             lir.LI_SIMD_SPLAT
         } else if w == 32u8 {
             lir.LI_CONST_F32
@@ -3736,7 +3755,7 @@ fn emit_copy_flat_agg_leaves(
     if emit_native_model.is_unit_or_never(tp, u) { return }
     if is_lir_scalar(tp, u) {
         let (vc, w, sgn) = scalar_type_meta(tp, u)
-        let ew = u32.from(w >> 3u8)
+        let ew = lir.vreg_byte_size(w)
         let fl = if sgn { lir.IFLAG_SIGNED } else { 0u8 }
         let tmp = lir.new_vreg(inout f, vc, w, sgn)
         let _ = lir.append_inst(inout f, blk, lir.LI_LOAD, tmp, src_ptr, lir.INVALID_VREG, lir.INVALID_VREG, src_off, ew, fl)
@@ -3814,7 +3833,7 @@ fn emit_store_val_to_mem(
     if emit_native_model.is_unit_or_never(tp, u) or (vk == VAL_NONE) { return }
     if vk == VAL_SCALAR {
         let (_, w, _) = scalar_type_meta(tp, u)
-        let ew = u32.from(w >> 3u8)
+        let ew = lir.vreg_byte_size(w)
         let _ = lir.append_inst(inout f, blk, lir.LI_STORE, lir.INVALID_VREG, dst_ptr, v0, lir.INVALID_VREG, dst_off, ew, 0u8)
         return
     }
@@ -3822,8 +3841,8 @@ fn emit_store_val_to_mem(
         let (t0, o0, t1, o1) = emit_native_model.ret_pair_field_info(tp, u)
         let (_, w0, _) = scalar_type_meta(tp, t0)
         let (_, w1, _) = scalar_type_meta(tp, t1)
-        let _ = lir.append_inst(inout f, blk, lir.LI_STORE, lir.INVALID_VREG, dst_ptr, v0, lir.INVALID_VREG, dst_off + u64.from(o0), u32.from(w0 >> 3u8), 0u8)
-        let _ = lir.append_inst(inout f, blk, lir.LI_STORE, lir.INVALID_VREG, dst_ptr, v1, lir.INVALID_VREG, dst_off + u64.from(o1), u32.from(w1 >> 3u8), 0u8)
+        let _ = lir.append_inst(inout f, blk, lir.LI_STORE, lir.INVALID_VREG, dst_ptr, v0, lir.INVALID_VREG, dst_off + u64.from(o0), lir.vreg_byte_size(w0), 0u8)
+        let _ = lir.append_inst(inout f, blk, lir.LI_STORE, lir.INVALID_VREG, dst_ptr, v1, lir.INVALID_VREG, dst_off + u64.from(o1), lir.vreg_byte_size(w1), 0u8)
         return
     }
     // VAL_PTR: copy scalar leaves directly for small structs and Options so SROA promotes them.
@@ -3874,8 +3893,8 @@ fn load_pair_from_ptr(
     let d1 = lir.new_vreg(inout f, vc1, w1, s1)
     let f0 = if s0 { lir.IFLAG_SIGNED } else { 0u8 }
     let f1 = if s1 { lir.IFLAG_SIGNED } else { 0u8 }
-    let _ = lir.append_inst(inout f, blk, lir.LI_LOAD, d0, ptr_v, lir.INVALID_VREG, lir.INVALID_VREG, u64.from(o0), u32.from(w0 >> 3u8), f0)
-    let _ = lir.append_inst(inout f, blk, lir.LI_LOAD, d1, ptr_v, lir.INVALID_VREG, lir.INVALID_VREG, u64.from(o1), u32.from(w1 >> 3u8), f1)
+    let _ = lir.append_inst(inout f, blk, lir.LI_LOAD, d0, ptr_v, lir.INVALID_VREG, lir.INVALID_VREG, u64.from(o0), lir.vreg_byte_size(w0), f0)
+    let _ = lir.append_inst(inout f, blk, lir.LI_LOAD, d1, ptr_v, lir.INVALID_VREG, lir.INVALID_VREG, u64.from(o1), lir.vreg_byte_size(w1), f1)
     (d0, d1)
 }
 
@@ -5134,7 +5153,7 @@ fn lower_region(
             let (_, s0, _) = get_node_val(lo, g.input_pool[is_])
             let (vc, w, sgn) = scalar_type_meta(sr.types, ty)
             let dst = lir.new_vreg(inout f, vc, w, sgn)
-            if is_lir_simd_128(sr.types, ty) {
+            if is_lir_simd_vec(sr.types, ty) {
                 let ec = simd_elem_code(sr.types, ty)
                 let sub = if op == rvsdg.OP_NEG { lir.SUOP_NEG } else { lir.SUOP_BIT_NOT }
                 let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_SIMD_UNOP, dst, s0, lir.INVALID_VREG, lir.INVALID_VREG, u64.from(ec), sub, 0u8)
@@ -5180,7 +5199,7 @@ fn lower_region(
             let (_, s1, _) = get_node_val(lo, g.input_pool[is_ + 1usize])
             let (vc, w, sgn) = scalar_type_meta(sr.types, ty)
             let dst = lir.new_vreg(inout f, vc, w, sgn)
-            if is_lir_simd_128(sr.types, ty) {
+            if is_lir_simd_vec(sr.types, ty) {
                 let ec = simd_elem_code(sr.types, ty)
                 var sub = lir.SBOP_ADD
                 if (op == rvsdg.OP_ADD) or (op == rvsdg.OP_WRAP_ADD) { sub = lir.SBOP_ADD }
@@ -5307,7 +5326,7 @@ fn lower_region(
             else if op == rvsdg.OP_GT { lir.CMP_GT }
             else { lir.CMP_GE }
             let dst = lir.new_vreg(inout f, lir.VCLASS_GP, 8u8, false)
-            if is_lir_simd_128(sr.types, lt) {
+            if is_lir_simd_vec(sr.types, lt) {
                 let ec = simd_elem_code(sr.types, lt)
                 let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_SIMD_CMP_EQ, dst, s0, s1, lir.INVALID_VREG, u64.from(ec), u32.from(cc), 0u8)
             } else if f.vreg_class[usize.from(s0)] == lir.VCLASS_XMM {
@@ -5327,7 +5346,7 @@ fn lower_region(
             let (vc, w, sgn) = scalar_type_meta(sr.types, ty)
             let dst = lir.new_vreg(inout f, vc, w, sgn)
             let (_, s0, _) = get_node_val(lo, g.input_pool[is_])
-            if is_lir_simd_128(sr.types, ty) {
+            if is_lir_simd_vec(sr.types, ty) {
                 let ec = simd_elem_code(sr.types, ty)
                 if op == rvsdg.OP_FLOAT_SQRT {
                     let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_SIMD_UNOP, dst, s0, lir.INVALID_VREG, lir.INVALID_VREG, u64.from(ec), lir.SUOP_SQRT, 0u8)
@@ -5412,9 +5431,10 @@ fn lower_region(
             continue
         }
 
-        // 128-bit register-resident SIMD vector operations.
+        // Register-resident 128-bit and 256-bit SIMD vector operations.
         if op == rvsdg.OP_SIMD_CONSTRUCT {
             let ec = simd_elem_code(sr.types, ty)
+            let vw = simd_vreg_width(sr.types, ty)
             let lanes = usize.from(ic)
             var e_vregs = Vec.[u32].with_capacity(lanes)
             var e_kinds = Vec.[u8].with_capacity(lanes)
@@ -5431,7 +5451,7 @@ fn lower_region(
                 Vec.push(inout e_kinds, kind_e)
             }
             let cdi = lir.add_call_desc(inout f, ec, 0u8, Vec.as_slice(e_vregs), Vec.as_slice(e_kinds))
-            let dst = lir.new_vreg(inout f, lir.VCLASS_XMM, 128u8, false)
+            let dst = lir.new_vreg(inout f, lir.VCLASS_XMM, vw, false)
             let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_SIMD_CONSTRUCT, dst, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, cdi, 0u8)
             set_node_val(inout lo, cur, VAL_SCALAR, dst, lir.INVALID_VREG)
             cur = g.node_next_in_region[ci]
@@ -5439,8 +5459,9 @@ fn lower_region(
         }
         if op == rvsdg.OP_SIMD_SPLAT {
             let ec = simd_elem_code(sr.types, ty)
+            let vw = simd_vreg_width(sr.types, ty)
             let (_, s0, _) = get_node_val(lo, g.input_pool[is_])
-            let dst = lir.new_vreg(inout f, lir.VCLASS_XMM, 128u8, false)
+            let dst = lir.new_vreg(inout f, lir.VCLASS_XMM, vw, false)
             let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_SIMD_SPLAT, dst, s0, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, ec, 0u8)
             set_node_val(inout lo, cur, VAL_SCALAR, dst, lir.INVALID_VREG)
             cur = g.node_next_in_region[ci]
@@ -5460,7 +5481,8 @@ fn lower_region(
         if op == rvsdg.OP_SIMD_SWIZZLE {
             let (_, s0, _) = get_node_val(lo, g.input_pool[is_])
             let ec = simd_elem_code(sr.types, ty)
-            let dst = lir.new_vreg(inout f, lir.VCLASS_XMM, 128u8, false)
+            let vw = simd_vreg_width(sr.types, ty)
+            let dst = lir.new_vreg(inout f, lir.VCLASS_XMM, vw, false)
             let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_SIMD_SWIZZLE, dst, s0, lir.INVALID_VREG, lir.INVALID_VREG, u64.from(g.node_aux[ci]), ec, 0u8)
             set_node_val(inout lo, cur, VAL_SCALAR, dst, lir.INVALID_VREG)
             cur = g.node_next_in_region[ci]
@@ -5484,10 +5506,11 @@ fn lower_region(
         }
         if op == rvsdg.OP_SIMD_INSERT {
             let ec = simd_elem_code(sr.types, ty)
+            let vw = simd_vreg_width(sr.types, ty)
             let (_, s0, _) = get_node_val(lo, g.input_pool[is_])
             let (_, idx_v, _) = get_node_val(lo, g.input_pool[is_ + 1usize])
             let (_, val_v, _) = get_node_val(lo, g.input_pool[is_ + 2usize])
-            let dst = lir.new_vreg(inout f, lir.VCLASS_XMM, 128u8, false)
+            let dst = lir.new_vreg(inout f, lir.VCLASS_XMM, vw, false)
             let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_SIMD_INSERT, dst, s0, val_v, idx_v, 0u64, ec, 0u8)
             set_node_val(inout lo, cur, VAL_SCALAR, dst, lir.INVALID_VREG)
             cur = g.node_next_in_region[ci]
@@ -5495,8 +5518,9 @@ fn lower_region(
         }
         if op == rvsdg.OP_SIMD_ABS {
             let ec = simd_elem_code(sr.types, ty)
+            let vw = simd_vreg_width(sr.types, ty)
             let (_, s0, _) = get_node_val(lo, g.input_pool[is_])
-            let dst = lir.new_vreg(inout f, lir.VCLASS_XMM, 128u8, false)
+            let dst = lir.new_vreg(inout f, lir.VCLASS_XMM, vw, false)
             let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_SIMD_UNOP, dst, s0, lir.INVALID_VREG, lir.INVALID_VREG, u64.from(ec), lir.SUOP_ABS, 0u8)
             set_node_val(inout lo, cur, VAL_SCALAR, dst, lir.INVALID_VREG)
             cur = g.node_next_in_region[ci]
@@ -5536,11 +5560,12 @@ fn lower_region(
         }
         if op == rvsdg.OP_SIMD_SCALE {
             let ec = simd_elem_code(sr.types, ty)
+            let vw = simd_vreg_width(sr.types, ty)
             let (_, vec_v, _) = get_node_val(lo, g.input_pool[is_])
             let (_, sc_v, _) = get_node_val(lo, g.input_pool[is_ + 1usize])
-            let sp_v = lir.new_vreg(inout f, lir.VCLASS_XMM, 128u8, false)
+            let sp_v = lir.new_vreg(inout f, lir.VCLASS_XMM, vw, false)
             let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_SIMD_SPLAT, sp_v, sc_v, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, ec, 0u8)
-            let dst = lir.new_vreg(inout f, lir.VCLASS_XMM, 128u8, false)
+            let dst = lir.new_vreg(inout f, lir.VCLASS_XMM, vw, false)
             let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_SIMD_BINOP, dst, vec_v, sp_v, lir.INVALID_VREG, u64.from(ec), lir.SBOP_MUL, 0u8)
             set_node_val(inout lo, cur, VAL_SCALAR, dst, lir.INVALID_VREG)
             cur = g.node_next_in_region[ci]
@@ -5548,6 +5573,7 @@ fn lower_region(
         }
         if (op == rvsdg.OP_SIMD_FLOOR) or (op == rvsdg.OP_SIMD_CEIL) or (op == rvsdg.OP_SIMD_ROUND) {
             let ec = simd_elem_code(sr.types, ty)
+            let vw = simd_vreg_width(sr.types, ty)
             let (_, s0, _) = get_node_val(lo, g.input_pool[is_])
             let mode = if op == rvsdg.OP_SIMD_FLOOR {
                 lir.FRND_FLOOR
@@ -5556,7 +5582,7 @@ fn lower_region(
             } else {
                 g.node_aux[ci]
             }
-            let dst = lir.new_vreg(inout f, lir.VCLASS_XMM, 128u8, false)
+            let dst = lir.new_vreg(inout f, lir.VCLASS_XMM, vw, false)
             let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_SIMD_ROUND, dst, s0, lir.INVALID_VREG, lir.INVALID_VREG, u64.from(ec), mode, 0u8)
             set_node_val(inout lo, cur, VAL_SCALAR, dst, lir.INVALID_VREG)
             cur = g.node_next_in_region[ci]
@@ -5565,10 +5591,11 @@ fn lower_region(
         if op == rvsdg.OP_SIMD_SELECT {
             let mask_n = g.input_pool[is_]
             let mec = simd_elem_code(sr.types, g.node_types[usize.from(mask_n)])
+            let vw = simd_vreg_width(sr.types, ty)
             let (_, mv, _) = get_node_val(lo, mask_n)
             let (_, av, _) = get_node_val(lo, g.input_pool[is_ + 1usize])
             let (_, bv, _) = get_node_val(lo, g.input_pool[is_ + 2usize])
-            let dst = lir.new_vreg(inout f, lir.VCLASS_XMM, 128u8, false)
+            let dst = lir.new_vreg(inout f, lir.VCLASS_XMM, vw, false)
             let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_SIMD_SELECT, dst, mv, av, bv, u64.from(mec), 0u32, 0u8)
             set_node_val(inout lo, cur, VAL_SCALAR, dst, lir.INVALID_VREG)
             cur = g.node_next_in_region[ci]
@@ -5608,12 +5635,14 @@ fn lower_region(
             } else {
                 emit_native_model.unwrap_distinct(sr.types, g.node_types[usize.from(g.input_pool[is_ + 3usize])])
             }
+            let vw = simd_vreg_width(sr.types, vec_ty)
+            let vbytes = lir.vreg_byte_size(vw)
             let sv = sr.types.simd_vecs[usize.from(types.payload_of(sr.types, vec_ty))]
             let esz = u32.trunc(emit_native_model.type_size(sr.types, sv.elem))
             let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_BOUNDS_CHECK, lir.INVALID_VREG, off_v, len_v, lir.INVALID_VREG, u64.from(sv.lanes), 0u32, 0u8)
-            let sib_aux = esz | (16u32 << 8u32)
+            let sib_aux = esz | (vbytes << 8u32)
             if op == rvsdg.OP_SIMD_LOAD {
-                let dst = lir.new_vreg(inout f, lir.VCLASS_XMM, 128u8, false)
+                let dst = lir.new_vreg(inout f, lir.VCLASS_XMM, vw, false)
                 let is_ro = g.node_ops[usize.from(base_n)] == rvsdg.OP_CONST_ADDR
                 let fl = if is_ro { lir.IFLAG_IMMUTABLE | lir.IFLAG_READONLY } else { 0u8 }
                 let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_LOAD_SIB, dst, data_ptr, off_v, lir.INVALID_VREG, 0u64, sib_aux, fl)
@@ -5698,7 +5727,7 @@ fn lower_region(
             let esz = u32.trunc(emit_native_model.type_size(sr.types, ety))
             if is_temp {
                 f.uses_scratch = true
-                if is_lir_scalar(sr.types, ety) and ((esz == 1u32) or (esz == 2u32) or (esz == 4u32) or (esz == 8u32) or (esz == 16u32)) {
+                if is_lir_scalar(sr.types, ety) and ((esz == 1u32) or (esz == 2u32) or (esz == 4u32) or (esz == 8u32) or (esz == 16u32) or (esz == 32u32)) {
                     let is_xmm: u32 = if f.vreg_class[usize.from(val_v0)] == lir.VCLASS_XMM { 1u32 } else { 0u32 }
                     let aux_v = esz | (is_xmm << 16u32)
                     let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_TEMP_VEC_PUSH, lir.INVALID_VREG, vec_ptr, val_v0, lir.INVALID_VREG, u64.from(esz), aux_v, 0u8)
@@ -5710,7 +5739,7 @@ fn lower_region(
                 let p_aid = promo_buf_aid_of_node(lo, g, vn)
                 let sfl = if p_aid != 0xFFFF_FFFFu32 { lir.IFLAG_STACK_BUF } else { 0u8 }
                 let simm = if p_aid != 0xFFFF_FFFFu32 { u64.from(p_aid) } else { 0u64 }
-                if is_lir_scalar(sr.types, ety) and ((esz == 1u32) or (esz == 2u32) or (esz == 4u32) or (esz == 8u32) or (esz == 16u32)) {
+                if is_lir_scalar(sr.types, ety) and ((esz == 1u32) or (esz == 2u32) or (esz == 4u32) or (esz == 8u32) or (esz == 16u32) or (esz == 32u32)) {
                     let is_xmm: u32 = if f.vreg_class[usize.from(val_v0)] == lir.VCLASS_XMM { 1u32 } else { 0u32 }
                     let aux_v = esz | (is_xmm << 16u32)
                     let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_VEC_PUSH, lir.INVALID_VREG, vec_ptr, val_v0, lir.INVALID_VREG, simm, aux_v, sfl)
@@ -6378,7 +6407,7 @@ fn lower_region(
                 disarm_temp_drop(inout lo, inout f, sr.types, vn)
                 if is_lir_scalar(sr.types, tty) {
                     let (vc, w, sgn) = scalar_type_meta(sr.types, tty)
-                    let ew = u32.from(w >> 3u8)
+                    let ew = lir.vreg_byte_size(w)
                     let fl = if sgn { lir.IFLAG_SIGNED } else { 0u8 }
                     let dst = lir.new_vreg(inout f, vc, w, sgn)
                     let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_LOAD, dst, out_ptr, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, ew, fl)
@@ -6528,7 +6557,7 @@ fn lower_region(
             let sb_fl = if p_aid != 0xFFFF_FFFFu32 { lir.IFLAG_STACK_BUF } else { 0u8 }
             let saux = if p_aid != 0xFFFF_FFFFu32 { p_aid } else { 0u32 }
             let imm = u64.from(vty) | (u64.from(sub) << 32u64)
-            if is_lir_scalar(sr.types, ety) and (!is_lir_simd_128(sr.types, ety)) {
+            if is_lir_scalar(sr.types, ety) and (!is_lir_simd_vec(sr.types, ety)) {
                 let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_VEC_CONTAINER_OP, lir.INVALID_VREG, vec_ptr, idx_or_len, val_v0, imm, saux, sb_fl)
             } else {
                 let elem_ptr = materialize_val_to_ptr(inout f, lo.cur_blk, sr.types, ety, vk, val_v0, val_v1)
@@ -6572,13 +6601,15 @@ fn lower_region(
             }
             let imm = u64.from(vty) | (u64.from(sub) << 32u64)
             let u_et = emit_native_model.unwrap_distinct(sr.types, ty)
-            if is_lir_simd_128(sr.types, u_et) {
-                let aid = lir.add_stack_alloc(inout f, 16u32, 16u32)
+            if is_lir_simd_vec(sr.types, u_et) {
+                let vw = simd_vreg_width(sr.types, u_et)
+                let vsz = lir.vreg_byte_size(vw)
+                let aid = lir.add_stack_alloc(inout f, vsz, vsz)
                 let out_ptr = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
                 let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_STACK_ADDR, out_ptr, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, aid, 0u8)
                 let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_VEC_CONTAINER_OP, lir.INVALID_VREG, vec_ptr, idx_v, out_ptr, imm, 0u32, 0u8)
-                let dst = lir.new_vreg(inout f, lir.VCLASS_XMM, 128u8, false)
-                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_LOAD, dst, out_ptr, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 16u32, 0u8)
+                let dst = lir.new_vreg(inout f, lir.VCLASS_XMM, vw, false)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_LOAD, dst, out_ptr, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, vsz, 0u8)
                 set_node_val(inout lo, cur, VAL_SCALAR, dst, lir.INVALID_VREG)
             } else if is_lir_scalar(sr.types, u_et) {
                 let (vc, w, sgn) = scalar_type_meta(sr.types, u_et)
@@ -7049,7 +7080,7 @@ fn lower_region(
                     set_node_val(inout lo, cur, VAL_NONE, lir.INVALID_VREG, lir.INVALID_VREG)
                 } else if is_lir_scalar(sr.types, u_ty) {
                     let (vc, w, sgn) = scalar_type_meta(sr.types, u_ty)
-                    let ew = u32.from(w >> 3u8)
+                    let ew = lir.vreg_byte_size(w)
                     let fl = ro_fl | (if sgn { lir.IFLAG_SIGNED } else { 0u8 })
                     let dst = lir.new_vreg(inout f, vc, w, sgn)
                     let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_LOAD, dst, bv0, lir.INVALID_VREG, lir.INVALID_VREG, foff, ew, fl)
@@ -7188,7 +7219,7 @@ fn lower_region(
                 set_node_val(inout lo, cur, VAL_NONE, lir.INVALID_VREG, lir.INVALID_VREG)
             } else if is_lir_scalar(sr.types, u_ty) {
                 let (vc, w, sgn) = scalar_type_meta(sr.types, u_ty)
-                let ew = u32.from(w >> 3u8)
+                let ew = lir.vreg_byte_size(w)
                 let fl = if sgn { lir.IFLAG_SIGNED } else { 0u8 }
                 let dst = lir.new_vreg(inout f, vc, w, sgn)
                 let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_LOAD, dst, ptr_v, lir.INVALID_VREG, lir.INVALID_VREG, poff, ew, fl)
@@ -7257,7 +7288,7 @@ fn lower_region(
             } else if (sk == LSLOT_FIXED_ARRAY) or (sk == LSLOT_AGG) or (sk == LSLOT_INOUT_PTR) {
                 if is_lir_scalar(sr.types, lty) {
                     let (vc, w, sgn) = scalar_type_meta(sr.types, lty)
-                    let ew = u32.from(w >> 3u8)
+                    let ew = lir.vreg_byte_size(w)
                     let fl = if sgn { lir.IFLAG_SIGNED } else { 0u8 }
                     let dst = lir.new_vreg(inout f, vc, w, sgn)
                     let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_LOAD, dst, sv0, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, ew, fl)
@@ -7292,10 +7323,11 @@ fn lower_region(
             let rhs_n = g.input_pool[is_ + 1usize]
             if sk == LSLOT_SCALAR {
                 let (_, rv0, _) = get_node_val(lo, rhs_n)
-                if (fp_count == 1u32) and is_lir_simd_128(sr.types, lo.slot_types[si]) {
+                if (fp_count == 1u32) and is_lir_simd_vec(sr.types, lo.slot_types[si]) {
                     let lane_idx = g.field_path_pool[usize.from(fp_start)]
                     let ec = simd_elem_code(sr.types, lo.slot_types[si])
-                    let nv = lir.new_vreg(inout f, lir.VCLASS_XMM, 128u8, false)
+                    let vw = simd_vreg_width(sr.types, lo.slot_types[si])
+                    let nv = lir.new_vreg(inout f, lir.VCLASS_XMM, vw, false)
                     let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_SIMD_INSERT, nv, lo.slot_cur_v0[si], rv0, lir.INVALID_VREG, u64.from(lane_idx), ec, 0u8)
                     lo.slot_cur_v0[si] = nv
                 } else {
@@ -7432,7 +7464,7 @@ fn lower_region(
             if op == rvsdg.OP_INDEX_LOAD {
                 if is_lir_scalar(sr.types, u_ety) {
                     let (evc, ew_bits, esgn) = scalar_type_meta(sr.types, u_ety)
-                    let ew = u32.from(ew_bits >> 3u8)
+                    let ew = lir.vreg_byte_size(ew_bits)
                     let dst = lir.new_vreg(inout f, evc, ew_bits, esgn)
                     let is_ro = g.node_ops[usize.from(base_n)] == rvsdg.OP_CONST_ADDR
                     let fl = (if esgn { lir.IFLAG_SIGNED } else { 0u8 }) | (if is_ro { lir.IFLAG_IMMUTABLE | lir.IFLAG_READONLY } else { 0u8 })
@@ -7471,7 +7503,7 @@ fn lower_region(
                 let (vk, vv0, vv1) = get_node_val(lo, val_n)
                 if (fp_count == 0u32) and is_lir_scalar(sr.types, u_ety) {
                     let (_, ew_bits, _) = scalar_type_meta(sr.types, u_ety)
-                    let ew = u32.from(ew_bits >> 3u8)
+                    let ew = lir.vreg_byte_size(ew_bits)
                     if ew <= 8u32 {
                         let sib_aux = ew | (ew << 8u32)
                         let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_STORE_SIB, lir.INVALID_VREG, data_ptr, idx_v, vv0, 0u64, sib_aux, 0u8)
@@ -7629,8 +7661,14 @@ fn lower_region(
                 }
             } else if needs_sret {
                 let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_CALL_DIRECT, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, cdi, 0u8)
-                set_node_val(inout lo, cur, VAL_PTR, call_sret_ptr, lir.INVALID_VREG)
-                push_temp_drop(inout lo, sr.types, cur, call_sret_ptr, rty)
+                if is_lir_simd_256(sr.types, rty) {
+                    let dst = lir.new_vreg(inout f, lir.VCLASS_XMM, lir.VWIDTH_256, false)
+                    let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_LOAD, dst, call_sret_ptr, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 32u32, 0u8)
+                    set_node_val(inout lo, cur, VAL_SCALAR, dst, lir.INVALID_VREG)
+                } else {
+                    set_node_val(inout lo, cur, VAL_PTR, call_sret_ptr, lir.INVALID_VREG)
+                    push_temp_drop(inout lo, sr.types, cur, call_sret_ptr, rty)
+                }
             } else if emit_native_model.is_unit_or_never(sr.types, rty) {
                 let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_CALL_DIRECT, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, cdi, 0u8)
                 set_node_val(inout lo, cur, VAL_NONE, lir.INVALID_VREG, lir.INVALID_VREG)
@@ -7704,7 +7742,7 @@ fn lower_region(
                     let (evc, ew, esgn) = scalar_type_meta(sr.types, eu)
                     let e_fl = if esgn { lir.IFLAG_SIGNED } else { 0u8 }
                     let err_val = lir.new_vreg(inout f, evc, ew, esgn)
-                    let _ = lir.append_inst(inout f, err_blk, lir.LI_LOAD, err_val, iv0, lir.INVALID_VREG, lir.INVALID_VREG, res_poff, u32.from(ew >> 3u8), e_fl)
+                    let _ = lir.append_inst(inout f, err_blk, lir.LI_LOAD, err_val, iv0, lir.INVALID_VREG, lir.INVALID_VREG, res_poff, lir.vreg_byte_size(ew), e_fl)
                     emit_fn_fail_return(inout f, inout lo, ctx, g, pool, strings, sr, VAL_SCALAR, err_val, lir.INVALID_VREG, rvsdg.INVALID_NODE)
                 } else {
                     let ep = emit_ptr_add_const(inout f, err_blk, iv0, res_poff)
@@ -7736,7 +7774,7 @@ fn lower_region(
                     let (ovc, ow, osgn) = scalar_type_meta(sr.types, ok_ty)
                     let o_fl = if osgn { lir.IFLAG_SIGNED } else { 0u8 }
                     let ok_val = lir.new_vreg(inout f, ovc, ow, osgn)
-                    let _ = lir.append_inst(inout f, ok_blk, lir.LI_LOAD, ok_val, iv0, lir.INVALID_VREG, lir.INVALID_VREG, res_poff, u32.from(ow >> 3u8), o_fl)
+                    let _ = lir.append_inst(inout f, ok_blk, lir.LI_LOAD, ok_val, iv0, lir.INVALID_VREG, lir.INVALID_VREG, res_poff, lir.vreg_byte_size(ow), o_fl)
                     set_node_val(inout lo, cur, VAL_SCALAR, ok_val, lir.INVALID_VREG)
                 } else if is_lir_slice(sr.types, ok_ty) {
                     let pv = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
@@ -7855,7 +7893,7 @@ fn lower_region(
                     } else {
                         let (ovc, ow, osgn) = scalar_type_meta(sr.types, u_ty)
                         let o_fl = if osgn { lir.IFLAG_SIGNED } else { 0u8 }
-                        let obytes: u32 = if ow <= 8u8 { 1u32 } else { u32.from(ow >> 3u8) }
+                        let obytes = lir.vreg_byte_size(ow)
                         let ok_val = lir.new_vreg(inout f, ovc, ow, osgn)
                         let _ = lir.append_inst(inout f, ok_blk, lir.LI_LOAD, ok_val, iv0, lir.INVALID_VREG, lir.INVALID_VREG, res_poff, obytes, o_fl)
                         Vec.push(inout ok_args, ok_val)
@@ -7900,7 +7938,7 @@ fn lower_region(
                     } else if esk == LSLOT_SCALAR {
                         let (evc, ew, esgn) = scalar_type_meta(sr.types, err_ty)
                         let e_fl = if esgn { lir.IFLAG_SIGNED } else { 0u8 }
-                        let ebytes: u32 = if ew <= 8u8 { 1u32 } else { u32.from(ew >> 3u8) }
+                        let ebytes = lir.vreg_byte_size(ew)
                         let ev = lir.new_vreg(inout f, evc, ew, esgn)
                         let _ = lir.append_inst(inout f, err_blk, lir.LI_LOAD, ev, iv0, lir.INVALID_VREG, lir.INVALID_VREG, res_poff, ebytes, e_fl)
                         lo.slot_cur_v0[esi] = ev
@@ -9182,7 +9220,7 @@ fn lower_region(
                 if elem_node != rvsdg.INVALID_NODE {
                     if is_lir_scalar(sr.types, u_ety) {
                         let (evc, ew_bits, esgn) = scalar_type_meta(sr.types, u_ety)
-                        let ew = u32.from(ew_bits >> 3u8)
+                        let ew = lir.vreg_byte_size(ew_bits)
                         let fl = if esgn { lir.IFLAG_SIGNED } else { 0u8 }
                         let ev = lir.new_vreg(inout f, evc, ew_bits, esgn)
                         if ew <= 8u32 {
@@ -9599,6 +9637,8 @@ fn lower_rvsdg_to_lir_with_gate(
             Vec.push(inout param_raw_vreg, pv)
             if is_lir_slice(sr.types, pty) {
                 Vec.push(inout param_kind, 1u8)
+            } else if is_lir_simd_256(sr.types, pty) {
+                Vec.push(inout param_kind, 5u8)
             } else {
                 set_node_val(inout lo, rv_arg, VAL_PTR, pv, lir.INVALID_VREG)
                 Vec.push(inout param_kind, 4u8)
@@ -9637,6 +9677,10 @@ fn lower_rvsdg_to_lir_with_gate(
             Vec.push(inout lo.slot_arr_len, 0u64)
             Vec.push(inout lo.slot_promo_buf_aid, 0xFFFF_FFFFu32)
             Vec.push(inout lo.slot_promo_init_cap, 0u64)
+        } else if pk == 5u8 {
+            let vv = lir.new_vreg(inout f, lir.VCLASS_XMM, lir.VWIDTH_256, false)
+            let _ = lir.append_inst(inout f, entry, lir.LI_LOAD, vv, raw_ptr, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 32u32, lir.IFLAG_IMMUTABLE | lir.IFLAG_READONLY)
+            set_node_val(inout lo, rv_arg, VAL_SCALAR, vv, lir.INVALID_VREG)
         }
     }
 
@@ -10089,7 +10133,7 @@ fn inline_one_lir_call(
                 } else {
                     let rw = caller.vreg_width[usize.from(ret_v0)]
                     let z_ok = lir.new_vreg(inout caller, lir.VCLASS_XMM, rw, false)
-                    let zop = if rw == 128u8 {
+                    let zop = if lir.is_simd_vreg_width(rw) {
                         lir.LI_SIMD_SPLAT
                     } else if rw == 32u8 {
                         lir.LI_CONST_F32
@@ -10141,7 +10185,7 @@ fn inline_one_lir_call(
                 var nav = Vec.[u32].with_capacity(c_ac)
                 var nak = Vec.[u8].with_capacity(c_ac)
                 for k in 0usize..c_ac {
-                    Vec.push(inout nav, vreg_map[usize.from(callee.call_arg_vreg_pool[c_as + k])])
+                    Vec.push(inout nav, remap_vreg_opt(vreg_map, callee.call_arg_vreg_pool[c_as + k]))
                     Vec.push(inout nak, callee.call_arg_kind_pool[c_as + k])
                 }
                 naux = lir.add_call_desc(inout caller, callee.call_callee_fi[c_cdi], callee.call_ret_abi[c_cdi], Vec.as_slice(nav), Vec.as_slice(nak))
@@ -10240,6 +10284,18 @@ fn rvsdg_callee_quick_reject(in g: rvsdg.RvsdgGraph, reg: u32, max_nodes: u32, i
     false
 }
 
+fn is_scalar_const_vreg(in f: lir.LirFunc, v: u32) -> bool {
+    if (v == lir.INVALID_VREG) or (usize.from(v) >= Vec.len(f.vreg_def_inst)) {
+        return false
+    }
+    let di = f.vreg_def_inst[usize.from(v)]
+    if (di == lir.INVALID_INST) or (f.inst_dead[usize.from(di)] != 0u8) {
+        return false
+    }
+    let dop = f.inst_op[usize.from(di)]
+    (dop == lir.LI_CONST_I) or (dop == lir.LI_CONST_F32) or (dop == lir.LI_CONST_F64)
+}
+
 fn call_site_has_const_arg(in f: lir.LirFunc, cdi: usize) -> bool {
     let cas = usize.from(f.call_arg_start[cdi])
     let cac = usize.from(f.call_arg_count[cdi])
@@ -10253,7 +10309,63 @@ fn call_site_has_const_arg(in f: lir.LirFunc, cdi: usize) -> bool {
                 if (dop == lir.LI_CONST_I) or (dop == lir.LI_CONST_F32) or (dop == lir.LI_CONST_F64) {
                     return true
                 }
+                if dop == lir.LI_SIMD_SPLAT {
+                    let s0 = f.inst_src0[usize.from(di)]
+                    if (s0 == lir.INVALID_VREG) or is_scalar_const_vreg(f, s0) {
+                        return true
+                    }
+                }
+                if dop == lir.LI_SIMD_CONSTRUCT {
+                    let scdi = usize.from(f.inst_aux[usize.from(di)])
+                    let sas = usize.from(f.call_arg_start[scdi])
+                    let sac = usize.from(f.call_arg_count[scdi])
+                    var all_c = sac > 0usize
+                    for li in 0usize..sac {
+                        if !is_scalar_const_vreg(f, f.call_arg_vreg_pool[sas + li]) {
+                            all_c = false
+                            break
+                        }
+                    }
+                    if all_c { return true }
+                }
             }
+        }
+    }
+    false
+}
+
+fn call_site_is_simd_call(in f: lir.LirFunc, cdi: usize, call_dst: u32) -> bool {
+    if (call_dst != lir.INVALID_VREG) and lir.is_simd_vreg_width(f.vreg_width[usize.from(call_dst)]) {
+        return true
+    }
+    let cas = usize.from(f.call_arg_start[cdi])
+    let cac = usize.from(f.call_arg_count[cdi])
+    for ai in 0usize..cac {
+        let ak = f.call_arg_kind_pool[cas + ai]
+        if ak == lir.CARG_SIMD128 { return true }
+        let av = f.call_arg_vreg_pool[cas + ai]
+        if av != lir.INVALID_VREG {
+            if lir.is_simd_vreg_width(f.vreg_width[usize.from(av)]) {
+                return true
+            }
+            let di = f.vreg_def_inst[usize.from(av)]
+            if (di != lir.INVALID_INST) and (f.inst_dead[usize.from(di)] == 0u8) and
+                (f.inst_op[usize.from(di)] == lir.LI_STACK_ADDR) {
+                let aid = usize.from(f.inst_aux[usize.from(di)])
+                if (aid < Vec.len(f.stack_alloc_sizes)) and (f.stack_alloc_sizes[aid] == 32u32) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+fn lir_func_has_simd(in f: lir.LirFunc) -> bool {
+    let nv = Vec.len(f.vreg_width)
+    for vi in 1usize..nv {
+        if lir.is_simd_vreg_width(f.vreg_width[vi]) {
+            return true
         }
     }
     false
@@ -10325,7 +10437,10 @@ fn inline_small_lir_calls(
 
             let in_loop = call_depths[si] > 0u32
             let has_const = call_site_has_const_arg(caller, cdi)
-            let budget: usize = if has_const {
+            let is_simd_call = call_site_is_simd_call(caller, cdi, caller.inst_dst[cci])
+            let budget: usize = if is_simd_call {
+                if in_loop { 220usize } else { 140usize }
+            } else if has_const {
                 if in_loop { 180usize } else { 128usize }
             } else if cur_size >= 1400usize {
                 if in_loop { 64usize } else { 40usize }
@@ -10384,7 +10499,8 @@ fn inline_small_lir_calls(
                 }
                 lir_opt.copy_prop_and_dce(inout callee_lf)
                 let csz = count_live_lir_insts(callee_lf)
-                if csz > 180usize {
+                let max_callee_sz: usize = if lir_func_has_simd(callee_lf) { 220usize } else { 180usize }
+                if csz > max_callee_sz {
                     callee_state[callee_fi] = 2u8
                     continue
                 }
@@ -10475,7 +10591,30 @@ pub fn lower_rvsdg_to_lir(
 }
 
 // Attempts to lower, inline, optimize, allocate, and emit function fidx through the SSA LIR x86-64 backend.
-// Returns true when emitted via LIR, or false to fall back to the existing AST emitter unchanged.
+// Returns (true, fallback_lbl) when emitted via LIR, with fallback_lbl != INVALID_POS when 256-bit AVX2 entry
+// dispatch needs a portable SSE2 fallback body, or (false, INVALID_POS) to fall back to the AST emitter.
+pub fn try_emit_function_via_lir_with_fallback(
+    inout em: emit_native_model.NativeEmitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in rm: rvsdg.RvsdgModule,
+    in strings: intern.StringInterner,
+    fidx: usize,
+) -> (bool, u32) needs Alloc {
+    let ctx = x64_target_context(em)
+    match build_optimized_lir_for_target(ctx, pool, sr, rm, strings, fidx) {
+        .Some(lf_in) => {
+            var lf = move lf_in
+            lir_regalloc.allocate_registers_for_arch(inout lf, lir_regalloc.ARCH_X64)
+            let fb_lbl = lir_isel_x64.emit_lir_function(inout em, inout lf, sr, rm, strings)
+            em.lir_lowered_count = em.lir_lowered_count + 1u32
+            (true, fb_lbl)
+        }
+        .None => (false, x86_64.INVALID_POS),
+    }
+}
+
+// Attempts to emit function fidx via LIR, binding any 256-bit fallback label to ud2 for standalone tests.
 pub fn try_emit_function_via_lir(
     inout em: emit_native_model.NativeEmitter,
     in pool: ast.AstPool,
@@ -10484,15 +10623,10 @@ pub fn try_emit_function_via_lir(
     in strings: intern.StringInterner,
     fidx: usize,
 ) -> bool needs Alloc {
-    let ctx = x64_target_context(em)
-    match build_optimized_lir_for_target(ctx, pool, sr, rm, strings, fidx) {
-        .Some(lf_in) => {
-            var lf = move lf_in
-            lir_regalloc.allocate_registers_for_arch(inout lf, lir_regalloc.ARCH_X64)
-            lir_isel_x64.emit_lir_function(inout em, inout lf, sr, rm, strings)
-            em.lir_lowered_count = em.lir_lowered_count + 1u32
-            true
-        }
-        .None => false,
+    let (ok, fb_lbl) = try_emit_function_via_lir_with_fallback(inout em, pool, sr, rm, strings, fidx)
+    if ok and (fb_lbl != x86_64.INVALID_POS) {
+        x86_64.bind_label(inout em.cb, fb_lbl)
+        x86_64.ud2(inout em.cb)
     }
+    ok
 }

@@ -1094,7 +1094,7 @@ pub fn const_fold_and_simplify_tracked(inout f: lir.LirFunc) -> bool needs Alloc
             // Fold dynamic SIMD lane extract/insert with constant in-range lane index and lane-of-splat.
             if (op == lir.LI_SIMD_EXTRACT_DYN) and (s1 != lir.INVALID_VREG) and (is_ci[usize.from(s1)] != 0u8) {
                 let ec = f.inst_aux[ci]
-                let lanes = u64.from(lir.simd_elem_lanes(ec))
+                let lanes = u64.from(lir.simd_lanes_for_width(ec, f.vreg_width[usize.from(s0)]))
                 let lidx = ci_val[usize.from(s1)]
                 if lidx < lanes {
                     f.inst_op[ci] = lir.LI_SIMD_LANE
@@ -1108,7 +1108,7 @@ pub fn const_fold_and_simplify_tracked(inout f: lir.LirFunc) -> bool needs Alloc
                 let s2 = f.inst_src2[ci]
                 if (s2 != lir.INVALID_VREG) and (is_ci[usize.from(s2)] != 0u8) {
                     let ec = f.inst_aux[ci]
-                    let lanes = u64.from(lir.simd_elem_lanes(ec))
+                    let lanes = u64.from(lir.simd_lanes_for_width(ec, f.vreg_width[usize.from(s0)]))
                     let lidx = ci_val[usize.from(s2)]
                     if lidx < lanes {
                         f.inst_src2[ci] = lir.INVALID_VREG
@@ -1726,11 +1726,58 @@ fn match_checked_add_const(in f: lir.LirFunc, idx_v: u32) -> AffineIdx {
     invalid
 }
 
+fn match_add_or_wrap_add_const(in f: lir.LirFunc, idx_v: u32) -> AffineIdx {
+    let invalid = AffineIdx.{ valid: false, base_vreg: lir.INVALID_VREG, off_k: 0u64, add_inst: lir.INVALID_INST }
+    if idx_v == lir.INVALID_VREG { return invalid }
+    let vi = usize.from(idx_v)
+    if (f.vreg_class[vi] != lir.VCLASS_GP) or (f.vreg_width[vi] != 64u8) or (f.vreg_signed[vi] != 0u8) {
+        return invalid
+    }
+    let di = f.vreg_def_inst[vi]
+    if (di == lir.INVALID_INST) or (f.inst_dead[usize.from(di)] != 0u8) {
+        return invalid
+    }
+    let iidx = usize.from(di)
+    let op = f.inst_op[iidx]
+    if (op != lir.LI_ADD) and (op != lir.LI_WRAP_ADD) {
+        return invalid
+    }
+    let trap_inst = if op == lir.LI_ADD { di } else { lir.INVALID_INST }
+    let s0 = f.inst_src0[iidx]
+    let s1 = f.inst_src1[iidx]
+    let d1 = f.vreg_def_inst[usize.from(s1)]
+    if (d1 != lir.INVALID_INST) and (f.inst_dead[usize.from(d1)] == 0u8) and (f.inst_op[usize.from(d1)] == lir.LI_CONST_I) {
+        let k = f.inst_imm[usize.from(d1)]
+        if k <= 65535u64 {
+            return AffineIdx.{ valid: true, base_vreg: s0, off_k: k, add_inst: trap_inst }
+        }
+    }
+    let d0 = f.vreg_def_inst[usize.from(s0)]
+    if (d0 != lir.INVALID_INST) and (f.inst_dead[usize.from(d0)] == 0u8) and (f.inst_op[usize.from(d0)] == lir.LI_CONST_I) {
+        let k = f.inst_imm[usize.from(d0)]
+        if k <= 65535u64 {
+            return AffineIdx.{ valid: true, base_vreg: s1, off_k: k, add_inst: trap_inst }
+        }
+    }
+    invalid
+}
+
 fn bce_facts_cover(in facts: Vec[BceFact], len_v: u32, base_v: u32, off_k: u64) -> bool {
     let n = Vec.len(facts)
     for i in 0usize..n {
         let ft = facts[i]
         if (ft.len_vreg == len_v) and (ft.base_vreg == base_v) and (off_k <= ft.max_off) {
+            return true
+        }
+    }
+    false
+}
+
+fn bce_facts_cover_any_len(in facts: Vec[BceFact], base_v: u32, off_k: u64) -> bool {
+    let n = Vec.len(facts)
+    for i in 0usize..n {
+        let ft = facts[i]
+        if (ft.base_vreg == base_v) and (off_k <= ft.max_off) {
             return true
         }
     }
@@ -2031,32 +2078,484 @@ fn try_fold_wrap_lea(inout f: lir.LirFunc, ci: usize) {
     }
 }
 
-// Records idx < bound and, when bound is an unsigned min(a, b) select, also records idx < a and idx < b.
-fn push_bce_lt_facts(in f: lir.LirFunc, blk: u32, idx: u32, bound: u32, inout facts: Vec[BceFact]) needs Alloc {
-    Vec.push(inout facts, BceFact.{ len_vreg: bound, base_vreg: idx, max_off: 0u64, est_blk: blk, est_inst: lir.INVALID_INST })
-    let bi = f.vreg_def_inst[usize.from(bound)]
-    if (bi == lir.INVALID_INST) or (f.inst_dead[usize.from(bi)] != 0u8) or (f.inst_op[usize.from(bi)] != lir.LI_SELECT) {
+fn vec_contains_u32(in v: Vec[u32], x: u32) -> bool {
+    let n = Vec.len(v)
+    for i in 0usize..n {
+        if v[i] == x { return true }
+    }
+    false
+}
+
+fn is_u64_vreg(in f: lir.LirFunc, v: u32) -> bool {
+    if v == lir.INVALID_VREG { return false }
+    let vi = usize.from(v)
+    if vi >= Vec.len(f.vreg_class) { return false }
+    (f.vreg_class[vi] == lir.VCLASS_GP) and (f.vreg_width[vi] == 64u8) and (f.vreg_signed[vi] == 0u8)
+}
+
+// Collects unsigned 64-bit vregs B proven to satisfy v <= B.
+fn collect_upper_bounds_u64(
+    in f: lir.LirFunc,
+    in gefacts: Vec[GeFact],
+    v: u32,
+    depth: u32,
+    inout out: Vec[u32],
+) needs Alloc {
+    if !is_u64_vreg(f, v) { return }
+    if vec_contains_u32(out, v) { return }
+    if Vec.len(out) >= 16usize { return }
+    Vec.push(inout out, v)
+    if depth >= 5u32 { return }
+    let gn = Vec.len(gefacts)
+    for gi in 0usize..gn {
+        if gefacts[gi].rhs_vreg == v {
+            collect_upper_bounds_u64(f, gefacts, gefacts[gi].lhs_vreg, depth + 1u32, inout out)
+        }
+    }
+    let di = f.vreg_def_inst[usize.from(v)]
+    if (di == lir.INVALID_INST) or (f.inst_dead[usize.from(di)] != 0u8) { return }
+    let d = usize.from(di)
+    let op = f.inst_op[d]
+    if op == lir.LI_COPY {
+        collect_upper_bounds_u64(f, gefacts, f.inst_src0[d], depth + 1u32, inout out)
+    } else if op == lir.LI_BIT_AND {
+        collect_upper_bounds_u64(f, gefacts, f.inst_src0[d], depth + 1u32, inout out)
+        collect_upper_bounds_u64(f, gefacts, f.inst_src1[d], depth + 1u32, inout out)
+    } else if (op == lir.LI_SUB) or (op == lir.LI_SAT_SUB) {
+        collect_upper_bounds_u64(f, gefacts, f.inst_src0[d], depth + 1u32, inout out)
+    } else if op == lir.LI_WRAP_SUB {
+        let s0 = f.inst_src0[d]
+        let s1 = f.inst_src1[d]
+        if (s1 != lir.INVALID_VREG) and (usize.from(s1) < Vec.len(f.vreg_def_inst)) {
+            let s1d = f.vreg_def_inst[usize.from(s1)]
+            if (s1d != lir.INVALID_INST) and (f.inst_dead[usize.from(s1d)] == 0u8) {
+                let s1i = usize.from(s1d)
+                let s1op = f.inst_op[s1i]
+                var is_rem_of_s0 = false
+                if (f.inst_src0[s1i] == s0) and is_u64_vreg(f, s1) {
+                    if s1op == lir.LI_REM {
+                        is_rem_of_s0 = true
+                    } else if s1op == lir.LI_REM_OR {
+                        let (rc, rv) = match_u64_const_masked(f, f.inst_src1[s1i])
+                        if rc and (rv > 0u64) {
+                            is_rem_of_s0 = true
+                        }
+                    }
+                }
+                let is_and_of_s0 = (s1op == lir.LI_BIT_AND) and
+                    ((f.inst_src0[s1i] == s0) or (f.inst_src1[s1i] == s0))
+                if is_rem_of_s0 or is_and_of_s0 {
+                    collect_upper_bounds_u64(f, gefacts, s0, depth + 1u32, inout out)
+                }
+            }
+        }
+    } else if op == lir.LI_SELECT {
+        let cond_v = f.inst_src0[d]
+        let tval = f.inst_src1[d]
+        let fval = f.inst_src2[d]
+        if (cond_v != lir.INVALID_VREG) and (usize.from(cond_v) < Vec.len(f.vreg_def_inst)) {
+            let ci = f.vreg_def_inst[usize.from(cond_v)]
+            if (ci != lir.INVALID_INST) and (f.inst_dead[usize.from(ci)] == 0u8) and (f.inst_op[usize.from(ci)] == lir.LI_CMP) {
+                let cii = usize.from(ci)
+                if (f.inst_flags[cii] & lir.IFLAG_SIGNED) == 0u8 {
+                    let cc = u8.trunc(f.inst_aux[cii])
+                    let x = f.inst_src0[cii]
+                    let y = f.inst_src1[cii]
+                    let is_min = (((cc == lir.CMP_LE) or (cc == lir.CMP_LT)) and (tval == x) and (fval == y)) or
+                        (((cc == lir.CMP_GE) or (cc == lir.CMP_GT)) and (tval == y) and (fval == x))
+                    if is_min {
+                        collect_upper_bounds_u64(f, gefacts, x, depth + 1u32, inout out)
+                        collect_upper_bounds_u64(f, gefacts, y, depth + 1u32, inout out)
+                    }
+                }
+            }
+        }
+    } else if (op == lir.LI_MUL) or (op == lir.LI_WRAP_MUL) {
+        let s0 = f.inst_src0[d]
+        let s1 = f.inst_src1[d]
+        let (c1, v1) = match_u64_const_masked(f, s1)
+        let (c0, v0) = match_u64_const_masked(f, s0)
+        let qv = if c1 { s0 } else if c0 { s1 } else { lir.INVALID_VREG }
+        let kv = if c1 { v1 } else if c0 { v0 } else { 0u64 }
+        if (qv != lir.INVALID_VREG) and (kv > 0u64) {
+            let qd = f.vreg_def_inst[usize.from(qv)]
+            if (qd != lir.INVALID_INST) and (f.inst_dead[usize.from(qd)] == 0u8) {
+                let qop = f.inst_op[usize.from(qd)]
+                if ((qop == lir.LI_DIV) or (qop == lir.LI_DIV_OR)) and is_u64_vreg(f, qv) {
+                    let (dc, dv) = match_u64_const_masked(f, f.inst_src1[usize.from(qd)])
+                    if dc and (dv == kv) {
+                        collect_upper_bounds_u64(f, gefacts, f.inst_src0[usize.from(qd)], depth + 1u32, inout out)
+                    }
+                }
+            }
+        }
+    } else if op == lir.LI_SHL {
+        let (sc, sh) = match_u64_const_masked(f, f.inst_src1[d])
+        if sc and (sh > 0u64) and (sh < 64u64) {
+            let qv = f.inst_src0[d]
+            if qv != lir.INVALID_VREG {
+                let qd = f.vreg_def_inst[usize.from(qv)]
+                if (qd != lir.INVALID_INST) and (f.inst_dead[usize.from(qd)] == 0u8) and
+                    (f.inst_op[usize.from(qd)] == lir.LI_SHR) and is_u64_vreg(f, qv) {
+                    let (rc, rsh) = match_u64_const_masked(f, f.inst_src1[usize.from(qd)])
+                    if rc and (rsh == sh) {
+                        collect_upper_bounds_u64(f, gefacts, f.inst_src0[usize.from(qd)], depth + 1u32, inout out)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn pow2_divisor_of_u64(val: u64) -> u64 {
+    if (val & 31u64) == 0u64 { return 32u64 }
+    if (val & 15u64) == 0u64 { return 16u64 }
+    if (val & 7u64) == 0u64 { return 8u64 }
+    if (val & 3u64) == 0u64 { return 4u64 }
+    if (val & 1u64) == 0u64 { return 2u64 }
+    1u64
+}
+
+// Returns the largest power-of-2 divisor in {1, 2, 4, 8, 16, 32} proven to divide u64 v.
+fn vreg_const_divisor_pow2(in f: lir.LirFunc, v: u32, depth: u32) -> u64 {
+    if (depth >= 5u32) or (!is_u64_vreg(f, v)) { return 1u64 }
+    let di = f.vreg_def_inst[usize.from(v)]
+    if (di == lir.INVALID_INST) or (f.inst_dead[usize.from(di)] != 0u8) { return 1u64 }
+    let d = usize.from(di)
+    let op = f.inst_op[d]
+    if op == lir.LI_CONST_I {
+        return pow2_divisor_of_u64(f.inst_imm[d])
+    }
+    if op == lir.LI_COPY {
+        return vreg_const_divisor_pow2(f, f.inst_src0[d], depth + 1u32)
+    }
+    if op == lir.LI_BIT_AND {
+        let d0 = vreg_const_divisor_pow2(f, f.inst_src0[d], depth + 1u32)
+        let d1 = vreg_const_divisor_pow2(f, f.inst_src1[d], depth + 1u32)
+        return if d0 > d1 { d0 } else { d1 }
+    }
+    if op == lir.LI_SHL {
+        let (sc, sh) = match_u64_const_masked(f, f.inst_src1[d])
+        if sc {
+            let eff_sh = sh & 63u64
+            if eff_sh >= 1u64 {
+                if eff_sh >= 5u64 { return 32u64 }
+                return 1u64 << eff_sh
+            }
+        }
+        return 1u64
+    }
+    if (op == lir.LI_MUL) or (op == lir.LI_WRAP_MUL) {
+        let d0 = vreg_const_divisor_pow2(f, f.inst_src0[d], depth + 1u32)
+        let d1 = vreg_const_divisor_pow2(f, f.inst_src1[d], depth + 1u32)
+        let prod = d0 * d1
+        return if prod > 32u64 { 32u64 } else { prod }
+    }
+    if (op == lir.LI_SUB) or (op == lir.LI_WRAP_SUB) {
+        let s0 = f.inst_src0[d]
+        let s1 = f.inst_src1[d]
+        if (s1 != lir.INVALID_VREG) and (usize.from(s1) < Vec.len(f.vreg_def_inst)) {
+            let s1d = f.vreg_def_inst[usize.from(s1)]
+            if (s1d != lir.INVALID_INST) and (f.inst_dead[usize.from(s1d)] == 0u8) {
+                let s1op = f.inst_op[usize.from(s1d)]
+                if ((s1op == lir.LI_REM) or (s1op == lir.LI_REM_OR)) and (f.inst_src0[usize.from(s1d)] == s0) and is_u64_vreg(f, s1) {
+                    let (rc, rv) = match_u64_const_masked(f, f.inst_src1[usize.from(s1d)])
+                    if rc and (rv > 0u64) {
+                        return pow2_divisor_of_u64(rv)
+                    }
+                }
+                if (s1op == lir.LI_BIT_AND) and ((f.inst_src0[usize.from(s1d)] == s0) or (f.inst_src1[usize.from(s1d)] == s0)) {
+                    let other = if f.inst_src0[usize.from(s1d)] == s0 { f.inst_src1[usize.from(s1d)] } else { f.inst_src0[usize.from(s1d)] }
+                    let (mc, mv) = match_u64_const_masked(f, other)
+                    if mc {
+                        if mv == 31u64 { return 32u64 }
+                        if mv == 15u64 { return 16u64 }
+                        if mv == 7u64 { return 8u64 }
+                        if mv == 3u64 { return 4u64 }
+                        if mv == 1u64 { return 2u64 }
+                    }
+                }
+            }
+        }
+        let d0 = vreg_const_divisor_pow2(f, s0, depth + 1u32)
+        let d1 = vreg_const_divisor_pow2(f, s1, depth + 1u32)
+        return if d0 < d1 { d0 } else { d1 }
+    }
+    if (op == lir.LI_ADD) or (op == lir.LI_WRAP_ADD) {
+        let d0 = vreg_const_divisor_pow2(f, f.inst_src0[d], depth + 1u32)
+        let d1 = vreg_const_divisor_pow2(f, f.inst_src1[d], depth + 1u32)
+        return if d0 < d1 { d0 } else { d1 }
+    }
+    if op == lir.LI_SELECT {
+        let d1 = vreg_const_divisor_pow2(f, f.inst_src1[d], depth + 1u32)
+        let d2 = vreg_const_divisor_pow2(f, f.inst_src2[d], depth + 1u32)
+        return if d1 < d2 { d1 } else { d2 }
+    }
+    1u64
+}
+
+// Proves v % k == 0 for a power-of-2 k in {2, 4, 8, 16, 32}, including loop block parameters by induction.
+fn vreg_is_multiple_of_pow2(
+    in f: lir.LirFunc,
+    in cfg: CfgDomInfo,
+    v: u32,
+    k: u64,
+    depth: u32,
+    inout visiting: Vec[u32],
+) -> bool needs Alloc {
+    if !is_u64_vreg(f, v) { return false }
+    if vec_contains_u32(visiting, v) { return true }
+    if (depth >= 8u32) or (Vec.len(visiting) >= 8usize) { return false }
+    if vreg_const_divisor_pow2(f, v, 0u32) >= k { return true }
+    let vi = usize.from(v)
+    let di = f.vreg_def_inst[vi]
+    if di == lir.INVALID_INST {
+        // Check whether v is a block parameter whose incoming edge arguments are all multiples of k.
+        let b = f.vreg_def_block[vi]
+        if (b == lir.INVALID_BLK) or (b == 0u32) { return false }
+        let bi = usize.from(b)
+        let ps = usize.from(f.blk_param_start[bi])
+        let pc = usize.from(f.blk_param_count[bi])
+        var pidx = pc
+        for pi in 0usize..pc {
+            if f.blk_param_vregs[ps + pi] == v {
+                pidx = pi
+                break
+            }
+        }
+        if pidx == pc { return false }
+        let pcnt = usize.from(cfg.pred_count[bi])
+        if pcnt == 0usize { return false }
+        Vec.push(inout visiting, v)
+        let pstart = usize.from(cfg.pred_start[bi])
+        var checked_edges: u32 = 0u32
+        var all_ok = true
+        for pi in 0usize..pcnt {
+            let pb = cfg.pred_pool[pstart + pi]
+            let ec = lir.blk_out_edge_count(f, pb)
+            for ei in 0usize..ec {
+                let e = lir.blk_out_edge_at(f, pb, ei)
+                let eidx = usize.from(e)
+                if f.edge_target[eidx] != b { continue }
+                checked_edges = checked_edges + 1u32
+                if pidx >= usize.from(f.edge_arg_count[eidx]) {
+                    all_ok = false
+                    break
+                }
+                let av = f.edge_arg_vregs[usize.from(f.edge_arg_start[eidx]) + pidx]
+                if !vreg_is_multiple_of_pow2(f, cfg, av, k, depth + 1u32, inout visiting) {
+                    all_ok = false
+                    break
+                }
+            }
+            if !all_ok { break }
+        }
+        let _ = Vec.pop(inout visiting)
+        return all_ok and (checked_edges > 0u32)
+    }
+    if f.inst_dead[usize.from(di)] != 0u8 { return false }
+    let d = usize.from(di)
+    let op = f.inst_op[d]
+    if op == lir.LI_COPY {
+        return vreg_is_multiple_of_pow2(f, cfg, f.inst_src0[d], k, depth + 1u32, inout visiting)
+    }
+    if (op == lir.LI_ADD) or (op == lir.LI_WRAP_ADD) or (op == lir.LI_SUB) or (op == lir.LI_WRAP_SUB) {
+        return vreg_is_multiple_of_pow2(f, cfg, f.inst_src0[d], k, depth + 1u32, inout visiting) and
+            vreg_is_multiple_of_pow2(f, cfg, f.inst_src1[d], k, depth + 1u32, inout visiting)
+    }
+    if (op == lir.LI_MUL) or (op == lir.LI_WRAP_MUL) {
+        return vreg_is_multiple_of_pow2(f, cfg, f.inst_src0[d], k, depth + 1u32, inout visiting) or
+            vreg_is_multiple_of_pow2(f, cfg, f.inst_src1[d], k, depth + 1u32, inout visiting)
+    }
+    if op == lir.LI_SELECT {
+        return vreg_is_multiple_of_pow2(f, cfg, f.inst_src1[d], k, depth + 1u32, inout visiting) and
+            vreg_is_multiple_of_pow2(f, cfg, f.inst_src2[d], k, depth + 1u32, inout visiting)
+    }
+    false
+}
+
+fn push_bce_fact_for_bounds(
+    in bounds: Vec[u32],
+    blk: u32,
+    base_v: u32,
+    max_off: u64,
+    inout facts: Vec[BceFact],
+) needs Alloc {
+    let n = Vec.len(bounds)
+    for i in 0usize..n {
+        Vec.push(
+            inout facts,
+            BceFact.{ len_vreg: bounds[i], base_vreg: base_v, max_off: max_off, est_blk: blk, est_inst: lir.INVALID_INST },
+        )
+    }
+}
+
+// Records idx < bound and derived window bounds facts over upper bounds of bound.
+fn push_bce_lt_facts(
+    in f: lir.LirFunc,
+    in cfg: CfgDomInfo,
+    in gefacts: Vec[GeFact],
+    blk: u32,
+    idx: u32,
+    bound: u32,
+    inout facts: Vec[BceFact],
+) needs Alloc {
+    var bounds = Vec.[u32].with_capacity(8usize)
+    collect_upper_bounds_u64(f, gefacts, bound, 0u32, inout bounds)
+    if Vec.len(bounds) == 0usize {
+        Vec.push(inout facts, BceFact.{ len_vreg: bound, base_vreg: idx, max_off: 0u64, est_blk: blk, est_inst: lir.INVALID_INST })
         return
     }
-    let si = usize.from(bi)
-    let cond_v = f.inst_src0[si]
-    let tval = f.inst_src1[si]
-    let fval = f.inst_src2[si]
-    let ci = f.vreg_def_inst[usize.from(cond_v)]
-    if (ci == lir.INVALID_INST) or (f.inst_dead[usize.from(ci)] != 0u8) or (f.inst_op[usize.from(ci)] != lir.LI_CMP) {
-        return
+    // When K divides both bound and idx, idx < bound proves idx + (K - 1) < bound <= B.
+    var base_off: u64 = 0u64
+    let div_k = vreg_const_divisor_pow2(f, bound, 0u32)
+    if div_k >= 2u64 {
+        var visiting = Vec.[u32].with_capacity(8usize)
+        var try_k = div_k
+        loop {
+            if try_k < 2u64 { break }
+            Vec.clear(inout visiting)
+            if vreg_is_multiple_of_pow2(f, cfg, idx, try_k, 0u32, inout visiting) {
+                base_off = try_k - 1u64
+                break
+            }
+            try_k = try_k >> 1u64
+        }
     }
-    let cii = usize.from(ci)
-    if (f.inst_flags[cii] & lir.IFLAG_SIGNED) != 0u8 { return }
-    let cc = u8.trunc(f.inst_aux[cii])
-    let x = f.inst_src0[cii]
-    let y = f.inst_src1[cii]
-    let is_min = (((cc == lir.CMP_LE) or (cc == lir.CMP_LT)) and (tval == x) and (fval == y)) or
-        (((cc == lir.CMP_GE) or (cc == lir.CMP_GT)) and (tval == y) and (fval == x))
-    if is_min {
-        Vec.push(inout facts, BceFact.{ len_vreg: x, base_vreg: idx, max_off: 0u64, est_blk: blk, est_inst: lir.INVALID_INST })
-        Vec.push(inout facts, BceFact.{ len_vreg: y, base_vreg: idx, max_off: 0u64, est_blk: blk, est_inst: lir.INVALID_INST })
+    push_bce_fact_for_bounds(bounds, blk, idx, base_off, inout facts)
+
+    // A checked (base + K) < bound comparison proves base + K < B.
+    let aff = match_checked_add_const(f, idx)
+    if aff.valid {
+        push_bce_fact_for_bounds(bounds, blk, aff.base_vreg, aff.off_k, inout facts)
     }
+
+    // Comparing idx < (b0 - K) or idx < sat_sub(b0, K) proves idx + K < b0 <= B.
+    if is_u64_vreg(f, bound) {
+        let bdi = f.vreg_def_inst[usize.from(bound)]
+        if (bdi != lir.INVALID_INST) and (f.inst_dead[usize.from(bdi)] == 0u8) {
+            let bop = f.inst_op[usize.from(bdi)]
+            if (bop == lir.LI_SUB) or (bop == lir.LI_SAT_SUB) {
+                let (kc, kv) = match_u64_const_masked(f, f.inst_src1[usize.from(bdi)])
+                if kc and (kv > 0u64) and (kv <= 65535u64) {
+                    var b0_bounds = Vec.[u32].with_capacity(8usize)
+                    collect_upper_bounds_u64(f, gefacts, f.inst_src0[usize.from(bdi)], 0u32, inout b0_bounds)
+                    push_bce_fact_for_bounds(b0_bounds, blk, idx, kv, inout facts)
+                }
+            }
+        }
+    }
+}
+
+// Records derived window bounds facts from unsigned idx <= bound.
+fn push_bce_le_facts(
+    in f: lir.LirFunc,
+    in gefacts: Vec[GeFact],
+    blk: u32,
+    idx: u32,
+    bound: u32,
+    inout facts: Vec[BceFact],
+) needs Alloc {
+    // A checked (base + K) <= bound comparison with K >= 1 proves base + (K - 1) < B.
+    let aff = match_checked_add_const(f, idx)
+    if aff.valid and (aff.off_k >= 1u64) {
+        var bounds = Vec.[u32].with_capacity(8usize)
+        collect_upper_bounds_u64(f, gefacts, bound, 0u32, inout bounds)
+        if Vec.len(bounds) == 0usize {
+            Vec.push(inout facts, BceFact.{ len_vreg: bound, base_vreg: aff.base_vreg, max_off: aff.off_k - 1u64, est_blk: blk, est_inst: lir.INVALID_INST })
+        } else {
+            push_bce_fact_for_bounds(bounds, blk, aff.base_vreg, aff.off_k - 1u64, inout facts)
+        }
+    }
+    // Comparing idx <= checked (b0 - K) with K >= 1 proves idx + (K - 1) < b0 <= B.
+    if is_u64_vreg(f, bound) {
+        let bdi = f.vreg_def_inst[usize.from(bound)]
+        if (bdi != lir.INVALID_INST) and (f.inst_dead[usize.from(bdi)] == 0u8) and (f.inst_op[usize.from(bdi)] == lir.LI_SUB) {
+            let (kc, kv) = match_u64_const_masked(f, f.inst_src1[usize.from(bdi)])
+            if kc and (kv >= 1u64) and (kv <= 65535u64) {
+                var b0_bounds = Vec.[u32].with_capacity(8usize)
+                collect_upper_bounds_u64(f, gefacts, f.inst_src0[usize.from(bdi)], 0u32, inout b0_bounds)
+                push_bce_fact_for_bounds(b0_bounds, blk, idx, kv - 1u64, inout facts)
+            }
+        }
+    }
+}
+
+// Proves scaled chunk access when idx = k * stride + c, k < b0 / stride, b0 <= len_v, and c + win <= stride.
+fn check_scaled_chunk_window_bce(
+    in f: lir.LirFunc,
+    in gefacts: Vec[GeFact],
+    in facts: Vec[BceFact],
+    idx_v: u32,
+    len_v: u32,
+    win: u64,
+) -> bool needs Alloc {
+    if (!is_u64_vreg(f, idx_v)) or (!is_u64_vreg(f, len_v)) { return false }
+    var scaled_v = idx_v
+    var c_off: u64 = 0u64
+    let aff = match_add_or_wrap_add_const(f, idx_v)
+    if aff.valid {
+        scaled_v = aff.base_vreg
+        c_off = aff.off_k
+    }
+    if !is_u64_vreg(f, scaled_v) { return false }
+    let sdi = f.vreg_def_inst[usize.from(scaled_v)]
+    if (sdi == lir.INVALID_INST) or (f.inst_dead[usize.from(sdi)] != 0u8) { return false }
+    let sd = usize.from(sdi)
+    let sop = f.inst_op[sd]
+    var k_v = lir.INVALID_VREG
+    var stride: u64 = 0u64
+    if sop == lir.LI_SHL {
+        let (sc, sh) = match_u64_const_masked(f, f.inst_src1[sd])
+        if sc and (sh >= 1u64) and (sh <= 16u64) {
+            k_v = f.inst_src0[sd]
+            stride = 1u64 << sh
+        }
+    } else if (sop == lir.LI_MUL) or (sop == lir.LI_WRAP_MUL) {
+        let (c1, v1) = match_u64_const_masked(f, f.inst_src1[sd])
+        let (c0, v0) = match_u64_const_masked(f, f.inst_src0[sd])
+        if c1 and (v1 >= 2u64) and (v1 <= 65536u64) {
+            k_v = f.inst_src0[sd]
+            stride = v1
+        } else if c0 and (v0 >= 2u64) and (v0 <= 65536u64) {
+            k_v = f.inst_src1[sd]
+            stride = v0
+        }
+    }
+    if (k_v == lir.INVALID_VREG) or (stride < win) or (c_off > (stride - win)) { return false }
+    if !is_u64_vreg(f, k_v) { return false }
+    let fn_len = Vec.len(facts)
+    var b0_bounds = Vec.[u32].with_capacity(8usize)
+    for fi in 0usize..fn_len {
+        let ft = facts[fi]
+        if ft.base_vreg != k_v { continue }
+        let dv = ft.len_vreg
+        if !is_u64_vreg(f, dv) { continue }
+        let ddi = f.vreg_def_inst[usize.from(dv)]
+        if (ddi == lir.INVALID_INST) or (f.inst_dead[usize.from(ddi)] != 0u8) { continue }
+        let dd = usize.from(ddi)
+        let dop = f.inst_op[dd]
+        var b0 = lir.INVALID_VREG
+        if (dop == lir.LI_DIV) or (dop == lir.LI_DIV_OR) {
+            let (dc, dval) = match_u64_const_masked(f, f.inst_src1[dd])
+            if dc and (dval == stride) {
+                b0 = f.inst_src0[dd]
+            }
+        } else if dop == lir.LI_SHR {
+            let (sc, sh) = match_u64_const_masked(f, f.inst_src1[dd])
+            if sc and (sh >= 1u64) and (sh <= 16u64) and ((1u64 << sh) == stride) {
+                b0 = f.inst_src0[dd]
+            }
+        }
+        if b0 != lir.INVALID_VREG {
+            Vec.clear(inout b0_bounds)
+            collect_upper_bounds_u64(f, gefacts, b0, 0u32, inout b0_bounds)
+            if vec_contains_u32(b0_bounds, len_v) {
+                return true
+            }
+        }
+    }
+    false
 }
 
 @flat
@@ -2346,30 +2845,52 @@ fn bce_visit_block(
                 }
                 if eff_cc != 0xFFu8 {
                     if (!is_sgn) and (eff_cc == lir.CMP_LT) {
-                        push_bce_lt_facts(f, blk, lhs, rhs, inout facts)
+                        push_bce_lt_facts(f, cfg, gefacts, blk, lhs, rhs, inout facts)
                         Vec.push(inout gefacts, GeFact.{ lhs_vreg: rhs, rhs_vreg: lhs })
                         let (rc_u, rv_u) = match_u64_const_masked(f, rhs)
                         if rc_u and (rv_u > 0u64) {
                             Vec.push(inout ubfacts, UbFact.{ vreg: lhs, excl_ub: rv_u })
+                        } else {
+                            let (rub_ok, rub) = vreg_unsigned_excl_ub(f, ubfacts, rhs, 0u32)
+                            if rub_ok and (rub > 1u64) {
+                                Vec.push(inout ubfacts, UbFact.{ vreg: lhs, excl_ub: rub - 1u64 })
+                            }
                         }
                     } else if (!is_sgn) and (eff_cc == lir.CMP_LE) {
+                        push_bce_le_facts(f, gefacts, blk, lhs, rhs, inout facts)
                         Vec.push(inout gefacts, GeFact.{ lhs_vreg: rhs, rhs_vreg: lhs })
                         let (rc_u, rv_u) = match_u64_const_masked(f, rhs)
                         if rc_u and (rv_u < 0xFFFF_FFFF_FFFF_FFFFu64) {
                             Vec.push(inout ubfacts, UbFact.{ vreg: lhs, excl_ub: rv_u + 1u64 })
+                        } else {
+                            let (rub_ok, rub) = vreg_unsigned_excl_ub(f, ubfacts, rhs, 0u32)
+                            if rub_ok and (rub > 0u64) {
+                                Vec.push(inout ubfacts, UbFact.{ vreg: lhs, excl_ub: rub })
+                            }
                         }
                     } else if (!is_sgn) and (eff_cc == lir.CMP_GT) {
-                        push_bce_lt_facts(f, blk, rhs, lhs, inout facts)
+                        push_bce_lt_facts(f, cfg, gefacts, blk, rhs, lhs, inout facts)
                         Vec.push(inout gefacts, GeFact.{ lhs_vreg: lhs, rhs_vreg: rhs })
                         let (lc_u, lv_u) = match_u64_const_masked(f, lhs)
                         if lc_u and (lv_u > 0u64) {
                             Vec.push(inout ubfacts, UbFact.{ vreg: rhs, excl_ub: lv_u })
+                        } else {
+                            let (lub_ok, lub) = vreg_unsigned_excl_ub(f, ubfacts, lhs, 0u32)
+                            if lub_ok and (lub > 1u64) {
+                                Vec.push(inout ubfacts, UbFact.{ vreg: rhs, excl_ub: lub - 1u64 })
+                            }
                         }
                     } else if (!is_sgn) and (eff_cc == lir.CMP_GE) {
+                        push_bce_le_facts(f, gefacts, blk, rhs, lhs, inout facts)
                         Vec.push(inout gefacts, GeFact.{ lhs_vreg: lhs, rhs_vreg: rhs })
                         let (lc_u, lv_u) = match_u64_const_masked(f, lhs)
                         if lc_u and (lv_u < 0xFFFF_FFFF_FFFF_FFFFu64) {
                             Vec.push(inout ubfacts, UbFact.{ vreg: rhs, excl_ub: lv_u + 1u64 })
+                        } else {
+                            let (lub_ok, lub) = vreg_unsigned_excl_ub(f, ubfacts, lhs, 0u32)
+                            if lub_ok and (lub > 0u64) {
+                                Vec.push(inout ubfacts, UbFact.{ vreg: rhs, excl_ub: lub })
+                            }
                         }
                     }
                     let (rhs_c, rhs_v) = match_i64_const(f, rhs)
@@ -2423,10 +2944,31 @@ fn bce_visit_block(
             let len_v = f.inst_src1[ci]
             let win = f.inst_imm[ci]
             if win != 0u64 {
-                // Window bounds check verifies (len >= win) and (idx <= len - win).
-                var covered_win = false
+                // Window bounds check verifies (len >= win) and (idx <= len - win), matching idx + (win - 1) < len.
+                let need_off = win - 1u64
+                var covered_win = bce_facts_cover(facts, len_v, idx_v, need_off)
+                var cov_aff_add = lir.INVALID_INST
+                var cov_aff_base = lir.INVALID_VREG
+                var cov_aff_off: u64 = 0u64
+                if !covered_win {
+                    let aff = match_add_or_wrap_add_const(f, idx_v)
+                    if aff.valid and (aff.off_k <= (0xFFFF_FFFF_FFFF_FFFFu64 - need_off)) {
+                        let total_off = aff.off_k + need_off
+                        if bce_facts_cover(facts, len_v, aff.base_vreg, total_off) {
+                            covered_win = true
+                            cov_aff_add = aff.add_inst
+                            cov_aff_base = aff.base_vreg
+                            cov_aff_off = total_off
+                        }
+                    }
+                }
+                if !covered_win {
+                    if check_scaled_chunk_window_bce(f, gefacts, facts, idx_v, len_v, win) {
+                        covered_win = true
+                    }
+                }
                 let (lc_ok, lv_u) = match_u64_const_masked(f, len_v)
-                if lc_ok and (lv_u >= win) {
+                if (!covered_win) and lc_ok and (lv_u >= win) {
                     let (ub_ok, idx_ub) = vreg_unsigned_excl_ub(f, ubfacts, idx_v, 0u32)
                     if ub_ok and (idx_ub <= (lv_u - win + 1u64)) {
                         covered_win = true
@@ -2434,8 +2976,19 @@ fn bce_visit_block(
                 }
                 if covered_win {
                     lir.unlink_inst(inout f, cur)
+                    if (cov_aff_add != lir.INVALID_INST) and
+                        bce_facts_cover_dominating_inst(f, facts, len_v, cov_aff_base, cov_aff_off, cov_aff_add) {
+                        let ai_idx = usize.from(cov_aff_add)
+                        if (f.inst_flags[ai_idx] & lir.IFLAG_NO_TRAP) == 0u8 {
+                            f.inst_flags[ai_idx] = f.inst_flags[ai_idx] | lir.IFLAG_NO_TRAP
+                            let ab = f.inst_blk[ai_idx]
+                            if (ab != lir.INVALID_BLK) and (f.blk_loop_depth[usize.from(ab)] > 0u32) {
+                                loop_no_trap = true
+                            }
+                        }
+                    }
                 } else {
-                    Vec.push(inout facts, BceFact.{ len_vreg: len_v, base_vreg: idx_v, max_off: win - 1u64, est_blk: blk, est_inst: cur })
+                    Vec.push(inout facts, BceFact.{ len_vreg: len_v, base_vreg: idx_v, max_off: need_off, est_blk: blk, est_inst: cur })
                     if lc_ok and (lv_u >= win) {
                         Vec.push(inout ubfacts, UbFact.{ vreg: idx_v, excl_ub: lv_u - win + 1u64 })
                     }
@@ -2684,15 +3237,26 @@ fn bce_visit_block(
             } else {
                 let dst = f.inst_dst[ci]
                 if (dst != lir.INVALID_VREG) and (f.vreg_signed[usize.from(dst)] == 0u8) {
-                    let mw = max_u64_for_width(f.vreg_width[usize.from(dst)])
-                    let (ok0, u0) = vreg_unsigned_excl_ub(f, ubfacts, s0, 0u32)
-                    let (ok1, u1) = vreg_unsigned_excl_ub(f, ubfacts, s1, 0u32)
-                    if ok0 and ok1 and (u0 > 0u64) and (u1 > 0u64) {
-                        let m0 = u0 - 1u64
-                        let m1 = u1 - 1u64
-                        if (m1 <= mw) and (m0 <= (mw - m1)) {
-                            f.inst_flags[ci] = f.inst_flags[ci] | lir.IFLAG_NO_TRAP
+                    var safe_u_add = false
+                    if (f.vreg_width[usize.from(dst)] == 64u8) and
+                        ((c1 and (v1 >= 1i64) and is_u64_vreg(f, s0) and bce_facts_cover_any_len(facts, s0, u64.from(v1 - 1i64))) or
+                            (c0 and (v0 >= 1i64) and is_u64_vreg(f, s1) and bce_facts_cover_any_len(facts, s1, u64.from(v0 - 1i64)))) {
+                        safe_u_add = true
+                    }
+                    if !safe_u_add {
+                        let mw = max_u64_for_width(f.vreg_width[usize.from(dst)])
+                        let (ok0, u0) = vreg_unsigned_excl_ub(f, ubfacts, s0, 0u32)
+                        let (ok1, u1) = vreg_unsigned_excl_ub(f, ubfacts, s1, 0u32)
+                        if ok0 and ok1 and (u0 > 0u64) and (u1 > 0u64) {
+                            let m0 = u0 - 1u64
+                            let m1 = u1 - 1u64
+                            if (m1 <= mw) and (m0 <= (mw - m1)) {
+                                safe_u_add = true
+                            }
                         }
+                    }
+                    if safe_u_add {
+                        f.inst_flags[ci] = f.inst_flags[ci] | lir.IFLAG_NO_TRAP
                     }
                 }
             }
@@ -3625,15 +4189,17 @@ pub fn promote_local_stack_slots(inout f: lir.LirFunc, in cfg: CfgDomInfo) needs
                     if b_depth > alloc_max_depth[ai] { alloc_max_depth[ai] = b_depth }
                     let ew = f.inst_aux[ci] & 0xFFu32
                     let disp = f.inst_imm[ci]
-                    let ew_ok = (ew == 1u32) or (ew == 2u32) or (ew == 4u32) or (ew == 8u32) or (ew == 16u32)
+                    let ew_ok = (ew == 1u32) or (ew == 2u32) or (ew == 4u32) or (ew == 8u32) or (ew == 16u32) or (ew == 32u32)
                     if (!ew_ok) or (disp > alloc_sz) or ((base_off + disp + u64.from(ew)) > alloc_sz) {
                         alloc_ok[ai] = 0u8
                     } else {
                         let di = usize.from(dst)
                         let dw = f.vreg_width[di]
-                        let w_match = (dw == u8.trunc(ew * 8u32)) or ((ew == 1u32) and (dw == 1u8))
+                        let w_match = ((ew == 32u32) and (dw == lir.VWIDTH_256)) or
+                            ((ew <= 16u32) and (dw == u8.trunc(ew * 8u32))) or
+                            ((ew == 1u32) and (dw == 1u8))
                         let sgn = if (f.inst_flags[ci] & lir.IFLAG_SIGNED) != 0u8 { 1u8 } else { 0u8 }
-                        if (!w_match) or ((ew == 16u32) and (f.vreg_class[di] != lir.VCLASS_XMM)) or
+                        if (!w_match) or (((ew == 16u32) or (ew == 32u32)) and (f.vreg_class[di] != lir.VCLASS_XMM)) or
                             ((f.vreg_class[di] == lir.VCLASS_GP) and (f.vreg_signed[di] != sgn)) {
                             alloc_ok[ai] = 0u8
                         } else {
@@ -3658,14 +4224,16 @@ pub fn promote_local_stack_slots(inout f: lir.LirFunc, in cfg: CfgDomInfo) needs
                     if b_depth > alloc_max_depth[ai] { alloc_max_depth[ai] = b_depth }
                     let ew = f.inst_aux[ci] & 0xFFu32
                     let disp = f.inst_imm[ci]
-                    let ew_ok = (ew == 1u32) or (ew == 2u32) or (ew == 4u32) or (ew == 8u32) or (ew == 16u32)
+                    let ew_ok = (ew == 1u32) or (ew == 2u32) or (ew == 4u32) or (ew == 8u32) or (ew == 16u32) or (ew == 32u32)
                     if (!ew_ok) or (disp > alloc_sz) or ((base_off + disp + u64.from(ew)) > alloc_sz) or (s1 == lir.INVALID_VREG) {
                         alloc_ok[ai] = 0u8
                     } else {
                         let vi = usize.from(s1)
                         let vw = f.vreg_width[vi]
-                        let w_match = (vw == u8.trunc(ew * 8u32)) or ((ew == 1u32) and (vw == 1u8))
-                        if (!w_match) or ((ew == 16u32) and (f.vreg_class[vi] != lir.VCLASS_XMM)) {
+                        let w_match = ((ew == 32u32) and (vw == lir.VWIDTH_256)) or
+                            ((ew <= 16u32) and (vw == u8.trunc(ew * 8u32))) or
+                            ((ew == 1u32) and (vw == 1u8))
+                        if (!w_match) or (((ew == 16u32) or (ew == 32u32)) and (f.vreg_class[vi] != lir.VCLASS_XMM)) {
                             alloc_ok[ai] = 0u8
                         } else {
                             find_or_add_promoted_field(
@@ -3826,7 +4394,7 @@ pub fn promote_local_stack_slots(inout f: lir.LirFunc, in cfg: CfgDomInfo) needs
         let vs = final_fields[fi].vsigned != 0u8
         let zv = lir.new_vreg(inout f, vc, bw, vs)
         let zop = if vc == lir.VCLASS_XMM {
-            if bw == 128u8 {
+            if (bw == 128u8) or (bw == lir.VWIDTH_256) {
                 lir.LI_SIMD_SPLAT
             } else if bw == 32u8 {
                 lir.LI_CONST_F32
