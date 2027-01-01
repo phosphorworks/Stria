@@ -5792,6 +5792,42 @@ fn emit_copy_flat_agg_leaves(
     }
 }
 
+fn agg_prefers_simd_copy_v(in tp: types.TypePool, ty: u32, depth: u32) -> bool needs Alloc {
+    if depth >= 6u32 { return false }
+    let u = emit_native_model.unwrap_distinct(tp, ty)
+    let k = types.kind_of(tp, u)
+    if k == types.TK_SIMD_VEC {
+        return emit_native_model.type_size(tp, u) >= 16u64
+    }
+    if k == types.TK_ARRAY {
+        let sz = emit_native_model.type_size(tp, u)
+        if sz < 16u64 { return false }
+        let ety = emit_native_model.unwrap_distinct(tp, tp.arrays[usize.from(types.payload_of(tp, u))].elem)
+        return is_lir_scalar(tp, ety) or agg_prefers_simd_copy_v(tp, ety, depth + 1u32)
+    }
+    if k == types.TK_STRUCT {
+        let sp = usize.from(types.payload_of(tp, u))
+        let fc = Vec.len(tp.structs[sp].fields)
+        for fi in 0usize..fc {
+            if agg_prefers_simd_copy_v(tp, tp.structs[sp].fields[fi].ty, depth + 1u32) {
+                return true
+            }
+        }
+        return false
+    }
+    if k == types.TK_TUPLE {
+        let p = usize.from(types.payload_of(tp, u))
+        let nc = Vec.len(tp.tuples[p].elems)
+        for ti in 0usize..nc {
+            if agg_prefers_simd_copy_v(tp, tp.tuples[p].elems[ti], depth + 1u32) {
+                return true
+            }
+        }
+        return false
+    }
+    false
+}
+
 // Stores any lowered LIR value (scalar, pair, or aggregate pointer) into [dst_ptr + dst_off].
 fn emit_store_val_to_mem(
     inout f: lir.LirFunc,
@@ -5843,7 +5879,8 @@ fn emit_store_val_to_mem(
     let sz = emit_native_model.type_size(tp, u)
     if sz > 0u64 {
         let dp = emit_ptr_add_const(inout f, blk, dst_ptr, dst_off)
-        let _ = lir.append_inst(inout f, blk, lir.LI_MEMCPY, lir.INVALID_VREG, dp, v0, lir.INVALID_VREG, sz, 0u32, 0u8)
+        let copy_fl: u8 = if (sz >= 16u64) and agg_prefers_simd_copy_v(tp, u, 0u32) { lir.IFLAG_SIMD_COPY } else { 0u8 }
+        let _ = lir.append_inst(inout f, blk, lir.LI_MEMCPY, lir.INVALID_VREG, dp, v0, lir.INVALID_VREG, sz, 0u32, copy_fl)
     }
 }
 
@@ -7908,14 +7945,189 @@ fn region_tree_uses_node(in g: rvsdg.RvsdgGraph, reg: u32, target: u32) -> bool 
     false
 }
 
-// Returns true when every use of target in reg reads values before any memory mutation.
-fn can_borrow_live_sub_ptr(in g: rvsdg.RvsdgGraph, in sr: sema.SemaResult, reg: u32, target: u32, depth: u32) -> bool needs Alloc {
+// Returns true when node traces back to immutable rodata or a non-mutable function parameter with no interior mutability.
+fn is_ro_param_rooted(in g: rvsdg.RvsdgGraph, in sr: sema.SemaResult, node: u32, depth: u32) -> bool {
+    if (node == rvsdg.INVALID_NODE) or (depth >= 8u32) { return false }
+    let ni = usize.from(node)
+    let ty = emit_native_model.unwrap_distinct(sr.types, g.node_types[ni])
+    if types.is_interior_mut(sr.types, ty) { return false }
+    let op = g.node_ops[ni]
+    if op == rvsdg.OP_CONST_ADDR { return true }
+    if op == rvsdg.OP_REGION_ARG {
+        let reg = g.node_regions[ni]
+        if (reg == rvsdg.INVALID_REGION) or (g.region_parents[usize.from(reg)] != rvsdg.INVALID_REGION) {
+            return false
+        }
+        let k = types.kind_of(sr.types, ty)
+        if k == types.TK_STR { return true }
+        if k == types.TK_VIEW_SLICE {
+            return !sr.types.view_slices[usize.from(types.payload_of(sr.types, ty))].is_mut
+        }
+        let lid = g.node_aux[ni]
+        if (lid != 0u32) and (usize.from(lid) < sema.local_count(sr)) {
+            let linfo = sema.local_at(sr, usize.from(lid))
+            if (!linfo.is_mut) and emit_native_model.is_aggregate(sr.types, ty) {
+                return true
+            }
+        }
+        return false
+    }
+    let is_ = usize.from(g.node_input_start[ni])
+    let ic = g.node_input_count[ni]
+    if ((op == rvsdg.OP_FIELD_PROJ) or (op == rvsdg.OP_TUPLE_PROJ) or (op == rvsdg.OP_ENUM_PAYLOAD) or
+        (op == rvsdg.OP_SLICE_FROM_ARRAY)) and (ic >= 1u32) {
+        return is_ro_param_rooted(g, sr, g.input_pool[is_], depth + 1u32)
+    }
+    if ((op == rvsdg.OP_INDEX_LOAD) or (op == rvsdg.OP_SLICE_SUB)) and (ic >= 2u32) {
+        return is_ro_param_rooted(g, sr, g.input_pool[is_ + 1usize], depth + 1u32)
+    }
+    false
+}
+
+fn is_non_aliasing_write_for_ro_param(op: u16) -> bool {
+    (op == rvsdg.OP_LOCAL_STORE) or (op == rvsdg.OP_INDEX_STORE) or (op == rvsdg.OP_SIMD_STORE) or
+        (op == rvsdg.OP_SLICE_OP) or (op == rvsdg.OP_FMT_CALL) or
+        (op == rvsdg.OP_VEC_PUSH) or (op == rvsdg.OP_VEC_POP) or (op == rvsdg.OP_VEC_RESERVE) or
+        (op == rvsdg.OP_VEC_CLEAR) or (op == rvsdg.OP_VEC_TRUNCATE) or (op == rvsdg.OP_VEC_RESIZE) or
+        (op == rvsdg.OP_VEC_EXTEND_SLICE) or (op == rvsdg.OP_VEC_INSERT) or (op == rvsdg.OP_VEC_REMOVE) or
+        (op == rvsdg.OP_STRING_PUSH_STR) or (op == rvsdg.OP_STRING_PUSH_CHAR) or
+        (op == rvsdg.OP_STRING_CLEAR) or (op == rvsdg.OP_STRING_RESERVE)
+}
+
+fn is_ro_slice_type(in tp: types.TypePool, ty: u32) -> bool {
+    let u = emit_native_model.unwrap_distinct(tp, ty)
+    let k = types.kind_of(tp, u)
+    if k == types.TK_STR { return true }
+    if k == types.TK_VIEW_SLICE {
+        return !tp.view_slices[usize.from(types.payload_of(tp, u))].is_mut
+    }
+    false
+}
+
+// Returns true when every use of a read-only slice node performs a non-escaping read before any aliasing write.
+fn can_borrow_ro_slice_node(
+    in g: rvsdg.RvsdgGraph,
+    in sr: sema.SemaResult,
+    reg: u32,
+    target: u32,
+    ro_rooted: bool,
+    depth: u32,
+) -> bool needs Alloc {
     if depth >= 8u32 { return false }
     let ri = usize.from(reg)
     let rs = usize.from(g.region_result_start[ri])
     let rc = usize.from(g.region_result_count[ri])
     for k in 0usize..rc {
         if g.port_pool[rs + k] == target { return false }
+    }
+    var saw_write = false
+    var cur = g.node_next_in_region[usize.from(target)]
+    loop {
+        if cur == rvsdg.INVALID_NODE { break }
+        let ci = usize.from(cur)
+        let op = g.node_ops[ci]
+        let is_ = usize.from(g.node_input_start[ci])
+        let ic = usize.from(g.node_input_count[ci])
+        var used = false
+        for k in 0usize..ic {
+            if g.input_pool[is_ + k] == target {
+                used = true
+                break
+            }
+        }
+        if (op == rvsdg.OP_GAMMA) or (op == rvsdg.OP_SWITCH) or (op == rvsdg.OP_WEAK_LOCK) {
+            if used { return false }
+            let greg = g.node_aux[ci]
+            let ss = usize.from(g.region_sub_start[usize.from(greg)])
+            let sc = usize.from(g.region_sub_count[usize.from(greg)])
+            for k in 0usize..sc {
+                if region_tree_uses_node(g, g.subregion_pool[ss + k], target) { return false }
+            }
+            saw_write = true
+            cur = g.node_next_in_region[ci]
+            continue
+        }
+        if (op == rvsdg.OP_THETA) or (op == rvsdg.OP_CATCH) or (op == rvsdg.OP_SCOPE) or
+            (op == rvsdg.OP_DEFER) or (op == rvsdg.OP_ERRDEFER) or (op == rvsdg.OP_WITH_ALLOC) or
+            (op == rvsdg.OP_WITH_SCRATCH) or (op == rvsdg.OP_WITH_CAP) or (op == rvsdg.OP_ARC_WITH) or
+            (op == rvsdg.OP_PAR_SCOPE) or (op == rvsdg.OP_TABLE_EACH) {
+            if used or ((g.node_aux[ci] != rvsdg.INVALID_REGION) and region_tree_uses_node(g, g.node_aux[ci], target)) { return false }
+            saw_write = true
+            cur = g.node_next_in_region[ci]
+            continue
+        }
+        if used {
+            if saw_write { return false }
+            if (op == rvsdg.OP_SLICE_LEN) or (op == rvsdg.OP_EQ) or (op == rvsdg.OP_NE) {
+                // Immediate scalar read completes before any subsequent write.
+            } else if op == rvsdg.OP_SIMD_LOAD {
+                if (ic < 2usize) or (g.input_pool[is_ + 1usize] != target) { return false }
+                if (ic >= 3usize) and (g.input_pool[is_ + 2usize] == target) { return false }
+            } else if op == rvsdg.OP_INDEX_LOAD {
+                if (ic < 2usize) or (g.input_pool[is_ + 1usize] != target) { return false }
+                if (ic >= 3usize) and (g.input_pool[is_ + 2usize] == target) { return false }
+                let u_cur = emit_native_model.unwrap_distinct(sr.types, g.node_types[ci])
+                if !is_lir_scalar(sr.types, u_cur) { return false }
+            } else if op == rvsdg.OP_SLICE_SUB {
+                if (ic < 2usize) or (g.input_pool[is_ + 1usize] != target) { return false }
+                if !is_ro_slice_type(sr.types, g.node_types[ci]) { return false }
+                if !can_borrow_ro_slice_node(g, sr, reg, cur, ro_rooted, depth + 1u32) { return false }
+            } else {
+                return false
+            }
+        }
+        if (op == rvsdg.OP_LOCAL_STORE) or (op == rvsdg.OP_INDEX_STORE) or (op == rvsdg.OP_CALL) or
+            (op == rvsdg.OP_TRY) or (op == rvsdg.OP_VEC_PUSH) or (op == rvsdg.OP_VEC_AS_MUT_SLICE) or
+            (op == rvsdg.OP_VEC_RESERVE) or (op == rvsdg.OP_VEC_CLEAR) or (op == rvsdg.OP_VEC_TRUNCATE) or
+            (op == rvsdg.OP_VEC_POP) or (op == rvsdg.OP_STRING_PUSH_STR) or (op == rvsdg.OP_STRING_PUSH_CHAR) or
+            (op == rvsdg.OP_STRING_CLEAR) or (op == rvsdg.OP_STRING_RESERVE) or
+            (op == rvsdg.OP_MOVE_LOCAL) or (op == rvsdg.OP_DROP_VALUE) or
+            (op == rvsdg.OP_VEC_RESIZE) or (op == rvsdg.OP_VEC_EXTEND_SLICE) or (op == rvsdg.OP_VEC_INSERT) or
+            (op == rvsdg.OP_VEC_REMOVE) or (op == rvsdg.OP_FMT_CALL) or (op == rvsdg.OP_BUMP_ARENA_RESET) or
+            (op == rvsdg.OP_TABLE_CLEAR) or (op == rvsdg.OP_TABLE_RESERVE) or (op == rvsdg.OP_TABLE_INSERT) or
+            (op == rvsdg.OP_INDEX_REF) or (op == rvsdg.OP_SLICE_OP) or (op == rvsdg.OP_CONT_EXT_OP) or
+            (op == rvsdg.OP_MEM_OP) or (op == rvsdg.OP_SYS_SYSCALL) or (op == rvsdg.OP_SYS_OP) or
+            (op == rvsdg.OP_IO_PRINT) or (op == rvsdg.OP_SIMD_STORE) or
+            (op == rvsdg.OP_TABLE_REMOVE) or (op == rvsdg.OP_ATOMIC_OP) or
+            (op == rvsdg.OP_SYS_ATOMIC_OP) or (op == rvsdg.OP_ARC_OP) or
+            (op == rvsdg.OP_LAMBDA) or (op == rvsdg.OP_CLOSURE_CALL) or (op == rvsdg.OP_CAP_CALL) or
+            (op == rvsdg.OP_RNG_OP) or (op == rvsdg.OP_CPTR_OP) or (op == rvsdg.OP_CFN_OP) or
+            (op == rvsdg.OP_CSTR_OP) or (op == rvsdg.OP_CABI_CALL) or
+            (op == rvsdg.OP_CONC_OP) or (op == rvsdg.OP_KERNEL_DISPATCH_CPU) {
+            if !(ro_rooted and is_non_aliasing_write_for_ro_param(op)) {
+                saw_write = true
+            }
+        }
+        cur = g.node_next_in_region[ci]
+    }
+    true
+}
+
+// Returns true when ast_id initializes a let binding tracked for capture or debug lowering.
+fn node_has_let_init_ast(in lo: Lowerer, ast_id: u32) -> bool {
+    if (ast_id == ast.INVALID_NODE) or (Vec.len(lo.let_init_ast) == 0usize) {
+        return false
+    }
+    let ln = Vec.len(lo.let_init_ast)
+    for lk in 0usize..ln {
+        if lo.let_init_ast[lk] == ast_id { return true }
+    }
+    false
+}
+
+// Returns true when every use of target in reg reads values before any aliasing memory mutation.
+fn can_borrow_live_sub_ptr(in lo: Lowerer, in g: rvsdg.RvsdgGraph, in sr: sema.SemaResult, reg: u32, target: u32, depth: u32) -> bool needs Alloc {
+    if depth >= 8u32 { return false }
+    let ri = usize.from(reg)
+    let rs = usize.from(g.region_result_start[ri])
+    let rc = usize.from(g.region_result_count[ri])
+    for k in 0usize..rc {
+        if g.port_pool[rs + k] == target { return false }
+    }
+    let ro_rooted = is_ro_param_rooted(g, sr, target, 0u32)
+    let ti = usize.from(target)
+    if (!ro_rooted) and (ti < Vec.len(g.node_ast_ids)) and node_has_let_init_ast(lo, g.node_ast_ids[ti]) {
+        return false
     }
     var saw_write = false
     var cur = g.node_next_in_region[usize.from(target)]
@@ -7963,6 +8175,13 @@ fn can_borrow_live_sub_ptr(in g: rvsdg.RvsdgGraph, in sr: sema.SemaResult, reg: 
                 (op == rvsdg.OP_EQ) or (op == rvsdg.OP_NE)
             if is_imm_read {
                 // Immediate scalar or slice read completes before any subsequent write.
+            } else if op == rvsdg.OP_SIMD_LOAD {
+                if (ic < 2usize) or (g.input_pool[is_ + 1usize] != target) { return false }
+                if (ic >= 3usize) and (g.input_pool[is_ + 2usize] == target) { return false }
+            } else if (op == rvsdg.OP_BITCAST) and (ic == 1usize) and is_lir_scalar(sr.types, g.node_types[ci]) {
+                // Immediate scalar or SIMD register bitcast loads directly from the borrowed address.
+            } else if (op == rvsdg.OP_SLICE_FROM_ARRAY) and (ic == 1usize) and is_ro_slice_type(sr.types, g.node_types[ci]) {
+                if !can_borrow_ro_slice_node(g, sr, reg, cur, ro_rooted, depth + 1u32) { return false }
             } else if op == rvsdg.OP_INDEX_LOAD {
                 if (ic < 2usize) or (g.input_pool[is_ + 1usize] != target) { return false }
                 if (ic >= 3usize) and (g.input_pool[is_ + 2usize] == target) { return false }
@@ -7971,7 +8190,7 @@ fn can_borrow_live_sub_ptr(in g: rvsdg.RvsdgGraph, in sr: sema.SemaResult, reg: 
                     let may_keep_without_borrow = (g.node_ops[usize.from(target)] == rvsdg.OP_CONST_ADDR) or
                         types.needs_drop(sr.types, u_cur) or types.is_interior_mut(sr.types, u_cur) or
                         is_used_as_index_store_base(g, reg, cur, 0u32)
-                    if may_keep_without_borrow and (!can_borrow_live_sub_ptr(g, sr, reg, cur, depth + 1u32)) { return false }
+                    if may_keep_without_borrow and (!can_borrow_live_sub_ptr(lo, g, sr, reg, cur, depth + 1u32)) { return false }
                 }
             } else if (op == rvsdg.OP_FIELD_PROJ) or (op == rvsdg.OP_TUPLE_PROJ) or (op == rvsdg.OP_ENUM_PAYLOAD) {
                 if (ic < 1usize) or (g.input_pool[is_] != target) { return false }
@@ -7983,7 +8202,7 @@ fn can_borrow_live_sub_ptr(in g: rvsdg.RvsdgGraph, in sr: sema.SemaResult, reg: 
                         (top == rvsdg.OP_CALL) or (top == rvsdg.OP_TRY) or (top == rvsdg.OP_CATCH) or
                         types.needs_drop(sr.types, u_cur) or types.is_interior_mut(sr.types, u_cur) or
                         is_used_as_index_store_base(g, reg, cur, 0u32)
-                    if may_keep_without_borrow and (!can_borrow_live_sub_ptr(g, sr, reg, cur, depth + 1u32)) { return false }
+                    if may_keep_without_borrow and (!can_borrow_live_sub_ptr(lo, g, sr, reg, cur, depth + 1u32)) { return false }
                 }
             } else if (op == rvsdg.OP_LOCAL_STORE) and (ic >= 2usize) and (g.input_pool[is_ + 1usize] == target) {
                 // Copying into another local consumes target immediately before saw_write becomes true.
@@ -8027,11 +8246,76 @@ fn can_borrow_live_sub_ptr(in g: rvsdg.RvsdgGraph, in sr: sema.SemaResult, reg: 
             (op == rvsdg.OP_RNG_OP) or (op == rvsdg.OP_CPTR_OP) or (op == rvsdg.OP_CFN_OP) or
             (op == rvsdg.OP_CSTR_OP) or (op == rvsdg.OP_CABI_CALL) or
             (op == rvsdg.OP_CONC_OP) or (op == rvsdg.OP_KERNEL_DISPATCH_CPU) {
-            saw_write = true
+            if !(ro_rooted and is_non_aliasing_write_for_ro_param(op)) {
+                saw_write = true
+            }
         }
         cur = g.node_next_in_region[ci]
     }
     true
+}
+
+// Returns true when cur is a 2x64-bit OP_ARRAY_CONSTRUCT consumed solely by a 128-bit SIMD OP_BITCAST in reg.
+fn is_single_use_simd128_bitcast_pair_array(
+    in lo: Lowerer,
+    in g: rvsdg.RvsdgGraph,
+    in tp: types.TypePool,
+    reg: u32,
+    target: u32,
+) -> bool needs Alloc {
+    let ti = usize.from(target)
+    if (g.node_ops[ti] != rvsdg.OP_ARRAY_CONSTRUCT) or (g.node_input_count[ti] != 2u32) {
+        return false
+    }
+    if (ti < Vec.len(g.node_ast_ids)) and node_has_let_init_ast(lo, g.node_ast_ids[ti]) {
+        return false
+    }
+    let u_ty = emit_native_model.unwrap_distinct(tp, g.node_types[ti])
+    if types.kind_of(tp, u_ty) != types.TK_ARRAY { return false }
+    let ai = usize.from(types.payload_of(tp, u_ty))
+    if tp.arrays[ai].length != 2u64 { return false }
+    let ety = emit_native_model.unwrap_distinct(tp, tp.arrays[ai].elem)
+    if (!is_lir_scalar(tp, ety)) or is_lir_simd_vec(tp, ety) or (emit_native_model.type_size(tp, ety) != 8u64) {
+        return false
+    }
+    let ri = usize.from(reg)
+    let rs = usize.from(g.region_result_start[ri])
+    let rc = usize.from(g.region_result_count[ri])
+    for k in 0usize..rc {
+        if g.port_pool[rs + k] == target { return false }
+    }
+    var use_cnt: u32 = 0u32
+    var cur = g.node_next_in_region[ti]
+    loop {
+        if cur == rvsdg.INVALID_NODE { break }
+        let ci = usize.from(cur)
+        let op = g.node_ops[ci]
+        let is_ = usize.from(g.node_input_start[ci])
+        let ic = usize.from(g.node_input_count[ci])
+        for k in 0usize..ic {
+            if g.input_pool[is_ + k] == target {
+                if (op != rvsdg.OP_BITCAST) or (ic != 1usize) or (!is_lir_simd_128(tp, g.node_types[ci])) {
+                    return false
+                }
+                use_cnt = use_cnt + 1u32
+            }
+        }
+        if (op == rvsdg.OP_GAMMA) or (op == rvsdg.OP_SWITCH) or (op == rvsdg.OP_WEAK_LOCK) {
+            let greg = g.node_aux[ci]
+            let ss = usize.from(g.region_sub_start[usize.from(greg)])
+            let sc = usize.from(g.region_sub_count[usize.from(greg)])
+            for k in 0usize..sc {
+                if region_tree_uses_node(g, g.subregion_pool[ss + k], target) { return false }
+            }
+        } else if (op == rvsdg.OP_THETA) or (op == rvsdg.OP_CATCH) or (op == rvsdg.OP_SCOPE) or
+            (op == rvsdg.OP_DEFER) or (op == rvsdg.OP_ERRDEFER) or (op == rvsdg.OP_WITH_ALLOC) or
+            (op == rvsdg.OP_WITH_SCRATCH) or (op == rvsdg.OP_WITH_CAP) or (op == rvsdg.OP_ARC_WITH) or
+            (op == rvsdg.OP_PAR_SCOPE) or (op == rvsdg.OP_TABLE_EACH) {
+            if (g.node_aux[ci] != rvsdg.INVALID_REGION) and region_tree_uses_node(g, g.node_aux[ci], target) { return false }
+        }
+        cur = g.node_next_in_region[ci]
+    }
+    use_cnt == 1u32
 }
 
 // Returns true when target feeds an OP_INDEX_STORE base directly or via place projections.
@@ -10333,8 +10617,44 @@ fn lower_region(
                     (is_lir_simd_vec(sr.types, src_ty_u) == is_lir_simd_vec(sr.types, dst_ty_u)) and
                     (is_lir_simd_128(sr.types, src_ty_u) == is_lir_simd_128(sr.types, dst_ty_u))
                 if !fast_scalar_bc {
+                    // Pack 2x64-bit array literals directly into a 128-bit SIMD register with zero stack traffic.
+                    if is_lir_simd_128(sr.types, dst_ty_u) and
+                        (g.node_ops[usize.from(src_n)] == rvsdg.OP_ARRAY_CONSTRUCT) and
+                        (g.node_input_count[usize.from(src_n)] == 2u32) and
+                        (types.kind_of(sr.types, src_ty_u) == types.TK_ARRAY) {
+                        let a_ety = emit_native_model.unwrap_distinct(sr.types, sr.types.arrays[usize.from(types.payload_of(sr.types, src_ty_u))].elem)
+                        if is_lir_scalar(sr.types, a_ety) and (!is_lir_simd_vec(sr.types, a_ety)) and
+                            (emit_native_model.type_size(sr.types, a_ety) == 8u64) {
+                            let src_is = usize.from(g.node_input_start[usize.from(src_n)])
+                            let (_, ev0, _) = get_node_val(lo, g.input_pool[src_is])
+                            let (_, ev1, _) = get_node_val(lo, g.input_pool[src_is + 1usize])
+                            let is_f64 = types.is_float(sr.types, a_ety)
+                            let ec = if is_f64 { lir.SELEM_F64 } else { lir.SELEM_U64 }
+                            let ke = if is_f64 { lir.CARG_F64 } else { lir.CARG_GP }
+                            var evs: [u32; 2] = [ev0, ev1]
+                            var eks: [u8; 2] = [ke, ke]
+                            let cdi = lir.add_call_desc(inout f, ec, 0u8, Slice.as_view(evs), Slice.as_view(eks))
+                            let dst = lir.new_vreg(inout f, lir.VCLASS_XMM, 128u8, false)
+                            let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_SIMD_CONSTRUCT, dst, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, cdi, 0u8)
+                            set_node_val(inout lo, cur, VAL_SCALAR, dst, lir.INVALID_VREG)
+                            cur = g.node_next_in_region[ci]
+                            continue
+                        }
+                    }
                     let (sk, sv0, sv1) = get_node_val(lo, src_n)
-                    let sz = u32.trunc(emit_native_model.type_size(sr.types, dst_ty_u))
+                    let src_sz = emit_native_model.type_size(sr.types, src_ty_u)
+                    let dst_sz = emit_native_model.type_size(sr.types, dst_ty_u)
+                    // Load directly from an existing memory address without allocating a duplicate stack slot.
+                    if (sk == VAL_PTR) and is_lir_scalar(sr.types, dst_ty_u) and (src_sz == dst_sz) {
+                        let (dvc, dw, dsgn) = scalar_type_meta(sr.types, dst_ty_u)
+                        let d_fl = if dsgn { lir.IFLAG_SIGNED } else { 0u8 }
+                        let dst = lir.new_vreg(inout f, dvc, dw, dsgn)
+                        let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_LOAD, dst, sv0, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, lir.vreg_byte_size(dw), d_fl)
+                        set_node_val(inout lo, cur, VAL_SCALAR, dst, lir.INVALID_VREG)
+                        cur = g.node_next_in_region[ci]
+                        continue
+                    }
+                    let sz = u32.trunc(dst_sz)
                     let al_s = u32.trunc(emit_native_model.type_align(sr.types, src_ty_u))
                     let al_d = u32.trunc(emit_native_model.type_align(sr.types, dst_ty_u))
                     var al = if al_s > al_d { al_s } else { al_d }
@@ -13293,7 +13613,7 @@ fn lower_region(
                         (base_no_drop and ((bop == rvsdg.OP_STRUCT_CONSTRUCT) or (bop == rvsdg.OP_TUPLE_CONSTRUCT) or
                             (bop == rvsdg.OP_CALL) or (bop == rvsdg.OP_TRY) or (bop == rvsdg.OP_CATCH))) or
                         is_used_as_index_store_base(g, reg, cur, 0u32) or
-                        can_borrow_live_sub_ptr(g, sr, reg, cur, 0u32))
+                        can_borrow_live_sub_ptr(lo, g, sr, reg, cur, 0u32))
                     if keep_live_ptr {
                         set_node_val(inout lo, cur, VAL_PTR, field_ptr, lir.INVALID_VREG)
                     } else {
@@ -13437,7 +13757,7 @@ fn lower_region(
                 let keep_live_ptr = (!is_destr_drop) and (types.needs_drop(sr.types, u_ty) or
                     types.is_interior_mut(sr.types, u_ty) or
                     is_used_as_index_store_base(g, reg, cur, 0u32) or
-                    can_borrow_live_sub_ptr(g, sr, reg, cur, 0u32))
+                    can_borrow_live_sub_ptr(lo, g, sr, reg, cur, 0u32))
                 if keep_live_ptr {
                     set_node_val(inout lo, cur, VAL_PTR, pp, lir.INVALID_VREG)
                 } else {
@@ -13457,6 +13777,9 @@ fn lower_region(
             let has_drop = types.needs_drop(sr.types, u_ty)
             if (!has_drop) and can_direct_init_into_next_store(lo, g, reg, cur) {
                 lo.direct_init_node = cur
+            } else if (!has_drop) and is_single_use_simd128_bitcast_pair_array(lo, g, sr.types, reg, cur) {
+                // Sole consumer packs both 64-bit scalars directly into a 128-bit SIMD register.
+                set_node_val(inout lo, cur, VAL_NONE, lir.INVALID_VREG, lir.INVALID_VREG)
             } else {
                 let sz = u32.trunc(emit_native_model.type_size(sr.types, u_ty))
                 let al = u32.trunc(emit_native_model.type_align(sr.types, u_ty))
@@ -13505,7 +13828,7 @@ fn lower_region(
                     let keep_live_ptr = types.needs_drop(sr.types, lty) or
                         types.is_interior_mut(sr.types, lty) or
                         is_used_as_index_store_base(g, reg, cur, 0u32) or
-                        can_borrow_live_sub_ptr(g, sr, reg, cur, 0u32)
+                        can_borrow_live_sub_ptr(lo, g, sr, reg, cur, 0u32)
                     if keep_live_ptr {
                         set_node_val(inout lo, cur, VAL_PTR, sv0, lir.INVALID_VREG)
                     } else if is_two_scalar_pair_agg(sr.types, lty) {
@@ -13861,7 +14184,7 @@ fn lower_region(
                         types.needs_drop(sr.types, u_ety) or
                         types.is_interior_mut(sr.types, u_ety) or
                         is_used_as_index_store_base(g, reg, cur, 0u32) or
-                        can_borrow_live_sub_ptr(g, sr, reg, cur, 0u32)
+                        can_borrow_live_sub_ptr(lo, g, sr, reg, cur, 0u32)
                     if keep_live_ptr {
                         set_node_val(inout lo, cur, VAL_PTR, ep, lir.INVALID_VREG)
                     } else if is_two_scalar_pair_agg(sr.types, u_ety) {

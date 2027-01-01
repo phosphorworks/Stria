@@ -1689,6 +1689,11 @@ private:
 
     RvsdgNodeId tryLowerPlaceRef(RvsdgRegionId region, NodeId placeExpr)
     {
+        return tryLowerPlaceRefEx(region, placeExpr, false);
+    }
+
+    RvsdgNodeId tryLowerPlaceRefEx(RvsdgRegionId region, NodeId placeExpr, bool allowRo)
+    {
         if (!m_isKernel && placeExprContainsIndex(placeExpr)) {
             if (!isLowerablePlaceRef(placeExpr)) {
                 return kInvalidRvsdgNode;
@@ -1750,10 +1755,13 @@ private:
         if (lid < m_localSsa.size() && m_localSsa[lid] != kInvalidRvsdgNode) {
             return kInvalidRvsdgNode;
         }
-        if (lid >= m_sema.locals.size() || m_sema.locals[lid].isWorkgroup || !isMutLocal(lid)) {
+        const bool hasRoSlot = allowRo && lid < m_localAllocNode.size() && m_localAllocNode[lid] != kInvalidRvsdgNode;
+        if (lid >= m_sema.locals.size() || m_sema.locals[lid].isWorkgroup || (!isMutLocal(lid) && !hasRoSlot)) {
             return kInvalidRvsdgNode;
         }
-        (void)ensureLocalAlloc(lid, m_sema.locals[lid].type, m_ast.spans[cur], cur);
+        if (!hasRoSlot) {
+            (void)ensureLocalAlloc(lid, m_sema.locals[lid].type, m_ast.spans[cur], cur);
+        }
         std::reverse(fpRev.begin(), fpRev.end());
         uint32_t fpStart = 0U;
         const uint32_t fpCount = static_cast<uint32_t>(fpRev.size());
@@ -5639,8 +5647,9 @@ private:
             while (m_sema.types.kindOf(argTy) == TypeKind::Distinct) {
                 argTy = m_sema.types.distinctInfo(argTy).underlying;
             }
-            RvsdgNodeId aref =
-                (m_sema.types.kindOf(argTy) == TypeKind::Array) ? tryLowerPlaceRef(region, argExpr) : kInvalidRvsdgNode;
+            RvsdgNodeId aref = (m_sema.types.kindOf(argTy) == TypeKind::Array)
+                ? tryLowerPlaceRefEx(region, argExpr, tk == TargetKind::SliceAsView)
+                : kInvalidRvsdgNode;
             if (aref == kInvalidRvsdgNode) {
                 aref = lowerExpr(region, argExpr);
             }
