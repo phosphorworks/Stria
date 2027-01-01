@@ -1870,14 +1870,14 @@ private:
         return gNode;
     }
 
-    void bindPattern(RvsdgRegionId region, NodeId pat, RvsdgNodeId val)
+    void bindPattern(RvsdgRegionId region, NodeId pat, RvsdgNodeId val, bool isBorrow = false)
     {
         if (pat == kInvalidNode) {
             return;
         }
         const NodeKind pk = m_ast.kinds[pat];
         const TypeId valTy = m_graph.nodeTypes[val];
-        const bool valDrop = !m_isKernel && m_sema.types.needsDrop(valTy);
+        const bool valDrop = !m_isKernel && !isBorrow && m_sema.types.needsDrop(valTy);
         if (pk == NodeKind::PatternWild) {
             if (valDrop) {
                 m_state = m_graph.addNode(region, RvsdgOp::DropValue, kUnitType, m_ast.spans[pat], pat, {m_state, val});
@@ -1909,7 +1909,7 @@ private:
                 return;
             }
             if (m_ast.b[pat] == 1U) {
-                bindPattern(region, listItem(m_ast.a[pat], 0U), val);
+                bindPattern(region, listItem(m_ast.a[pat], 0U), val, isBorrow);
                 return;
             }
             std::vector<uint32_t> lids;
@@ -1939,7 +1939,7 @@ private:
                     const NodeId ep = listItem(s, i);
                     const RvsdgNodeId elemVal = m_graph.addNode(region, RvsdgOp::TupleProj, elems[i], m_ast.spans[ep],
                                                                 ep, {val}, 0, i, 0, projFl);
-                    bindPattern(region, ep, elemVal);
+                    bindPattern(region, ep, elemVal, isBorrow);
                 }
                 if (valDrop) {
                     m_state = m_graph.addNode(region, RvsdgOp::DropValue, kUnitType, m_ast.spans[pat], pat,
@@ -1967,7 +1967,7 @@ private:
                     const NodeId subPat = listItem(m_ast.a[pat], 0U);
                     const RvsdgNodeId pval = m_graph.addNode(region, RvsdgOp::EnumPayload, innerTy, m_ast.spans[subPat],
                                                              subPat, {val}, 0, 1U, 0U, projFl);
-                    bindPattern(region, subPat, pval);
+                    bindPattern(region, subPat, pval, isBorrow);
                     if (valDrop) {
                         m_state = m_graph.addNode(region, RvsdgOp::DropValue, kUnitType, m_ast.spans[pat], pat,
                                                   {m_state, val}, 0, 1U, 0, 0);
@@ -1992,7 +1992,7 @@ private:
                             const RvsdgNodeId pval =
                                 m_graph.addNode(region, RvsdgOp::EnumPayload, pays[i], m_ast.spans[subPat], subPat,
                                                 {val}, 0, vidx, i, projFl);
-                            bindPattern(region, subPat, pval);
+                            bindPattern(region, subPat, pval, isBorrow);
                         }
                         if (valDrop) {
                             for (uint32_t i = c; i < pays.size(); ++i) {
@@ -2026,7 +2026,7 @@ private:
                         seen[fidx] = 1;
                         const RvsdgNodeId fval = m_graph.addNode(region, RvsdgOp::FieldProj, fields[fidx].type,
                                                                  m_ast.spans[fp], fp, {val}, 0, fidx, 0, projFl);
-                        bindPattern(region, m_ast.a[fp], fval);
+                        bindPattern(region, m_ast.a[fp], fval, isBorrow);
                     }
                 }
                 if (valDrop) {
@@ -3658,7 +3658,7 @@ private:
 
     RvsdgNodeId lowerMatchArmPat(RvsdgRegionId region, NodeId matchId, NodeId arm, NodeId pat, NodeId guard,
                                  NodeId body, RvsdgNodeId scrutVal, TypeId scrutTy, uint32_t armIdx, uint32_t armCount,
-                                 NodeId orPat, uint32_t orAltIdx)
+                                 NodeId orPat, uint32_t orAltIdx, bool isBorrow)
     {
         const TypeId matchTy = m_sema.nodeTypes[matchId];
         const Span sp = m_ast.spans[matchId];
@@ -3672,14 +3672,14 @@ private:
         const bool matchWantVal = (matchTy != kUnitType && matchTy != kNeverType);
         // Unconditional and unguarded arm, or exhaustive last unguarded arm/alt: lower directly.
         if (guard == kInvalidNode && (patCond == kInvalidRvsdgNode || (armIdx + 1U == armCount && isLastAlt))) {
-            if (!m_isKernel && patternHasDropBinding(pat)) {
+            if (!m_isKernel && !isBorrow && patternHasDropBinding(pat)) {
                 const RvsdgRegionId sReg = m_graph.addRegion(RvsdgRegionKind::Scope, region);
                 const RvsdgNodeId sSt = m_graph.addNode(sReg, RvsdgOp::StateToken, kUnitType, sp, arm, {});
                 m_graph.setRegionArgs(sReg, {sSt});
                 const RvsdgNodeId savedState = m_state;
                 const size_t ssaMark = m_ssaTrail.size();
                 m_state = sSt;
-                bindPattern(sReg, pat, scrutVal);
+                bindPattern(sReg, pat, scrutVal, isBorrow);
                 const RvsdgNodeId sVal = lowerValueExpr(sReg, body, matchWantVal);
                 std::vector<RvsdgNodeId> sRes = {m_state};
                 if (matchWantVal && sVal != kInvalidRvsdgNode) {
@@ -3697,7 +3697,7 @@ private:
                 return matchWantVal ? sNode : kInvalidRvsdgNode;
             }
             const size_t ssaMark = m_ssaTrail.size();
-            bindPattern(region, pat, scrutVal);
+            bindPattern(region, pat, scrutVal, isBorrow);
             const RvsdgNodeId res = lowerValueExpr(region, body, matchWantVal);
             unwindLocalSsa(ssaMark);
             return res;
@@ -3707,7 +3707,7 @@ private:
         if (guard != kInvalidNode) {
             if (patCond == kInvalidRvsdgNode) {
                 const size_t gMark = m_ssaTrail.size();
-                bindPattern(region, pat, scrutVal);
+                bindPattern(region, pat, scrutVal, true);
                 condVal = lowerExpr(region, guard);
                 unwindLocalSsa(gMark);
             } else {
@@ -3723,7 +3723,7 @@ private:
                 const RvsdgNodeId tSt = m_graph.addNode(gThen, RvsdgOp::StateToken, kUnitType, sp, guard, {});
                 m_graph.setRegionArgs(gThen, {tSt});
                 m_state = tSt;
-                bindPattern(gThen, pat, scrutVal);
+                bindPattern(gThen, pat, scrutVal, true);
                 const RvsdgNodeId gv = lowerExpr(gThen, guard);
                 std::vector<RvsdgNodeId> tRes = {m_state};
                 if (gv != kInvalidRvsdgNode) {
@@ -3762,7 +3762,7 @@ private:
         const RvsdgNodeId thenSt = m_graph.addNode(thenReg, RvsdgOp::StateToken, kUnitType, sp, arm, {});
         m_graph.setRegionArgs(thenReg, {thenSt});
         m_state = thenSt;
-        bindPattern(thenReg, pat, scrutVal);
+        bindPattern(thenReg, pat, scrutVal, isBorrow);
         const RvsdgNodeId thenVal = lowerValueExpr(thenReg, body, matchWantVal);
         std::vector<RvsdgNodeId> thenRes = {m_state};
         if (matchTy != kUnitType && matchTy != kNeverType && thenVal != kInvalidRvsdgNode) {
@@ -3778,9 +3778,9 @@ private:
         if (!isLastAlt) {
             const NodeId nextAlt = listItem(m_ast.a[orPat], orAltIdx + 1U);
             elseVal = lowerMatchArmPat(elseReg, matchId, arm, nextAlt, guard, body, scrutVal, scrutTy, armIdx, armCount,
-                                       orPat, orAltIdx + 1U);
+                                       orPat, orAltIdx + 1U, isBorrow);
         } else {
-            elseVal = lowerMatchGammaChain(elseReg, matchId, scrutVal, scrutTy, armIdx + 1U, armCount);
+            elseVal = lowerMatchGammaChain(elseReg, matchId, scrutVal, scrutTy, armIdx + 1U, armCount, isBorrow);
         }
         std::vector<RvsdgNodeId> elseRes = {m_state};
         if (matchTy != kUnitType && matchTy != kNeverType && elseVal != kInvalidRvsdgNode) {
@@ -3800,7 +3800,7 @@ private:
     }
 
     RvsdgNodeId lowerMatchGammaChain(RvsdgRegionId region, NodeId matchId, RvsdgNodeId scrutVal, TypeId scrutTy,
-                                     uint32_t armIdx, uint32_t armCount)
+                                     uint32_t armIdx, uint32_t armCount, bool isBorrow)
     {
         const TypeId matchTy = m_sema.nodeTypes[matchId];
         const Span sp = m_ast.spans[matchId];
@@ -3819,10 +3819,10 @@ private:
             && patternHasBinding(pat)) {
             const NodeId firstAlt = listItem(m_ast.a[pat], 0U);
             return lowerMatchArmPat(region, matchId, arm, firstAlt, guard, body, scrutVal, scrutTy, armIdx, armCount,
-                                    pat, 0U);
+                                    pat, 0U, isBorrow);
         }
         return lowerMatchArmPat(region, matchId, arm, pat, guard, body, scrutVal, scrutTy, armIdx, armCount,
-                                kInvalidNode, 0U);
+                                kInvalidNode, 0U, isBorrow);
     }
 
     RvsdgNodeId lowerMatchExpr(RvsdgRegionId region, NodeId id)
@@ -3831,7 +3831,8 @@ private:
         const Span sp = m_ast.spans[id];
         const NodeId scrut = m_ast.c[id];
         const TypeId scrutTy = m_sema.nodeTypes[scrut];
-        const bool scrutDrop = !m_isKernel && m_sema.types.needsDrop(scrutTy);
+        const bool isBorrowMatch = (m_sema.nodeTargetKinds[id] == TargetKind::MatchBorrow);
+        const bool scrutDrop = !m_isKernel && !isBorrowMatch && m_sema.types.needsDrop(scrutTy);
         const uint32_t s = m_ast.a[id];
         const uint32_t c = m_ast.b[id];
         if (scrutDrop) {
@@ -3843,7 +3844,7 @@ private:
                 }
             }
         }
-        const RvsdgNodeId scrutVal = lowerMoveOrExpr(region, scrut);
+        const RvsdgNodeId scrutVal = isBorrowMatch ? lowerExpr(region, scrut) : lowerMoveOrExpr(region, scrut);
         if (scrutVal == kInvalidRvsdgNode) {
             return kInvalidRvsdgNode;
         }
@@ -3924,7 +3925,7 @@ private:
                     const RvsdgNodeId armSt = m_graph.addNode(armReg, RvsdgOp::StateToken, kUnitType, sp, arm, {});
                     m_graph.setRegionArgs(armReg, {armSt});
                     m_state = armSt;
-                    bindPattern(armReg, m_ast.a[arm], scrutVal);
+                    bindPattern(armReg, m_ast.a[arm], scrutVal, isBorrowMatch);
                     const RvsdgNodeId armVal = lowerValueExpr(armReg, m_ast.c[arm], matchWantVal);
                     std::vector<RvsdgNodeId> armRes = {m_state};
                     if (ty != kUnitType && ty != kNeverType && armVal != kInvalidRvsdgNode) {
@@ -3945,10 +3946,10 @@ private:
                 m_state = defSt;
                 RvsdgNodeId defVal = kInvalidRvsdgNode;
                 if (explicitDefaultArm != kInvalidNode) {
-                    bindPattern(defReg, m_ast.a[explicitDefaultArm], scrutVal);
+                    bindPattern(defReg, m_ast.a[explicitDefaultArm], scrutVal, isBorrowMatch);
                     defVal = lowerValueExpr(defReg, m_ast.c[explicitDefaultArm], matchWantVal);
                 } else {
-                    defVal = lowerMatchGammaChain(defReg, id, scrutVal, scrutTy, tailStartIdx, c);
+                    defVal = lowerMatchGammaChain(defReg, id, scrutVal, scrutTy, tailStartIdx, c, isBorrowMatch);
                 }
                 std::vector<RvsdgNodeId> defRes = {m_state};
                 if (ty != kUnitType && ty != kNeverType && defVal != kInvalidRvsdgNode) {
@@ -3974,7 +3975,7 @@ private:
             }
         }
 
-        const RvsdgNodeId res = lowerMatchGammaChain(region, id, scrutVal, scrutTy, 0U, c);
+        const RvsdgNodeId res = lowerMatchGammaChain(region, id, scrutVal, scrutTy, 0U, c, isBorrowMatch);
         if (scrutDrop && m_graph.regionTerminates[region] == 0) {
             m_state = m_graph.addNode(region, RvsdgOp::DropValue, kUnitType, sp, id, {m_state, scrutVal}, 0, 1U, 0, 0);
         }

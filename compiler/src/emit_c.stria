@@ -3449,17 +3449,31 @@ fn emit_match_expr(
     let st = emit_c_model.node_ty(sr, scrut)
     let res_ty = emit_c_model.node_ty(sr, id)
     let has_value = (res_ty != types.TY_UNIT) and (res_ty != types.TY_NEVER)
-
-    let scrut_val = emit_move_or_expr(inout em, pool, sr, rm, sm, strings, scrut, inout dst, ind, inout diags)
-    if (st == types.TY_NEVER) or String.is_empty(scrut_val) { return String.new() }
-    let scrut_tmp = emit_c_model.fresh_tmp(inout em)
+    let is_borrow_match = emit_c_model.node_tk(sr, id) == sema.TGT_MATCH_BORROW
     let sct = emit_c_model.c_type(sr.types, strings, st)
-    emit_c_model.push_indent(inout dst, ind)
-    emit_c_model.push_owned(inout dst, String.fmt("{} {} = {};\n", String.as_str(sct), String.as_str(scrut_tmp), String.as_str(scrut_val)))
-    emit_c_model.push_indent(inout dst, ind)
-    emit_c_model.push_owned(inout dst, String.fmt("(void){};\n", String.as_str(scrut_tmp)))
 
-    let scrut_needs_drop = types.needs_drop(sr.types, st)
+    var scrut_tmp = String.new()
+    if is_borrow_match {
+        let place_expr = emit_place(inout em, pool, sr, rm, sm, strings, scrut, inout dst, ind, true, inout diags)
+        if (st == types.TY_NEVER) or String.is_empty(place_expr) { return String.new() }
+        let scrut_ptr = emit_c_model.fresh_tmp(inout em)
+        let pfx = if types.is_interior_mut(sr.types, st) { "" } else { "const " }
+        emit_c_model.push_indent(inout dst, ind)
+        emit_c_model.push_owned(inout dst, String.fmt("{}{}* {} = &({});\n", pfx, String.as_str(sct), String.as_str(scrut_ptr), String.as_str(place_expr)))
+        emit_c_model.push_indent(inout dst, ind)
+        emit_c_model.push_owned(inout dst, String.fmt("(void){};\n", String.as_str(scrut_ptr)))
+        scrut_tmp = String.fmt("(*{})", String.as_str(scrut_ptr))
+    } else {
+        let scrut_val = emit_move_or_expr(inout em, pool, sr, rm, sm, strings, scrut, inout dst, ind, inout diags)
+        if (st == types.TY_NEVER) or String.is_empty(scrut_val) { return String.new() }
+        scrut_tmp = emit_c_model.fresh_tmp(inout em)
+        emit_c_model.push_indent(inout dst, ind)
+        emit_c_model.push_owned(inout dst, String.fmt("{} {} = {};\n", String.as_str(sct), String.as_str(scrut_tmp), String.as_str(scrut_val)))
+        emit_c_model.push_indent(inout dst, ind)
+        emit_c_model.push_owned(inout dst, String.fmt("(void){};\n", String.as_str(scrut_tmp)))
+    }
+
+    let scrut_needs_drop = (!is_borrow_match) and types.needs_drop(sr.types, st)
     emit_c_model.push_scope(inout em)
     if scrut_needs_drop {
         emit_c_model.push_cleanup(inout em, emit_c_model.make_drop_tmp(String.as_str(scrut_tmp), st))
@@ -3521,15 +3535,17 @@ fn emit_match_expr(
                 native_bce.bce_invalidate_mutated_in_expr_state(inout em.bce, pool, sr, guard, has_closures)
                 emit_c_model.push_scope(inout em)
                 let arm_depth = Vec.len(em.scopes) - 1usize
-                for li in 0usize..Vec.len(arm_locals) {
-                    let lid = arm_locals[li]
-                    let lty = sema.local_at(sr, usize.from(lid)).ty
-                    if types.needs_drop(sr.types, lty) {
-                        emit_c_model.push_cleanup(inout em, emit_c_model.make_drop_local(lid, lty))
+                if !is_borrow_match {
+                    for li in 0usize..Vec.len(arm_locals) {
+                        let lid = arm_locals[li]
+                        let lty = sema.local_at(sr, usize.from(lid)).ty
+                        if types.needs_drop(sr.types, lty) {
+                            emit_c_model.push_cleanup(inout em, emit_c_model.make_drop_local(lid, lty))
+                        }
                     }
                 }
-                emit_c_patterns.emit_drop_discarded_in_matched_pattern(inout em, pool, sr, strings, pat, String.as_str(scrut_tmp), st, inout dst, ind + 3u32)
                 if scrut_needs_drop {
+                    emit_c_patterns.emit_drop_discarded_in_matched_pattern(inout em, pool, sr, strings, pat, String.as_str(scrut_tmp), st, inout dst, ind + 3u32)
                     emit_c_model.push_indent(inout dst, ind + 3u32)
                     emit_c_model.push_owned(inout dst, String.fmt("{} = ({}){{0}};\n", String.as_str(scrut_tmp), String.as_str(sct)))
                 }
@@ -3552,15 +3568,17 @@ fn emit_match_expr(
         } else {
             emit_c_model.push_scope(inout em)
             let arm_depth = Vec.len(em.scopes) - 1usize
-            for li in 0usize..Vec.len(arm_locals) {
-                let lid = arm_locals[li]
-                let lty = sema.local_at(sr, usize.from(lid)).ty
-                if types.needs_drop(sr.types, lty) {
-                    emit_c_model.push_cleanup(inout em, emit_c_model.make_drop_local(lid, lty))
+            if !is_borrow_match {
+                for li in 0usize..Vec.len(arm_locals) {
+                    let lid = arm_locals[li]
+                    let lty = sema.local_at(sr, usize.from(lid)).ty
+                    if types.needs_drop(sr.types, lty) {
+                        emit_c_model.push_cleanup(inout em, emit_c_model.make_drop_local(lid, lty))
+                    }
                 }
             }
-            emit_c_patterns.emit_drop_discarded_in_matched_pattern(inout em, pool, sr, strings, pat, String.as_str(scrut_tmp), st, inout dst, ind + 2u32)
             if scrut_needs_drop {
+                emit_c_patterns.emit_drop_discarded_in_matched_pattern(inout em, pool, sr, strings, pat, String.as_str(scrut_tmp), st, inout dst, ind + 2u32)
                 emit_c_model.push_indent(inout dst, ind + 2u32)
                 emit_c_model.push_owned(inout dst, String.fmt("{} = ({}){{0}};\n", String.as_str(scrut_tmp), String.as_str(sct)))
             }

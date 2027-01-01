@@ -229,6 +229,211 @@ fn pat_bind_find(in bl: PatBindList, sym: u32) -> Option[usize] {
     .None
 }
 
+pub fn pattern_binds_non_copy(
+    inout ck: sema_model.Checker,
+    in pool: ast.AstPool,
+    in prog: modules.Program,
+    pat: u32,
+    scrut_ty: u32,
+    inout strings: intern.StringInterner,
+) -> bool needs Alloc {
+    if (pat == ast.INVALID_NODE) or (scrut_ty == types.TY_ERROR) or (scrut_ty == types.TY_NEVER) {
+        return false
+    }
+    let pk = pool.kinds[usize.from(pat)]
+    if (pk == ast.NODE_PATTERN_WILD) or (pk == ast.NODE_PATTERN_LIT) {
+        return false
+    }
+    if pk == ast.NODE_PATTERN_OR {
+        let s = pool.a[usize.from(pat)]
+        let c = pool.b[usize.from(pat)]
+        for i in 0u32..c {
+            if pattern_binds_non_copy(inout ck, pool, prog, sema_model.list_item(pool, s, i), scrut_ty, inout strings) {
+                return true
+            }
+        }
+        return false
+    }
+    if pk == ast.NODE_PATTERN_TUPLE {
+        if types.kind_of(ck.out[0usize].types, scrut_ty) != types.TK_TUPLE {
+            return false
+        }
+        let tp_idx = usize.from(types.payload_of(ck.out[0usize].types, scrut_ty))
+        let s = pool.a[usize.from(pat)]
+        let c = pool.b[usize.from(pat)]
+        if Vec.len(ck.out[0usize].types.tuples[tp_idx].elems) != usize.from(c) {
+            return false
+        }
+        for i in 0u32..c {
+            let et = ck.out[0usize].types.tuples[tp_idx].elems[usize.from(i)]
+            if pattern_binds_non_copy(inout ck, pool, prog, sema_model.list_item(pool, s, i), et, inout strings) {
+                return true
+            }
+        }
+        return false
+    }
+    if pk == ast.NODE_PATTERN_STRUCT {
+        if types.kind_of(ck.out[0usize].types, scrut_ty) != types.TK_STRUCT {
+            return false
+        }
+        let sp_idx = usize.from(types.payload_of(ck.out[0usize].types, scrut_ty))
+        let fn_cnt = Vec.len(ck.out[0usize].types.structs[sp_idx].fields)
+        let s = pool.a[usize.from(pat)]
+        let c = pool.b[usize.from(pat)]
+        for i in 0u32..c {
+            let fp = sema_model.list_item(pool, s, i)
+            if fp == ast.INVALID_NODE { continue }
+            let fsym = pool.names[usize.from(fp)]
+            for j in 0usize..fn_cnt {
+                if ck.out[0usize].types.structs[sp_idx].fields[j].name == fsym {
+                    let fty = ck.out[0usize].types.structs[sp_idx].fields[j].ty
+                    if pattern_binds_non_copy(inout ck, pool, prog, pool.a[usize.from(fp)], fty, inout strings) {
+                        return true
+                    }
+                    break
+                }
+            }
+        }
+        return false
+    }
+    if pk == ast.NODE_PATTERN_DOT_VARIANT {
+        let vname = pool.names[usize.from(pat)]
+        let vstr = intern.get(strings, vname)
+        let sub_s = pool.a[usize.from(pat)]
+        let sub_c = pool.b[usize.from(pat)]
+        let sk = types.kind_of(ck.out[0usize].types, scrut_ty)
+        if sk == types.TK_OPTION {
+            if (vstr == "Some") and (sub_c == 1u32) {
+                let inner = ck.out[0usize].types.options[usize.from(types.payload_of(ck.out[0usize].types, scrut_ty))]
+                return pattern_binds_non_copy(inout ck, pool, prog, sema_model.list_item(pool, sub_s, 0u32), inner, inout strings)
+            }
+            return false
+        }
+        if sk == types.TK_ENUM {
+            let ep = usize.from(types.payload_of(ck.out[0usize].types, scrut_ty))
+            let vn = Vec.len(ck.out[0usize].types.enums[ep].variants)
+            for vi in 0usize..vn {
+                if ck.out[0usize].types.enums[ep].variants[vi].name == vname {
+                    let pn = Vec.len(ck.out[0usize].types.enums[ep].variants[vi].payloads)
+                    let n = if usize.from(sub_c) < pn { usize.from(sub_c) } else { pn }
+                    for pj in 0usize..n {
+                        let pt = ck.out[0usize].types.enums[ep].variants[vi].payloads[pj]
+                        if pattern_binds_non_copy(inout ck, pool, prog, sema_model.list_item(pool, sub_s, u32.trunc(pj)), pt, inout strings) {
+                            return true
+                        }
+                    }
+                    return false
+                }
+            }
+            return false
+        }
+        if sk == types.TK_ERROR_UNION {
+            let eup = usize.from(types.payload_of(ck.out[0usize].types, scrut_ty))
+            let vn = Vec.len(ck.out[0usize].types.error_unions[eup].variants)
+            for vi in 0usize..vn {
+                let vt = ck.out[0usize].types.error_unions[eup].variants[vi]
+                if types.kind_of(ck.out[0usize].types, vt) == types.TK_ENUM {
+                    let ep = usize.from(types.payload_of(ck.out[0usize].types, vt))
+                    for ej in 0usize..Vec.len(ck.out[0usize].types.enums[ep].variants) {
+                        if ck.out[0usize].types.enums[ep].variants[ej].name == vname {
+                            let pn = Vec.len(ck.out[0usize].types.enums[ep].variants[ej].payloads)
+                            let n = if usize.from(sub_c) < pn { usize.from(sub_c) } else { pn }
+                            for pj in 0usize..n {
+                                let pt = ck.out[0usize].types.enums[ep].variants[ej].payloads[pj]
+                                if pattern_binds_non_copy(inout ck, pool, prog, sema_model.list_item(pool, sub_s, u32.trunc(pj)), pt, inout strings) {
+                                    return true
+                                }
+                            }
+                            return false
+                        }
+                    }
+                }
+            }
+        }
+        return false
+    }
+    if pk == ast.NODE_PATTERN_PATH {
+        let pcopy = String.from_str(intern.get(strings, pool.names[usize.from(pat)]))
+        let pstr = String.as_str(pcopy)
+        let sub_s = pool.a[usize.from(pat)]
+        let sub_c = pool.b[usize.from(pat)]
+        if types.kind_of(ck.out[0usize].types, scrut_ty) == types.TK_ERROR_UNION {
+            var match_err_ty = sema_model.resolve_builtin_type_name(inout ck, pstr)
+            if match_err_ty == types.TY_ERROR {
+                match sema_model.find_dot_pos(pstr) {
+                    .Some(dot) => {
+                        let alias_s = Slice.sub(pstr, 0usize, dot)
+                        let tname_s = Slice.sub(pstr, dot + 1usize, Slice.len(pstr))
+                        let asym = intern.intern(inout strings, alias_s)
+                        let tsym = intern.intern(inout strings, tname_s)
+                        match sema_model.find_import_target_in(ck, prog, ck.cur_mod, asym) {
+                            .Some(tm) => {
+                                match sema_model.find_named_type_quiet_in_mod(ck, tm, tsym) {
+                                    .Some(rt) => { match_err_ty = rt }
+                                    .None => {}
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {
+                        match sema_model.find_named_type_quiet_in_mod(ck, ck.cur_mod, pool.names[usize.from(pat)]) {
+                            .Some(rt) => { match_err_ty = rt }
+                            .None => {}
+                        }
+                    }
+                }
+            }
+            if match_err_ty != types.TY_ERROR {
+                if sub_c == 1u32 {
+                    return pattern_binds_non_copy(inout ck, pool, prog, sema_model.list_item(pool, sub_s, 0u32), match_err_ty, inout strings)
+                }
+                return false
+            }
+            match sema_model.find_dot_pos(pstr) {
+                .Some(_) => { return false }
+                .None => {}
+            }
+            if sub_c > 0u32 { return false }
+        }
+        match sema_model.rfind_dot_pos(pstr) {
+            .Some(dot) => {
+                let rhs = Slice.sub(pstr, dot + 1usize, Slice.len(pstr))
+                let sk = types.kind_of(ck.out[0usize].types, scrut_ty)
+                if sk == types.TK_ENUM {
+                    let rhs_sym = intern.intern(inout strings, rhs)
+                    let ep = usize.from(types.payload_of(ck.out[0usize].types, scrut_ty))
+                    let vn = Vec.len(ck.out[0usize].types.enums[ep].variants)
+                    for vi in 0usize..vn {
+                        if ck.out[0usize].types.enums[ep].variants[vi].name == rhs_sym {
+                            let pn = Vec.len(ck.out[0usize].types.enums[ep].variants[vi].payloads)
+                            let n = if usize.from(sub_c) < pn { usize.from(sub_c) } else { pn }
+                            for pj in 0usize..n {
+                                let pt = ck.out[0usize].types.enums[ep].variants[vi].payloads[pj]
+                                if pattern_binds_non_copy(inout ck, pool, prog, sema_model.list_item(pool, sub_s, u32.trunc(pj)), pt, inout strings) {
+                                    return true
+                                }
+                            }
+                            return false
+                        }
+                    }
+                } else if (sk == types.TK_OPTION) and (rhs == "Some") and (sub_c == 1u32) {
+                    let inner = ck.out[0usize].types.options[usize.from(types.payload_of(ck.out[0usize].types, scrut_ty))]
+                    return pattern_binds_non_copy(inout ck, pool, prog, sema_model.list_item(pool, sub_s, 0u32), inner, inout strings)
+                }
+                return false
+            }
+            .None => {
+                if (sub_c == 0u32) and (pstr != "_") {
+                    return (!types.is_plain_cached(inout ck.out[0usize].types, scrut_ty)) and
+                        (!sema_model.is_copyable_view(ck.out[0usize], scrut_ty))
+                }
+            }
+        }
+    }
+    false
+}
+
 pub fn check_match_pattern_rec(
     inout ck: sema_model.Checker,
     in pool: ast.AstPool,
@@ -236,6 +441,7 @@ pub fn check_match_pattern_rec(
     pat: u32,
     scrut_ty: u32,
     reuse_locals: bool,
+    allow_linear_wild: bool,
     in ref_binds: PatBindList,
     inout cur_binds: PatBindList,
     inout strings: intern.StringInterner,
@@ -246,7 +452,7 @@ pub fn check_match_pattern_rec(
     let sp = ast.span_of(pool, pat)
 
     if pk == ast.NODE_PATTERN_WILD {
-        if (scrut_ty != types.TY_ERROR) and (scrut_ty != types.TY_NEVER) and types.is_linear(ck.out[0usize].types, scrut_ty) {
+        if (!allow_linear_wild) and (scrut_ty != types.TY_ERROR) and (scrut_ty != types.TY_NEVER) and types.is_linear(ck.out[0usize].types, scrut_ty) {
             diag.error(inout diags, "E_SEMA_LINEAR_DISCARD", sp, "cannot discard a linear value with wildcard '_'")
         }
         sema_model.set_node_ty(inout ck, pat, scrut_ty)
@@ -272,7 +478,7 @@ pub fn check_match_pattern_rec(
             Vec.push(inout first_binds.lids, cur_binds.lids[i])
         }
         let alt0 = sema_model.list_item(pool, s, 0u32)
-        check_match_pattern_rec(inout ck, pool, prog, alt0, scrut_ty, reuse_locals, ref_binds, inout first_binds, inout strings, inout diags)
+        check_match_pattern_rec(inout ck, pool, prog, alt0, scrut_ty, reuse_locals, allow_linear_wild, ref_binds, inout first_binds, inout strings, inout diags)
 
         var branch0_only = PatBindList.{
             names: Vec.[u32].new(),
@@ -312,7 +518,7 @@ pub fn check_match_pattern_rec(
                 Vec.push(inout lookup_ref.types, branch0_only.types[i])
                 Vec.push(inout lookup_ref.lids, branch0_only.lids[i])
             }
-            check_match_pattern_rec(inout ck, pool, prog, alt, scrut_ty, true, lookup_ref, inout alt_binds, inout strings, inout diags)
+            check_match_pattern_rec(inout ck, pool, prog, alt, scrut_ty, true, allow_linear_wild, lookup_ref, inout alt_binds, inout strings, inout diags)
 
             // Verify every binding in branch 0 exists in alt with matching type.
             for bi in 0usize..Vec.len(branch0_only.names) {
@@ -408,7 +614,7 @@ pub fn check_match_pattern_rec(
             }
             for i in 0usize..en {
                 let et = ck.out[0usize].types.tuples[tp].elems[i]
-                check_match_pattern_rec(inout ck, pool, prog, sema_model.list_item(pool, s, u32.trunc(i)), et, reuse_locals, ref_binds, inout cur_binds, inout strings, inout diags)
+                check_match_pattern_rec(inout ck, pool, prog, sema_model.list_item(pool, s, u32.trunc(i)), et, reuse_locals, allow_linear_wild, ref_binds, inout cur_binds, inout strings, inout diags)
             }
             sema_model.set_node_ty(inout ck, pat, scrut_ty)
             return
@@ -462,7 +668,7 @@ pub fn check_match_pattern_rec(
                 seen[usize.from(fidx)] = 1u8
                 let fty = ck.out[0usize].types.structs[sp_idx].fields[usize.from(fidx)].ty
                 sema_model.set_node(inout ck, fp, fty, sema_model.TGT_NONE, fidx)
-                check_match_pattern_rec(inout ck, pool, prog, pool.a[usize.from(fp)], fty, reuse_locals, ref_binds, inout cur_binds, inout strings, inout diags)
+                check_match_pattern_rec(inout ck, pool, prog, pool.a[usize.from(fp)], fty, reuse_locals, allow_linear_wild, ref_binds, inout cur_binds, inout strings, inout diags)
             }
             for j in 0usize..fn_cnt {
                 if seen[j] != 0u8 { continue }
@@ -470,7 +676,7 @@ pub fn check_match_pattern_rec(
                 if !has_rest {
                     let msg = String.fmt("struct pattern '{}' omits field '{}'", sname, intern.get(strings, ck.out[0usize].types.structs[sp_idx].fields[j].name))
                     diag.error(inout diags, "E_SEMA_PATTERN_MISMATCH", sp, String.as_str(msg))
-                } else if types.is_linear(ck.out[0usize].types, fty) {
+                } else if (!allow_linear_wild) and types.is_linear(ck.out[0usize].types, fty) {
                     let msg = String.fmt("cannot discard linear field '{}' with '..'", intern.get(strings, ck.out[0usize].types.structs[sp_idx].fields[j].name))
                     diag.error(inout diags, "E_SEMA_LINEAR_DISCARD", sp, String.as_str(msg))
                 }
@@ -497,7 +703,7 @@ pub fn check_match_pattern_rec(
                 if sub_c != 1u32 {
                     diag.error(inout diags, "E_SEMA_PATTERN_ARITY", sp, "'.Some' pattern expects 1 binding")
                 } else {
-                    check_match_pattern_rec(inout ck, pool, prog, sema_model.list_item(pool, sub_s, 0u32), inner, reuse_locals, ref_binds, inout cur_binds, inout strings, inout diags)
+                    check_match_pattern_rec(inout ck, pool, prog, sema_model.list_item(pool, sub_s, 0u32), inner, reuse_locals, allow_linear_wild, ref_binds, inout cur_binds, inout strings, inout diags)
                 }
                 sema_model.set_node(inout ck, pat, scrut_ty, sema_model.TGT_OPTION_SOME, 0u32)
                 return
@@ -525,7 +731,7 @@ pub fn check_match_pattern_rec(
                     } else {
                         for pj in 0usize..pn {
                             let pt = ck.out[0usize].types.enums[ep].variants[vi].payloads[pj]
-                            check_match_pattern_rec(inout ck, pool, prog, sema_model.list_item(pool, sub_s, u32.trunc(pj)), pt, reuse_locals, ref_binds, inout cur_binds, inout strings, inout diags)
+                            check_match_pattern_rec(inout ck, pool, prog, sema_model.list_item(pool, sub_s, u32.trunc(pj)), pt, reuse_locals, allow_linear_wild, ref_binds, inout cur_binds, inout strings, inout diags)
                         }
                     }
                     sema_model.set_node(inout ck, pat, scrut_ty, sema_model.TGT_ENUM_VARIANT, u32.trunc(vi))
@@ -550,7 +756,7 @@ pub fn check_match_pattern_rec(
                             if usize.from(sub_c) == pn {
                                 for pj in 0usize..pn {
                                     let pt = ck.out[0usize].types.enums[ep].variants[ej].payloads[pj]
-                                    check_match_pattern_rec(inout ck, pool, prog, sema_model.list_item(pool, sub_s, u32.trunc(pj)), pt, reuse_locals, ref_binds, inout cur_binds, inout strings, inout diags)
+                                    check_match_pattern_rec(inout ck, pool, prog, sema_model.list_item(pool, sub_s, u32.trunc(pj)), pt, reuse_locals, allow_linear_wild, ref_binds, inout cur_binds, inout strings, inout diags)
                                 }
                             }
                             sema_model.set_node(inout ck, pat, vt, sema_model.TGT_ENUM_VARIANT, u32.trunc(ej))
@@ -613,7 +819,7 @@ pub fn check_match_pattern_rec(
                 if sub_c > 1u32 {
                     diag.error(inout diags, "E_SEMA_PATTERN_ARITY", sp, "error union pattern takes at most 1 binding")
                 } else if sub_c == 1u32 {
-                    check_match_pattern_rec(inout ck, pool, prog, sema_model.list_item(pool, sub_s, 0u32), match_err_ty, reuse_locals, ref_binds, inout cur_binds, inout strings, inout diags)
+                    check_match_pattern_rec(inout ck, pool, prog, sema_model.list_item(pool, sub_s, 0u32), match_err_ty, reuse_locals, allow_linear_wild, ref_binds, inout cur_binds, inout strings, inout diags)
                 }
                 sema_model.set_node(inout ck, pat, scrut_ty, sema_model.TGT_ENUM_VARIANT, found_vi)
                 return
@@ -629,7 +835,7 @@ pub fn check_match_pattern_rec(
                 return
             }
         }
-        match sema_model.find_dot_pos(pstr) {
+        match sema_model.rfind_dot_pos(pstr) {
             .Some(dot) => {
                 let rhs = Slice.sub(pstr, dot + 1usize, Slice.len(pstr))
                 let rhs_sym = intern.intern(inout strings, rhs)
@@ -645,7 +851,7 @@ pub fn check_match_pattern_rec(
                             } else {
                                 for pj in 0usize..pn {
                                     let pt = ck.out[0usize].types.enums[ep].variants[vi].payloads[pj]
-                                    check_match_pattern_rec(inout ck, pool, prog, sema_model.list_item(pool, sub_s, u32.trunc(pj)), pt, reuse_locals, ref_binds, inout cur_binds, inout strings, inout diags)
+                                    check_match_pattern_rec(inout ck, pool, prog, sema_model.list_item(pool, sub_s, u32.trunc(pj)), pt, reuse_locals, allow_linear_wild, ref_binds, inout cur_binds, inout strings, inout diags)
                                 }
                             }
                             sema_model.set_node(inout ck, pat, scrut_ty, sema_model.TGT_ENUM_VARIANT, u32.trunc(vi))
@@ -658,7 +864,7 @@ pub fn check_match_pattern_rec(
                         if sub_c != 1u32 {
                             diag.error(inout diags, "E_SEMA_PATTERN_ARITY", sp, "'Some' pattern expects 1 binding")
                         } else {
-                            check_match_pattern_rec(inout ck, pool, prog, sema_model.list_item(pool, sub_s, 0u32), inner, reuse_locals, ref_binds, inout cur_binds, inout strings, inout diags)
+                            check_match_pattern_rec(inout ck, pool, prog, sema_model.list_item(pool, sub_s, 0u32), inner, reuse_locals, allow_linear_wild, ref_binds, inout cur_binds, inout strings, inout diags)
                         }
                         sema_model.set_node(inout ck, pat, scrut_ty, sema_model.TGT_OPTION_SOME, 0u32)
                         return

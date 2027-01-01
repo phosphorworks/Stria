@@ -323,6 +323,7 @@ enum class TargetKind : uint16_t {
     CFnCall,
     MatrixNew,
     MatrixDiag,
+    MatchBorrow,
 };
 
 enum class GpuMathOp : uint8_t {

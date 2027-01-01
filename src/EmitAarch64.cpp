@@ -3394,11 +3394,19 @@ private:
         return false;
     }
 
-    bool emitPatternMatchAtAddr(NodeId pat, uint32_t scrutSlot, uint32_t baseByteOff, TypeId st, uint32_t failLbl)
+    bool emitPatternMatchAtAddr(NodeId pat, uint32_t scrutSlot, uint32_t baseByteOff, TypeId st, uint32_t failLbl,
+                                bool isPtrSlot = false)
     {
         if (pat == kInvalidNode) {
             return true;
         }
+        auto loadScrutAddr = [&](uint8_t dstReg) {
+            m_cb.computeFpAddr(dstReg, scrutSlot);
+            if (isPtrSlot) {
+                m_cb.ldr64(dstReg, dstReg, 0U);
+            }
+            emitAddConst(dstReg, baseByteOff);
+        };
         const TypeId sty = unwrapDistinct(st);
         const NodeKind pk = m_ast.kinds[pat];
         if (pk == NodeKind::PatternWild) {
@@ -3407,8 +3415,7 @@ private:
         if (pk == NodeKind::PatternLit) {
             const auto tk = static_cast<TokenKind>(m_ast.c[pat]);
             const bool neg = (m_ast.flags[pat] & kFlagNeg) != 0U;
-            m_cb.computeFpAddr(kX16, scrutSlot);
-            emitAddConst(kX16, baseByteOff);
+            loadScrutAddr(kX16);
             loadTypedFromAddr(kX16, sty);
             if (tk == TokenKind::KwTrue || tk == TokenKind::KwFalse) {
                 m_cb.movz(kX9, tk == TokenKind::KwTrue ? 1U : 0U, 0U, true);
@@ -3436,7 +3443,7 @@ private:
             for (uint32_t i = 0; i < c; ++i) {
                 const NodeId alt = m_ast.listPool[s + i];
                 const uint32_t nextAlt = (i + 1U < c) ? m_cb.newLabel() : failLbl;
-                if (!emitPatternMatchAtAddr(alt, scrutSlot, baseByteOff, sty, nextAlt)) {
+                if (!emitPatternMatchAtAddr(alt, scrutSlot, baseByteOff, sty, nextAlt, isPtrSlot)) {
                     return false;
                 }
                 m_cb.bLabel(matchedLbl);
@@ -3453,7 +3460,8 @@ private:
             const auto& elems = m_sema.types.tupleInfo(sty).elems;
             for (uint32_t i = 0; i < c && i < elems.size(); ++i) {
                 const uint32_t eoff = tupleElemOffset(sty, i);
-                if (!emitPatternMatchAtAddr(m_ast.listPool[s + i], scrutSlot, baseByteOff + eoff, elems[i], failLbl)) {
+                if (!emitPatternMatchAtAddr(m_ast.listPool[s + i], scrutSlot, baseByteOff + eoff, elems[i], failLbl,
+                                            isPtrSlot)) {
                     return false;
                 }
             }
@@ -3469,8 +3477,8 @@ private:
                 const uint32_t fidx = m_sema.nodeTargets[fp];
                 if (fidx < fields.size() && fidx < sl.fields.size()) {
                     const uint32_t foff = static_cast<uint32_t>(sl.fields[fidx].byteOffset);
-                    if (!emitPatternMatchAtAddr(m_ast.a[fp], scrutSlot, baseByteOff + foff, fields[fidx].type,
-                                                failLbl)) {
+                    if (!emitPatternMatchAtAddr(m_ast.a[fp], scrutSlot, baseByteOff + foff, fields[fidx].type, failLbl,
+                                                isPtrSlot)) {
                         return false;
                     }
                 }
@@ -3482,35 +3490,31 @@ private:
             if (tk == TargetKind::Local) {
                 const uint32_t lid = m_sema.nodeTargets[pat];
                 ensureLocalSlot(lid);
-                m_cb.computeFpAddr(kX9, scrutSlot);
-                emitAddConst(kX9, baseByteOff);
+                loadScrutAddr(kX9);
                 m_cb.computeFpAddr(kX16, m_localOffsets[lid]);
                 emitMemcpyConst(kX16, kX9, typeSize(sty));
                 return true;
             }
             if (tk == TargetKind::OptionNone) {
-                m_cb.computeFpAddr(kX16, scrutSlot);
-                emitAddConst(kX16, baseByteOff);
+                loadScrutAddr(kX16);
                 m_cb.ldr8(kX9, kX16, 0U);
                 m_cb.cbnzLabel(kX9, failLbl, false);
                 return true;
             }
             if (tk == TargetKind::OptionSome) {
-                m_cb.computeFpAddr(kX16, scrutSlot);
-                emitAddConst(kX16, baseByteOff);
+                loadScrutAddr(kX16);
                 m_cb.ldr8(kX9, kX16, 0U);
                 m_cb.cbzLabel(kX9, failLbl, false);
                 if (m_ast.b[pat] == 1U) {
                     const TypeId inner = m_sema.types.optionInfo(sty).inner;
                     return emitPatternMatchAtAddr(m_ast.listPool[m_ast.a[pat]], scrutSlot,
-                                                  baseByteOff + optionPayloadOffset(sty), inner, failLbl);
+                                                  baseByteOff + optionPayloadOffset(sty), inner, failLbl, isPtrSlot);
                 }
                 return true;
             }
             if (tk == TargetKind::EnumVariant) {
                 const uint32_t vIdx = m_sema.nodeTargets[pat];
-                m_cb.computeFpAddr(kX16, scrutSlot);
-                emitAddConst(kX16, baseByteOff);
+                loadScrutAddr(kX16);
                 m_cb.ldr32(kX9, kX16, 0U);
                 m_cb.movImm64(kX10, vIdx);
                 m_cb.cmpReg(kX9, kX10, false);
@@ -3521,7 +3525,7 @@ private:
                     for (uint32_t j = 0; j < n; ++j) {
                         const uint32_t poff = enumVariantPayloadOffset(sty, vIdx, j);
                         if (!emitPatternMatchAtAddr(m_ast.listPool[m_ast.a[pat] + j], scrutSlot, baseByteOff + poff,
-                                                    payloads[j], failLbl)) {
+                                                    payloads[j], failLbl, isPtrSlot)) {
                             return false;
                         }
                     }
@@ -3530,8 +3534,7 @@ private:
             }
             if (tk == TargetKind::ErrorUnionVariant) {
                 const uint32_t vIdx = m_sema.nodeTargets[pat];
-                m_cb.computeFpAddr(kX16, scrutSlot);
-                emitAddConst(kX16, baseByteOff);
+                loadScrutAddr(kX16);
                 m_cb.ldr32(kX9, kX16, 0U);
                 m_cb.movImm64(kX10, vIdx);
                 m_cb.cmpReg(kX9, kX10, false);
@@ -3540,7 +3543,7 @@ private:
                     const TypeId varTy = m_sema.types.errorUnionInfo(sty).variants[vIdx];
                     const uint32_t poff = errorUnionPayloadOffset(sty);
                     return emitPatternMatchAtAddr(m_ast.listPool[m_ast.a[pat]], scrutSlot, baseByteOff + poff, varTy,
-                                                  failLbl);
+                                                  failLbl, isPtrSlot);
                 }
                 return true;
             }
@@ -4267,10 +4270,21 @@ private:
         const NodeId scrut = m_ast.c[id];
         const TypeId scrutTy = unwrapDistinct(m_sema.nodeTypes[scrut]);
         const bool hasVal = wantValue && !isUnitOrNever(ty);
+        const bool isBorrowMatch = (m_sema.nodeTargetKinds[id] == TargetKind::MatchBorrow);
 
-        const uint32_t scrutSlot = allocStackSlot(typeSize(scrutTy), std::max<uint32_t>(typeAlign(scrutTy), 16U));
-        if (!emitExprIntoSlot(scrut, scrutSlot, scrutTy)) {
-            return false;
+        uint32_t scrutSlot = 0U;
+        if (isBorrowMatch) {
+            if (!emitPlaceAddr(scrut, kX0)) {
+                return false;
+            }
+            scrutSlot = allocStackSlot(8U, 8U);
+            m_cb.computeFpAddr(kX16, scrutSlot);
+            m_cb.str64(kX0, kX16, 0U);
+        } else {
+            scrutSlot = allocStackSlot(typeSize(scrutTy), std::max<uint32_t>(typeAlign(scrutTy), 16U));
+            if (!emitExprIntoSlot(scrut, scrutSlot, scrutTy)) {
+                return false;
+            }
         }
         const uint32_t outSlot = hasVal ? allocStackSlot(typeSize(ty), std::max<uint32_t>(typeAlign(ty), 16U)) : 0U;
         const uint32_t endLbl = m_cb.newLabel();
@@ -4283,7 +4297,7 @@ private:
             const NodeId guard = m_ast.b[arm];
             const NodeId body = m_ast.c[arm];
             const uint32_t nextLbl = m_cb.newLabel();
-            if (!emitPatternMatchAtAddr(pat, scrutSlot, 0U, scrutTy, nextLbl)) {
+            if (!emitPatternMatchAtAddr(pat, scrutSlot, 0U, scrutTy, nextLbl, isBorrowMatch)) {
                 return false;
             }
             if (guard != kInvalidNode) {

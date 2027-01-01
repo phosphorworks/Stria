@@ -54,6 +54,7 @@ pub const TGT_BUILTIN_OFFSET_OF: u8 = sema_model.TGT_BUILTIN_OFFSET_OF
 pub const TGT_BUILTIN_ABI_HASH: u8 = sema_model.TGT_BUILTIN_ABI_HASH
 pub const TGT_BUILTIN_REFLECT_SLICE: u8 = sema_model.TGT_BUILTIN_REFLECT_SLICE
 pub const TGT_BUILTIN_HAS_ATTR: u8 = sema_model.TGT_BUILTIN_HAS_ATTR
+pub const TGT_MATCH_BORROW: u8 = sema_model.TGT_MATCH_BORROW
 pub const TGT_BUILTIN_DIV_OR: u8 = sema_model.TGT_BUILTIN_DIV_OR
 pub const TGT_BUILTIN_REM_OR: u8 = sema_model.TGT_BUILTIN_REM_OR
 pub const TGT_MODULE_ALIAS: u8 = sema_model.TGT_MODULE_ALIAS
@@ -1974,12 +1975,82 @@ fn check_match_expr(
     let sp = ast.span_of(pool, expr)
     let scrut = pool.c[usize.from(expr)]
     let scrut_ty = check_expr(inout ck, pool, prog, scrut, types.TY_ERROR, inout strings, inout diags)
-    if (scrut != ast.INVALID_NODE) and (pool.kinds[usize.from(scrut)] == ast.NODE_MOVE_EXPR) {
-        sema_ownership.consume_value_if_affine(inout ck, pool, scrut, strings, inout diags)
+    if scrut_ty == types.TY_NEVER {
+        sema_model.set_node_ty(inout ck, expr, types.TY_NEVER)
+        return types.TY_NEVER
     }
 
     let arm_start = pool.a[usize.from(expr)]
     let arm_count = pool.b[usize.from(expr)]
+    let scrut_is_copy = (scrut_ty == types.TY_ERROR) or
+        types.is_plain_cached(inout ck.out[0usize].types, scrut_ty) or
+        sema_model.is_copyable_view(ck.out[0usize], scrut_ty)
+    let scrut_place = if (scrut != ast.INVALID_NODE) and (pool.kinds[usize.from(scrut)] != ast.NODE_MOVE_EXPR) {
+        sema_ownership.inspect_place(ck, pool, scrut)
+    } else {
+        sema_ownership.PlaceInfo.{ is_place: false, is_mut: false, crossed_view_slice: false, root_local: 0u32 }
+    }
+    let scrut_is_place = scrut_place.is_place
+    var any_non_copy_bind = false
+    if (!scrut_is_copy) and scrut_is_place {
+        for ai in 0u32..arm_count {
+            let arm = sema_model.list_item(pool, arm_start, ai)
+            if (arm != ast.INVALID_NODE) and sema_match.pattern_binds_non_copy(inout ck, pool, prog, pool.a[usize.from(arm)], scrut_ty, inout strings) {
+                any_non_copy_bind = true
+                break
+            }
+        }
+    }
+    let is_borrow_match = (!scrut_is_copy) and scrut_is_place and (!any_non_copy_bind)
+    if !is_borrow_match {
+        sema_ownership.consume_value_if_affine(inout ck, pool, scrut, strings, inout diags)
+    }
+    var guard_pin_lids = Vec.[u32].new()
+    if is_borrow_match {
+        var seeds = Vec.[u32].new()
+        if scrut_place.root_local != 0u32 {
+            Vec.push(inout seeds, scrut_place.root_local)
+        }
+        var cur_pin = scrut
+        var psteps: u32 = 0u32
+        loop {
+            if (cur_pin == ast.INVALID_NODE) or (psteps >= 64u32) { break }
+            psteps = psteps + 1u32
+            if usize.from(cur_pin) < Vec.len(ck.node_origin_root) {
+                let so = ck.node_origin_root[usize.from(cur_pin)]
+                if so != 0u32 {
+                    Vec.push(inout seeds, so)
+                }
+            }
+            let pnk = pool.kinds[usize.from(cur_pin)]
+            if (pnk == ast.NODE_FIELD_EXPR) or (pnk == ast.NODE_TUPLE_INDEX_EXPR) or (pnk == ast.NODE_INDEX_EXPR) {
+                cur_pin = pool.a[usize.from(cur_pin)]
+            } else {
+                break
+            }
+        }
+        for si in 0usize..Vec.len(seeds) {
+            var cur_lid = seeds[si]
+            var steps: u32 = 0u32
+            loop {
+                if (cur_lid == 0u32) or (steps >= 16u32) { break }
+                steps = steps + 1u32
+                var seen_pin = false
+                for pi in 0usize..Vec.len(guard_pin_lids) {
+                    if guard_pin_lids[pi] == cur_lid {
+                        seen_pin = true
+                        break
+                    }
+                }
+                if !seen_pin {
+                    Vec.push(inout guard_pin_lids, cur_lid)
+                }
+                let next_lid = sema_ownership.local_origin_root_of(ck, cur_lid)
+                if (next_lid == 0u32) or (next_lid == cur_lid) { break }
+                cur_lid = next_lid
+            }
+        }
+    }
 
     var unguarded_rows = Vec.[Vec[u32]].new()
     let sk = types.kind_of(ck.out[0usize].types, scrut_ty)
@@ -2030,6 +2101,7 @@ fn check_match_expr(
             pat,
             scrut_ty,
             false,
+            is_borrow_match,
             empty_ref,
             inout cur_binds,
             inout strings,
@@ -2059,7 +2131,17 @@ fn check_match_expr(
         if guard != ast.INVALID_NODE {
             let guard_had_lin = Vec.len(ck.fn_linear_locals) > 0usize
             let guard_snap = sema_ownership.push_move_snap(inout ck, guard_had_lin)
+            let pin_mark = Vec.len(ck.active_pins)
+            for gpi in 0usize..Vec.len(guard_pin_lids) {
+                Vec.push(inout ck.active_pins, guard_pin_lids[gpi])
+                Vec.push(inout ck.active_pin_is_mut, 0u8)
+            }
             let gt = check_expr(inout ck, pool, prog, guard, types.TY_BOOL, inout strings, inout diags)
+            loop {
+                if Vec.len(ck.active_pins) <= pin_mark { break }
+                let _ = Vec.pop(inout ck.active_pins)
+                let _ = Vec.pop(inout ck.active_pin_is_mut)
+            }
             sema_model.check_assignable(ck, types.TY_BOOL, gt, ast.span_of(pool, guard), "match guard", strings, inout diags)
             if (ck.move_epoch != guard_snap.move_epoch) or (guard_had_lin and (ck.lin_epoch != guard_snap.lin_epoch)) {
                 let gm_n = guard_snap.move_len
@@ -2162,7 +2244,13 @@ fn check_match_expr(
     } else {
         types.TY_UNIT
     }
-    sema_model.set_node_ty(inout ck, expr, final_ty)
+    sema_model.set_node(
+        inout ck,
+        expr,
+        final_ty,
+        if is_borrow_match { sema_model.TGT_MATCH_BORROW } else { sema_model.TGT_NONE },
+        0u32,
+    )
     final_ty
 }
 
@@ -18632,13 +18720,13 @@ test "sema branch move snapshotting preserves nested if match and loop ownership
     // Moving an outer affine binding inside a loop fails across iterations.
     assert(check_snippet_has_code("module mv\nfn consume(s: String) needs Alloc { let _ = s }\nfn loop_uam() needs Alloc {\n    let s = String.from_str(\"bad\")\n    for i in 0i32..3i32 {\n        consume(move s)\n    }\n}\n", true, "E_SEMA_USE_AFTER_MOVE"))
     // Linear branch agreement succeeds across if/else and match arms.
-    assert(check_snippet_ok("module mv\nlinear struct Tok { v: i32 }\nfn drop_tok(t: Tok) { let Tok { v } = move t\n let _ = v }\nfn lin_ok(c: bool, k: i32) {\n    let t = Tok.{ v: 1 }\n    if c {\n        drop_tok(move t)\n    } else {\n        match k {\n            0 => drop_tok(move t),\n            _ => drop_tok(move t),\n        }\n    }\n}\n", true))
+    assert(check_snippet_ok("module mv\nlinear struct Tok { v: i32 }\nfn drop_tok(move t: Tok) { let Tok { v } = move t\n let _ = v }\nfn lin_ok(c: bool, k: i32) {\n    let t = Tok.{ v: 1 }\n    if c {\n        drop_tok(move t)\n    } else {\n        match k {\n            0 => drop_tok(move t),\n            _ => drop_tok(move t),\n        }\n    }\n}\n", true))
     // Linear consumption inside an if-without-else fails cleanly.
-    assert(check_snippet_has_code("module mv\nlinear struct Tok { v: i32 }\nfn drop_tok(t: Tok) { let Tok { v } = move t\n let _ = v }\nfn lin_bad_if(c: bool) {\n    let t = Tok.{ v: 1 }\n    if c {\n        drop_tok(move t)\n    }\n}\n", true, "E_SEMA_LINEAR_BRANCH_MISMATCH"))
+    assert(check_snippet_has_code("module mv\nlinear struct Tok { v: i32 }\nfn drop_tok(move t: Tok) { let Tok { v } = move t\n let _ = v }\nfn lin_bad_if(c: bool) {\n    let t = Tok.{ v: 1 }\n    if c {\n        drop_tok(move t)\n    }\n}\n", true, "E_SEMA_LINEAR_BRANCH_MISMATCH"))
     // Linear branch disagreement across if/else fails cleanly.
-    assert(check_snippet_has_code("module mv\nlinear struct Tok { v: i32 }\nfn drop_tok(t: Tok) { let Tok { v } = move t\n let _ = v }\nfn lin_bad_ifelse(c: bool) {\n    let t = Tok.{ v: 1 }\n    if c {\n        drop_tok(move t)\n    } else {\n        let _ = 0\n    }\n}\n", true, "E_SEMA_LINEAR_BRANCH_MISMATCH"))
+    assert(check_snippet_has_code("module mv\nlinear struct Tok { v: i32 }\nfn drop_tok(move t: Tok) { let Tok { v } = move t\n let _ = v }\nfn lin_bad_ifelse(c: bool) {\n    let t = Tok.{ v: 1 }\n    if c {\n        drop_tok(move t)\n    } else {\n        let _ = 0\n    }\n}\n", true, "E_SEMA_LINEAR_BRANCH_MISMATCH"))
     // Linear branch disagreement across match arms fails cleanly.
-    assert(check_snippet_has_code("module mv\nlinear struct Tok { v: i32 }\nfn drop_tok(t: Tok) { let Tok { v } = move t\n let _ = v }\nfn lin_bad_match(k: i32) {\n    let t = Tok.{ v: 1 }\n    match k {\n        0 => drop_tok(move t),\n        _ => {},\n    }\n}\n", true, "E_SEMA_LINEAR_BRANCH_MISMATCH"))
+    assert(check_snippet_has_code("module mv\nlinear struct Tok { v: i32 }\nfn drop_tok(move t: Tok) { let Tok { v } = move t\n let _ = v }\nfn lin_bad_match(k: i32) {\n    let t = Tok.{ v: 1 }\n    match k {\n        0 => drop_tok(move t),\n        _ => {},\n    }\n}\n", true, "E_SEMA_LINEAR_BRANCH_MISMATCH"))
     // Generic struct and generic enum instantiated during body checking preserve affine ownership.
     assert(check_snippet_has_code("module mv\nstruct Wrap[T] { val: T }\nfn gen_struct_uam() -> usize needs Alloc {\n    let w = Wrap.[String].{ val: String.from_str(\"x\") }\n    let _w2 = move w\n    String.len(w.val)\n}\n", true, "E_SEMA_USE_AFTER_MOVE"))
     assert(check_snippet_has_code("module mv\nenum Choice[T] { A(T), B }\nfn gen_enum_uam() needs Alloc {\n    let c = Choice.[String].A(String.from_str(\"y\"))\n    let _c2 = move c\n    let _c3 = move c\n    let _ = _c2\n    let _ = _c3\n}\n", true, "E_SEMA_USE_AFTER_MOVE"))
