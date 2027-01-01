@@ -77,6 +77,12 @@ fn touch_net() -> i32 needs Alloc {
         unix_sock.UnixListener.empty()
     }
     let _ = unix_sock.UnixListener.close(inout ul)
+    var raw_us = unix_sock.UnixStream.from_raw_fd(-1) catch |e| {
+        let _ = e
+        unix_sock.UnixStream.empty()
+    }
+    let _ = unix_sock.UnixStream.into_raw_fd(inout raw_us)
+    let _ = unix_sock.UnixStream.close(inout raw_us)
     let _ = resolve.lookup_host("localhost") catch |_| {
         Vec.[addr.IpAddr].new()
     }

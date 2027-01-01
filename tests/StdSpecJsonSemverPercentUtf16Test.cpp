@@ -414,6 +414,79 @@ fn verify_utf16_and_grapheme_spec() needs Alloc {
     let utf8_feff: [u8; 3] = [0xEFu8, 0xBBu8, 0xBFu8]
     assert(String.as_str(dec_inner_feff) == Slice.as_view(utf8_feff))
 
+    // Lossy UTF-16BE and UTF-16LE byte decoding edge cases under TestingAllocator.
+    let fffd: [u8; 3] = [0xEFu8, 0xBFu8, 0xBDu8]
+    let fffd2: [u8; 6] = [0xEFu8, 0xBFu8, 0xBDu8, 0xEFu8, 0xBFu8, 0xBDu8]
+    let single_b: [u8; 1] = [0x41u8]
+    let empty_le = utf16.decode_le_bytes_lossy(Slice.sub(Slice.as_view(single_b), 0usize, 0usize))
+    let empty_be = utf16.decode_be_bytes_lossy(Slice.sub(Slice.as_view(single_b), 0usize, 0usize))
+    assert(String.is_empty(empty_le) and String.is_empty(empty_be))
+
+    let one_le = utf16.decode_le_bytes_lossy(Slice.as_view(single_b))
+    let one_be = utf16.decode_be_bytes_lossy(Slice.as_view(single_b))
+    assert((String.as_str(one_le) == Slice.as_view(fffd)) and (String.as_str(one_be) == Slice.as_view(fffd)))
+
+    let le_all = utf16.encode_le_bytes(Slice.as_view(sample))
+    let lossy_le_ok = utf16.decode_le_bytes_lossy(Vec.as_slice(le_all))
+    let lossy_be_ok = utf16.decode_be_bytes_lossy(Vec.as_slice(be))
+    assert(String.as_str(lossy_le_ok) == Slice.as_view(sample))
+    assert(String.as_str(lossy_be_ok) == Slice.as_view(sample))
+
+    let ascii_le: [u8; 4] = [0x48u8, 0x00u8, 0x69u8, 0x00u8]
+    let ascii_be: [u8; 4] = [0x00u8, 0x48u8, 0x00u8, 0x69u8]
+    let d_ascii_le = utf16.decode_le_bytes_lossy(Slice.as_view(ascii_le))
+    let d_ascii_be = utf16.decode_be_bytes_lossy(Slice.as_view(ascii_be))
+    assert((String.as_str(d_ascii_le) == "Hi") and (String.as_str(d_ascii_be) == "Hi"))
+
+    // Lone high surrogate at end and before BMP.
+    let hi_end_le: [u8; 2] = [0x3Du8, 0xD8u8]
+    let hi_end_be: [u8; 2] = [0xD8u8, 0x3Du8]
+    let d_hi_end_le = utf16.decode_le_bytes_lossy(Slice.as_view(hi_end_le))
+    let d_hi_end_be = utf16.decode_be_bytes_lossy(Slice.as_view(hi_end_be))
+    assert((String.as_str(d_hi_end_le) == Slice.as_view(fffd)) and (String.as_str(d_hi_end_be) == Slice.as_view(fffd)))
+
+    let hi_bmp_le: [u8; 4] = [0x3Du8, 0xD8u8, 0x41u8, 0x00u8]
+    let hi_bmp_be: [u8; 4] = [0xD8u8, 0x3Du8, 0x00u8, 0x41u8]
+    let fffd_a: [u8; 4] = [0xEFu8, 0xBFu8, 0xBDu8, 0x41u8]
+    let d_hi_bmp_le = utf16.decode_le_bytes_lossy(Slice.as_view(hi_bmp_le))
+    let d_hi_bmp_be = utf16.decode_be_bytes_lossy(Slice.as_view(hi_bmp_be))
+    assert((String.as_str(d_hi_bmp_le) == Slice.as_view(fffd_a)) and (String.as_str(d_hi_bmp_be) == Slice.as_view(fffd_a)))
+
+    // Lone high surrogate followed by a valid surrogate pair preserves the valid pair.
+    let hi_pair_le: [u8; 6] = [0x3Du8, 0xD8u8, 0x3Du8, 0xD8u8, 0x00u8, 0xDEu8]
+    let hi_pair_be: [u8; 6] = [0xD8u8, 0x3Du8, 0xD8u8, 0x3Du8, 0xDEu8, 0x00u8]
+    let fffd_emoji: [u8; 7] = [0xEFu8, 0xBFu8, 0xBDu8, 0xF0u8, 0x9Fu8, 0x98u8, 0x80u8]
+    let d_hi_pair_le = utf16.decode_le_bytes_lossy(Slice.as_view(hi_pair_le))
+    let d_hi_pair_be = utf16.decode_be_bytes_lossy(Slice.as_view(hi_pair_be))
+    assert((String.as_str(d_hi_pair_le) == Slice.as_view(fffd_emoji)) and (String.as_str(d_hi_pair_be) == Slice.as_view(fffd_emoji)))
+
+    // Lone low surrogate and reversed surrogate pair.
+    let lo_le: [u8; 2] = [0x00u8, 0xDCu8]
+    let lo_be: [u8; 2] = [0xDCu8, 0x00u8]
+    let d_lo_le = utf16.decode_le_bytes_lossy(Slice.as_view(lo_le))
+    let d_lo_be = utf16.decode_be_bytes_lossy(Slice.as_view(lo_be))
+    assert((String.as_str(d_lo_le) == Slice.as_view(fffd)) and (String.as_str(d_lo_be) == Slice.as_view(fffd)))
+
+    let rev_le: [u8; 4] = [0x00u8, 0xDEu8, 0x3Du8, 0xD8u8]
+    let rev_be: [u8; 4] = [0xDEu8, 0x00u8, 0xD8u8, 0x3Du8]
+    let d_rev_le = utf16.decode_le_bytes_lossy(Slice.as_view(rev_le))
+    let d_rev_be = utf16.decode_be_bytes_lossy(Slice.as_view(rev_be))
+    assert((String.as_str(d_rev_le) == Slice.as_view(fffd2)) and (String.as_str(d_rev_be) == Slice.as_view(fffd2)))
+
+    // Trailing odd byte after BMP and after lone high surrogate.
+    let odd_a_le: [u8; 3] = [0x41u8, 0x00u8, 0xFFu8]
+    let odd_a_be: [u8; 3] = [0x00u8, 0x41u8, 0xFFu8]
+    let a_fffd: [u8; 4] = [0x41u8, 0xEFu8, 0xBFu8, 0xBDu8]
+    let d_odd_a_le = utf16.decode_le_bytes_lossy(Slice.as_view(odd_a_le))
+    let d_odd_a_be = utf16.decode_be_bytes_lossy(Slice.as_view(odd_a_be))
+    assert((String.as_str(d_odd_a_le) == Slice.as_view(a_fffd)) and (String.as_str(d_odd_a_be) == Slice.as_view(a_fffd)))
+
+    let odd_hi_le: [u8; 3] = [0x3Du8, 0xD8u8, 0xDEu8]
+    let odd_hi_be: [u8; 3] = [0xD8u8, 0x3Du8, 0xDEu8]
+    let d_odd_hi_le = utf16.decode_le_bytes_lossy(Slice.as_view(odd_hi_le))
+    let d_odd_hi_be = utf16.decode_be_bytes_lossy(Slice.as_view(odd_hi_be))
+    assert((String.as_str(d_odd_hi_le) == Slice.as_view(fffd2)) and (String.as_str(d_odd_hi_be) == Slice.as_view(fffd2)))
+
     // UAX #29 GB9c Indic Conjunct Break checks.
     let deva_kssa: [u8; 9] = [0xE0u8, 0xA4u8, 0x95u8, 0xE0u8, 0xA5u8, 0x8Du8, 0xE0u8, 0xA4u8, 0xB7u8]
     let deva_nukta_virama: [u8; 12] = [

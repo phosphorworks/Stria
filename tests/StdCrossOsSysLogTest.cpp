@@ -33,7 +33,7 @@ const std::vector<std::string>& crossOsModules()
 const std::vector<std::string>& crossOsTargets()
 {
     static const std::vector<std::string> kTargets = {
-        "x86_64-linux-gnu", "x86_64-freebsd", "aarch64-macos", "x86_64-windows-gnu", "wasm32-wasi",
+        "x86_64-linux-gnu", "x86_64-freebsd", "aarch64-freebsd", "aarch64-macos", "x86_64-windows-gnu", "wasm32-wasi",
     };
     return kTargets;
 }
@@ -717,5 +717,213 @@ fn main() -> i32 needs Alloc {
 }
 
 #endif // defined(__linux__) && defined(__x86_64__)
+
+TEST(StdCrossOsSysLogTest, MemFdFreeBsdCrossTargetAndLiveParity)
+{
+    const auto dir = StriaTest::makeUniqueTempDir("stria_memfd_freebsd_parity");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const std::string stdDir = stdDirStr();
+    constexpr std::string_view kSrc = R"stria(module memfd_portable_test
+
+import std/os/errno as errno
+import std/sys/mmap as mmap
+
+@flat
+struct ReadBuf32 {
+    bytes: [u8; 32],
+}
+
+fn main() -> i32 needs Alloc {
+    var mfd = mmap.MemFd.create("stria_fbsd_memfd", 4096usize) catch |_| {
+        return 1
+    }
+    if (mfd.fd < 0) or (mfd.size != 4096usize) {
+        return 2
+    }
+    let nw = mmap.MemFd.write_at(in mfd, 16i64, "shm-anon-ok") catch |_| {
+        return 3
+    }
+    if nw != 11usize {
+        return 4
+    }
+    var fm = mmap.Mapping.map_file(mfd.fd, 4096usize, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED, 0i64) catch |_| {
+        return 5
+    }
+    var mb = ReadBuf32.{ ..zeroed }
+    var ms = Slice.sub(Slice.as_mut(inout mb.bytes), 0usize, 11usize)
+    mmap.Mapping.copy_out(in fm, 16usize, inout ms)
+    if Slice.sub(Slice.as_view(mb.bytes), 0usize, 11usize) != "shm-anon-ok" {
+        return 6
+    }
+    mmap.Mapping.copy_in(inout fm, 64usize, "mapped-write")
+    var fb = ReadBuf32.{ ..zeroed }
+    var fs = Slice.sub(Slice.as_mut(inout fb.bytes), 0usize, 12usize)
+    let nr = mmap.MemFd.read_at(in mfd, 64i64, inout fs) catch |_| {
+        return 7
+    }
+    if (nr != 12usize) or (Slice.sub(Slice.as_view(fb.bytes), 0usize, 12usize) != "mapped-write") {
+        return 8
+    }
+    if mmap.Mapping.unmap(inout fm) != 0 {
+        return 9
+    }
+
+    let _ = (mmap.MemFd.truncate(inout mfd, 8192usize) catch |_| {
+        return 10
+    })
+    if mfd.size != 8192usize {
+        return 11
+    }
+    if mmap.MemFd.close(inout mfd) != 0 {
+        return 12
+    }
+    var bad_r = false
+    var fs2 = Slice.sub(Slice.as_mut(inout fb.bytes), 0usize, 4usize)
+    let _ = (mmap.MemFd.read_at(in mfd, 0i64, inout fs2) catch |e| {
+        bad_r = (e == errno.EBADF)
+        0usize
+    })
+    if !bad_r {
+        return 13
+    }
+
+    // Exercise sealing with MFD_ALLOW_SEALING on both Linux and FreeBSD.
+    var smfd = mmap.MemFd.create_with_flags("stria_fbsd_seal", 4096usize, mmap.MFD_ALLOW_SEALING) catch |_| {
+        return 14
+    }
+    let s0 = mmap.MemFd.get_seals(in smfd) catch |_| {
+        return 15
+    }
+    if s0 != 0u32 {
+        return 16
+    }
+    let nw2 = mmap.MemFd.write_at(in smfd, 0i64, "sealed") catch |_| {
+        return 17
+    }
+    if nw2 != 6usize {
+        return 18
+    }
+    let want = mmap.F_SEAL_SHRINK | mmap.F_SEAL_GROW | mmap.F_SEAL_WRITE
+    let _ = (mmap.MemFd.add_seals(in smfd, want) catch |_| {
+        return 19
+    })
+    let s1 = mmap.MemFd.get_seals(in smfd) catch |_| {
+        return 20
+    }
+    if (s1 & want) != want {
+        return 21
+    }
+    var w_denied = false
+    let _ = (mmap.MemFd.write_at(in smfd, 0i64, "no") catch |e| {
+        w_denied = (e == errno.EPERM)
+        0usize
+    })
+    if !w_denied {
+        return 22
+    }
+    var t_denied = false
+    let _ = (mmap.MemFd.truncate(inout smfd, 128usize) catch |e| {
+        t_denied = (e == errno.EPERM)
+    })
+    if !t_denied {
+        return 23
+    }
+    let _ = (mmap.MemFd.add_seals(in smfd, mmap.F_SEAL_SEAL) catch |_| {
+        return 24
+    })
+    var lock_denied = false
+    let _ = (mmap.MemFd.add_seals(in smfd, mmap.F_SEAL_WRITE) catch |e| {
+        lock_denied = (e == errno.EPERM)
+    })
+    if !lock_denied {
+        return 25
+    }
+    if mmap.MemFd.close(inout smfd) != 0 {
+        return 26
+    }
+
+    io.println("memfd portable ok")
+    0
+}
+)stria";
+
+    const auto srcPath = guard.path() / "memfd_portable.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kSrc));
+
+    // Cross-target check and emit for FreeBSD x86-64 and AArch64 on every host OS.
+    for (const char* triple : {"x86_64-unknown-freebsd", "aarch64-unknown-freebsd"}) {
+        const ProcResult chkBoot = StriaTest::runCommandWithEnv(
+            {STRIA_BOOTSTRAP_BIN_PATH, "check", "--target", triple, srcPath.string()}, {{"STRIA_STD_DIR", stdDir}});
+        EXPECT_EQ(chkBoot.exitCode, 0) << triple << " bootstrap check:\n" << chkBoot.stderrText;
+        EXPECT_TRUE(chkBoot.stderrText.empty()) << triple << ":\n" << chkBoot.stderrText;
+
+        const ProcResult chkSh = StriaTest::runCommandWithEnv(
+            {STRIA_SELFHOST_BIN_PATH, "check", "--target", triple, srcPath.string()}, {{"STRIA_STD_DIR", stdDir}});
+        EXPECT_EQ(chkSh.exitCode, 0) << triple << " selfhost check:\n" << chkSh.stderrText;
+        EXPECT_TRUE(chkSh.stderrText.empty()) << triple << ":\n" << chkSh.stderrText;
+
+        const auto cOut = guard.path() / (std::string("memfd_") + triple + ".c");
+        const ProcResult emitSh = StriaTest::runCommandWithEnv(
+            {STRIA_SELFHOST_BIN_PATH, "emit-c", "--target", triple, srcPath.string(), "-o", cOut.string()},
+            {{"STRIA_STD_DIR", stdDir}});
+        EXPECT_EQ(emitSh.exitCode, 0) << triple << " emit-c:\n" << emitSh.stderrText;
+        EXPECT_TRUE(emitSh.stderrText.empty()) << triple << ":\n" << emitSh.stderrText;
+    }
+
+    // Native ELF64 emission for both FreeBSD x86-64 and FreeBSD AArch64.
+    for (const char* natTriple : {"x86_64-freebsd-elf", "aarch64-freebsd-elf"}) {
+        const auto binOut = guard.path() / (std::string("memfd_") + natTriple);
+        const ProcResult buildNat =
+            StriaTest::runCommandWithEnv({STRIA_SELFHOST_BIN_PATH, "build-native", "--no-cache", "--target", natTriple,
+                                          srcPath.string(), "-o", binOut.string()},
+                                         {{"STRIA_STD_DIR", stdDir}, {"PATH", std::string{}}});
+        EXPECT_EQ(buildNat.exitCode, 0) << natTriple << ":\n" << buildNat.stdoutText << "\n" << buildNat.stderrText;
+        EXPECT_TRUE(buildNat.stderrText.empty()) << natTriple << ":\n" << buildNat.stderrText;
+    }
+
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty()) << "no C compiler found in PATH";
+    const auto bootC = guard.path() / "memfd_boot.c";
+    const auto shC = guard.path() / "memfd_sh.c";
+    const auto bootBin = guard.path() / "memfd_boot_bin";
+    const auto shBin = guard.path() / "memfd_sh_bin";
+    const auto hostNatBin = guard.path() / "memfd_host_native";
+
+    const ProcResult emitBoot = StriaTest::runCommandWithEnv(
+        {STRIA_BOOTSTRAP_BIN_PATH, "emit-c", srcPath.string(), "-o", bootC.string()}, {{"STRIA_STD_DIR", stdDir}});
+    ASSERT_EQ(emitBoot.exitCode, 0) << emitBoot.stderrText;
+    const ProcResult emitHostSh = StriaTest::runCommandWithEnv(
+        {STRIA_SELFHOST_BIN_PATH, "emit-c", srcPath.string(), "-o", shC.string()}, {{"STRIA_STD_DIR", stdDir}});
+    ASSERT_EQ(emitHostSh.exitCode, 0) << emitHostSh.stderrText;
+
+    std::string buildErr;
+    ASSERT_TRUE(StriaSelfHost::buildStandaloneProgram(bootC, compilers[0], bootBin, buildErr)) << buildErr;
+    const ProcResult runBoot = runCommand({bootBin.string()});
+    ASSERT_EQ(runBoot.exitCode, 0) << runBoot.stderrText;
+    EXPECT_EQ(runBoot.stdoutText, "memfd portable ok\n");
+
+    ASSERT_TRUE(StriaSelfHost::buildStandaloneProgram(shC, compilers[0], shBin, buildErr)) << buildErr;
+    const ProcResult runSh = runCommand({shBin.string()});
+    ASSERT_EQ(runSh.exitCode, 0) << runSh.stderrText;
+    EXPECT_EQ(runSh.stdoutText, "memfd portable ok\n");
+
+#if defined(__FreeBSD__)
+    constexpr const char* kHostNatTarget = "x86_64-freebsd-elf";
+#else
+    constexpr const char* kHostNatTarget = "x86_64-linux-elf";
+#endif
+    const ProcResult buildHostNat =
+        StriaTest::runCommandWithEnv({STRIA_SELFHOST_BIN_PATH, "build-native", "--no-cache", "--target", kHostNatTarget,
+                                      srcPath.string(), "-o", hostNatBin.string()},
+                                     {{"STRIA_STD_DIR", stdDir}, {"PATH", std::string{}}});
+    ASSERT_EQ(buildHostNat.exitCode, 0) << buildHostNat.stdoutText << "\n" << buildHostNat.stderrText;
+    const ProcResult runHostNat = runCommand({hostNatBin.string()});
+    ASSERT_EQ(runHostNat.exitCode, 0) << runHostNat.stderrText;
+    EXPECT_EQ(runHostNat.stdoutText, "memfd portable ok\n");
+#endif
+}
 
 } // namespace StdCrossOsSysLogTestDetail

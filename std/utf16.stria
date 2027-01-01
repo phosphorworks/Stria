@@ -251,6 +251,53 @@ pub fn encode_be_bytes(s: Str) -> Vec[u8] needs Alloc {
     move out
 }
 
+fn read_u16_order(bytes: view [u8], pos: usize, big_endian: bool) -> u16 {
+    let b0 = u16.from(bytes[pos])
+    let b1 = u16.from(bytes[pos + 1usize])
+    if big_endian { (b0 << 8u16) | b1 } else { b0 | (b1 << 8u16) }
+}
+
+fn decode_bytes_lossy(bytes: view [u8], big_endian: bool) -> String needs Alloc {
+    let n = Slice.len(bytes)
+    let pair_bytes = n - (n % 2usize)
+    var out = Vec.[u8].with_capacity(n / 2usize)
+    var pos: usize = 0usize
+    loop {
+        if pos >= pair_bytes {
+            break
+        }
+        let u = read_u16_order(bytes, pos, big_endian)
+        if (u >= 0xDC00u16) and (u <= 0xDFFFu16) {
+            push_utf8_cp(inout out, 0xFFFDu32)
+            pos = pos + 2usize
+        } else if (u >= 0xD800u16) and (u <= 0xDBFFu16) {
+            if (pair_bytes - pos) >= 4usize {
+                let lo = read_u16_order(bytes, pos + 2usize, big_endian)
+                if (lo >= 0xDC00u16) and (lo <= 0xDFFFu16) {
+                    let cp = 0x10000u32 + ((u32.from(u) - 0xD800u32) << 10u32) + (u32.from(lo) - 0xDC00u32)
+                    push_utf8_cp(inout out, cp)
+                    pos = pos + 4usize
+                    continue
+                }
+            }
+            push_utf8_cp(inout out, 0xFFFDu32)
+            pos = pos + 2usize
+        } else {
+            push_utf8_cp(inout out, u32.from(u))
+            pos = pos + 2usize
+        }
+    }
+    if (n % 2usize) != 0usize {
+        push_utf8_cp(inout out, 0xFFFDu32)
+    }
+    String.from_str(Vec.as_slice(out))
+}
+
+// Decodes little-endian UTF-16 bytes to UTF-8, replacing unpaired surrogates and a trailing odd byte with U+FFFD.
+pub fn decode_le_bytes_lossy(bytes: view [u8]) -> String needs Alloc {
+    decode_bytes_lossy(bytes, false)
+}
+
 // Strictly decodes big-endian UTF-16 bytes into a UTF-8 string.
 pub fn decode_be_bytes(bytes: view [u8]) -> String needs Alloc fails Utf16Error {
     let n = Slice.len(bytes)
@@ -265,6 +312,11 @@ pub fn decode_be_bytes(bytes: view [u8]) -> String needs Alloc fails Utf16Error 
         Vec.push(inout units, (hi << 8u16) | lo)
     }
     decode(Vec.as_slice(units))?
+}
+
+// Decodes big-endian UTF-16 bytes to UTF-8, replacing unpaired surrogates and a trailing odd byte with U+FFFD.
+pub fn decode_be_bytes_lossy(bytes: view [u8]) -> String needs Alloc {
+    decode_bytes_lossy(bytes, true)
 }
 
 // Encodes a UTF-8 string into little-endian UTF-16 bytes prefixed with an FF FE BOM.
@@ -447,6 +499,46 @@ test "utf16 encode decode surrogate pairs lossy fallback and byte errors" {
     assert(String.as_str(dec_le_bom) == Slice.as_view(mixed))
     assert(String.as_str(dec_be_bom) == Slice.as_view(mixed))
     assert(String.as_str(dec_no_bom) == Slice.as_view(mixed))
+
+    // Lossy byte decoders handle empty, odd, ASCII, BMP, surrogate pairs, and malformed sequences.
+    let single_b: [u8; 1] = [0x41u8]
+    let empty_le = decode_le_bytes_lossy(Slice.sub(Slice.as_view(single_b), 0usize, 0usize))
+    let empty_be = decode_be_bytes_lossy(Slice.sub(Slice.as_view(single_b), 0usize, 0usize))
+    assert(String.is_empty(empty_le) and String.is_empty(empty_be))
+
+    let fffd: [u8; 3] = [0xEFu8, 0xBFu8, 0xBDu8]
+    let fffd_two: [u8; 6] = [0xEFu8, 0xBFu8, 0xBDu8, 0xEFu8, 0xBFu8, 0xBDu8]
+    let single_le = decode_le_bytes_lossy(Slice.as_view(single_b))
+    let single_be = decode_be_bytes_lossy(Slice.as_view(single_b))
+    assert(String.as_str(single_le) == Slice.as_view(fffd))
+    assert(String.as_str(single_be) == Slice.as_view(fffd))
+
+    let rt_le_lossy = decode_le_bytes_lossy(Vec.as_slice(le))
+    let rt_be_lossy = decode_be_bytes_lossy(Vec.as_slice(be))
+    assert(String.as_str(rt_le_lossy) == Slice.as_view(mixed))
+    assert(String.as_str(rt_be_lossy) == Slice.as_view(mixed))
+
+    let a_odd_le: [u8; 3] = [0x41u8, 0x00u8, 0x42u8]
+    let a_odd_be: [u8; 3] = [0x00u8, 0x41u8, 0x42u8]
+    let a_fffd: [u8; 4] = [0x41u8, 0xEFu8, 0xBFu8, 0xBDu8]
+    let dec_a_odd_le = decode_le_bytes_lossy(Slice.as_view(a_odd_le))
+    let dec_a_odd_be = decode_be_bytes_lossy(Slice.as_view(a_odd_be))
+    assert(String.as_str(dec_a_odd_le) == Slice.as_view(a_fffd))
+    assert(String.as_str(dec_a_odd_be) == Slice.as_view(a_fffd))
+
+    let rev_le: [u8; 4] = [0x00u8, 0xDEu8, 0x3Du8, 0xD8u8]
+    let rev_be: [u8; 4] = [0xDEu8, 0x00u8, 0xD8u8, 0x3Du8]
+    let dec_rev_le = decode_le_bytes_lossy(Slice.as_view(rev_le))
+    let dec_rev_be = decode_be_bytes_lossy(Slice.as_view(rev_be))
+    assert(String.as_str(dec_rev_le) == Slice.as_view(fffd_two))
+    assert(String.as_str(dec_rev_be) == Slice.as_view(fffd_two))
+
+    let hi_odd_le: [u8; 3] = [0x3Du8, 0xD8u8, 0x00u8]
+    let hi_odd_be: [u8; 3] = [0xD8u8, 0x3Du8, 0x00u8]
+    let dec_hi_odd_le = decode_le_bytes_lossy(Slice.as_view(hi_odd_le))
+    let dec_hi_odd_be = decode_be_bytes_lossy(Slice.as_view(hi_odd_be))
+    assert(String.as_str(dec_hi_odd_le) == Slice.as_view(fffd_two))
+    assert(String.as_str(dec_hi_odd_be) == Slice.as_view(fffd_two))
 
     // BOM-only stream decodes to an empty string and odd length fails OddByteLength.
     let bom_only: [u8; 2] = [0xFEu8, 0xFFu8]
