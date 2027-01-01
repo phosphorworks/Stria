@@ -1,0 +1,562 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module tools/fmt
+
+import cli/manifest
+import frontend/diag
+import frontend/intern
+import frontend/lexer
+import frontend/source
+import frontend/token
+import std/algo as algo
+import std/slice as slice
+import std/sys/slab as slab
+import sys/os as os
+
+const FMT_ARENA_RESERVE: usize = 67108864usize
+const FMT_ARENA_KEEP_HOT: usize = 262144usize
+const FMT_ARENA_MAX_FILE_BYTES: usize = 1048576usize
+
+@flat
+struct LineRange {
+    start: u32,
+    end: u32,
+}
+
+pub struct FormatResult {
+    ok: bool,
+    formatted: String,
+    error: String,
+}
+
+pub struct CollectFilesResult {
+    ok: bool,
+    files: Vec[String],
+    error: String,
+}
+
+fn is_open_delim(kind: u8) -> bool {
+    (kind == token.TOK_LBRACE) or (kind == token.TOK_LPAREN) or (kind == token.TOK_LBRACKET)
+}
+
+fn is_close_delim(kind: u8) -> bool {
+    (kind == token.TOK_RBRACE) or (kind == token.TOK_RPAREN) or (kind == token.TOK_RBRACKET)
+}
+
+fn is_trailing_logic_op(kind: u8) -> bool {
+    (kind == token.TOK_KW_AND) or (kind == token.TOK_KW_OR)
+}
+
+fn count_distinct_sorted(values: view [usize]) -> usize {
+    var distinct_cnt: usize = 0usize
+    let n = Slice.len(values)
+    for i in 0usize..n {
+        if (i == 0usize) or (values[i] != values[i - 1usize]) {
+            distinct_cnt = distinct_cnt + 1usize
+        }
+    }
+    distinct_cnt
+}
+
+fn contains_sorted(values: view [usize], target: usize) -> bool {
+    slice.binary_search(values, target).found
+}
+
+fn normalize_line_endings(input: Str) -> String needs Alloc {
+    let n = Slice.len(input)
+    var out = String.with_capacity(n)
+    var run_start: usize = 0usize
+    var i: usize = 0usize
+    loop {
+        if i >= n {
+            break
+        }
+        if (input[i] == '\r') and ((i + 1usize) < n) and (input[i + 1usize] == '\n') {
+            if i > run_start {
+                String.push_str(inout out, Slice.sub(input, run_start, i))
+            }
+            String.push_str(inout out, "\n")
+            i = i + 2usize
+            run_start = i
+        } else {
+            i = i + 1usize
+        }
+    }
+    if n > run_start {
+        String.push_str(inout out, Slice.sub(input, run_start, n))
+    }
+    out
+}
+
+fn trim_line_spaces(line: Str) -> Str {
+    var lo: usize = 0usize
+    var hi: usize = Slice.len(line)
+    loop {
+        if (lo >= hi) or ((line[lo] != ' ') and (line[lo] != '\t')) {
+            break
+        }
+        lo = lo + 1usize
+    }
+    loop {
+        if (hi <= lo) or ((line[hi - 1usize] != ' ') and (line[hi - 1usize] != '\t')) {
+            break
+        }
+        hi = hi - 1usize
+    }
+    Slice.sub(line, lo, hi)
+}
+
+pub fn should_skip_dir_name(name: Str) -> bool {
+    let n = Slice.len(name)
+    if n == 0usize {
+        return false
+    }
+    if name[0usize] == '.' {
+        return true
+    }
+    (name == "build") or manifest.starts_with(name, "build-")
+}
+
+fn push_indent_spaces(inout out: String, level: usize) needs Alloc {
+    var rem = level
+    loop {
+        if rem == 0usize {
+            break
+        }
+        String.push_str(inout out, "    ")
+        rem = rem - 1usize
+    }
+}
+
+pub fn format_stria_source(input: Str) -> FormatResult needs Alloc {
+    let normalized = normalize_line_endings(input)
+    let norm_s = String.as_str(normalized)
+
+    var sm = source.new()
+    var strings = intern.new()
+    var diags = diag.new()
+    let fid = source.add_file_str(inout sm, "<format>", norm_s)
+    let toks = lexer.lex_file(fid, sm, inout strings, inout diags)
+    if diag.has_errors(diags) {
+        return FormatResult.{
+            ok: false,
+            formatted: String.new(),
+            error: diag.render_human(diags, sm),
+        }
+    }
+
+    var lines = Vec.[LineRange].with_capacity(64usize)
+    let norm_len = u32.trunc(Slice.len(norm_s))
+    var line_start: u32 = 0u32
+    var bi: u32 = 0u32
+    loop {
+        if bi >= norm_len {
+            break
+        }
+        if norm_s[usize.from(bi)] == '\n' {
+            Vec.push(inout lines, LineRange.{ start: line_start, end: bi })
+            line_start = bi + 1u32
+        }
+        bi = bi + 1u32
+    }
+    if line_start < norm_len {
+        Vec.push(inout lines, LineRange.{ start: line_start, end: norm_len })
+    }
+
+    let line_count = Vec.len(lines)
+    if line_count == 0usize {
+        return FormatResult.{
+            ok: true,
+            formatted: String.new(),
+            error: String.new(),
+        }
+    }
+
+    // Group token kinds by line index in a flat SoA buffer using byte offsets.
+    var line_tok_starts = Vec.[usize].with_capacity(line_count)
+    var line_tok_counts = Vec.[usize].with_capacity(line_count)
+    Vec.resize(inout line_tok_starts, line_count, 0usize)
+    Vec.resize(inout line_tok_counts, line_count, 0usize)
+    var all_line_toks = Vec.[u8].with_capacity(Vec.len(toks.kinds))
+
+    let tok_len = Vec.len(toks.kinds)
+    var cur_line: usize = 0usize
+    var ti: usize = 1usize
+    loop {
+        if ti >= tok_len {
+            break
+        }
+        let kind = toks.kinds[ti]
+        if kind == token.TOK_EOF {
+            break
+        }
+        let off = toks.offs[ti]
+        loop {
+            if ((cur_line + 1usize) >= line_count) or (off <= lines[cur_line].end) {
+                break
+            }
+            cur_line = cur_line + 1usize
+        }
+        if cur_line < line_count {
+            if line_tok_counts[cur_line] == 0usize {
+                line_tok_starts[cur_line] = Vec.len(all_line_toks)
+            }
+            Vec.push(inout all_line_toks, kind)
+            line_tok_counts[cur_line] = line_tok_counts[cur_line] + 1usize
+        }
+        ti = ti + 1usize
+    }
+
+    var out = String.with_capacity(Slice.len(norm_s) + 16usize)
+    var open_lines = Vec.[usize].with_capacity(32usize)
+    var has_logic_chain = false
+    var logic_chain_start_line: usize = 0usize
+    var emitted_any = false
+    var pending_blank_lines: u32 = 0u32
+
+    for li in 0usize..line_count {
+        let raw_line = Slice.sub(norm_s, usize.from(lines[li].start), usize.from(lines[li].end))
+        let trimmed = trim_line_spaces(raw_line)
+        if Slice.len(trimmed) == 0usize {
+            if emitted_any {
+                pending_blank_lines = pending_blank_lines + 1u32
+            }
+            continue
+        }
+
+        if pending_blank_lines > 0u32 {
+            String.push_str(inout out, "\n")
+            pending_blank_lines = 0u32
+        }
+
+        let t_start = line_tok_starts[li]
+        let t_cnt = line_tok_counts[li]
+        var leading_closes: usize = 0usize
+        for k in 0usize..t_cnt {
+            if is_close_delim(all_line_toks[t_start + k]) {
+                leading_closes = leading_closes + 1usize
+            } else {
+                break
+            }
+        }
+
+        let open_len = Vec.len(open_lines)
+        let remaining_open = if leading_closes < open_len { open_len - leading_closes } else { 0usize }
+        let active_open = Slice.sub(Vec.as_slice(open_lines), 0usize, remaining_open)
+        var indent_level = count_distinct_sorted(active_open)
+        if (leading_closes == 0usize) and has_logic_chain and (!contains_sorted(active_open, logic_chain_start_line)) {
+            indent_level = indent_level + 1usize
+        }
+
+        push_indent_spaces(inout out, indent_level)
+        String.push_str(inout out, trimmed)
+        String.push_str(inout out, "\n")
+        emitted_any = true
+
+        for k in 0usize..t_cnt {
+            let kind = all_line_toks[t_start + k]
+            if is_open_delim(kind) {
+                Vec.push(inout open_lines, li)
+            } else if is_close_delim(kind) {
+                if Vec.len(open_lines) > 0usize {
+                    let _ = Vec.pop(inout open_lines)
+                }
+            }
+        }
+
+        if t_cnt > 0usize {
+            let last_tok = all_line_toks[t_start + (t_cnt - 1usize)]
+            if is_trailing_logic_op(last_tok) {
+                if !has_logic_chain {
+                    has_logic_chain = true
+                    logic_chain_start_line = li
+                }
+            } else {
+                has_logic_chain = false
+            }
+        }
+    }
+
+    FormatResult.{
+        ok: true,
+        formatted: move out,
+        error: String.new(),
+    }
+}
+
+pub fn cmp_str(a: Str, b: Str) -> i32 {
+    let an = Slice.len(a)
+    let bn = Slice.len(b)
+    let min_n = if an < bn { an } else { bn }
+    for i in 0usize..min_n {
+        if a[i] < b[i] {
+            return -1
+        }
+        if a[i] > b[i] {
+            return 1
+        }
+    }
+    if an < bn {
+        return -1
+    }
+    if an > bn {
+        return 1
+    }
+    0
+}
+
+pub fn sort_strings(inout items: Vec[String]) needs Alloc {
+    algo.sort_vec_stable.[String](inout items)
+}
+
+fn contains_str(in list: Vec[String], needle: Str) -> bool {
+    slice.any(Vec.as_slice(list), |in s| String.as_str(s) == needle)
+}
+
+fn scan_stria_dir_rec(
+    dir_path: Str,
+    depth: usize,
+    inout found: Vec[String],
+    inout err_out: String,
+) -> bool needs Alloc {
+    if depth >= 128usize {
+        return true
+    }
+    let maybe_entries = os.read_dir(dir_path)
+    match move maybe_entries {
+        .Some(entries) => {
+            let n = Vec.len(entries)
+            for i in 0usize..n {
+                let name = String.as_str(entries[i])
+                let full = manifest.path_join(dir_path, name)
+                if os.is_dir_lstat(String.as_str(full)) {
+                    if !should_skip_dir_name(name) {
+                        if !scan_stria_dir_rec(String.as_str(full), depth + 1usize, inout found, inout err_out) {
+                            return false
+                        }
+                    }
+                } else if os.file_exists(String.as_str(full)) and manifest.ends_with(name, ".stria") {
+                    Vec.push(inout found, move full)
+                }
+            }
+            true
+        }
+        .None => {
+            err_out = String.fmt("failed to scan directory '{}'", dir_path)
+            false
+        }
+    }
+}
+
+fn file_dedup_key(path: Str) -> String needs Alloc {
+    let (rc, dev, ino) = os.stat_dev_ino(path)
+    if rc == 0 {
+        return String.fmt("{}:{}", dev, ino)
+    }
+    manifest.path_abs(path)
+}
+
+pub fn collect_stria_files(in inputs: Vec[String]) -> CollectFilesResult needs Alloc {
+    var out_files = Vec.[String].new()
+    var seen_keys = Vec.[String].new()
+    let n = Vec.len(inputs)
+    for i in 0usize..n {
+        let raw = String.as_str(inputs[i])
+        if !os.path_exists_follow(raw) {
+            return CollectFilesResult.{
+                ok: false,
+                files: Vec.[String].new(),
+                error: String.fmt("path does not exist: '{}'", raw),
+            }
+        }
+        if os.file_exists(raw) {
+            let key = file_dedup_key(raw)
+            if !contains_str(seen_keys, String.as_str(key)) {
+                Vec.push(inout seen_keys, move key)
+                Vec.push(inout out_files, String.from_str(raw))
+            }
+            continue
+        }
+        if os.is_dir(raw) {
+            var found = Vec.[String].new()
+            var scan_err = String.new()
+            if !scan_stria_dir_rec(raw, 0usize, inout found, inout scan_err) {
+                return CollectFilesResult.{
+                    ok: false,
+                    files: Vec.[String].new(),
+                    error: move scan_err,
+                }
+            }
+            sort_strings(inout found)
+            let fn_cnt = Vec.len(found)
+            for fi in 0usize..fn_cnt {
+                let f = String.as_str(found[fi])
+                let key = file_dedup_key(f)
+                if !contains_str(seen_keys, String.as_str(key)) {
+                    Vec.push(inout seen_keys, move key)
+                    Vec.push(inout out_files, String.from_str(f))
+                }
+            }
+            continue
+        }
+        return CollectFilesResult.{
+            ok: false,
+            files: Vec.[String].new(),
+            error: String.fmt("unsupported path type: '{}'", raw),
+        }
+    }
+    CollectFilesResult.{
+        ok: true,
+        files: move out_files,
+        error: String.new(),
+    }
+}
+
+// Formats or checks one already-loaded file and returns 0 when clean, 1 when check mode detects changes, or 2 on error.
+fn format_one_bytes(file: Str, original: Str, check_only: bool) -> i32 needs Alloc {
+    let res = format_stria_source(original)
+    if !res.ok {
+        let msg = String.fmt("stria fmt: failed to format '{}':\n{}", file, String.as_str(res.error))
+        let _ = os.write_stderr(String.as_str(msg))
+        return 2
+    }
+    if String.as_str(res.formatted) != original {
+        if check_only {
+            let line = String.fmt("{}\n", file)
+            let _ = os.write_stdout(String.as_str(line))
+            return 1
+        }
+        if !os.write_file_atomic(file, String.as_str(res.formatted)) {
+            let msg = String.fmt("stria fmt: failed to write '{}'\n", file)
+            let _ = os.write_stderr(String.as_str(msg))
+            return 2
+        }
+    }
+    0
+}
+
+pub fn run_fmt(args: view [Str]) -> i32 needs Alloc {
+    let argc = Slice.len(args)
+    var check_only = false
+    var inputs = Vec.[String].new()
+    for i in 2usize..argc {
+        let arg = args[i]
+        if arg == "--check" {
+            check_only = true
+        } else if (Slice.len(arg) > 0usize) and (arg[0usize] == '-') {
+            let msg = String.fmt("stria fmt: unknown flag '{}'\n", arg)
+            let _ = os.write_stderr(String.as_str(msg))
+            return 1
+        } else {
+            Vec.push(inout inputs, String.from_str(arg))
+        }
+    }
+    if Vec.len(inputs) == 0usize {
+        let _ = os.write_stderr("stria fmt: expected at least one <file.stria | dir>\n")
+        return 1
+    }
+
+    let collected = collect_stria_files(inputs)
+    if !collected.ok {
+        let msg = String.fmt("stria fmt: {}\n", String.as_str(collected.error))
+        let _ = os.write_stderr(String.as_str(msg))
+        return 1
+    }
+
+    let fcount = Vec.len(collected.files)
+    if fcount == 0usize {
+        return 0
+    }
+
+    var arena_ok = true
+    var arena = slab.PageArena.new(FMT_ARENA_RESERVE) catch |_| {
+        arena_ok = false
+        slab.PageArena.empty()
+    }
+    var needs_formatting = false
+    for fi in 0usize..fcount {
+        let file = String.as_str(collected.files[fi])
+        let maybe_bytes = os.read_file(file)
+        var orig_bytes = Vec.[u8].new()
+        match move maybe_bytes {
+            .Some(b) => { orig_bytes = move b }
+            .None => {
+                let msg = String.fmt("stria fmt: failed to open '{}'\n", file)
+                let _ = os.write_stderr(String.as_str(msg))
+                if arena_ok {
+                    let _ = slab.PageArena.destroy(inout arena)
+                }
+                return 1
+            }
+        }
+        let orig_slice = Vec.as_slice(orig_bytes)
+        let rc = if arena_ok and (Slice.len(orig_slice) <= FMT_ARENA_MAX_FILE_BYTES) {
+            let file_rc: i32 = {
+                with Alloc = arena {
+                    format_one_bytes(file, orig_slice, check_only)
+                }
+            }
+            let _ = slab.PageArena.reset_and_trim(inout arena, FMT_ARENA_KEEP_HOT)
+            file_rc
+        } else {
+            format_one_bytes(file, orig_slice, check_only)
+        }
+        if rc == 2 {
+            if arena_ok {
+                let _ = slab.PageArena.destroy(inout arena)
+            }
+            return 1
+        }
+        if rc == 1 {
+            needs_formatting = true
+        }
+    }
+    if arena_ok {
+        let _ = slab.PageArena.destroy(inout arena)
+    }
+    if check_only and needs_formatting { 1 } else { 0 }
+}
+
+test "fmt normalizes crlf spaces blank lines and preserves literals and comments" {
+    let messy =
+    "// comment with fake braces {{{\r\n\r\n\r\nmodule messy   \r\nfn demo(flag: bool) -> i32 {   \r\n\tlet msg = \"keep { braces } and\ttab\"\r\n\tlet ch = '{'\r\n\tif flag {\r\n\t\t1\r\n\t} else {\r\n\t\t2\r\n\t}\r\n}"
+    let r1 = format_stria_source(messy)
+    assert(r1.ok)
+    let expected =
+    "// comment with fake braces {{{\n\nmodule messy\nfn demo(flag: bool) -> i32 {\n    let msg = \"keep { braces } and\ttab\"\n    let ch = '{'\n    if flag {\n        1\n    } else {\n        2\n    }\n}\n"
+    assert(String.as_str(r1.formatted) == expected)
+
+    // Strict idempotency.
+    let r2 = format_stria_source(String.as_str(r1.formatted))
+    assert(r2.ok)
+    assert(String.as_str(r2.formatted) == expected)
+}
+
+test "fmt handles multi-opener lines and trailing logic operator continuations" {
+    let src =
+    "module conds\nfn f(a: bool, b: bool, c: bool) -> bool {\nif (a and b) or\nc {\nreturn foo(bar({\n1\n}))\n}\nfalse\n}\n"
+    let r1 = format_stria_source(src)
+    assert(r1.ok)
+    let expected =
+    "module conds\nfn f(a: bool, b: bool, c: bool) -> bool {\n    if (a and b) or\n        c {\n        return foo(bar({\n            1\n        }))\n    }\n    false\n}\n"
+    assert(String.as_str(r1.formatted) == expected)
+
+    let r2 = format_stria_source(String.as_str(r1.formatted))
+    assert(r2.ok)
+    assert(String.as_str(r2.formatted) == expected)
+}
+
+test "fmt rejects lex errors and skips hidden and build directories" {
+    let bad = "module bad\nfn f() { let s = \"unterminated\n}\n"
+    let r = format_stria_source(bad)
+    assert(!r.ok)
+    assert(!String.is_empty(r.error))
+
+    assert(should_skip_dir_name(".git"))
+    assert(should_skip_dir_name(".stria-cache"))
+    assert(should_skip_dir_name("build"))
+    assert(should_skip_dir_name("build-asan"))
+    assert(!should_skip_dir_name("builder"))
+    assert(!should_skip_dir_name("src"))
+}

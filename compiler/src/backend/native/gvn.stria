@@ -1,0 +1,1036 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Cross-block Global Value Numbering (GVN), Dead-Store Elimination (DSE), and branchless cmovcc analysis.
+
+module backend/native/gvn
+
+import backend/native/common as native_common
+import backend/native/x86_64
+import frontend/ast
+import frontend/intern
+import frontend/token
+import frontend/types
+import sema/sema
+
+// ============================================================================
+// Cross-Block SSA/RVSDG Global Value Numbering (GVN)
+// ============================================================================
+
+pub const GVN_KIND_NONE: u8 = 0u8
+pub const GVN_KIND_BIN: u8 = 1u8
+pub const GVN_KIND_UN: u8 = 2u8
+pub const GVN_KIND_FIELD: u8 = 3u8
+pub const GVN_KIND_LEN: u8 = 4u8
+pub const GVN_KIND_INDEX: u8 = 5u8
+
+pub const GVN_OP_NONE: u8 = 0u8
+pub const GVN_OP_LOCAL: u8 = 1u8
+pub const GVN_OP_CONST: u8 = 2u8
+pub const GVN_OP_VN: u8 = 3u8
+pub const GVN_OP_SYM: u8 = 4u8
+
+pub const GVN_HOLDER_LOCAL: u8 = 1u8
+pub const GVN_HOLDER_SLOT: u8 = 2u8
+
+@flat
+pub struct GvnKey {
+    kind: u8,
+    op: u8,
+    ty: u32,
+    k1: u8,
+    v1: u64,
+    k2: u8,
+    v2: u64,
+}
+
+@flat
+pub struct GvnEntry {
+    key: GvnKey,
+    value_id: u32,
+    is_mem_dep: bool,
+    mem_epoch: u32,
+    holder_kind: u8,
+    holder_lid: u32,
+    holder_reg: u8,
+    holder_slot: i32,
+    valid: bool,
+}
+
+@flat
+pub struct GvnMark {
+    entries_len: usize,
+}
+
+pub struct GvnState {
+    entries: Vec[GvnEntry],
+    next_vid: u32,
+    mem_epoch: u32,
+    repeated_keys: Vec[GvnKey],
+    prescan_seen: Vec[GvnKey],
+}
+
+pub fn new_gvn_state() -> GvnState needs Alloc {
+    GvnState.{
+        entries: Vec.[GvnEntry].with_capacity(32usize),
+        next_vid: 1u32,
+        mem_epoch: 1u32,
+        repeated_keys: Vec.[GvnKey].with_capacity(16usize),
+        prescan_seen: Vec.[GvnKey].new(),
+    }
+}
+
+pub fn gvn_clear(inout st: GvnState) {
+    Vec.clear(inout st.entries)
+    Vec.clear(inout st.repeated_keys)
+    st.next_vid = 1u32
+    st.mem_epoch = 1u32
+}
+
+pub fn gvn_mark(in st: GvnState) -> GvnMark {
+    GvnMark.{ entries_len: Vec.len(st.entries) }
+}
+
+pub fn gvn_restore(inout st: GvnState, m: GvnMark) {
+    loop {
+        if Vec.len(st.entries) <= m.entries_len { break }
+        let _ = Vec.pop(inout st.entries)
+    }
+}
+
+pub fn gvn_keys_equal(a: GvnKey, b: GvnKey) -> bool {
+    (a.kind == b.kind) and (a.op == b.op) and (a.ty == b.ty) and
+        (a.k1 == b.k1) and (a.v1 == b.v1) and (a.k2 == b.k2) and (a.v2 == b.v2)
+}
+
+pub fn gvn_is_commutative_binop(tok: u8) -> bool {
+    (tok == token.TOK_PLUS) or (tok == token.TOK_PLUS_PERCENT) or (tok == token.TOK_PLUS_PIPE) or
+        (tok == token.TOK_STAR) or (tok == token.TOK_STAR_PERCENT) or
+        (tok == token.TOK_AMP) or (tok == token.TOK_PIPE) or (tok == token.TOK_CARET) or
+        (tok == token.TOK_EQ_EQ) or (tok == token.TOK_BANG_EQ)
+}
+
+pub fn gvn_make_bin_key(op: u8, ty: u32, k1: u8, v1: u64, k2: u8, v2: u64) -> GvnKey {
+    if gvn_is_commutative_binop(op) and ((k2 < k1) or ((k2 == k1) and (v2 < v1))) {
+        return GvnKey.{ kind: GVN_KIND_BIN, op: op, ty: ty, k1: k2, v1: v2, k2: k1, v2: v1 }
+    }
+    GvnKey.{ kind: GVN_KIND_BIN, op: op, ty: ty, k1: k1, v1: v1, k2: k2, v2: v2 }
+}
+
+pub fn gvn_lookup(in st: GvnState, key: GvnKey) -> Option[usize] {
+    var i = Vec.len(st.entries)
+    loop {
+        if i == 0usize { break }
+        i = i - 1usize
+        let e = st.entries[i]
+        if (!e.valid) { continue }
+        if e.is_mem_dep and (e.mem_epoch != st.mem_epoch) { continue }
+        if gvn_keys_equal(e.key, key) {
+            return Option.[usize].Some(i)
+        }
+    }
+    Option.[usize].None
+}
+
+pub fn gvn_is_repeated_key(in st: GvnState, key: GvnKey) -> bool {
+    let n = Vec.len(st.repeated_keys)
+    for i in 0usize..n {
+        if gvn_keys_equal(st.repeated_keys[i], key) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn gvn_record(
+    inout st: GvnState,
+    key: GvnKey,
+    is_mem_dep: bool,
+    holder_kind: u8,
+    holder_lid: u32,
+    holder_reg: u8,
+    holder_slot: i32,
+) -> u32 needs Alloc {
+    if Vec.len(st.entries) >= 96usize {
+        return 0u32
+    }
+    let vid = st.next_vid
+    st.next_vid = st.next_vid + 1u32
+    let cur_epoch = st.mem_epoch
+    Vec.push(
+        inout st.entries,
+        GvnEntry.{
+            key: key,
+            value_id: vid,
+            is_mem_dep: is_mem_dep,
+            mem_epoch: cur_epoch,
+            holder_kind: holder_kind,
+            holder_lid: holder_lid,
+            holder_reg: holder_reg,
+            holder_slot: holder_slot,
+            valid: true,
+        },
+    )
+    vid
+}
+
+fn gvn_propagate_invalid_vids(inout st: GvnState) {
+    let n = Vec.len(st.entries)
+    var changed = true
+    loop {
+        if !changed { break }
+        changed = false
+        for i in 0usize..n {
+            if !st.entries[i].valid { continue }
+            let e = st.entries[i]
+            var kill = false
+            if e.key.k1 == GVN_OP_VN {
+                for j in 0usize..n {
+                    if (u64.from(st.entries[j].value_id) == e.key.v1) and (!st.entries[j].valid) {
+                        kill = true
+                        break
+                    }
+                }
+            }
+            if (!kill) and (e.key.k2 == GVN_OP_VN) {
+                for j in 0usize..n {
+                    if (u64.from(st.entries[j].value_id) == e.key.v2) and (!st.entries[j].valid) {
+                        kill = true
+                        break
+                    }
+                }
+            }
+            if kill {
+                st.entries[i].valid = false
+                changed = true
+            }
+        }
+    }
+}
+
+pub fn gvn_invalidate_local(inout st: GvnState, lid: u32) {
+    if lid == 0u32 { return }
+    let lid64 = u64.from(lid)
+    let n = Vec.len(st.entries)
+    var any = false
+    for i in 0usize..n {
+        if !st.entries[i].valid { continue }
+        let e = st.entries[i]
+        let dep1 = (e.key.k1 == GVN_OP_LOCAL) and (e.key.v1 == lid64)
+        let dep2 = (e.key.k2 == GVN_OP_LOCAL) and (e.key.v2 == lid64)
+        let hold = (e.holder_kind == GVN_HOLDER_LOCAL) and (e.holder_lid == lid)
+        if dep1 or dep2 or hold {
+            st.entries[i].valid = false
+            any = true
+        }
+    }
+    if any {
+        gvn_propagate_invalid_vids(inout st)
+    }
+}
+
+pub fn gvn_invalidate_reg(inout st: GvnState, reg: u8) {
+    if reg == native_common.REG_NONE { return }
+    let n = Vec.len(st.entries)
+    var any = false
+    for i in 0usize..n {
+        if (!st.entries[i].valid) { continue }
+        if (st.entries[i].holder_kind == GVN_HOLDER_LOCAL) and (st.entries[i].holder_reg == reg) {
+            st.entries[i].valid = false
+            any = true
+        }
+    }
+    if any {
+        gvn_propagate_invalid_vids(inout st)
+    }
+}
+
+pub fn gvn_invalidate_caller_saved_regs(inout st: GvnState) {
+    let n = Vec.len(st.entries)
+    var any = false
+    for i in 0usize..n {
+        if !st.entries[i].valid { continue }
+        let e = st.entries[i]
+        if (e.holder_kind == GVN_HOLDER_LOCAL) and (e.holder_reg != native_common.REG_NONE) {
+            let r = e.holder_reg
+            let is_callee = (r == x86_64.RBX) or (r == x86_64.R12) or (r == x86_64.R13) or
+                (r == x86_64.R14) or (r == x86_64.R15)
+            if !is_callee {
+                st.entries[i].valid = false
+                any = true
+            }
+        }
+    }
+    if any {
+        gvn_propagate_invalid_vids(inout st)
+    }
+}
+
+pub fn gvn_bump_mem_epoch(inout st: GvnState) {
+    st.mem_epoch = st.mem_epoch +% 1u32
+    let n = Vec.len(st.entries)
+    var any = false
+    for i in 0usize..n {
+        if st.entries[i].valid and st.entries[i].is_mem_dep {
+            st.entries[i].valid = false
+            any = true
+        }
+    }
+    if any {
+        gvn_propagate_invalid_vids(inout st)
+    }
+}
+
+fn gvn_operand_from_leaf(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    expr: u32,
+) -> (u8, u64) {
+    if expr == ast.INVALID_NODE { return (GVN_OP_NONE, 0u64) }
+    match native_common.eval_simple_const_u64(pool, sr, strings, expr) {
+        .Some(cv) => { return (GVN_OP_CONST, cv) }
+        .None => {}
+    }
+    if (pool.kinds[usize.from(expr)] == ast.NODE_IDENT_EXPR) and (native_common.node_tk(sr, expr) == sema.TGT_LOCAL) {
+        return (GVN_OP_LOCAL, u64.from(native_common.node_tgt(sr, expr)))
+    }
+    (GVN_OP_NONE, 0u64)
+}
+
+// Builds a canonical GVN key for pure leaf-level expressions (and returns is_mem_dep).
+pub fn gvn_build_expr_key(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    in st: GvnState,
+    expr: u32,
+) -> (bool, GvnKey, bool) {
+    let empty_k = GvnKey.{ kind: GVN_KIND_NONE, op: 0u8, ty: types.TY_ERROR, k1: 0u8, v1: 0u64, k2: 0u8, v2: 0u64 }
+    if expr == ast.INVALID_NODE { return (false, empty_k, false) }
+    let idx = usize.from(expr)
+    let nk = pool.kinds[idx]
+    let ty = native_common.unwrap_distinct(sr.types, native_common.node_ty(sr, expr))
+    if !native_common.is_scalar_gp_ty(sr.types, ty) {
+        return (false, empty_k, false)
+    }
+
+    if nk == ast.NODE_BINARY_EXPR {
+        let op = u8.trunc(pool.c[idx])
+        if (op == token.TOK_KW_AND) or (op == token.TOK_KW_OR) {
+            return (false, empty_k, false)
+        }
+        let lty = native_common.unwrap_distinct(sr.types, native_common.node_ty(sr, pool.a[idx]))
+        if !native_common.is_scalar_gp_ty(sr.types, lty) {
+            return (false, empty_k, false)
+        }
+        let (k1_init, v1_init) = gvn_operand_from_leaf(pool, sr, strings, pool.a[idx])
+        var k1 = k1_init
+        var v1 = v1_init
+        if (k1 == GVN_OP_NONE) and (Vec.len(st.entries) > 0usize) {
+            let (ok1, sk1, _) = gvn_build_expr_key(pool, sr, strings, st, pool.a[idx])
+            if ok1 {
+                match gvn_lookup(st, sk1) {
+                    .Some(ei) => {
+                        k1 = GVN_OP_VN
+                        v1 = u64.from(st.entries[ei].value_id)
+                    }
+                    .None => {}
+                }
+            }
+        }
+        if k1 == GVN_OP_NONE { return (false, empty_k, false) }
+        let (k2_init, v2_init) = gvn_operand_from_leaf(pool, sr, strings, pool.b[idx])
+        var k2 = k2_init
+        var v2 = v2_init
+        if (k2 == GVN_OP_NONE) and (Vec.len(st.entries) > 0usize) {
+            let (ok2, sk2, _) = gvn_build_expr_key(pool, sr, strings, st, pool.b[idx])
+            if ok2 {
+                match gvn_lookup(st, sk2) {
+                    .Some(ei) => {
+                        k2 = GVN_OP_VN
+                        v2 = u64.from(st.entries[ei].value_id)
+                    }
+                    .None => {}
+                }
+            }
+        }
+        if k2 == GVN_OP_NONE { return (false, empty_k, false) }
+        let is_cmp = (op == token.TOK_EQ_EQ) or (op == token.TOK_BANG_EQ) or (op == token.TOK_LT) or
+            (op == token.TOK_LT_EQ) or (op == token.TOK_GT) or (op == token.TOK_GT_EQ)
+        let key_ty = if is_cmp { lty } else { ty }
+        return (true, gvn_make_bin_key(op, key_ty, k1, v1, k2, v2), false)
+    }
+
+    if nk == ast.NODE_UNARY_EXPR {
+        let op = u8.trunc(pool.c[idx])
+        if (op != token.TOK_MINUS) and (op != token.TOK_BANG) and (op != token.TOK_TILDE) {
+            return (false, empty_k, false)
+        }
+        let (k1, v1) = gvn_operand_from_leaf(pool, sr, strings, pool.a[idx])
+        if k1 == GVN_OP_NONE { return (false, empty_k, false) }
+        let k = GvnKey.{ kind: GVN_KIND_UN, op: op, ty: ty, k1: k1, v1: v1, k2: GVN_OP_NONE, v2: 0u64 }
+        return (true, k, false)
+    }
+
+    if nk == ast.NODE_FIELD_EXPR {
+        let tk = native_common.node_tk(sr, expr)
+        if (tk == sema.TGT_CONST) or (tk == sema.TGT_ENUM_VARIANT) or (tk == sema.TGT_OPTION_NONE) or
+            (tk == sema.TGT_ID_NULL) or (tk == sema.TGT_FN_VALUE) {
+            return (false, empty_k, false)
+        }
+        let base_n = pool.a[idx]
+        if (base_n != ast.INVALID_NODE) and (pool.kinds[usize.from(base_n)] == ast.NODE_IDENT_EXPR) and
+            (native_common.node_tk(sr, base_n) == sema.TGT_LOCAL) {
+            let blid = native_common.node_tgt(sr, base_n)
+            let k = GvnKey.{
+                kind: GVN_KIND_FIELD,
+                op: 0u8,
+                ty: ty,
+                k1: GVN_OP_LOCAL,
+                v1: u64.from(blid),
+                k2: GVN_OP_SYM,
+                v2: u64.from(pool.names[idx]),
+            }
+            return (true, k, true)
+        }
+        return (false, empty_k, false)
+    }
+
+    if nk == ast.NODE_CALL_EXPR {
+        let tk = native_common.node_tk(sr, expr)
+        if ((tk == sema.TGT_SLICE_LEN) or (tk == sema.TGT_VEC_LEN) or (tk == sema.TGT_STRING_LEN) or
+            (tk == sema.TGT_TABLE_LEN)) and (pool.b[idx] == 1u32) {
+            let a0 = pool.a[usize.from(native_common.list_item(pool, pool.a[idx], 0u32))]
+            if (a0 != ast.INVALID_NODE) and (pool.kinds[usize.from(a0)] == ast.NODE_IDENT_EXPR) and
+                (native_common.node_tk(sr, a0) == sema.TGT_LOCAL) {
+                let k = GvnKey.{
+                    kind: GVN_KIND_LEN,
+                    op: tk,
+                    ty: ty,
+                    k1: GVN_OP_LOCAL,
+                    v1: u64.from(native_common.node_tgt(sr, a0)),
+                    k2: GVN_OP_NONE,
+                    v2: 0u64,
+                }
+                let is_mem = (tk == sema.TGT_VEC_LEN) or (tk == sema.TGT_STRING_LEN) or (tk == sema.TGT_TABLE_LEN)
+                return (true, k, is_mem)
+            }
+        }
+        return (false, empty_k, false)
+    }
+
+    if nk == ast.NODE_INDEX_EXPR {
+        let base_n = pool.a[idx]
+        let idx_n = pool.b[idx]
+        if (base_n != ast.INVALID_NODE) and (pool.kinds[usize.from(base_n)] == ast.NODE_IDENT_EXPR) and
+            (native_common.node_tk(sr, base_n) == sema.TGT_LOCAL) {
+            let (k2, v2) = gvn_operand_from_leaf(pool, sr, strings, idx_n)
+            if k2 != GVN_OP_NONE {
+                let k = GvnKey.{
+                    kind: GVN_KIND_INDEX,
+                    op: 0u8,
+                    ty: ty,
+                    k1: GVN_OP_LOCAL,
+                    v1: u64.from(native_common.node_tgt(sr, base_n)),
+                    k2: k2,
+                    v2: v2,
+                }
+                return (true, k, true)
+            }
+        }
+        return (false, empty_k, false)
+    }
+    (false, empty_k, false)
+}
+
+@flat
+struct GvnPrescanTable {
+    slots: [u8; 256],
+    seen_rep: [u8; 128],
+}
+
+fn gvn_key_hash_slot(key: GvnKey) -> usize {
+    var h: u64 = u64.from(key.kind) ^ (u64.from(key.op) << 8u64) ^ (u64.from(key.k1) << 16u64) ^ (u64.from(key.k2) << 24u64)
+    h = (h ^ u64.from(key.ty)) *% 11400714819323198485u64
+    h = (h ^ key.v1) *% 11400714819323198485u64
+    h = (h ^ key.v2) *% 11400714819323198485u64
+    usize.trunc((h ^ (h >> 32u64)) & 255u64)
+}
+
+fn gvn_prescan_record(
+    inout st: GvnState,
+    inout tbl: GvnPrescanTable,
+    key: GvnKey,
+) needs Alloc {
+    if Vec.len(st.repeated_keys) >= 48usize {
+        return
+    }
+    var slot = gvn_key_hash_slot(key)
+    loop {
+        let entry = tbl.slots[slot]
+        if entry == 0u8 {
+            let sn = Vec.len(st.prescan_seen)
+            if sn < 128usize {
+                Vec.push(inout st.prescan_seen, key)
+                tbl.slots[slot] = u8.trunc(sn + 1usize)
+            }
+            return
+        }
+        let idx = usize.from(entry) - 1usize
+        if gvn_keys_equal(st.prescan_seen[idx], key) {
+            if tbl.seen_rep[idx] == 0u8 {
+                tbl.seen_rep[idx] = 1u8
+                Vec.push(inout st.repeated_keys, key)
+            }
+            return
+        }
+        slot = (slot + 1usize) & 255usize
+    }
+}
+
+fn gvn_prescan_expr(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    inout st: GvnState,
+    id: u32,
+    inout tbl: GvnPrescanTable,
+) needs Alloc {
+    if (id == ast.INVALID_NODE) or (Vec.len(st.repeated_keys) >= 48usize) { return }
+    let idx = usize.from(id)
+    let nk = pool.kinds[idx]
+    if (nk == ast.NODE_BINARY_EXPR) or (nk == ast.NODE_UNARY_EXPR) or (nk == ast.NODE_FIELD_EXPR) or
+        (nk == ast.NODE_CALL_EXPR) or (nk == ast.NODE_INDEX_EXPR) {
+        let (ok, key, _) = gvn_build_expr_key(pool, sr, strings, st, id)
+        if ok {
+            gvn_prescan_record(inout st, inout tbl, key)
+            if Vec.len(st.repeated_keys) >= 48usize { return }
+        }
+    }
+    if (nk == ast.NODE_LITERAL_EXPR) or (nk == ast.NODE_EMBED_EXPR) or (nk == ast.NODE_IDENT_EXPR) or (nk == ast.NODE_DOT_VARIANT_EXPR) or
+        (nk == ast.NODE_LAMBDA_EXPR) {
+        return
+    }
+    if (nk == ast.NODE_UNARY_EXPR) or (nk == ast.NODE_MOVE_EXPR) or (nk == ast.NODE_FIELD_EXPR) or
+        (nk == ast.NODE_TUPLE_INDEX_EXPR) or (nk == ast.NODE_TRY_EXPR) or (nk == ast.NODE_FAIL_EXPR) {
+        gvn_prescan_expr(pool, sr, strings, inout st, pool.a[idx], inout tbl)
+        return
+    }
+    if (nk == ast.NODE_BINARY_EXPR) or (nk == ast.NODE_COALESCE_EXPR) or (nk == ast.NODE_RANGE_EXPR) or
+        (nk == ast.NODE_INDEX_EXPR) or (nk == ast.NODE_CATCH_EXPR) {
+        gvn_prescan_expr(pool, sr, strings, inout st, pool.a[idx], inout tbl)
+        gvn_prescan_expr(pool, sr, strings, inout st, pool.b[idx], inout tbl)
+        return
+    }
+    if (nk == ast.NODE_TRUST_EXPR) or (nk == ast.NODE_LOOP_EXPR) {
+        gvn_prescan_block(pool, sr, strings, inout st, pool.a[idx], inout tbl)
+        return
+    }
+    if nk == ast.NODE_BLOCK {
+        gvn_prescan_block(pool, sr, strings, inout st, id, inout tbl)
+        return
+    }
+    if nk == ast.NODE_IF_EXPR {
+        gvn_prescan_expr(pool, sr, strings, inout st, pool.a[idx], inout tbl)
+        gvn_prescan_block(pool, sr, strings, inout st, pool.b[idx], inout tbl)
+        let en = pool.c[idx]
+        if en != ast.INVALID_NODE {
+            if pool.kinds[usize.from(en)] == ast.NODE_BLOCK {
+                gvn_prescan_block(pool, sr, strings, inout st, en, inout tbl)
+            } else {
+                gvn_prescan_expr(pool, sr, strings, inout st, en, inout tbl)
+            }
+        }
+        return
+    }
+    if nk == ast.NODE_CALL_EXPR {
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for ai in 0u32..c {
+            if Vec.len(st.repeated_keys) >= 48usize { return }
+            let arg = native_common.list_item(pool, s, ai)
+            gvn_prescan_expr(pool, sr, strings, inout st, pool.a[usize.from(arg)], inout tbl)
+        }
+    }
+}
+
+fn gvn_prescan_block(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    inout st: GvnState,
+    blk: u32,
+    inout tbl: GvnPrescanTable,
+) needs Alloc {
+    if (blk == ast.INVALID_NODE) or (Vec.len(st.repeated_keys) >= 48usize) { return }
+    let bi = usize.from(blk)
+    let st_s = pool.a[bi]
+    let st_c = pool.b[bi]
+    for i in 0u32..st_c {
+        if Vec.len(st.repeated_keys) >= 48usize { return }
+        let stmt = native_common.list_item(pool, st_s, i)
+        let si = usize.from(stmt)
+        let k = pool.kinds[si]
+        if k == ast.NODE_LET_STMT {
+            gvn_prescan_expr(pool, sr, strings, inout st, pool.c[si], inout tbl)
+        } else if k == ast.NODE_VAR_STMT {
+            gvn_prescan_expr(pool, sr, strings, inout st, pool.b[si], inout tbl)
+        } else if k == ast.NODE_ASSIGN_STMT {
+            gvn_prescan_expr(pool, sr, strings, inout st, pool.a[si], inout tbl)
+            gvn_prescan_expr(pool, sr, strings, inout st, pool.b[si], inout tbl)
+        } else if k == ast.NODE_FOR_STMT {
+            gvn_prescan_expr(pool, sr, strings, inout st, pool.b[si], inout tbl)
+            gvn_prescan_block(pool, sr, strings, inout st, pool.c[si], inout tbl)
+        } else if (k == ast.NODE_RETURN_STMT) or (k == ast.NODE_BREAK_STMT) or (k == ast.NODE_EXPR_STMT) {
+            gvn_prescan_expr(pool, sr, strings, inout st, pool.a[si], inout tbl)
+        } else if k == ast.NODE_BLOCK {
+            gvn_prescan_block(pool, sr, strings, inout st, stmt, inout tbl)
+        }
+    }
+}
+
+pub fn gvn_prepare_function(
+    inout st: GvnState,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    body: u32,
+) needs Alloc {
+    gvn_clear(inout st)
+    if (body == ast.INVALID_NODE) or (pool.b[usize.from(body)] == 0u32) {
+        return
+    }
+    Vec.clear(inout st.prescan_seen)
+    var tbl = GvnPrescanTable.{ ..zeroed }
+    gvn_prescan_block(pool, sr, strings, inout st, body, inout tbl)
+}
+
+// ============================================================================
+// Dead-Store Elimination (DSE) Analysis
+// ============================================================================
+
+pub const DSE_KEEP: u8 = 0u8
+pub const DSE_SKIP_ALL: u8 = 1u8
+pub const DSE_EVAL_RHS_ONLY: u8 = 2u8
+
+fn dse_expr_reads_local(in pool: ast.AstPool, in sr: sema.SemaResult, id: u32, target_lid: u32) -> bool {
+    if id == ast.INVALID_NODE { return false }
+    let idx = usize.from(id)
+    let nk = pool.kinds[idx]
+    if nk == ast.NODE_IDENT_EXPR {
+        return (native_common.node_tk(sr, id) == sema.TGT_LOCAL) and (native_common.node_tgt(sr, id) == target_lid)
+    }
+    if (nk == ast.NODE_LITERAL_EXPR) or (nk == ast.NODE_EMBED_EXPR) or (nk == ast.NODE_DOT_VARIANT_EXPR) {
+        return false
+    }
+    if (nk == ast.NODE_UNARY_EXPR) or (nk == ast.NODE_MOVE_EXPR) or (nk == ast.NODE_FIELD_EXPR) or
+        (nk == ast.NODE_TUPLE_INDEX_EXPR) or (nk == ast.NODE_TRY_EXPR) or (nk == ast.NODE_FAIL_EXPR) {
+        return dse_expr_reads_local(pool, sr, pool.a[idx], target_lid)
+    }
+    if (nk == ast.NODE_BINARY_EXPR) or (nk == ast.NODE_INDEX_EXPR) or (nk == ast.NODE_COALESCE_EXPR) or
+        (nk == ast.NODE_RANGE_EXPR) or (nk == ast.NODE_CATCH_EXPR) {
+        return dse_expr_reads_local(pool, sr, pool.a[idx], target_lid) or
+            dse_expr_reads_local(pool, sr, pool.b[idx], target_lid)
+    }
+    if nk == ast.NODE_CALL_EXPR {
+        if dse_expr_reads_local(pool, sr, pool.c[idx], target_lid) { return true }
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for ai in 0u32..c {
+            let arg = native_common.list_item(pool, s, ai)
+            if dse_expr_reads_local(pool, sr, pool.a[usize.from(arg)], target_lid) { return true }
+        }
+        return false
+    }
+    if nk == ast.NODE_STRUCT_LIT_EXPR {
+        let fs = pool.a[idx]
+        let fc = pool.b[idx]
+        for fi in 0u32..fc {
+            let finit = native_common.list_item(pool, fs, fi)
+            if dse_expr_reads_local(pool, sr, pool.a[usize.from(finit)], target_lid) { return true }
+        }
+        return false
+    }
+    if (nk == ast.NODE_TUPLE_EXPR) or (nk == ast.NODE_ARRAY_EXPR) {
+        let es = pool.a[idx]
+        let ec = pool.b[idx]
+        for ei in 0u32..ec {
+            if dse_expr_reads_local(pool, sr, native_common.list_item(pool, es, ei), target_lid) { return true }
+        }
+        return false
+    }
+    true
+}
+
+// Returns true only when `id` has zero side effects, zero calls, and zero possible traps.
+pub fn is_dse_pure_trap_free_expr(in pool: ast.AstPool, in sr: sema.SemaResult, id: u32) -> bool {
+    if id == ast.INVALID_NODE { return true }
+    let idx = usize.from(id)
+    let nk = pool.kinds[idx]
+    if (nk == ast.NODE_LITERAL_EXPR) or (nk == ast.NODE_EMBED_EXPR) or (nk == ast.NODE_IDENT_EXPR) or (nk == ast.NODE_DOT_VARIANT_EXPR) {
+        return true
+    }
+    if nk == ast.NODE_UNARY_EXPR {
+        let op = u8.trunc(pool.c[idx])
+        if (op == token.TOK_BANG) or (op == token.TOK_TILDE) {
+            return is_dse_pure_trap_free_expr(pool, sr, pool.a[idx])
+        }
+        if op == token.TOK_MINUS {
+            let ty = native_common.unwrap_distinct(sr.types, native_common.node_ty(sr, id))
+            return native_common.is_scalar_float_ty(sr.types, ty) and is_dse_pure_trap_free_expr(pool, sr, pool.a[idx])
+        }
+        return false
+    }
+    if nk == ast.NODE_FIELD_EXPR {
+        let tk = native_common.node_tk(sr, id)
+        if (tk == sema.TGT_CONST) or (tk == sema.TGT_ENUM_VARIANT) { return true }
+        return is_dse_pure_trap_free_expr(pool, sr, pool.a[idx])
+    }
+    if nk == ast.NODE_BINARY_EXPR {
+        let op = u8.trunc(pool.c[idx])
+        let lty = native_common.unwrap_distinct(sr.types, native_common.node_ty(sr, pool.a[idx]))
+        let is_flt = native_common.is_scalar_float_ty(sr.types, lty)
+        let op_safe = if is_flt {
+            (op == token.TOK_PLUS) or (op == token.TOK_MINUS) or (op == token.TOK_STAR) or
+                (op == token.TOK_EQ_EQ) or (op == token.TOK_BANG_EQ) or (op == token.TOK_LT) or
+                (op == token.TOK_LT_EQ) or (op == token.TOK_GT) or (op == token.TOK_GT_EQ)
+        } else {
+            (op == token.TOK_PLUS_PERCENT) or (op == token.TOK_MINUS_PERCENT) or (op == token.TOK_STAR_PERCENT) or
+                (op == token.TOK_PLUS_PIPE) or (op == token.TOK_MINUS_PIPE) or
+                (op == token.TOK_AMP) or (op == token.TOK_PIPE) or (op == token.TOK_CARET) or
+                (op == token.TOK_SHL) or (op == token.TOK_SHR) or
+                (op == token.TOK_EQ_EQ) or (op == token.TOK_BANG_EQ) or (op == token.TOK_LT) or
+                (op == token.TOK_LT_EQ) or (op == token.TOK_GT) or (op == token.TOK_GT_EQ)
+        }
+        if !op_safe { return false }
+        return is_dse_pure_trap_free_expr(pool, sr, pool.a[idx]) and is_dse_pure_trap_free_expr(pool, sr, pool.b[idx])
+    }
+    if nk == ast.NODE_CALL_EXPR {
+        let tk = native_common.node_tk(sr, id)
+        let ok_tk = (tk == sema.TGT_BUILTIN_CAST_FROM) or (tk == sema.TGT_BUILTIN_CAST_TRUNC) or
+            (tk == sema.TGT_BUILTIN_CAST_SAT) or (tk == sema.TGT_BUILTIN_BITCAST) or
+            (tk == sema.TGT_DISTINCT_NEW) or (tk == sema.TGT_DISTINCT_RAW) or
+            (tk == sema.TGT_SLICE_LEN) or (tk == sema.TGT_VEC_LEN) or (tk == sema.TGT_STRING_LEN) or
+            (tk == sema.TGT_TABLE_LEN) or (tk == sema.TGT_BUILTIN_SIZE_OF) or (tk == sema.TGT_BUILTIN_ALIGN_OF)
+        if !ok_tk { return false }
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for ai in 0u32..c {
+            let arg = native_common.list_item(pool, s, ai)
+            if (pool.flags[usize.from(arg)] & ast.FLAG_INOUT) != 0u32 { return false }
+            if !is_dse_pure_trap_free_expr(pool, sr, pool.a[usize.from(arg)]) { return false }
+        }
+        return true
+    }
+    false
+}
+
+// Extracts store target `(valid, local_id, field_sym)` for a non-escaping scalar/SROA store statement.
+fn dse_extract_store_target(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in sroa_kind: Vec[u8],
+    in local_captured: Vec[u8],
+    in local_is_ptr: Vec[u8],
+    st: u32,
+) -> (bool, u32, u32, u32) {
+    let si = usize.from(st)
+    let k = pool.kinds[si]
+    if k == ast.NODE_VAR_STMT {
+        let lid = native_common.node_tgt(sr, st)
+        let li = usize.from(lid)
+        if (lid == 0u32) or (li >= sema.local_count(sr)) { return (false, 0u32, 0u32, ast.INVALID_NODE) }
+        if sema.local_at(sr, li).is_inout_param or sema.local_at(sr, li).is_passed_by_ptr { return (false, 0u32, 0u32, ast.INVALID_NODE) }
+        if (li < Vec.len(local_captured)) and (local_captured[li] != 0u8) { return (false, 0u32, 0u32, ast.INVALID_NODE) }
+        if (li < Vec.len(local_is_ptr)) and (local_is_ptr[li] != 0u8) { return (false, 0u32, 0u32, ast.INVALID_NODE) }
+        let ty = native_common.unwrap_distinct(sr.types, sema.local_at(sr, li).ty)
+        if types.needs_drop(sr.types, ty) { return (false, 0u32, 0u32, ast.INVALID_NODE) }
+        if native_common.is_scalar_gp_ty(sr.types, ty) or native_common.is_scalar_float_ty(sr.types, ty) or native_common.is_simd_128_ty(sr.types, ty) {
+            return (true, lid, intern.INVALID_SYM, pool.b[si])
+        }
+        return (false, 0u32, 0u32, ast.INVALID_NODE)
+    }
+    if k == ast.NODE_ASSIGN_STMT {
+        let lhs = pool.a[si]
+        let rhs = pool.b[si]
+        if lhs == ast.INVALID_NODE { return (false, 0u32, 0u32, ast.INVALID_NODE) }
+        let lk = pool.kinds[usize.from(lhs)]
+        if (lk == ast.NODE_IDENT_EXPR) and (native_common.node_tk(sr, lhs) == sema.TGT_LOCAL) {
+            let lid = native_common.node_tgt(sr, lhs)
+            let li = usize.from(lid)
+            if (lid == 0u32) or (li >= sema.local_count(sr)) { return (false, 0u32, 0u32, ast.INVALID_NODE) }
+            if sema.local_at(sr, li).is_inout_param or sema.local_at(sr, li).is_passed_by_ptr { return (false, 0u32, 0u32, ast.INVALID_NODE) }
+            if (li < Vec.len(local_captured)) and (local_captured[li] != 0u8) { return (false, 0u32, 0u32, ast.INVALID_NODE) }
+            if (li < Vec.len(local_is_ptr)) and (local_is_ptr[li] != 0u8) { return (false, 0u32, 0u32, ast.INVALID_NODE) }
+            let ty = native_common.unwrap_distinct(sr.types, sema.local_at(sr, li).ty)
+            if types.needs_drop(sr.types, ty) { return (false, 0u32, 0u32, ast.INVALID_NODE) }
+            if native_common.is_scalar_gp_ty(sr.types, ty) or native_common.is_scalar_float_ty(sr.types, ty) or native_common.is_simd_128_ty(sr.types, ty) {
+                return (true, lid, intern.INVALID_SYM, rhs)
+            }
+            return (false, 0u32, 0u32, ast.INVALID_NODE)
+        }
+        if lk == ast.NODE_FIELD_EXPR {
+            let base = pool.a[usize.from(lhs)]
+            if (base != ast.INVALID_NODE) and (pool.kinds[usize.from(base)] == ast.NODE_IDENT_EXPR) and
+                (native_common.node_tk(sr, base) == sema.TGT_LOCAL) {
+                let lid = native_common.node_tgt(sr, base)
+                let li = usize.from(lid)
+                if (li < Vec.len(sroa_kind)) and (sroa_kind[li] == native_common.SROA_STRUCT) and
+                    (!sema.local_at(sr, li).is_inout_param) and (!sema.local_at(sr, li).is_passed_by_ptr) and
+                    ((li >= Vec.len(local_captured)) or (local_captured[li] == 0u8)) {
+                    return (true, lid, pool.names[usize.from(lhs)], rhs)
+                }
+            }
+        }
+    }
+    (false, 0u32, 0u32, ast.INVALID_NODE)
+}
+
+fn dse_block_unconditionally_overwrites(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in sroa_kind: Vec[u8],
+    in local_captured: Vec[u8],
+    in local_is_ptr: Vec[u8],
+    blk: u32,
+    target_lid: u32,
+    target_fsym: u32,
+) -> bool {
+    if (blk == ast.INVALID_NODE) or (pool.kinds[usize.from(blk)] != ast.NODE_BLOCK) { return false }
+    let st_s = pool.a[usize.from(blk)]
+    let st_c = pool.b[usize.from(blk)]
+    for i in 0u32..st_c {
+        let st = native_common.list_item(pool, st_s, i)
+        let si = usize.from(st)
+        let k = pool.kinds[si]
+        if k == ast.NODE_ASSIGN_STMT {
+            let rhs_n = pool.b[si]
+            if dse_expr_reads_local(pool, sr, rhs_n, target_lid) { return false }
+            if !is_dse_pure_trap_free_expr(pool, sr, rhs_n) { return false }
+            let (ok, dlid, dfsym, _) = dse_extract_store_target(pool, sr, sroa_kind, local_captured, local_is_ptr, st)
+            if ok and (dlid == target_lid) and (dfsym == target_fsym) {
+                return true
+            }
+            if !ok { return false }
+            if dse_expr_reads_local(pool, sr, pool.a[si], target_lid) { return false }
+            if !is_dse_pure_trap_free_expr(pool, sr, pool.a[si]) { return false }
+        } else if k == ast.NODE_LET_STMT {
+            if dse_expr_reads_local(pool, sr, pool.c[si], target_lid) { return false }
+            if !is_dse_pure_trap_free_expr(pool, sr, pool.c[si]) { return false }
+        } else if k == ast.NODE_VAR_STMT {
+            if dse_expr_reads_local(pool, sr, pool.b[si], target_lid) { return false }
+            if !is_dse_pure_trap_free_expr(pool, sr, pool.b[si]) { return false }
+        } else {
+            return false
+        }
+    }
+    false
+}
+
+// Checks whether statement `st_idx` stores to a non-escaping local or SROA field.
+// Returns skip or evaluate-RHS-only when later statements overwrite it before any read or exit.
+pub fn check_dead_store_in_block(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in sroa_kind: Vec[u8],
+    in local_captured: Vec[u8],
+    in local_is_ptr: Vec[u8],
+    st_s: u32,
+    st_c: u32,
+    st_idx: u32,
+) -> u8 {
+    let st = native_common.list_item(pool, st_s, st_idx)
+    let (ok, target_lid, target_fsym, orig_rhs) = dse_extract_store_target(pool, sr, sroa_kind, local_captured, local_is_ptr, st)
+    if !ok { return DSE_KEEP }
+
+    var j = st_idx + 1u32
+    loop {
+        if j >= st_c { break }
+        let nxt = native_common.list_item(pool, st_s, j)
+        let nsi = usize.from(nxt)
+        let nk = pool.kinds[nsi]
+        if nk == ast.NODE_ASSIGN_STMT {
+            let rhs_n = pool.b[nsi]
+            if dse_expr_reads_local(pool, sr, rhs_n, target_lid) { return DSE_KEEP }
+            if !is_dse_pure_trap_free_expr(pool, sr, rhs_n) { return DSE_KEEP }
+            let (nok, dlid, dfsym, _) = dse_extract_store_target(pool, sr, sroa_kind, local_captured, local_is_ptr, nxt)
+            if nok and (dlid == target_lid) and (dfsym == target_fsym) {
+                return if is_dse_pure_trap_free_expr(pool, sr, orig_rhs) { DSE_SKIP_ALL } else { DSE_EVAL_RHS_ONLY }
+            }
+            if !nok { return DSE_KEEP }
+            if dse_expr_reads_local(pool, sr, pool.a[nsi], target_lid) { return DSE_KEEP }
+            if !is_dse_pure_trap_free_expr(pool, sr, pool.a[nsi]) { return DSE_KEEP }
+        } else if nk == ast.NODE_LET_STMT {
+            if dse_expr_reads_local(pool, sr, pool.c[nsi], target_lid) { return DSE_KEEP }
+            if !is_dse_pure_trap_free_expr(pool, sr, pool.c[nsi]) { return DSE_KEEP }
+        } else if nk == ast.NODE_VAR_STMT {
+            if dse_expr_reads_local(pool, sr, pool.b[nsi], target_lid) { return DSE_KEEP }
+            if !is_dse_pure_trap_free_expr(pool, sr, pool.b[nsi]) { return DSE_KEEP }
+        } else if nk == ast.NODE_EXPR_STMT {
+            let en = pool.a[nsi]
+            if (en != ast.INVALID_NODE) and (pool.kinds[usize.from(en)] == ast.NODE_IF_EXPR) {
+                let cond = pool.a[usize.from(en)]
+                let tb = pool.b[usize.from(en)]
+                let eb = pool.c[usize.from(en)]
+                if (eb != ast.INVALID_NODE) and (pool.kinds[usize.from(eb)] == ast.NODE_BLOCK) and
+                    (!dse_expr_reads_local(pool, sr, cond, target_lid)) and
+                    is_dse_pure_trap_free_expr(pool, sr, cond) and
+                    dse_block_unconditionally_overwrites(pool, sr, sroa_kind, local_captured, local_is_ptr, tb, target_lid, target_fsym) and
+                    dse_block_unconditionally_overwrites(pool, sr, sroa_kind, local_captured, local_is_ptr, eb, target_lid, target_fsym) {
+                    return if is_dse_pure_trap_free_expr(pool, sr, orig_rhs) { DSE_SKIP_ALL } else { DSE_EVAL_RHS_ONLY }
+                }
+            }
+            return DSE_KEEP
+        } else {
+            return DSE_KEEP
+        }
+        j = j + 1u32
+    }
+    DSE_KEEP
+}
+
+// ============================================================================
+// Branchless cmovcc Purity and Cost Analysis
+// ============================================================================
+
+pub const MAX_CMOV_ARM_NODES: u32 = 6u32
+pub const MAX_CMOV_CHAIN_NODES: u32 = 12u32
+
+// Returns true when id is a pure, trap-free, side-effect-free scalar GP expression
+// within max_nodes AST nodes that can execute speculatively for branchless cmovcc.
+pub fn is_cmov_safe_pure_gp_expr(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    id: u32,
+    inout nodes: u32,
+    max_nodes: u32,
+) -> bool {
+    if id == ast.INVALID_NODE { return false }
+    nodes = nodes + 1u32
+    if nodes > max_nodes { return false }
+    let idx = usize.from(id)
+    let nk = pool.kinds[idx]
+    let ty = native_common.unwrap_distinct(sr.types, native_common.node_ty(sr, id))
+    if !native_common.is_scalar_gp_ty(sr.types, ty) { return false }
+    if (nk == ast.NODE_LITERAL_EXPR) or (nk == ast.NODE_EMBED_EXPR) or (nk == ast.NODE_DOT_VARIANT_EXPR) {
+        return true
+    }
+    if nk == ast.NODE_IDENT_EXPR {
+        let tk = native_common.node_tk(sr, id)
+        return (tk == sema.TGT_LOCAL) or (tk == sema.TGT_CONST) or (tk == sema.TGT_CONST_PARAM)
+    }
+    if nk == ast.NODE_UNARY_EXPR {
+        let op = u8.trunc(pool.c[idx])
+        let inner = pool.a[idx]
+        if (op == token.TOK_BANG) or (op == token.TOK_TILDE) {
+            return is_cmov_safe_pure_gp_expr(pool, sr, inner, inout nodes, max_nodes)
+        }
+        // Negated integer literals (e.g. -1, -128i8) lower to an immediate load and never trap.
+        if (op == token.TOK_MINUS) and (inner != ast.INVALID_NODE) and
+            (pool.kinds[usize.from(inner)] == ast.NODE_LITERAL_EXPR) and
+            (u8.trunc(pool.c[usize.from(inner)]) == token.TOK_INT_LIT) and
+            types.is_signed_int(sr.types, ty) {
+            return true
+        }
+        return false
+    }
+    if nk == ast.NODE_BINARY_EXPR {
+        let op = u8.trunc(pool.c[idx])
+        let lhs = pool.a[idx]
+        let rhs = pool.b[idx]
+        let safe_alu = (op == token.TOK_PLUS_PERCENT) or (op == token.TOK_MINUS_PERCENT) or
+            (op == token.TOK_STAR_PERCENT) or (op == token.TOK_PLUS_PIPE) or (op == token.TOK_MINUS_PIPE) or
+            (op == token.TOK_AMP) or (op == token.TOK_PIPE) or (op == token.TOK_CARET) or
+            (op == token.TOK_SHL) or (op == token.TOK_SHR)
+        let safe_cmp = (op == token.TOK_EQ_EQ) or (op == token.TOK_BANG_EQ) or (op == token.TOK_LT) or
+            (op == token.TOK_LT_EQ) or (op == token.TOK_GT) or (op == token.TOK_GT_EQ)
+        if safe_alu or safe_cmp {
+            return is_cmov_safe_pure_gp_expr(pool, sr, lhs, inout nodes, max_nodes) and
+                is_cmov_safe_pure_gp_expr(pool, sr, rhs, inout nodes, max_nodes)
+        }
+        return false
+    }
+    if nk == ast.NODE_CALL_EXPR {
+        let tk = native_common.node_tk(sr, id)
+        if ((tk == sema.TGT_BUILTIN_CAST_FROM) or (tk == sema.TGT_BUILTIN_CAST_TRUNC)) and (pool.b[idx] == 1u32) {
+            let ae = pool.a[usize.from(native_common.list_item(pool, pool.a[idx], 0u32))]
+            return is_cmov_safe_pure_gp_expr(pool, sr, ae, inout nodes, max_nodes)
+        }
+        return false
+    }
+    if nk == ast.NODE_IF_EXPR {
+        let cond = pool.a[idx]
+        let then_blk = pool.b[idx]
+        let else_n = pool.c[idx]
+        if (else_n == ast.INVALID_NODE) or (then_blk == ast.INVALID_NODE) { return false }
+        if (pool.kinds[usize.from(then_blk)] != ast.NODE_BLOCK) or (pool.b[usize.from(then_blk)] != 1u32) {
+            return false
+        }
+        let t_st = native_common.list_item(pool, pool.a[usize.from(then_blk)], 0u32)
+        if pool.kinds[usize.from(t_st)] != ast.NODE_EXPR_STMT { return false }
+        let t_ex = pool.a[usize.from(t_st)]
+        if !is_cmov_safe_pure_gp_expr(pool, sr, cond, inout nodes, max_nodes) { return false }
+        if !is_cmov_safe_pure_gp_expr(pool, sr, t_ex, inout nodes, max_nodes) { return false }
+        if pool.kinds[usize.from(else_n)] == ast.NODE_BLOCK {
+            if pool.b[usize.from(else_n)] != 1u32 { return false }
+            let e_st = native_common.list_item(pool, pool.a[usize.from(else_n)], 0u32)
+            if pool.kinds[usize.from(e_st)] != ast.NODE_EXPR_STMT { return false }
+            return is_cmov_safe_pure_gp_expr(pool, sr, pool.a[usize.from(e_st)], inout nodes, max_nodes)
+        }
+        if pool.kinds[usize.from(else_n)] == ast.NODE_IF_EXPR {
+            return is_cmov_safe_pure_gp_expr(pool, sr, else_n, inout nodes, max_nodes)
+        }
+        return false
+    }
+    false
+}
+
+// Extracts the single expression from a 1-statement block or returns a nested if-expression.
+pub fn extract_cmov_arm_expr(in pool: ast.AstPool, arm_node: u32) -> u32 {
+    if arm_node == ast.INVALID_NODE { return ast.INVALID_NODE }
+    let ak = pool.kinds[usize.from(arm_node)]
+    if ak == ast.NODE_BLOCK {
+        if pool.b[usize.from(arm_node)] != 1u32 { return ast.INVALID_NODE }
+        let st = native_common.list_item(pool, pool.a[usize.from(arm_node)], 0u32)
+        if pool.kinds[usize.from(st)] != ast.NODE_EXPR_STMT { return ast.INVALID_NODE }
+        return pool.a[usize.from(st)]
+    }
+    if ak == ast.NODE_IF_EXPR {
+        return arm_node
+    }
+    ast.INVALID_NODE
+}
+
+// Returns true when an if-else expression can lower cleanly to branchless cmovcc/setcc.
+pub fn can_lower_if_to_cmov(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    if_node: u32,
+) -> bool {
+    if if_node == ast.INVALID_NODE { return false }
+    let idx = usize.from(if_node)
+    if pool.kinds[idx] != ast.NODE_IF_EXPR { return false }
+    let ty = native_common.unwrap_distinct(sr.types, native_common.node_ty(sr, if_node))
+    if !native_common.is_scalar_gp_ty(sr.types, ty) { return false }
+    let then_node = pool.b[idx]
+    let else_node = pool.c[idx]
+    if (then_node == ast.INVALID_NODE) or (else_node == ast.INVALID_NODE) { return false }
+    if (pool.kinds[usize.from(then_node)] != ast.NODE_BLOCK) or (pool.b[usize.from(then_node)] != 1u32) {
+        return false
+    }
+    let t_ex = extract_cmov_arm_expr(pool, then_node)
+    let e_ex = extract_cmov_arm_expr(pool, else_node)
+    if (t_ex == ast.INVALID_NODE) or (e_ex == ast.INVALID_NODE) { return false }
+    var t_nodes: u32 = 0u32
+    if !is_cmov_safe_pure_gp_expr(pool, sr, t_ex, inout t_nodes, MAX_CMOV_ARM_NODES) {
+        return false
+    }
+    let e_budget = if pool.kinds[usize.from(else_node)] == ast.NODE_IF_EXPR {
+        MAX_CMOV_CHAIN_NODES
+    } else {
+        MAX_CMOV_ARM_NODES
+    }
+    var e_nodes: u32 = 0u32
+    is_cmov_safe_pure_gp_expr(pool, sr, e_ex, inout e_nodes, e_budget)
+}

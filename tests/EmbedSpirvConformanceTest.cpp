@@ -1364,8 +1364,9 @@ fn main() {
     EXPECT_EQ(a64Bytes[3], 'F');
     EXPECT_TRUE(containsBytes(a64Bytes, {0x03U, 0x02U, 0x23U, 0x07U}));
 
-    // 4. Verify the self-hosted build_cache.stria inline test, including NODE_RACE_EXPR embed collection.
-    const auto buildCacheMod = std::filesystem::path(STRIA_SOURCE_DIR) / "compiler" / "src" / "build_cache.stria";
+    // 4. Verify the self-hosted cli/build_cache.stria inline test, including NODE_RACE_EXPR embed collection.
+    const auto buildCacheMod =
+        std::filesystem::path(STRIA_SOURCE_DIR) / "compiler" / "src" / "cli" / "build_cache.stria";
     ASSERT_TRUE(std::filesystem::exists(buildCacheMod));
     const ProcResult bcTest = StriaSelfHost::runStdModuleInlineTests(
         selfHost->native, buildCacheMod, "build cache stamp roundtrip validation and file hashing");

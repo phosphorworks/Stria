@@ -1520,8 +1520,8 @@ TEST(SelfHostToolingTest, LspIndexedReceiverAndStrTraitCompletions)
                      + jsonStr(neverCleanUri) + R"(},"position":{"line":)" + std::to_string(ncLine)
                      + R"(,"character":12}}})");
 
-    // Also test the exact compiler/src/sema.stria `ck.out[0usize].` scenario in `make_fn_type_from_fn_info`.
-    const auto semaPath = std::filesystem::path(STRIA_SOURCE_DIR) / "compiler" / "src" / "sema.stria";
+    // Also test the exact compiler/src/sema/sema.stria `ck.out[0usize].` scenario in `make_fn_type_from_fn_info`.
+    const auto semaPath = std::filesystem::path(STRIA_SOURCE_DIR) / "compiler" / "src" / "sema" / "sema.stria";
     const std::string semaUri = makeFileUri(semaPath);
     std::string semaSrc;
     {
@@ -1622,7 +1622,7 @@ TEST(SelfHostToolingTest, LspIndexedReceiverAndStrTraitCompletions)
     EXPECT_EQ(itemCount(17), 0U);
     EXPECT_EQ(itemCount(32), 0U);
 
-    // Real compiler/src/sema.stria `ck.out[0usize].` returns SemaResult fields and never globals.
+    // Real compiler/src/sema/sema.stria `ck.out[0usize].` returns SemaResult fields and never globals.
     EXPECT_NE(findCompletionItem(msgs, 20, "types"), nullptr);
     EXPECT_NE(findCompletionItem(msgs, 20, "fns"), nullptr);
     EXPECT_NE(findCompletionItem(msgs, 20, "locals"), nullptr);

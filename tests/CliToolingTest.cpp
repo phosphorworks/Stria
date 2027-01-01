@@ -1738,8 +1738,8 @@ TEST(CliToolingTest, LspBootstrapIndexedReceiverAndStrTraitCompletions)
                      + makeJsonStr(neverCleanUri) + R"(},"position":{"line":)" + std::to_string(ncLine)
                      + R"(,"character":12}}})");
 
-    // Also test the real compiler/src/sema.stria `ck.out[0usize].` scenario via stria-bootstrap lsp.
-    const auto semaPath = std::filesystem::path(STRIA_SOURCE_DIR) / "compiler" / "src" / "sema.stria";
+    // Also test the real compiler/src/sema/sema.stria `ck.out[0usize].` scenario via stria-bootstrap lsp.
+    const auto semaPath = std::filesystem::path(STRIA_SOURCE_DIR) / "compiler" / "src" / "sema" / "sema.stria";
     const std::string semaUri = Stria::encodeFileUri(semaPath);
     std::string semaSrc;
     {

@@ -1,0 +1,1486 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Counted loop unrolling, induction-variable strength reduction, and auto-vectorization pattern analysis.
+
+module backend/native/loop_opt
+
+import backend/native/common as native_common
+import frontend/ast
+import frontend/intern
+import frontend/token
+import frontend/types
+import sema/sema
+
+// ============================================================================
+// Counted Loop Unrolling and IV Strength Reduction Analysis
+// ============================================================================
+
+pub const UNROLL_NONE: u8 = 1u8
+pub const UNROLL_2X: u8 = 2u8
+pub const UNROLL_4X: u8 = 4u8
+
+fn is_unroll_safe_builtin(tk: u8) -> bool {
+    (tk == sema.TGT_BUILTIN_CAST_FROM) or (tk == sema.TGT_BUILTIN_CAST_TRUNC) or
+        (tk == sema.TGT_BUILTIN_CAST_SAT) or (tk == sema.TGT_BUILTIN_BITCAST) or
+        (tk == sema.TGT_DISTINCT_NEW) or (tk == sema.TGT_DISTINCT_RAW) or
+        (tk == sema.TGT_SLICE_LEN) or (tk == sema.TGT_VEC_LEN) or
+        (tk == sema.TGT_STRING_LEN) or (tk == sema.TGT_TABLE_LEN) or
+        (tk == sema.TGT_BUILTIN_SIZE_OF) or (tk == sema.TGT_BUILTIN_ALIGN_OF)
+}
+
+fn scan_unroll_expr(in pool: ast.AstPool, in sr: sema.SemaResult, id: u32, inout nodes: u32, max_nodes: u32) -> bool {
+    if id == ast.INVALID_NODE { return true }
+    nodes = nodes + 1u32
+    if nodes > max_nodes { return false }
+    let idx = usize.from(id)
+    let nk = pool.kinds[idx]
+    if (nk == ast.NODE_LITERAL_EXPR) or (nk == ast.NODE_EMBED_EXPR) or (nk == ast.NODE_IDENT_EXPR) or (nk == ast.NODE_DOT_VARIANT_EXPR) {
+        return true
+    }
+    if (nk == ast.NODE_UNARY_EXPR) or (nk == ast.NODE_MOVE_EXPR) or (nk == ast.NODE_FIELD_EXPR) or
+        (nk == ast.NODE_TUPLE_INDEX_EXPR) {
+        return scan_unroll_expr(pool, sr, pool.a[idx], inout nodes, max_nodes)
+    }
+    if nk == ast.NODE_BINARY_EXPR {
+        let lty = native_common.unwrap_distinct(sr.types, native_common.node_ty(sr, pool.a[idx]))
+        if native_common.is_aggregate_ty(sr.types, lty) { return false }
+        return scan_unroll_expr(pool, sr, pool.a[idx], inout nodes, max_nodes) and
+            scan_unroll_expr(pool, sr, pool.b[idx], inout nodes, max_nodes)
+    }
+    if nk == ast.NODE_INDEX_EXPR {
+        return scan_unroll_expr(pool, sr, pool.a[idx], inout nodes, max_nodes) and
+            scan_unroll_expr(pool, sr, pool.b[idx], inout nodes, max_nodes)
+    }
+    if nk == ast.NODE_IF_EXPR {
+        if !scan_unroll_expr(pool, sr, pool.a[idx], inout nodes, max_nodes) { return false }
+        if !scan_unroll_block(pool, sr, pool.b[idx], inout nodes, max_nodes) { return false }
+        let en = pool.c[idx]
+        if en != ast.INVALID_NODE {
+            if pool.kinds[usize.from(en)] == ast.NODE_BLOCK {
+                return scan_unroll_block(pool, sr, en, inout nodes, max_nodes)
+            }
+            return scan_unroll_expr(pool, sr, en, inout nodes, max_nodes)
+        }
+        return true
+    }
+    if nk == ast.NODE_BLOCK {
+        return scan_unroll_block(pool, sr, id, inout nodes, max_nodes)
+    }
+    if nk == ast.NODE_CALL_EXPR {
+        let tk = native_common.node_tk(sr, id)
+        if !is_unroll_safe_builtin(tk) {
+            return false
+        }
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for ai in 0u32..c {
+            let arg = native_common.list_item(pool, s, ai)
+            if (pool.flags[usize.from(arg)] & ast.FLAG_INOUT) != 0u32 { return false }
+            if !scan_unroll_expr(pool, sr, pool.a[usize.from(arg)], inout nodes, max_nodes) { return false }
+        }
+        return true
+    }
+    false
+}
+
+fn scan_unroll_block(in pool: ast.AstPool, in sr: sema.SemaResult, blk: u32, inout nodes: u32, max_nodes: u32) -> bool {
+    if blk == ast.INVALID_NODE { return true }
+    let bi = usize.from(blk)
+    let st_s = pool.a[bi]
+    let st_c = pool.b[bi]
+    for i in 0u32..st_c {
+        nodes = nodes + 1u32
+        if nodes > max_nodes { return false }
+        let st = native_common.list_item(pool, st_s, i)
+        let si = usize.from(st)
+        let k = pool.kinds[si]
+        if k == ast.NODE_LET_STMT {
+            let pat = pool.a[si]
+            if (pat == ast.INVALID_NODE) or (native_common.node_tk(sr, pat) != sema.TGT_LOCAL) { return false }
+            let pty = native_common.unwrap_distinct(sr.types, native_common.node_ty(sr, pat))
+            if types.needs_drop(sr.types, pty) or native_common.is_aggregate_ty(sr.types, pty) { return false }
+            if !scan_unroll_expr(pool, sr, pool.c[si], inout nodes, max_nodes) { return false }
+        } else if k == ast.NODE_VAR_STMT {
+            let lid = native_common.node_tgt(sr, st)
+            let vty = native_common.unwrap_distinct(sr.types, sema.local_at(sr, usize.from(lid)).ty)
+            if types.needs_drop(sr.types, vty) or native_common.is_aggregate_ty(sr.types, vty) { return false }
+            if !scan_unroll_expr(pool, sr, pool.b[si], inout nodes, max_nodes) { return false }
+        } else if k == ast.NODE_ASSIGN_STMT {
+            let lhs_ty = native_common.unwrap_distinct(sr.types, native_common.node_ty(sr, pool.a[si]))
+            if native_common.is_aggregate_ty(sr.types, lhs_ty) or types.needs_drop(sr.types, lhs_ty) {
+                return false
+            }
+            if !scan_unroll_expr(pool, sr, pool.a[si], inout nodes, max_nodes) { return false }
+            if !scan_unroll_expr(pool, sr, pool.b[si], inout nodes, max_nodes) { return false }
+        } else if k == ast.NODE_EXPR_STMT {
+            if !scan_unroll_expr(pool, sr, pool.a[si], inout nodes, max_nodes) { return false }
+        } else if k == ast.NODE_BLOCK {
+            if !scan_unroll_block(pool, sr, st, inout nodes, max_nodes) { return false }
+        } else {
+            // Reject break, continue, return, nested loops, defer, with, match, scope, etc.
+            return false
+        }
+    }
+    true
+}
+
+// Returns 4 (4x) for clean small counted loop bodies, 2 (2x) for medium bodies, or 1 (no unroll).
+pub fn analyze_loop_unroll_factor(in pool: ast.AstPool, in sr: sema.SemaResult, body: u32) -> u8 {
+    if (body == ast.INVALID_NODE) or (pool.kinds[usize.from(body)] != ast.NODE_BLOCK) {
+        return UNROLL_NONE
+    }
+    if pool.b[usize.from(body)] == 0u32 {
+        return UNROLL_NONE
+    }
+    var nodes: u32 = 0u32
+    if !scan_unroll_block(pool, sr, body, inout nodes, 80u32) {
+        return UNROLL_NONE
+    }
+    if nodes <= 40u32 {
+        return UNROLL_4X
+    }
+    UNROLL_2X
+}
+
+// Detects counted while-style loops with a unit-stride induction variable.
+// Matches `loop { if i >= end { break } ... i = i + 1 }` or `i = i +% 1`.
+@flat
+pub struct CountedWhilePlan {
+    matched: bool,
+    ind_lid: u32,
+    end_expr: u32,
+    step_val: u64,
+    is_wrapping_step: bool,
+    is_signed: bool,
+    unroll_factor: u8,
+}
+
+fn expr_mutates_local(in pool: ast.AstPool, in sr: sema.SemaResult, id: u32, target_lid: u32) -> bool {
+    if id == ast.INVALID_NODE { return false }
+    let idx = usize.from(id)
+    let nk = pool.kinds[idx]
+    if (nk == ast.NODE_LITERAL_EXPR) or (nk == ast.NODE_EMBED_EXPR) or (nk == ast.NODE_IDENT_EXPR) or (nk == ast.NODE_DOT_VARIANT_EXPR) {
+        return false
+    }
+    if (nk == ast.NODE_UNARY_EXPR) or (nk == ast.NODE_MOVE_EXPR) or (nk == ast.NODE_FIELD_EXPR) or
+        (nk == ast.NODE_TUPLE_INDEX_EXPR) or (nk == ast.NODE_TRY_EXPR) or (nk == ast.NODE_FAIL_EXPR) {
+        return expr_mutates_local(pool, sr, pool.a[idx], target_lid)
+    }
+    if (nk == ast.NODE_BINARY_EXPR) or (nk == ast.NODE_INDEX_EXPR) or (nk == ast.NODE_COALESCE_EXPR) or
+        (nk == ast.NODE_RANGE_EXPR) or (nk == ast.NODE_CATCH_EXPR) {
+        return expr_mutates_local(pool, sr, pool.a[idx], target_lid) or
+            expr_mutates_local(pool, sr, pool.b[idx], target_lid)
+    }
+    if nk == ast.NODE_IF_EXPR {
+        if expr_mutates_local(pool, sr, pool.a[idx], target_lid) { return true }
+        if block_mutates_local(pool, sr, pool.b[idx], target_lid) { return true }
+        let en = pool.c[idx]
+        if en != ast.INVALID_NODE {
+            if pool.kinds[usize.from(en)] == ast.NODE_BLOCK {
+                return block_mutates_local(pool, sr, en, target_lid)
+            }
+            return expr_mutates_local(pool, sr, en, target_lid)
+        }
+        return false
+    }
+    if nk == ast.NODE_BLOCK {
+        return block_mutates_local(pool, sr, id, target_lid)
+    }
+    if nk == ast.NODE_CALL_EXPR {
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for ai in 0u32..c {
+            let arg = native_common.list_item(pool, s, ai)
+            let ae = pool.a[usize.from(arg)]
+            if ((pool.flags[usize.from(arg)] & ast.FLAG_INOUT) != 0u32) and
+                (native_common.place_root_local(pool, sr, ae) == target_lid) {
+                return true
+            }
+            if expr_mutates_local(pool, sr, ae, target_lid) { return true }
+        }
+        return false
+    }
+    true
+}
+
+fn block_mutates_local(in pool: ast.AstPool, in sr: sema.SemaResult, blk: u32, target_lid: u32) -> bool {
+    if blk == ast.INVALID_NODE { return false }
+    let bi = usize.from(blk)
+    let st_s = pool.a[bi]
+    let st_c = pool.b[bi]
+    for i in 0u32..st_c {
+        let st = native_common.list_item(pool, st_s, i)
+        let si = usize.from(st)
+        let k = pool.kinds[si]
+        if k == ast.NODE_ASSIGN_STMT {
+            if native_common.place_root_local(pool, sr, pool.a[si]) == target_lid { return true }
+            if expr_mutates_local(pool, sr, pool.a[si], target_lid) or expr_mutates_local(pool, sr, pool.b[si], target_lid) {
+                return true
+            }
+        } else if k == ast.NODE_LET_STMT {
+            if expr_mutates_local(pool, sr, pool.c[si], target_lid) { return true }
+        } else if k == ast.NODE_VAR_STMT {
+            if expr_mutates_local(pool, sr, pool.b[si], target_lid) { return true }
+        } else if k == ast.NODE_EXPR_STMT {
+            if expr_mutates_local(pool, sr, pool.a[si], target_lid) { return true }
+        } else if k == ast.NODE_BLOCK {
+            if block_mutates_local(pool, sr, st, target_lid) { return true }
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+pub fn analyze_counted_while_loop(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    body: u32,
+    rotate_cond: u32,
+) -> CountedWhilePlan {
+    let none = CountedWhilePlan.{
+        matched: false,
+        ind_lid: 0u32,
+        end_expr: ast.INVALID_NODE,
+        step_val: 0u64,
+        is_wrapping_step: false,
+        is_signed: false,
+        unroll_factor: UNROLL_NONE,
+    }
+    if (body == ast.INVALID_NODE) or (rotate_cond == ast.INVALID_NODE) { return none }
+    if pool.kinds[usize.from(body)] != ast.NODE_BLOCK { return none }
+    let st_s = pool.a[usize.from(body)]
+    let st_c = pool.b[usize.from(body)]
+    if st_c < 3u32 { return none }
+    // Expect rotate_cond == `i >= end` where i is a scalar GP local.
+    if pool.kinds[usize.from(rotate_cond)] != ast.NODE_BINARY_EXPR { return none }
+    let cop = u8.trunc(pool.c[usize.from(rotate_cond)])
+    if cop != token.TOK_GT_EQ { return none }
+    let clhs = pool.a[usize.from(rotate_cond)]
+    let crhs = pool.b[usize.from(rotate_cond)]
+    if (clhs == ast.INVALID_NODE) or (pool.kinds[usize.from(clhs)] != ast.NODE_IDENT_EXPR) or
+        (native_common.node_tk(sr, clhs) != sema.TGT_LOCAL) {
+        return none
+    }
+    let ind_lid = native_common.node_tgt(sr, clhs)
+    let ind_ty = native_common.unwrap_distinct(sr.types, sema.local_at(sr, usize.from(ind_lid)).ty)
+    if !native_common.is_scalar_gp_ty(sr.types, ind_ty) { return none }
+    let is_signed = types.is_signed_int(sr.types, ind_ty)
+    // End expression must be a constant or an immutable local (so it stays invariant across unrolled steps).
+    var end_ok = false
+    match native_common.eval_simple_const_u64(pool, sr, strings, crhs) {
+        .Some(_) => { end_ok = true }
+        .None => {}
+    }
+    if (!end_ok) and (crhs != ast.INVALID_NODE) and (pool.kinds[usize.from(crhs)] == ast.NODE_IDENT_EXPR) and
+        (native_common.node_tk(sr, crhs) == sema.TGT_LOCAL) {
+        let elid = native_common.node_tgt(sr, crhs)
+        if (elid != ind_lid) and (!sema.local_at(sr, usize.from(elid)).is_mut) {
+            end_ok = true
+        }
+    }
+    if !end_ok { return none }
+
+    // Last statement must be `i = i + 1` or `i = i +% 1`.
+    let last_st = native_common.list_item(pool, st_s, st_c - 1u32)
+    if pool.kinds[usize.from(last_st)] != ast.NODE_ASSIGN_STMT { return none }
+    let alhs = pool.a[usize.from(last_st)]
+    let arhs = pool.b[usize.from(last_st)]
+    if (pool.kinds[usize.from(alhs)] != ast.NODE_IDENT_EXPR) or (native_common.node_tk(sr, alhs) != sema.TGT_LOCAL) or
+        (native_common.node_tgt(sr, alhs) != ind_lid) {
+        return none
+    }
+    if (arhs == ast.INVALID_NODE) or (pool.kinds[usize.from(arhs)] != ast.NODE_BINARY_EXPR) { return none }
+    let aop = u8.trunc(pool.c[usize.from(arhs)])
+    if (aop != token.TOK_PLUS) and (aop != token.TOK_PLUS_PERCENT) { return none }
+    let blhs = pool.a[usize.from(arhs)]
+    let brhs = pool.b[usize.from(arhs)]
+    if (pool.kinds[usize.from(blhs)] != ast.NODE_IDENT_EXPR) or (native_common.node_tk(sr, blhs) != sema.TGT_LOCAL) or
+        (native_common.node_tgt(sr, blhs) != ind_lid) {
+        return none
+    }
+    var step_v: u64 = 0u64
+    match native_common.eval_simple_const_u64(pool, sr, strings, brhs) {
+        .Some(sv) => { step_v = sv }
+        .None => { return none }
+    }
+    if step_v != 1u64 { return none }
+
+    // Validate middle statements `1..st_c-2` as unroll-safe and non-mutating for ind_lid.
+    var nodes: u32 = 0u32
+    for si in 1u32..(st_c - 1u32) {
+        let st = native_common.list_item(pool, st_s, si)
+        let k = pool.kinds[usize.from(st)]
+        if k == ast.NODE_LET_STMT {
+            let pat = pool.a[usize.from(st)]
+            if (pat == ast.INVALID_NODE) or (native_common.node_tk(sr, pat) != sema.TGT_LOCAL) { return none }
+            let pty = native_common.unwrap_distinct(sr.types, native_common.node_ty(sr, pat))
+            if types.needs_drop(sr.types, pty) or native_common.is_aggregate_ty(sr.types, pty) { return none }
+            if expr_mutates_local(pool, sr, pool.c[usize.from(st)], ind_lid) { return none }
+            if !scan_unroll_expr(pool, sr, pool.c[usize.from(st)], inout nodes, 80u32) { return none }
+        } else if k == ast.NODE_VAR_STMT {
+            let lid = native_common.node_tgt(sr, st)
+            let vty = native_common.unwrap_distinct(sr.types, sema.local_at(sr, usize.from(lid)).ty)
+            if types.needs_drop(sr.types, vty) or native_common.is_aggregate_ty(sr.types, vty) { return none }
+            if expr_mutates_local(pool, sr, pool.b[usize.from(st)], ind_lid) { return none }
+            if !scan_unroll_expr(pool, sr, pool.b[usize.from(st)], inout nodes, 80u32) { return none }
+        } else if k == ast.NODE_ASSIGN_STMT {
+            let lhs_ty = native_common.unwrap_distinct(sr.types, native_common.node_ty(sr, pool.a[usize.from(st)]))
+            if native_common.is_aggregate_ty(sr.types, lhs_ty) or types.needs_drop(sr.types, lhs_ty) { return none }
+            if native_common.place_root_local(pool, sr, pool.a[usize.from(st)]) == ind_lid { return none }
+            if expr_mutates_local(pool, sr, pool.a[usize.from(st)], ind_lid) or
+                expr_mutates_local(pool, sr, pool.b[usize.from(st)], ind_lid) {
+                return none
+            }
+            if !scan_unroll_expr(pool, sr, pool.a[usize.from(st)], inout nodes, 80u32) { return none }
+            if !scan_unroll_expr(pool, sr, pool.b[usize.from(st)], inout nodes, 80u32) { return none }
+        } else if k == ast.NODE_EXPR_STMT {
+            if expr_mutates_local(pool, sr, pool.a[usize.from(st)], ind_lid) { return none }
+            if !scan_unroll_expr(pool, sr, pool.a[usize.from(st)], inout nodes, 80u32) { return none }
+        } else {
+            return none
+        }
+    }
+    let uf = if nodes <= 40u32 { UNROLL_4X } else { UNROLL_2X }
+    CountedWhilePlan.{
+        matched: true,
+        ind_lid: ind_lid,
+        end_expr: crhs,
+        step_val: 1u64,
+        is_wrapping_step: aop == token.TOK_PLUS_PERCENT,
+        is_signed: is_signed,
+        unroll_factor: uf,
+    }
+}
+
+@flat
+pub struct IvSliceCand {
+    slice_lid: u32,
+    elem_ty: u32,
+    elem_size: u64,
+    is_array: bool,
+    use_count: u32,
+}
+
+fn iv_type_size_simple(in ts: types.TypePool, ty: u32) -> u64 needs Alloc {
+    let u = native_common.unwrap_distinct(ts, ty)
+    let k = types.kind_of(ts, u)
+    if (k == types.TK_BOOL) or (k == types.TK_I8) or (k == types.TK_U8) { return 1u64 }
+    if (k == types.TK_I16) or (k == types.TK_U16) { return 2u64 }
+    if (k == types.TK_I32) or (k == types.TK_U32) or (k == types.TK_F32) { return 4u64 }
+    if (k == types.TK_I64) or (k == types.TK_U64) or (k == types.TK_ISIZE) or (k == types.TK_USIZE) or
+        (k == types.TK_F64) or (k == types.TK_CSTR) or (k == types.TK_CPTR) or (k == types.TK_CFN) {
+        return 8u64
+    }
+    if k == types.TK_STRUCT {
+        let sl = types.struct_layout_of(ts, u)
+        return sl.size
+    }
+    if (k == types.TK_VIEW_SLICE) or (k == types.TK_STR) { return 16u64 }
+    if (k == types.TK_VEC) or (k == types.TK_STRING) or (k == types.TK_TEMP_VEC) or (k == types.TK_TEMP_STR) {
+        return 24u64
+    }
+    0u64
+}
+
+fn iv_block_mutates_desc_expr(in pool: ast.AstPool, in sr: sema.SemaResult, id: u32, target_lid: u32) -> bool {
+    if id == ast.INVALID_NODE { return false }
+    let idx = usize.from(id)
+    let nk = pool.kinds[idx]
+    if (nk == ast.NODE_LITERAL_EXPR) or (nk == ast.NODE_EMBED_EXPR) or (nk == ast.NODE_IDENT_EXPR) or (nk == ast.NODE_DOT_VARIANT_EXPR) {
+        return false
+    }
+    if (nk == ast.NODE_UNARY_EXPR) or (nk == ast.NODE_MOVE_EXPR) or (nk == ast.NODE_FIELD_EXPR) or
+        (nk == ast.NODE_TUPLE_INDEX_EXPR) or (nk == ast.NODE_TRY_EXPR) or (nk == ast.NODE_FAIL_EXPR) {
+        return iv_block_mutates_desc_expr(pool, sr, pool.a[idx], target_lid)
+    }
+    if (nk == ast.NODE_BINARY_EXPR) or (nk == ast.NODE_INDEX_EXPR) or (nk == ast.NODE_COALESCE_EXPR) or
+        (nk == ast.NODE_RANGE_EXPR) or (nk == ast.NODE_CATCH_EXPR) {
+        return iv_block_mutates_desc_expr(pool, sr, pool.a[idx], target_lid) or
+            iv_block_mutates_desc_expr(pool, sr, pool.b[idx], target_lid)
+    }
+    if nk == ast.NODE_IF_EXPR {
+        if iv_block_mutates_desc_expr(pool, sr, pool.a[idx], target_lid) { return true }
+        if iv_block_mutates_desc(pool, sr, pool.b[idx], target_lid) { return true }
+        let en = pool.c[idx]
+        if en != ast.INVALID_NODE {
+            if pool.kinds[usize.from(en)] == ast.NODE_BLOCK {
+                return iv_block_mutates_desc(pool, sr, en, target_lid)
+            }
+            return iv_block_mutates_desc_expr(pool, sr, en, target_lid)
+        }
+        return false
+    }
+    if nk == ast.NODE_BLOCK {
+        return iv_block_mutates_desc(pool, sr, id, target_lid)
+    }
+    if nk == ast.NODE_CALL_EXPR {
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for ai in 0u32..c {
+            let arg = native_common.list_item(pool, s, ai)
+            let ae = pool.a[usize.from(arg)]
+            if ((pool.flags[usize.from(arg)] & ast.FLAG_INOUT) != 0u32) and
+                (native_common.place_root_local(pool, sr, ae) == target_lid) {
+                return true
+            }
+            if iv_block_mutates_desc_expr(pool, sr, ae, target_lid) { return true }
+        }
+        return false
+    }
+    true
+}
+
+fn iv_block_mutates_desc(in pool: ast.AstPool, in sr: sema.SemaResult, blk: u32, target_lid: u32) -> bool {
+    if blk == ast.INVALID_NODE { return false }
+    let bi = usize.from(blk)
+    let st_s = pool.a[bi]
+    let st_c = pool.b[bi]
+    for i in 0u32..st_c {
+        let st = native_common.list_item(pool, st_s, i)
+        let si = usize.from(st)
+        let k = pool.kinds[si]
+        if k == ast.NODE_ASSIGN_STMT {
+            let lhs = pool.a[si]
+            // Direct assignment to the slice descriptor mutates ptr and len. Element writes do not.
+            if (pool.kinds[usize.from(lhs)] == ast.NODE_IDENT_EXPR) and (native_common.node_tk(sr, lhs) == sema.TGT_LOCAL) and
+                (native_common.node_tgt(sr, lhs) == target_lid) {
+                return true
+            }
+            if iv_block_mutates_desc_expr(pool, sr, lhs, target_lid) or
+                iv_block_mutates_desc_expr(pool, sr, pool.b[si], target_lid) {
+                return true
+            }
+        } else if k == ast.NODE_LET_STMT {
+            let pat = pool.a[si]
+            if (pat == ast.INVALID_NODE) or (native_common.node_tk(sr, pat) != sema.TGT_LOCAL) { return true }
+            if native_common.node_tgt(sr, pat) == target_lid { return true }
+            if iv_block_mutates_desc_expr(pool, sr, pool.c[si], target_lid) { return true }
+        } else if k == ast.NODE_VAR_STMT {
+            if native_common.node_tgt(sr, st) == target_lid { return true }
+            if iv_block_mutates_desc_expr(pool, sr, pool.b[si], target_lid) { return true }
+        } else if k == ast.NODE_EXPR_STMT {
+            if iv_block_mutates_desc_expr(pool, sr, pool.a[si], target_lid) { return true }
+        } else if k == ast.NODE_BLOCK {
+            if iv_block_mutates_desc(pool, sr, st, target_lid) { return true }
+        } else if (k == ast.NODE_RETURN_STMT) or (k == ast.NODE_BREAK_STMT) {
+            if iv_block_mutates_desc_expr(pool, sr, pool.a[si], target_lid) { return true }
+        } else if k != ast.NODE_CONTINUE_STMT {
+            return true
+        }
+    }
+    false
+}
+
+fn iv_scan_expr_uses(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    id: u32,
+    ind_lid: u32,
+    inout cands: Vec[IvSliceCand],
+) needs Alloc {
+    if id == ast.INVALID_NODE { return }
+    let idx = usize.from(id)
+    let nk = pool.kinds[idx]
+    if nk == ast.NODE_INDEX_EXPR {
+        let sm = match_vec_index_expr(pool, sr, strings, id, ind_lid)
+        if sm.valid {
+            let esz = iv_type_size_simple(sr.types, sm.elem_ty)
+            if (esz > 0u64) and (esz <= 1024u64) {
+                let bty = native_common.unwrap_distinct(sr.types, sema.local_at(sr, usize.from(sm.slice_lid)).ty)
+                let is_arr = types.kind_of(sr.types, bty) == types.TK_ARRAY
+                var found = false
+                let cn = Vec.len(cands)
+                for ci in 0usize..cn {
+                    if cands[ci].slice_lid == sm.slice_lid {
+                        cands[ci].use_count = cands[ci].use_count +| 1u32
+                        found = true
+                        break
+                    }
+                }
+                if (!found) and (cn < 8usize) {
+                    Vec.push(
+                        inout cands,
+                        IvSliceCand.{
+                            slice_lid: sm.slice_lid,
+                            elem_ty: sm.elem_ty,
+                            elem_size: esz,
+                            is_array: is_arr,
+                            use_count: 1u32,
+                        },
+                    )
+                }
+            }
+        }
+        iv_scan_expr_uses(pool, sr, strings, pool.a[idx], ind_lid, inout cands)
+        iv_scan_expr_uses(pool, sr, strings, pool.b[idx], ind_lid, inout cands)
+        return
+    }
+    if (nk == ast.NODE_LITERAL_EXPR) or (nk == ast.NODE_EMBED_EXPR) or (nk == ast.NODE_IDENT_EXPR) or (nk == ast.NODE_DOT_VARIANT_EXPR) or
+        (nk == ast.NODE_LAMBDA_EXPR) or (nk == ast.NODE_LOOP_EXPR) {
+        return
+    }
+    if (nk == ast.NODE_UNARY_EXPR) or (nk == ast.NODE_MOVE_EXPR) or (nk == ast.NODE_FIELD_EXPR) or
+        (nk == ast.NODE_TUPLE_INDEX_EXPR) {
+        iv_scan_expr_uses(pool, sr, strings, pool.a[idx], ind_lid, inout cands)
+        return
+    }
+    if (nk == ast.NODE_BINARY_EXPR) or (nk == ast.NODE_COALESCE_EXPR) {
+        iv_scan_expr_uses(pool, sr, strings, pool.a[idx], ind_lid, inout cands)
+        iv_scan_expr_uses(pool, sr, strings, pool.b[idx], ind_lid, inout cands)
+        return
+    }
+    if nk == ast.NODE_IF_EXPR {
+        iv_scan_expr_uses(pool, sr, strings, pool.a[idx], ind_lid, inout cands)
+        iv_scan_block_uses(pool, sr, strings, pool.b[idx], ind_lid, inout cands)
+        let en = pool.c[idx]
+        if en != ast.INVALID_NODE {
+            if pool.kinds[usize.from(en)] == ast.NODE_BLOCK {
+                iv_scan_block_uses(pool, sr, strings, en, ind_lid, inout cands)
+            } else {
+                iv_scan_expr_uses(pool, sr, strings, en, ind_lid, inout cands)
+            }
+        }
+        return
+    }
+    if nk == ast.NODE_BLOCK {
+        iv_scan_block_uses(pool, sr, strings, id, ind_lid, inout cands)
+        return
+    }
+    if nk == ast.NODE_CALL_EXPR {
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for ai in 0u32..c {
+            let arg = native_common.list_item(pool, s, ai)
+            iv_scan_expr_uses(pool, sr, strings, pool.a[usize.from(arg)], ind_lid, inout cands)
+        }
+    }
+}
+
+fn iv_scan_block_uses(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    blk: u32,
+    ind_lid: u32,
+    inout cands: Vec[IvSliceCand],
+) needs Alloc {
+    if blk == ast.INVALID_NODE { return }
+    let bi = usize.from(blk)
+    let st_s = pool.a[bi]
+    let st_c = pool.b[bi]
+    for i in 0u32..st_c {
+        let st = native_common.list_item(pool, st_s, i)
+        let si = usize.from(st)
+        let k = pool.kinds[si]
+        if k == ast.NODE_LET_STMT {
+            iv_scan_expr_uses(pool, sr, strings, pool.c[si], ind_lid, inout cands)
+        } else if k == ast.NODE_VAR_STMT {
+            iv_scan_expr_uses(pool, sr, strings, pool.b[si], ind_lid, inout cands)
+        } else if k == ast.NODE_ASSIGN_STMT {
+            iv_scan_expr_uses(pool, sr, strings, pool.a[si], ind_lid, inout cands)
+            iv_scan_expr_uses(pool, sr, strings, pool.b[si], ind_lid, inout cands)
+        } else if (k == ast.NODE_RETURN_STMT) or (k == ast.NODE_BREAK_STMT) or (k == ast.NODE_EXPR_STMT) {
+            iv_scan_expr_uses(pool, sr, strings, pool.a[si], ind_lid, inout cands)
+        } else if k == ast.NODE_BLOCK {
+            iv_scan_block_uses(pool, sr, strings, st, ind_lid, inout cands)
+        }
+    }
+}
+
+// Collects up to 3 profitable IV strength-reduction slice/array candidates for a counted loop
+// (non-SIB element strides like 12/16/24/32/etc., or non-SROA/spilled bases indexed by ind_lid).
+pub fn collect_iv_slice_candidates(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    body: u32,
+    ind_lid: u32,
+    in sroa_kind: Vec[u8],
+    in sroa_vbase: Vec[u32],
+    in local_reg: Vec[u8],
+    in local_captured: Vec[u8],
+) -> Vec[IvSliceCand] needs Alloc {
+    var raw = Vec.[IvSliceCand].new()
+    iv_scan_block_uses(pool, sr, strings, body, ind_lid, inout raw)
+    var out = Vec.[IvSliceCand].new()
+    let rn = Vec.len(raw)
+    for i in 0usize..rn {
+        let c = raw[i]
+        let li = usize.from(c.slice_lid)
+        if (li < Vec.len(local_captured)) and (local_captured[li] != 0u8) { continue }
+        if iv_block_mutates_desc(pool, sr, body, c.slice_lid) { continue }
+        let is_sib_scale = (c.elem_size == 1u64) or (c.elem_size == 2u64) or
+            (c.elem_size == 4u64) or (c.elem_size == 8u64)
+        var has_sroa_ptr_reg = false
+        if (li < Vec.len(sroa_kind)) and (sroa_kind[li] == native_common.SROA_SLICE) and (li < Vec.len(sroa_vbase)) {
+            let pvl = usize.from(sroa_vbase[li])
+            if (pvl < Vec.len(local_reg)) and (local_reg[pvl] != native_common.REG_NONE) {
+                has_sroa_ptr_reg = true
+            }
+        }
+        // Profitable whenever elem_size is non-SIB (eliminates imul/shl every iter) or base ptr isn't in a GP reg.
+        if (!is_sib_scale) or (!has_sroa_ptr_reg) {
+            Vec.push(inout out, c)
+            if Vec.len(out) >= 3usize { break }
+        }
+    }
+    out
+}
+
+// Returns true if the expression or block may write memory or call an unknown function.
+pub fn expr_may_write_mem_or_call(in pool: ast.AstPool, in sr: sema.SemaResult, id: u32) -> bool {
+    if id == ast.INVALID_NODE { return false }
+    let idx = usize.from(id)
+    let nk = pool.kinds[idx]
+    if (nk == ast.NODE_LITERAL_EXPR) or (nk == ast.NODE_IDENT_EXPR) {
+        return false
+    }
+    if nk == ast.NODE_DOT_VARIANT_EXPR {
+        return native_common.is_aggregate_ty(sr.types, native_common.unwrap_distinct(sr.types, native_common.node_ty(sr, id)))
+    }
+    if nk == ast.NODE_FIELD_EXPR {
+        let ftk = native_common.node_tk(sr, id)
+        if ((ftk == sema.TGT_OPTION_NONE) or (ftk == sema.TGT_ENUM_VARIANT)) and
+            native_common.is_aggregate_ty(sr.types, native_common.unwrap_distinct(sr.types, native_common.node_ty(sr, id))) {
+            return true
+        }
+        return expr_may_write_mem_or_call(pool, sr, pool.a[idx])
+    }
+    if (nk == ast.NODE_UNARY_EXPR) or (nk == ast.NODE_MOVE_EXPR) or (nk == ast.NODE_TUPLE_INDEX_EXPR) {
+        return expr_may_write_mem_or_call(pool, sr, pool.a[idx])
+    }
+    if nk == ast.NODE_BINARY_EXPR {
+        if native_common.is_aggregate_ty(sr.types, native_common.unwrap_distinct(sr.types, native_common.node_ty(sr, pool.a[idx]))) {
+            return true
+        }
+        return expr_may_write_mem_or_call(pool, sr, pool.a[idx]) or
+            expr_may_write_mem_or_call(pool, sr, pool.b[idx])
+    }
+    if (nk == ast.NODE_INDEX_EXPR) or (nk == ast.NODE_RANGE_EXPR) {
+        return expr_may_write_mem_or_call(pool, sr, pool.a[idx]) or
+            expr_may_write_mem_or_call(pool, sr, pool.b[idx])
+    }
+    if nk == ast.NODE_IF_EXPR {
+        if expr_may_write_mem_or_call(pool, sr, pool.a[idx]) { return true }
+        if block_may_write_mem_or_call(pool, sr, pool.b[idx]) { return true }
+        let en = pool.c[idx]
+        if en != ast.INVALID_NODE {
+            if pool.kinds[usize.from(en)] == ast.NODE_BLOCK {
+                return block_may_write_mem_or_call(pool, sr, en)
+            }
+            return expr_may_write_mem_or_call(pool, sr, en)
+        }
+        return false
+    }
+    if nk == ast.NODE_BLOCK {
+        return block_may_write_mem_or_call(pool, sr, id)
+    }
+    if nk == ast.NODE_LOOP_EXPR {
+        return block_may_write_mem_or_call(pool, sr, pool.a[idx])
+    }
+    if nk == ast.NODE_CALL_EXPR {
+        let tk = native_common.node_tk(sr, id)
+        if !is_unroll_safe_builtin(tk) {
+            return true
+        }
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for ai in 0u32..c {
+            let arg = native_common.list_item(pool, s, ai)
+            if (pool.flags[usize.from(arg)] & ast.FLAG_INOUT) != 0u32 { return true }
+            if expr_may_write_mem_or_call(pool, sr, pool.a[usize.from(arg)]) { return true }
+        }
+        return false
+    }
+    true
+}
+
+pub fn block_may_write_mem_or_call(in pool: ast.AstPool, in sr: sema.SemaResult, blk: u32) -> bool {
+    if blk == ast.INVALID_NODE { return false }
+    let bi = usize.from(blk)
+    let st_s = pool.a[bi]
+    let st_c = pool.b[bi]
+    for i in 0u32..st_c {
+        let st = native_common.list_item(pool, st_s, i)
+        let si = usize.from(st)
+        let k = pool.kinds[si]
+        if k == ast.NODE_LET_STMT {
+            let pat = pool.a[si]
+            if pat == ast.INVALID_NODE { return true }
+            let pty = native_common.unwrap_distinct(sr.types, native_common.node_ty(sr, pat))
+            if native_common.is_aggregate_ty(sr.types, pty) or types.needs_drop(sr.types, pty) { return true }
+            if expr_may_write_mem_or_call(pool, sr, pool.c[si]) { return true }
+        } else if k == ast.NODE_VAR_STMT {
+            let vlid = native_common.node_tgt(sr, st)
+            if (vlid == 0u32) or (usize.from(vlid) >= sema.local_count(sr)) { return true }
+            let vty = native_common.unwrap_distinct(sr.types, sema.local_at(sr, usize.from(vlid)).ty)
+            if native_common.is_aggregate_ty(sr.types, vty) or types.needs_drop(sr.types, vty) { return true }
+            if expr_may_write_mem_or_call(pool, sr, pool.b[si]) { return true }
+        } else if k == ast.NODE_ASSIGN_STMT {
+            let lhs = pool.a[si]
+            // Any indexed store or indirect field store writes memory.
+            if (pool.kinds[usize.from(lhs)] != ast.NODE_IDENT_EXPR) or (native_common.node_tk(sr, lhs) != sema.TGT_LOCAL) {
+                return true
+            }
+            let lty = native_common.unwrap_distinct(sr.types, native_common.node_ty(sr, lhs))
+            if native_common.is_aggregate_ty(sr.types, lty) or types.needs_drop(sr.types, lty) { return true }
+            if expr_may_write_mem_or_call(pool, sr, pool.b[si]) { return true }
+        } else if k == ast.NODE_FOR_STMT {
+            let fpat = pool.a[si]
+            if (fpat != ast.INVALID_NODE) and (native_common.node_tk(sr, fpat) == sema.TGT_LOCAL) {
+                let fty = native_common.unwrap_distinct(sr.types, native_common.node_ty(sr, fpat))
+                if native_common.is_aggregate_ty(sr.types, fty) or types.needs_drop(sr.types, fty) { return true }
+            }
+            if expr_may_write_mem_or_call(pool, sr, pool.b[si]) { return true }
+            if block_may_write_mem_or_call(pool, sr, pool.c[si]) { return true }
+        } else if (k == ast.NODE_RETURN_STMT) or (k == ast.NODE_BREAK_STMT) or (k == ast.NODE_EXPR_STMT) {
+            if expr_may_write_mem_or_call(pool, sr, pool.a[si]) { return true }
+        } else if k == ast.NODE_BLOCK {
+            if block_may_write_mem_or_call(pool, sr, st) { return true }
+        } else if k != ast.NODE_CONTINUE_STMT {
+            return true
+        }
+    }
+    false
+}
+
+// ============================================================================
+// Auto-Vectorization Pattern Analyzer (Slices, Arrays, SoA Table Columns)
+// ============================================================================
+
+pub const VEC_KIND_NONE: u8 = 0u8
+pub const VEC_KIND_MAP_BIN: u8 = 1u8         // dst[i+d] = a[i+a] op b[i+b]
+pub const VEC_KIND_MAP_SCALAR: u8 = 2u8      // dst[i+d] = a[i+a] op k  (or k op a[i+a])
+pub const VEC_KIND_MAP_AFFINE: u8 = 3u8      // dst[i+d] = (a[i+a] * k) +/- b[i+b]
+pub const VEC_KIND_REDUCE: u8 = 4u8          // acc = acc op a[i+a]  (same-width int/bitwise)
+pub const VEC_KIND_REDUCE_U8_U64: u8 = 5u8   // acc = acc +% u64.from(a[i+a])
+pub const VEC_KIND_COPY: u8 = 6u8            // dst[i+d] = a[i+a]
+
+pub const VEC_OP_NONE: u8 = 0u8
+pub const VEC_OP_ADD: u8 = 1u8
+pub const VEC_OP_SUB: u8 = 2u8
+pub const VEC_OP_MUL: u8 = 3u8
+pub const VEC_OP_AND: u8 = 4u8
+pub const VEC_OP_OR: u8 = 5u8
+pub const VEC_OP_XOR: u8 = 6u8
+pub const VEC_OP_ADD_SAT_U8: u8 = 7u8
+pub const VEC_OP_SUB_SAT_U8: u8 = 8u8
+
+@flat
+pub struct VecLoopPlan {
+    kind: u8,
+    op: u8,
+    op2: u8,
+    elem_ty: u32,
+    elem_size: u8,
+    is_float: bool,
+    is_signed: bool,
+    dst_lid: u32,
+    dst_off: u64,
+    src1_lid: u32,
+    src1_off: u64,
+    src2_lid: u32,
+    src2_off: u64,
+    scalar_node: u32,
+    scalar_on_left: bool,
+    acc_lid: u32,
+}
+
+pub fn empty_vec_loop_plan() -> VecLoopPlan {
+    VecLoopPlan.{
+        kind: VEC_KIND_NONE,
+        op: VEC_OP_NONE,
+        op2: VEC_OP_NONE,
+        elem_ty: types.TY_ERROR,
+        elem_size: 0u8,
+        is_float: false,
+        is_signed: false,
+        dst_lid: 0u32,
+        dst_off: 0u64,
+        src1_lid: 0u32,
+        src1_off: 0u64,
+        src2_lid: 0u32,
+        src2_off: 0u64,
+        scalar_node: ast.INVALID_NODE,
+        scalar_on_left: false,
+        acc_lid: 0u32,
+    }
+}
+
+@flat
+struct SliceIdxMatch {
+    valid: bool,
+    slice_lid: u32,
+    off: u64,
+    elem_ty: u32,
+}
+
+fn match_vec_elem_info(in ts: types.TypePool, ty: u32) -> (bool, u8, bool, bool) {
+    let u = native_common.unwrap_distinct(ts, ty)
+    let k = types.kind_of(ts, u)
+    if k == types.TK_U8 { return (true, 1u8, false, false) }
+    if k == types.TK_I8 { return (true, 1u8, false, true) }
+    if k == types.TK_U16 { return (true, 2u8, false, false) }
+    if k == types.TK_I16 { return (true, 2u8, false, true) }
+    if k == types.TK_U32 { return (true, 4u8, false, false) }
+    if k == types.TK_I32 { return (true, 4u8, false, true) }
+    if (k == types.TK_U64) or (k == types.TK_USIZE) { return (true, 8u8, false, false) }
+    if (k == types.TK_I64) or (k == types.TK_ISIZE) { return (true, 8u8, false, true) }
+    if k == types.TK_F32 { return (true, 4u8, true, true) }
+    if k == types.TK_F64 { return (true, 8u8, true, true) }
+    (false, 0u8, false, false)
+}
+
+fn match_vec_index_expr(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    expr: u32,
+    ind_lid: u32,
+) -> SliceIdxMatch {
+    let none = SliceIdxMatch.{ valid: false, slice_lid: 0u32, off: 0u64, elem_ty: types.TY_ERROR }
+    if (expr == ast.INVALID_NODE) or (pool.kinds[usize.from(expr)] != ast.NODE_INDEX_EXPR) {
+        return none
+    }
+    let base_n = pool.a[usize.from(expr)]
+    let idx_n = pool.b[usize.from(expr)]
+    if (base_n == ast.INVALID_NODE) or (pool.kinds[usize.from(base_n)] != ast.NODE_IDENT_EXPR) or
+        (native_common.node_tk(sr, base_n) != sema.TGT_LOCAL) {
+        return none
+    }
+    let bty = native_common.unwrap_distinct(sr.types, native_common.node_ty(sr, base_n))
+    let bk = types.kind_of(sr.types, bty)
+    if (bk != types.TK_VIEW_SLICE) and (bk != types.TK_ARRAY) and (bk != types.TK_VEC) and
+        (bk != types.TK_TEMP_VEC) and (bk != types.TK_STR) {
+        return none
+    }
+    let slid = native_common.node_tgt(sr, base_n)
+    let ety = native_common.unwrap_distinct(sr.types, native_common.node_ty(sr, expr))
+    if (idx_n != ast.INVALID_NODE) and (pool.kinds[usize.from(idx_n)] == ast.NODE_IDENT_EXPR) and
+        (native_common.node_tk(sr, idx_n) == sema.TGT_LOCAL) and (native_common.node_tgt(sr, idx_n) == ind_lid) {
+        return SliceIdxMatch.{ valid: true, slice_lid: slid, off: 0u64, elem_ty: ety }
+    }
+    if (idx_n != ast.INVALID_NODE) and (pool.kinds[usize.from(idx_n)] == ast.NODE_BINARY_EXPR) {
+        let op = u8.trunc(pool.c[usize.from(idx_n)])
+        if (op == token.TOK_PLUS) or (op == token.TOK_PLUS_PERCENT) {
+            let a = pool.a[usize.from(idx_n)]
+            let b = pool.b[usize.from(idx_n)]
+            if (a != ast.INVALID_NODE) and (pool.kinds[usize.from(a)] == ast.NODE_IDENT_EXPR) and
+                (native_common.node_tk(sr, a) == sema.TGT_LOCAL) and (native_common.node_tgt(sr, a) == ind_lid) {
+                match native_common.eval_simple_const_u64(pool, sr, strings, b) {
+                    .Some(cval) => {
+                        if cval <= 65536u64 {
+                            return SliceIdxMatch.{ valid: true, slice_lid: slid, off: cval, elem_ty: ety }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+    }
+    none
+}
+
+fn is_loop_invariant_scalar(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    expr: u32,
+    ind_lid: u32,
+    body_let_lid: u32,
+) -> bool {
+    if expr == ast.INVALID_NODE { return false }
+    let idx = usize.from(expr)
+    let nk = pool.kinds[idx]
+    if nk == ast.NODE_LITERAL_EXPR {
+        let ltk = u8.trunc(pool.c[idx])
+        return (ltk == token.TOK_INT_LIT) or (ltk == token.TOK_FLOAT_LIT) or (ltk == token.TOK_BYTE_LIT)
+    }
+    if nk == ast.NODE_UNARY_EXPR {
+        if u8.trunc(pool.c[idx]) == token.TOK_MINUS {
+            return is_loop_invariant_scalar(pool, sr, pool.a[idx], ind_lid, body_let_lid)
+        }
+        return false
+    }
+    if nk == ast.NODE_IDENT_EXPR {
+        let tk = native_common.node_tk(sr, expr)
+        if tk == sema.TGT_CONST_PARAM { return true }
+        if tk == sema.TGT_LOCAL {
+            let lid = native_common.node_tgt(sr, expr)
+            if (lid == ind_lid) or ((body_let_lid != 0u32) and (lid == body_let_lid)) {
+                return false
+            }
+            return !sema.local_at(sr, usize.from(lid)).is_mut
+        }
+    }
+    false
+}
+
+fn classify_vec_binop(tok: u8, elem_size: u8, is_float: bool, is_signed: bool) -> u8 {
+    if is_float {
+        if tok == token.TOK_PLUS { return VEC_OP_ADD }
+        if tok == token.TOK_MINUS { return VEC_OP_SUB }
+        if tok == token.TOK_STAR { return VEC_OP_MUL }
+        return VEC_OP_NONE
+    }
+    if tok == token.TOK_PLUS_PERCENT { return VEC_OP_ADD }
+    if tok == token.TOK_MINUS_PERCENT { return VEC_OP_SUB }
+    if (tok == token.TOK_STAR_PERCENT) and (elem_size == 4u8) { return VEC_OP_MUL }
+    if tok == token.TOK_AMP { return VEC_OP_AND }
+    if tok == token.TOK_PIPE { return VEC_OP_OR }
+    if tok == token.TOK_CARET { return VEC_OP_XOR }
+    if (!is_signed) and (elem_size == 1u8) {
+        if tok == token.TOK_PLUS_PIPE { return VEC_OP_ADD_SAT_U8 }
+        if tok == token.TOK_MINUS_PIPE { return VEC_OP_SUB_SAT_U8 }
+    }
+    VEC_OP_NONE
+}
+
+fn resolve_let_subst(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    expr: u32,
+    let_lid: u32,
+    let_init: u32,
+    inout used_let: bool,
+) -> u32 {
+    if (let_lid != 0u32) and (expr != ast.INVALID_NODE) and (pool.kinds[usize.from(expr)] == ast.NODE_IDENT_EXPR) and
+        (native_common.node_tk(sr, expr) == sema.TGT_LOCAL) and (native_common.node_tgt(sr, expr) == let_lid) {
+        used_let = true
+        return let_init
+    }
+    expr
+}
+
+fn is_table_loop_invariant_scalar(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    lam_idx: usize,
+    expr: u32,
+) -> bool {
+    if expr == ast.INVALID_NODE { return false }
+    let idx = usize.from(expr)
+    let nk = pool.kinds[idx]
+    if nk == ast.NODE_LITERAL_EXPR {
+        let ltk = u8.trunc(pool.c[idx])
+        return (ltk == token.TOK_INT_LIT) or (ltk == token.TOK_FLOAT_LIT) or (ltk == token.TOK_BYTE_LIT)
+    }
+    if nk == ast.NODE_UNARY_EXPR {
+        if u8.trunc(pool.c[idx]) == token.TOK_MINUS {
+            return is_table_loop_invariant_scalar(pool, sr, lam_idx, pool.a[idx])
+        }
+        return false
+    }
+    if nk == ast.NODE_IDENT_EXPR {
+        let tk = native_common.node_tk(sr, expr)
+        if tk == sema.TGT_CONST_PARAM { return true }
+        if tk == sema.TGT_LOCAL {
+            let lid = native_common.node_tgt(sr, expr)
+            let pcount = Vec.len(sr.lambdas[lam_idx].params)
+            for pi in 0usize..pcount {
+                if sr.lambdas[lam_idx].params[pi].local_id == lid {
+                    return false
+                }
+            }
+            return !sema.local_at(sr, usize.from(lid)).is_mut
+        }
+    }
+    false
+}
+
+// Detects clean elementwise map, stencil, affine, copy, or associative integer reduction
+// in a counted `for i in start..end { ... }` loop body.
+pub fn analyze_for_vectorization(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    body: u32,
+    ind_lid: u32,
+    in local_captured: Vec[u8],
+    in local_is_ptr: Vec[u8],
+) -> VecLoopPlan {
+    let none = empty_vec_loop_plan()
+    if (body == ast.INVALID_NODE) or (pool.kinds[usize.from(body)] != ast.NODE_BLOCK) { return none }
+    let st_s = pool.a[usize.from(body)]
+    let st_c = pool.b[usize.from(body)]
+    if (st_c != 1u32) and (st_c != 2u32) { return none }
+
+    var let_lid: u32 = 0u32
+    var let_init: u32 = ast.INVALID_NODE
+    var assign_st: u32 = ast.INVALID_NODE
+    var used_let = false
+    if st_c == 1u32 {
+        assign_st = native_common.list_item(pool, st_s, 0u32)
+    } else {
+        let s0 = native_common.list_item(pool, st_s, 0u32)
+        if pool.kinds[usize.from(s0)] != ast.NODE_LET_STMT { return none }
+        let pat0 = pool.a[usize.from(s0)]
+        if (pat0 == ast.INVALID_NODE) or (native_common.node_tk(sr, pat0) != sema.TGT_LOCAL) { return none }
+        let_lid = native_common.node_tgt(sr, pat0)
+        if (let_lid == 0u32) or (let_lid == ind_lid) { return none }
+        let_init = pool.c[usize.from(s0)]
+        if let_init == ast.INVALID_NODE { return none }
+        let let_ty = native_common.unwrap_distinct(sr.types, native_common.node_ty(sr, pat0))
+        if types.needs_drop(sr.types, let_ty) or native_common.is_aggregate_ty(sr.types, let_ty) { return none }
+        assign_st = native_common.list_item(pool, st_s, 1u32)
+    }
+    if pool.kinds[usize.from(assign_st)] != ast.NODE_ASSIGN_STMT { return none }
+    let lhs = pool.a[usize.from(assign_st)]
+    let rhs_raw = pool.b[usize.from(assign_st)]
+    let rhs = resolve_let_subst(pool, sr, rhs_raw, let_lid, let_init, inout used_let)
+
+    // Case 1: Associative integer/bitwise reduction `acc = acc op a[i + off]` or `acc = acc +% u64.from(a[i])`.
+    if (lhs != ast.INVALID_NODE) and (pool.kinds[usize.from(lhs)] == ast.NODE_IDENT_EXPR) and
+        (native_common.node_tk(sr, lhs) == sema.TGT_LOCAL) {
+        let acc_lid = native_common.node_tgt(sr, lhs)
+        if (let_lid != 0u32) and (acc_lid == let_lid) { return none }
+        if (usize.from(acc_lid) < Vec.len(local_captured)) and (local_captured[usize.from(acc_lid)] != 0u8) {
+            return none
+        }
+        if (usize.from(acc_lid) < Vec.len(local_is_ptr)) and (local_is_ptr[usize.from(acc_lid)] != 0u8) {
+            return none
+        }
+        if sema.local_at(sr, usize.from(acc_lid)).is_inout_param or sema.local_at(sr, usize.from(acc_lid)).is_passed_by_ptr {
+            return none
+        }
+        if (rhs == ast.INVALID_NODE) or (pool.kinds[usize.from(rhs)] != ast.NODE_BINARY_EXPR) { return none }
+        let rop_tok = u8.trunc(pool.c[usize.from(rhs)])
+        let rl = resolve_let_subst(pool, sr, pool.a[usize.from(rhs)], let_lid, let_init, inout used_let)
+        let rr = resolve_let_subst(pool, sr, pool.b[usize.from(rhs)], let_lid, let_init, inout used_let)
+        let acc_ty = native_common.unwrap_distinct(sr.types, sema.local_at(sr, usize.from(acc_lid)).ty)
+        let (acc_ok, acc_sz, acc_flt, acc_sgn) = match_vec_elem_info(sr.types, acc_ty)
+        // Keep floating-point reductions scalar for bit-exact IEEE-754 C11 parity.
+        if (!acc_ok) or acc_flt { return none }
+        let vop = classify_vec_binop(rop_tok, acc_sz, false, acc_sgn)
+        if (vop != VEC_OP_ADD) and (vop != VEC_OP_XOR) and (vop != VEC_OP_AND) and (vop != VEC_OP_OR) {
+            return none
+        }
+        var elem_expr = ast.INVALID_NODE
+        if (rl != ast.INVALID_NODE) and (pool.kinds[usize.from(rl)] == ast.NODE_IDENT_EXPR) and
+            (native_common.node_tk(sr, rl) == sema.TGT_LOCAL) and (native_common.node_tgt(sr, rl) == acc_lid) {
+            elem_expr = rr
+        } else if (rr != ast.INVALID_NODE) and (pool.kinds[usize.from(rr)] == ast.NODE_IDENT_EXPR) and
+            (native_common.node_tk(sr, rr) == sema.TGT_LOCAL) and (native_common.node_tgt(sr, rr) == acc_lid) {
+            elem_expr = rl
+        } else {
+            return none
+        }
+        // Check widening `acc = acc +% u64.from(a[i])` where a[i] is u8 and acc is u64/usize.
+        if (vop == VEC_OP_ADD) and (acc_sz == 8u8) and (!acc_sgn) and
+            (elem_expr != ast.INVALID_NODE) and (pool.kinds[usize.from(elem_expr)] == ast.NODE_CALL_EXPR) and
+            (native_common.node_tk(sr, elem_expr) == sema.TGT_BUILTIN_CAST_FROM) and (pool.b[usize.from(elem_expr)] == 1u32) {
+            let arg0 = pool.a[usize.from(native_common.list_item(pool, pool.a[usize.from(elem_expr)], 0u32))]
+            let arg_sub = resolve_let_subst(pool, sr, arg0, let_lid, let_init, inout used_let)
+            let sm = match_vec_index_expr(pool, sr, strings, arg_sub, ind_lid)
+            if sm.valid and (types.kind_of(sr.types, sm.elem_ty) == types.TK_U8) {
+                if (let_lid != 0u32) and ((!used_let) or (sm.slice_lid == let_lid)) { return none }
+                var p = empty_vec_loop_plan()
+                p.kind = VEC_KIND_REDUCE_U8_U64
+                p.op = VEC_OP_ADD
+                p.elem_ty = types.TY_U8
+                p.elem_size = 1u8
+                p.src1_lid = sm.slice_lid
+                p.src1_off = sm.off
+                p.acc_lid = acc_lid
+                return p
+            }
+        }
+        let sm = match_vec_index_expr(pool, sr, strings, elem_expr, ind_lid)
+        if sm.valid and (native_common.unwrap_distinct(sr.types, sm.elem_ty) == acc_ty) {
+            if (let_lid != 0u32) and ((!used_let) or (sm.slice_lid == let_lid)) { return none }
+            var p = empty_vec_loop_plan()
+            p.kind = VEC_KIND_REDUCE
+            p.op = vop
+            p.elem_ty = acc_ty
+            p.elem_size = acc_sz
+            p.is_signed = acc_sgn
+            p.src1_lid = sm.slice_lid
+            p.src1_off = sm.off
+            p.acc_lid = acc_lid
+            return p
+        }
+        return none
+    }
+
+    // Case 2: Elementwise map / stencil / affine / copy `dst[i + d] = ...`.
+    let dm = match_vec_index_expr(pool, sr, strings, lhs, ind_lid)
+    if !dm.valid { return none }
+    if (let_lid != 0u32) and (dm.slice_lid == let_lid) { return none }
+    let (eok, esz, is_flt, is_sgn) = match_vec_elem_info(sr.types, dm.elem_ty)
+    if !eok { return none }
+
+    // 2a. Copy `dst[i + d] = a[i + a]`.
+    let cm = match_vec_index_expr(pool, sr, strings, rhs, ind_lid)
+    if cm.valid and (native_common.unwrap_distinct(sr.types, cm.elem_ty) == dm.elem_ty) {
+        if (let_lid != 0u32) and ((!used_let) or (cm.slice_lid == let_lid)) { return none }
+        var p = empty_vec_loop_plan()
+        p.kind = VEC_KIND_COPY
+        p.elem_ty = dm.elem_ty
+        p.elem_size = esz
+        p.is_float = is_flt
+        p.is_signed = is_sgn
+        p.dst_lid = dm.slice_lid
+        p.dst_off = dm.off
+        p.src1_lid = cm.slice_lid
+        p.src1_off = cm.off
+        return p
+    }
+
+    if (rhs == ast.INVALID_NODE) or (pool.kinds[usize.from(rhs)] != ast.NODE_BINARY_EXPR) { return none }
+    let top_tok = u8.trunc(pool.c[usize.from(rhs)])
+    let top_op = classify_vec_binop(top_tok, esz, is_flt, is_sgn)
+    if top_op == VEC_OP_NONE { return none }
+    let rl = resolve_let_subst(pool, sr, pool.a[usize.from(rhs)], let_lid, let_init, inout used_let)
+    let rr = resolve_let_subst(pool, sr, pool.b[usize.from(rhs)], let_lid, let_init, inout used_let)
+
+    let lm = match_vec_index_expr(pool, sr, strings, rl, ind_lid)
+    let rm = match_vec_index_expr(pool, sr, strings, rr, ind_lid)
+
+    // 2b. Binary elementwise `dst[i] = a[i] op b[i]`.
+    if lm.valid and rm.valid and (native_common.unwrap_distinct(sr.types, lm.elem_ty) == dm.elem_ty) and
+        (native_common.unwrap_distinct(sr.types, rm.elem_ty) == dm.elem_ty) {
+        if (let_lid != 0u32) and ((!used_let) or (lm.slice_lid == let_lid) or (rm.slice_lid == let_lid)) {
+            return none
+        }
+        var p = empty_vec_loop_plan()
+        p.kind = VEC_KIND_MAP_BIN
+        p.op = top_op
+        p.elem_ty = dm.elem_ty
+        p.elem_size = esz
+        p.is_float = is_flt
+        p.is_signed = is_sgn
+        p.dst_lid = dm.slice_lid
+        p.dst_off = dm.off
+        p.src1_lid = lm.slice_lid
+        p.src1_off = lm.off
+        p.src2_lid = rm.slice_lid
+        p.src2_off = rm.off
+        return p
+    }
+
+    // 2c. Elementwise with loop-invariant scalar `dst[i] = a[i] op k` or `k op a[i]`.
+    if lm.valid and (native_common.unwrap_distinct(sr.types, lm.elem_ty) == dm.elem_ty) and
+        is_loop_invariant_scalar(pool, sr, rr, ind_lid, let_lid) {
+        if (let_lid != 0u32) and ((!used_let) or (lm.slice_lid == let_lid)) { return none }
+        var p = empty_vec_loop_plan()
+        p.kind = VEC_KIND_MAP_SCALAR
+        p.op = top_op
+        p.elem_ty = dm.elem_ty
+        p.elem_size = esz
+        p.is_float = is_flt
+        p.is_signed = is_sgn
+        p.dst_lid = dm.slice_lid
+        p.dst_off = dm.off
+        p.src1_lid = lm.slice_lid
+        p.src1_off = lm.off
+        p.scalar_node = rr
+        p.scalar_on_left = false
+        return p
+    }
+    if rm.valid and (native_common.unwrap_distinct(sr.types, rm.elem_ty) == dm.elem_ty) and
+        is_loop_invariant_scalar(pool, sr, rl, ind_lid, let_lid) {
+        if (let_lid != 0u32) and ((!used_let) or (rm.slice_lid == let_lid)) { return none }
+        var p = empty_vec_loop_plan()
+        p.kind = VEC_KIND_MAP_SCALAR
+        p.op = top_op
+        p.elem_ty = dm.elem_ty
+        p.elem_size = esz
+        p.is_float = is_flt
+        p.is_signed = is_sgn
+        p.dst_lid = dm.slice_lid
+        p.dst_off = dm.off
+        p.src1_lid = rm.slice_lid
+        p.src1_off = rm.off
+        p.scalar_node = rl
+        p.scalar_on_left = true
+        return p
+    }
+
+    // 2d. Affine `dst[i] = (a[i] * k) + b[i]` or `b[i] + (a[i] * k)` (and `-` for left mul).
+    if ((top_op == VEC_OP_ADD) or (top_op == VEC_OP_SUB)) and (is_flt or (esz == 4u8)) {
+        var mul_expr = ast.INVALID_NODE
+        var add_m = SliceIdxMatch.{ valid: false, slice_lid: 0u32, off: 0u64, elem_ty: types.TY_ERROR }
+        if rm.valid and (rl != ast.INVALID_NODE) and (pool.kinds[usize.from(rl)] == ast.NODE_BINARY_EXPR) {
+            mul_expr = rl
+            add_m = rm
+        } else if (top_op == VEC_OP_ADD) and lm.valid and (rr != ast.INVALID_NODE) and
+            (pool.kinds[usize.from(rr)] == ast.NODE_BINARY_EXPR) {
+            mul_expr = rr
+            add_m = lm
+        }
+        if (mul_expr != ast.INVALID_NODE) and add_m.valid and (native_common.unwrap_distinct(sr.types, add_m.elem_ty) == dm.elem_ty) {
+            let mop = classify_vec_binop(u8.trunc(pool.c[usize.from(mul_expr)]), esz, is_flt, is_sgn)
+            if mop == VEC_OP_MUL {
+                let ml = resolve_let_subst(pool, sr, pool.a[usize.from(mul_expr)], let_lid, let_init, inout used_let)
+                let mr = resolve_let_subst(pool, sr, pool.b[usize.from(mul_expr)], let_lid, let_init, inout used_let)
+                let mlm = match_vec_index_expr(pool, sr, strings, ml, ind_lid)
+                let mrm = match_vec_index_expr(pool, sr, strings, mr, ind_lid)
+                if mlm.valid and (native_common.unwrap_distinct(sr.types, mlm.elem_ty) == dm.elem_ty) and
+                    is_loop_invariant_scalar(pool, sr, mr, ind_lid, let_lid) {
+                    if (let_lid != 0u32) and ((!used_let) or (mlm.slice_lid == let_lid) or (add_m.slice_lid == let_lid)) {
+                        return none
+                    }
+                    var p = empty_vec_loop_plan()
+                    p.kind = VEC_KIND_MAP_AFFINE
+                    p.op = VEC_OP_MUL
+                    p.op2 = top_op
+                    p.elem_ty = dm.elem_ty
+                    p.elem_size = esz
+                    p.is_float = is_flt
+                    p.is_signed = is_sgn
+                    p.dst_lid = dm.slice_lid
+                    p.dst_off = dm.off
+                    p.src1_lid = mlm.slice_lid
+                    p.src1_off = mlm.off
+                    p.src2_lid = add_m.slice_lid
+                    p.src2_off = add_m.off
+                    p.scalar_node = mr
+                    return p
+                }
+                if mrm.valid and (native_common.unwrap_distinct(sr.types, mrm.elem_ty) == dm.elem_ty) and
+                    is_loop_invariant_scalar(pool, sr, ml, ind_lid, let_lid) {
+                    if (let_lid != 0u32) and ((!used_let) or (mrm.slice_lid == let_lid) or (add_m.slice_lid == let_lid)) {
+                        return none
+                    }
+                    var p = empty_vec_loop_plan()
+                    p.kind = VEC_KIND_MAP_AFFINE
+                    p.op = VEC_OP_MUL
+                    p.op2 = top_op
+                    p.elem_ty = dm.elem_ty
+                    p.elem_size = esz
+                    p.is_float = is_flt
+                    p.is_signed = is_sgn
+                    p.dst_lid = dm.slice_lid
+                    p.dst_off = dm.off
+                    p.src1_lid = mrm.slice_lid
+                    p.src1_off = mrm.off
+                    p.src2_lid = add_m.slice_lid
+                    p.src2_off = add_m.off
+                    p.scalar_node = ml
+                    return p
+                }
+            }
+        }
+    }
+    none
+}
+
+// Plan for vectorizing a dense SoA `Table.each` loop over contiguous table columns.
+@flat
+pub struct VecTablePlan {
+    kind: u8,
+    op: u8,
+    op2: u8,
+    elem_ty: u32,
+    elem_size: u8,
+    is_float: bool,
+    is_signed: bool,
+    dst_col: u32,
+    src1_col: u32,
+    src2_col: u32,
+    scalar_node: u32,
+    scalar_on_left: bool,
+    acc_lid: u32,
+}
+
+fn find_table_param_col(
+    in sr: sema.SemaResult,
+    te_idx: usize,
+    lam_idx: usize,
+    lid: u32,
+) -> (bool, u32, bool, u32) {
+    let col_n = Vec.len(sr.table_eaches[te_idx].cols)
+    let pcount = Vec.len(sr.lambdas[lam_idx].params)
+    let tp = usize.from(types.payload_of(sr.types, sr.table_eaches[te_idx].table_type))
+    for ci in 0usize..col_n {
+        if (ci + 1usize) >= pcount { break }
+        let param = sr.lambdas[lam_idx].params[ci + 1usize]
+        if param.local_id == lid {
+            let col_ref = sr.table_eaches[te_idx].cols[ci]
+            let cty = native_common.unwrap_distinct(sr.types, sr.types.tables[tp].cols[usize.from(col_ref.col_index)].ty)
+            return (true, col_ref.col_index, col_ref.is_inout, cty)
+        }
+    }
+    (false, 0u32, false, types.TY_ERROR)
+}
+
+pub fn analyze_table_each_vectorization(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    te_idx: usize,
+    lam_idx: usize,
+    in local_captured: Vec[u8],
+    in local_is_ptr: Vec[u8],
+) -> VecTablePlan {
+    let none = VecTablePlan.{
+        kind: VEC_KIND_NONE,
+        op: VEC_OP_NONE,
+        op2: VEC_OP_NONE,
+        elem_ty: types.TY_ERROR,
+        elem_size: 0u8,
+        is_float: false,
+        is_signed: false,
+        dst_col: 0u32,
+        src1_col: 0u32,
+        src2_col: 0u32,
+        scalar_node: ast.INVALID_NODE,
+        scalar_on_left: false,
+        acc_lid: 0u32,
+    }
+    let lam_body = pool.extra[usize.from(sr.lambdas[lam_idx].expr_node)]
+    if (lam_body == ast.INVALID_NODE) or (pool.kinds[usize.from(lam_body)] != ast.NODE_BLOCK) { return none }
+    if pool.b[usize.from(lam_body)] != 1u32 { return none }
+    let st0 = native_common.list_item(pool, pool.a[usize.from(lam_body)], 0u32)
+    if pool.kinds[usize.from(st0)] != ast.NODE_ASSIGN_STMT { return none }
+    let lhs = pool.a[usize.from(st0)]
+    let rhs = pool.b[usize.from(st0)]
+    if (lhs == ast.INVALID_NODE) or (pool.kinds[usize.from(lhs)] != ast.NODE_IDENT_EXPR) or
+        (native_common.node_tk(sr, lhs) != sema.TGT_LOCAL) {
+        return none
+    }
+    let lhs_lid = native_common.node_tgt(sr, lhs)
+    let (lhs_is_col, dst_col, dst_io, dst_ty) = find_table_param_col(sr, te_idx, lam_idx, lhs_lid)
+
+    // Case 1: Reduction `acc = acc op col_a` (where lhs is an outer scalar local).
+    if !lhs_is_col {
+        if (usize.from(lhs_lid) < Vec.len(local_captured)) and (local_captured[usize.from(lhs_lid)] != 0u8) {
+            return none
+        }
+        if (usize.from(lhs_lid) < Vec.len(local_is_ptr)) and (local_is_ptr[usize.from(lhs_lid)] != 0u8) {
+            return none
+        }
+        if sema.local_at(sr, usize.from(lhs_lid)).is_inout_param or sema.local_at(sr, usize.from(lhs_lid)).is_passed_by_ptr {
+            return none
+        }
+        if (rhs == ast.INVALID_NODE) or (pool.kinds[usize.from(rhs)] != ast.NODE_BINARY_EXPR) { return none }
+        let acc_ty = native_common.unwrap_distinct(sr.types, sema.local_at(sr, usize.from(lhs_lid)).ty)
+        let (acc_ok, acc_sz, acc_flt, acc_sgn) = match_vec_elem_info(sr.types, acc_ty)
+        if (!acc_ok) or acc_flt { return none }
+        let vop = classify_vec_binop(u8.trunc(pool.c[usize.from(rhs)]), acc_sz, false, acc_sgn)
+        if (vop != VEC_OP_ADD) and (vop != VEC_OP_XOR) and (vop != VEC_OP_AND) and (vop != VEC_OP_OR) {
+            return none
+        }
+        let rl = pool.a[usize.from(rhs)]
+        let rr = pool.b[usize.from(rhs)]
+        var col_arg = ast.INVALID_NODE
+        if (rl != ast.INVALID_NODE) and (pool.kinds[usize.from(rl)] == ast.NODE_IDENT_EXPR) and
+            (native_common.node_tk(sr, rl) == sema.TGT_LOCAL) and (native_common.node_tgt(sr, rl) == lhs_lid) {
+            col_arg = rr
+        } else if (rr != ast.INVALID_NODE) and (pool.kinds[usize.from(rr)] == ast.NODE_IDENT_EXPR) and
+            (native_common.node_tk(sr, rr) == sema.TGT_LOCAL) and (native_common.node_tgt(sr, rr) == lhs_lid) {
+            col_arg = rl
+        } else {
+            return none
+        }
+        if (col_arg != ast.INVALID_NODE) and (pool.kinds[usize.from(col_arg)] == ast.NODE_IDENT_EXPR) and
+            (native_common.node_tk(sr, col_arg) == sema.TGT_LOCAL) {
+            let (is_c, s1_col, _, s1_ty) = find_table_param_col(sr, te_idx, lam_idx, native_common.node_tgt(sr, col_arg))
+            if is_c and (s1_ty == acc_ty) {
+                var p = none
+                p.kind = VEC_KIND_REDUCE
+                p.op = vop
+                p.elem_ty = acc_ty
+                p.elem_size = acc_sz
+                p.is_signed = acc_sgn
+                p.src1_col = s1_col
+                p.acc_lid = lhs_lid
+                return p
+            }
+        }
+        return none
+    }
+
+    // Case 2: Column map `o = a op b` or `o = a op k` or `o = a`.
+    if !dst_io { return none }
+    let (eok, esz, is_flt, is_sgn) = match_vec_elem_info(sr.types, dst_ty)
+    if !eok { return none }
+
+    if (rhs != ast.INVALID_NODE) and (pool.kinds[usize.from(rhs)] == ast.NODE_IDENT_EXPR) and
+        (native_common.node_tk(sr, rhs) == sema.TGT_LOCAL) {
+        let (is_c, s1_col, _, s1_ty) = find_table_param_col(sr, te_idx, lam_idx, native_common.node_tgt(sr, rhs))
+        if is_c and (s1_ty == dst_ty) {
+            var p = none
+            p.kind = VEC_KIND_COPY
+            p.elem_ty = dst_ty
+            p.elem_size = esz
+            p.is_float = is_flt
+            p.is_signed = is_sgn
+            p.dst_col = dst_col
+            p.src1_col = s1_col
+            return p
+        }
+    }
+
+    if (rhs == ast.INVALID_NODE) or (pool.kinds[usize.from(rhs)] != ast.NODE_BINARY_EXPR) { return none }
+    let top_op = classify_vec_binop(u8.trunc(pool.c[usize.from(rhs)]), esz, is_flt, is_sgn)
+    if top_op == VEC_OP_NONE { return none }
+    let rl = pool.a[usize.from(rhs)]
+    let rr = pool.b[usize.from(rhs)]
+
+    var l_is_c = false
+    var l_col: u32 = 0u32
+    var l_ty: u32 = types.TY_ERROR
+    if (rl != ast.INVALID_NODE) and (pool.kinds[usize.from(rl)] == ast.NODE_IDENT_EXPR) and
+        (native_common.node_tk(sr, rl) == sema.TGT_LOCAL) {
+        let (ic, ci, _, ct) = find_table_param_col(sr, te_idx, lam_idx, native_common.node_tgt(sr, rl))
+        l_is_c = ic
+        l_col = ci
+        l_ty = ct
+    }
+    var r_is_c = false
+    var r_col: u32 = 0u32
+    var r_ty: u32 = types.TY_ERROR
+    if (rr != ast.INVALID_NODE) and (pool.kinds[usize.from(rr)] == ast.NODE_IDENT_EXPR) and
+        (native_common.node_tk(sr, rr) == sema.TGT_LOCAL) {
+        let (ic, ci, _, ct) = find_table_param_col(sr, te_idx, lam_idx, native_common.node_tgt(sr, rr))
+        r_is_c = ic
+        r_col = ci
+        r_ty = ct
+    }
+
+    if l_is_c and r_is_c and (l_ty == dst_ty) and (r_ty == dst_ty) {
+        var p = none
+        p.kind = VEC_KIND_MAP_BIN
+        p.op = top_op
+        p.elem_ty = dst_ty
+        p.elem_size = esz
+        p.is_float = is_flt
+        p.is_signed = is_sgn
+        p.dst_col = dst_col
+        p.src1_col = l_col
+        p.src2_col = r_col
+        return p
+    }
+    if l_is_c and (l_ty == dst_ty) and is_table_loop_invariant_scalar(pool, sr, lam_idx, rr) {
+        var p = none
+        p.kind = VEC_KIND_MAP_SCALAR
+        p.op = top_op
+        p.elem_ty = dst_ty
+        p.elem_size = esz
+        p.is_float = is_flt
+        p.is_signed = is_sgn
+        p.dst_col = dst_col
+        p.src1_col = l_col
+        p.scalar_node = rr
+        p.scalar_on_left = false
+        return p
+    }
+    if r_is_c and (r_ty == dst_ty) and is_table_loop_invariant_scalar(pool, sr, lam_idx, rl) {
+        var p = none
+        p.kind = VEC_KIND_MAP_SCALAR
+        p.op = top_op
+        p.elem_ty = dst_ty
+        p.elem_size = esz
+        p.is_float = is_flt
+        p.is_signed = is_sgn
+        p.dst_col = dst_col
+        p.src1_col = r_col
+        p.scalar_node = rl
+        p.scalar_on_left = true
+        return p
+    }
+    none
+}

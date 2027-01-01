@@ -1,0 +1,3024 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module backend/native/x86_64
+
+import std/collections/stable_vec as stable_vec
+
+// General-purpose x86-64 register encodings.
+pub const RAX: u8 = 0u8
+pub const RCX: u8 = 1u8
+pub const RDX: u8 = 2u8
+pub const RBX: u8 = 3u8
+pub const RSP: u8 = 4u8
+pub const RBP: u8 = 5u8
+pub const RSI: u8 = 6u8
+pub const RDI: u8 = 7u8
+pub const R8: u8 = 8u8
+pub const R9: u8 = 9u8
+pub const R10: u8 = 10u8
+pub const R11: u8 = 11u8
+pub const R12: u8 = 12u8
+pub const R13: u8 = 13u8
+pub const R14: u8 = 14u8
+pub const R15: u8 = 15u8
+
+// XMM SSE2 register encodings.
+pub const XMM0: u8 = 0u8
+pub const XMM1: u8 = 1u8
+pub const XMM2: u8 = 2u8
+pub const XMM3: u8 = 3u8
+pub const XMM4: u8 = 4u8
+pub const XMM5: u8 = 5u8
+pub const XMM6: u8 = 6u8
+pub const XMM7: u8 = 7u8
+pub const XMM8: u8 = 8u8
+pub const XMM9: u8 = 9u8
+pub const XMM10: u8 = 10u8
+pub const XMM11: u8 = 11u8
+pub const XMM12: u8 = 12u8
+pub const XMM13: u8 = 13u8
+pub const XMM14: u8 = 14u8
+pub const XMM15: u8 = 15u8
+
+// YMM AVX2 256-bit register encodings.
+pub const YMM0: u8 = 0u8
+pub const YMM1: u8 = 1u8
+pub const YMM2: u8 = 2u8
+pub const YMM3: u8 = 3u8
+pub const YMM4: u8 = 4u8
+pub const YMM5: u8 = 5u8
+pub const YMM6: u8 = 6u8
+pub const YMM7: u8 = 7u8
+pub const YMM8: u8 = 8u8
+pub const YMM9: u8 = 9u8
+pub const YMM10: u8 = 10u8
+pub const YMM11: u8 = 11u8
+pub const YMM12: u8 = 12u8
+pub const YMM13: u8 = 13u8
+pub const YMM14: u8 = 14u8
+pub const YMM15: u8 = 15u8
+
+// x86-64 condition code encodings for jcc, setcc, and cmovcc.
+pub const CC_O: u8 = 0x0u8
+pub const CC_NO: u8 = 0x1u8
+pub const CC_B: u8 = 0x2u8
+pub const CC_AE: u8 = 0x3u8
+pub const CC_E: u8 = 0x4u8
+pub const CC_NE: u8 = 0x5u8
+pub const CC_BE: u8 = 0x6u8
+pub const CC_A: u8 = 0x7u8
+pub const CC_S: u8 = 0x8u8
+pub const CC_NS: u8 = 0x9u8
+pub const CC_P: u8 = 0xAu8
+pub const CC_NP: u8 = 0xBu8
+pub const CC_L: u8 = 0xCu8
+pub const CC_GE: u8 = 0xDu8
+pub const CC_LE: u8 = 0xEu8
+pub const CC_G: u8 = 0xFu8
+
+pub const INVALID_POS: u32 = 0xFFFFFFFFu32
+
+@flat
+pub struct LabelFixup {
+    patch_offset: u32,
+    next_ip_offset: u32,
+    label_id: u32,
+}
+
+@flat
+pub struct RodataFixup {
+    patch_offset: u32,
+    next_ip_offset: u32,
+    rodata_offset: u32,
+}
+
+@flat
+pub struct RwFixup {
+    patch_offset: u32,
+    next_ip_offset: u32,
+    rw_offset: u32,
+}
+
+@flat
+pub struct GotFixup {
+    patch_offset: u32,
+    next_ip_offset: u32,
+    got_index: u32,
+}
+
+pub struct CodeBuf {
+    bytes: Vec[u8],
+    labels: Vec[u32],
+    fixups: stable_vec.StableVec[LabelFixup],
+    rodata_fixups: stable_vec.StableVec[RodataFixup],
+    rw_fixups: stable_vec.StableVec[RwFixup],
+    got_fixups: stable_vec.StableVec[GotFixup],
+    has_error: bool,
+    // Enables consecutive [RBP+disp] store-to-load forwarding. Forwarded scalar
+    // float loads emit movaps_xx and preserve the source register's upper XMM lanes.
+    peephole_enabled: bool,
+    last_rbp_store_valid: bool,
+    last_rbp_store_disp: i32,
+    last_rbp_store_reg: u8,
+    last_rbp_store_width: u8,
+    last_rbp_store_zext: bool,
+    last_zext8_valid: bool,
+    last_zext8_reg: u8,
+}
+
+pub fn new_buf() -> CodeBuf needs Alloc {
+    CodeBuf.{
+        bytes: Vec.[u8].with_capacity(1024usize),
+        labels: Vec.[u32].with_capacity(64usize),
+        fixups: stable_vec.StableVec.[LabelFixup].with_capacity(64usize),
+        rodata_fixups: stable_vec.StableVec.[RodataFixup].with_capacity(32usize),
+        rw_fixups: stable_vec.StableVec.[RwFixup].new(),
+        got_fixups: stable_vec.StableVec.[GotFixup].new(),
+        has_error: false,
+        peephole_enabled: false,
+        last_rbp_store_valid: false,
+        last_rbp_store_disp: 0,
+        last_rbp_store_reg: 0u8,
+        last_rbp_store_width: 0u8,
+        last_rbp_store_zext: false,
+        last_zext8_valid: false,
+        last_zext8_reg: 0u8,
+    }
+}
+
+pub fn new_worker_buf(base_label_count: usize, est_bytes: usize, peephole_enabled: bool) -> CodeBuf needs Alloc {
+    var labels = Vec.[u32].with_capacity(base_label_count + 256usize)
+    Vec.resize(inout labels, base_label_count, INVALID_POS)
+    CodeBuf.{
+        bytes: Vec.[u8].with_capacity(est_bytes),
+        labels: move labels,
+        fixups: stable_vec.StableVec.[LabelFixup].with_capacity(256usize),
+        rodata_fixups: stable_vec.StableVec.[RodataFixup].with_capacity(128usize),
+        rw_fixups: stable_vec.StableVec.[RwFixup].new(),
+        got_fixups: stable_vec.StableVec.[GotFixup].new(),
+        has_error: false,
+        peephole_enabled: peephole_enabled,
+        last_rbp_store_valid: false,
+        last_rbp_store_disp: 0,
+        last_rbp_store_reg: 0u8,
+        last_rbp_store_width: 0u8,
+        last_rbp_store_zext: false,
+        last_zext8_valid: false,
+        last_zext8_reg: 0u8,
+    }
+}
+
+pub fn pos(in cb: CodeBuf) -> u32 {
+    u32.trunc(Vec.len(cb.bytes))
+}
+
+pub fn new_label(inout cb: CodeBuf) -> u32 needs Alloc {
+    let id = u32.trunc(Vec.len(cb.labels))
+    Vec.push(inout cb.labels, INVALID_POS)
+    id
+}
+
+pub fn bind_label(inout cb: CodeBuf, lbl: u32) {
+    cb.last_rbp_store_valid = false
+    cb.last_zext8_valid = false
+    let idx = usize.from(lbl)
+    if idx < Vec.len(cb.labels) {
+        cb.labels[idx] = pos(cb)
+    }
+}
+
+pub fn bind_label_at(inout cb: CodeBuf, lbl: u32, offset: u32) {
+    cb.last_rbp_store_valid = false
+    cb.last_zext8_valid = false
+    let idx = usize.from(lbl)
+    if idx < Vec.len(cb.labels) {
+        cb.labels[idx] = offset
+    }
+}
+
+pub fn append_code_bytes(inout cb: CodeBuf, src: view [u8]) needs Alloc {
+    cb.last_rbp_store_valid = false
+    cb.last_zext8_valid = false
+    Vec.extend_from_slice(inout cb.bytes, src)
+}
+
+pub fn into_code_bytes(move cb: CodeBuf) -> Vec[u8] {
+    let CodeBuf { bytes, .. } = move cb
+    bytes
+}
+
+pub fn emit_u8(inout cb: CodeBuf, b: u8) needs Alloc {
+    cb.last_rbp_store_valid = false
+    cb.last_zext8_valid = false
+    Vec.push(inout cb.bytes, b)
+}
+
+pub fn emit_u16(inout cb: CodeBuf, v: u16) needs Alloc {
+    cb.last_rbp_store_valid = false
+    cb.last_zext8_valid = false
+    Vec.push(inout cb.bytes, u8.trunc(v & 0xFFu16))
+    Vec.push(inout cb.bytes, u8.trunc((v >> 8u16) & 0xFFu16))
+}
+
+pub fn emit_u32(inout cb: CodeBuf, v: u32) needs Alloc {
+    cb.last_rbp_store_valid = false
+    cb.last_zext8_valid = false
+    Vec.push(inout cb.bytes, u8.trunc(v & 0xFFu32))
+    Vec.push(inout cb.bytes, u8.trunc((v >> 8u32) & 0xFFu32))
+    Vec.push(inout cb.bytes, u8.trunc((v >> 16u32) & 0xFFu32))
+    Vec.push(inout cb.bytes, u8.trunc((v >> 24u32) & 0xFFu32))
+}
+
+pub fn emit_i32(inout cb: CodeBuf, v: i32) needs Alloc {
+    emit_u32(inout cb, bitcast.[u32](v))
+}
+
+pub fn emit_u64(inout cb: CodeBuf, v: u64) needs Alloc {
+    emit_u32(inout cb, u32.trunc(v & 0xFFFFFFFFu64))
+    emit_u32(inout cb, u32.trunc((v >> 32u64) & 0xFFFFFFFFu64))
+}
+
+pub fn patch_u32_le(inout cb: CodeBuf, off: u32, v: u32) {
+    let i = usize.from(off)
+    if (i + 4usize) <= Vec.len(cb.bytes) {
+        cb.bytes[i] = u8.trunc(v & 0xFFu32)
+        cb.bytes[i + 1usize] = u8.trunc((v >> 8u32) & 0xFFu32)
+        cb.bytes[i + 2usize] = u8.trunc((v >> 16u32) & 0xFFu32)
+        cb.bytes[i + 3usize] = u8.trunc((v >> 24u32) & 0xFFu32)
+    }
+}
+
+pub fn patch_i32_le(inout cb: CodeBuf, off: u32, v: i32) {
+    patch_u32_le(inout cb, off, bitcast.[u32](v))
+}
+
+// Resolves fixups targeting worker-local bound labels (>= base_label_count) in place
+// and returns all remaining fixups (global labels or unbound lazy global placeholders).
+pub fn patch_bound_local_labels(inout cb: CodeBuf, base_label_count: u32) -> (bool, Vec[LabelFixup]) needs Alloc {
+    var unresolved = Vec.[LabelFixup].with_capacity(64usize)
+    if cb.has_error {
+        return (false, move unresolved)
+    }
+    let lcount = Vec.len(cb.labels)
+    let nc = stable_vec.StableVec.chunk_count(cb.fixups)
+    for ci in 0usize..nc {
+        let clen = stable_vec.StableVec.chunk_len(cb.fixups, ci)
+        for i in 0usize..clen {
+            let fx = stable_vec.StableVec.chunk_slice(cb.fixups, ci)[i]
+            let li = usize.from(fx.label_id)
+            if (fx.label_id >= base_label_count) and (li < lcount) and (cb.labels[li] != INVALID_POS) {
+                let target = cb.labels[li]
+                let rel = i64.from(target) - i64.from(fx.next_ip_offset)
+                if (rel < -2147483648i64) or (rel > 2147483647i64) {
+                    return (false, move unresolved)
+                }
+                patch_i32_le(inout cb, fx.patch_offset, i32.trunc(rel))
+            } else {
+                Vec.push(inout unresolved, fx)
+            }
+        }
+    }
+    (true, move unresolved)
+}
+
+// Resolves all relative jump and call fixups. Returns false if any label is unbound or out of rel32 range.
+pub fn patch_labels(inout cb: CodeBuf) -> bool {
+    if cb.has_error {
+        return false
+    }
+    let nc = stable_vec.StableVec.chunk_count(cb.fixups)
+    for ci in 0usize..nc {
+        let clen = stable_vec.StableVec.chunk_len(cb.fixups, ci)
+        for i in 0usize..clen {
+            let fx = stable_vec.StableVec.chunk_slice(cb.fixups, ci)[i]
+            let li = usize.from(fx.label_id)
+            if li >= Vec.len(cb.labels) {
+                return false
+            }
+            let target = cb.labels[li]
+            if target == INVALID_POS {
+                return false
+            }
+            let rel = i64.from(target) - i64.from(fx.next_ip_offset)
+            if (rel < -2147483648i64) or (rel > 2147483647i64) {
+                return false
+            }
+            patch_i32_le(inout cb, fx.patch_offset, i32.trunc(rel))
+        }
+    }
+    true
+}
+
+fn emit_rex(inout cb: CodeBuf, w: bool, r: u8, x: u8, b: u8, force: bool) needs Alloc {
+    var rex: u8 = 0x40u8
+    if w { rex = rex | 0x08u8 }
+    if (r & 8u8) != 0u8 { rex = rex | 0x04u8 }
+    if (x & 8u8) != 0u8 { rex = rex | 0x02u8 }
+    if (b & 8u8) != 0u8 { rex = rex | 0x01u8 }
+    if force or (rex != 0x40u8) {
+        emit_u8(inout cb, rex)
+    }
+}
+
+fn emit_modrm(inout cb: CodeBuf, mod_bits: u8, reg: u8, rm: u8) needs Alloc {
+    let b = ((mod_bits & 3u8) << 6u8) | ((reg & 7u8) << 3u8) | (rm & 7u8)
+    emit_u8(inout cb, b)
+}
+
+fn emit_sib(inout cb: CodeBuf, scale: u8, idx: u8, base: u8) needs Alloc {
+    let b = ((scale & 3u8) << 6u8) | ((idx & 7u8) << 3u8) | (base & 7u8)
+    emit_u8(inout cb, b)
+}
+
+fn scale_to_bits(scale: u8) -> u8 {
+    if scale == 2u8 { return 1u8 }
+    if scale == 4u8 { return 2u8 }
+    if scale == 8u8 { return 3u8 }
+    0u8
+}
+
+// Emits ModRM, optional SIB, and displacement for [base + disp].
+fn emit_mem_disp(inout cb: CodeBuf, reg_field: u8, base: u8, disp: i32) needs Alloc {
+    let rm = base & 7u8
+    if (disp == 0) and (rm != 5u8) {
+        emit_modrm(inout cb, 0u8, reg_field, rm)
+        if rm == 4u8 {
+            emit_sib(inout cb, 0u8, 4u8, 4u8)
+        }
+    } else if (disp >= -128) and (disp <= 127) {
+        emit_modrm(inout cb, 1u8, reg_field, rm)
+        if rm == 4u8 {
+            emit_sib(inout cb, 0u8, 4u8, 4u8)
+        }
+        emit_u8(inout cb, u8.trunc(bitcast.[u32](disp) & 0xFFu32))
+    } else {
+        emit_modrm(inout cb, 2u8, reg_field, rm)
+        if rm == 4u8 {
+            emit_sib(inout cb, 0u8, 4u8, 4u8)
+        }
+        emit_i32(inout cb, disp)
+    }
+}
+
+// Emits ModRM, SIB, and displacement for [base + idx * scale + disp].
+fn emit_mem_sib(inout cb: CodeBuf, reg_field: u8, base: u8, idx: u8, scale: u8, disp: i32) needs Alloc {
+    if (idx == RSP) or ((scale != 1u8) and (scale != 2u8) and (scale != 4u8) and (scale != 8u8)) {
+        cb.has_error = true
+        return
+    }
+    let sb = scale_to_bits(scale)
+    let b_lo = base & 7u8
+    if (disp == 0) and (b_lo != 5u8) {
+        emit_modrm(inout cb, 0u8, reg_field, 4u8)
+        emit_sib(inout cb, sb, idx, base)
+    } else if (disp >= -128) and (disp <= 127) {
+        emit_modrm(inout cb, 1u8, reg_field, 4u8)
+        emit_sib(inout cb, sb, idx, base)
+        emit_u8(inout cb, u8.trunc(bitcast.[u32](disp) & 0xFFu32))
+    } else {
+        emit_modrm(inout cb, 2u8, reg_field, 4u8)
+        emit_sib(inout cb, sb, idx, base)
+        emit_i32(inout cb, disp)
+    }
+}
+
+// ============================================================================
+// Integer Data Movement
+// ============================================================================
+
+pub fn mov_rr64(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc {
+    if dst == src { return }
+    emit_rex(inout cb, true, src, 0u8, dst, false)
+    emit_u8(inout cb, 0x89u8)
+    emit_modrm(inout cb, 3u8, src, dst)
+}
+
+pub fn mov_rr32(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc {
+    emit_rex(inout cb, false, src, 0u8, dst, false)
+    emit_u8(inout cb, 0x89u8)
+    emit_modrm(inout cb, 3u8, src, dst)
+}
+
+pub fn mov_ri32(inout cb: CodeBuf, dst: u8, imm: u32) needs Alloc {
+    emit_rex(inout cb, false, 0u8, 0u8, dst, false)
+    emit_u8(inout cb, 0xB8u8 | (dst & 7u8))
+    emit_u32(inout cb, imm)
+}
+
+pub fn mov_ri64_abs(inout cb: CodeBuf, dst: u8, imm: u64) needs Alloc {
+    emit_rex(inout cb, true, 0u8, 0u8, dst, false)
+    emit_u8(inout cb, 0xB8u8 | (dst & 7u8))
+    emit_u64(inout cb, imm)
+}
+
+pub fn mov_ri64(inout cb: CodeBuf, dst: u8, imm: u64) needs Alloc {
+    // Use mov r32, imm32 for 0..0xFFFFFFFF so mov_ri64 never modifies EFLAGS.
+    if imm <= 0xFFFFFFFFu64 {
+        mov_ri32(inout cb, dst, u32.trunc(imm))
+        return
+    }
+    let s = bitcast.[i64](imm)
+    if (s >= -2147483648i64) and (s <= 2147483647i64) {
+        emit_rex(inout cb, true, 0u8, 0u8, dst, false)
+        emit_u8(inout cb, 0xC7u8)
+        emit_modrm(inout cb, 3u8, 0u8, dst)
+        emit_i32(inout cb, i32.trunc(s))
+        return
+    }
+    mov_ri64_abs(inout cb, dst, imm)
+}
+
+// Loads a 64-bit immediate without modifying EFLAGS.
+pub fn mov_ri64_preserve_flags(inout cb: CodeBuf, dst: u8, imm: u64) needs Alloc {
+    mov_ri64(inout cb, dst, imm)
+}
+
+// Loads a 64-bit immediate using xor r32, r32 for zero (clobbers EFLAGS).
+pub fn mov_ri64_fast(inout cb: CodeBuf, dst: u8, imm: u64) needs Alloc {
+    if imm == 0u64 {
+        xor_rr32(inout cb, dst, dst)
+        return
+    }
+    mov_ri64(inout cb, dst, imm)
+}
+
+pub fn mov_rm64(inout cb: CodeBuf, dst: u8, base: u8, disp: i32) needs Alloc {
+    if cb.peephole_enabled and cb.last_rbp_store_valid and (base == RBP) and (disp == cb.last_rbp_store_disp) and (cb.last_rbp_store_width == 8u8) {
+        let sreg = cb.last_rbp_store_reg
+        if dst == sreg { return }
+        mov_rr64(inout cb, dst, sreg)
+        return
+    }
+    emit_rex(inout cb, true, dst, 0u8, base, false)
+    emit_u8(inout cb, 0x8Bu8)
+    emit_mem_disp(inout cb, dst, base, disp)
+}
+
+// Emits mov dst, qword ptr fs:[0] to load the 64-bit thread-local self pointer.
+pub fn mov_r64_fs_zero(inout cb: CodeBuf, dst: u8) needs Alloc {
+    emit_u8(inout cb, 0x64u8)
+    emit_rex(inout cb, true, dst, 0u8, 0u8, false)
+    emit_u8(inout cb, 0x8Bu8)
+    emit_modrm(inout cb, 0u8, dst, 4u8)
+    emit_u8(inout cb, 0x25u8)
+    emit_i32(inout cb, 0)
+}
+
+pub fn mov_mr64(inout cb: CodeBuf, base: u8, disp: i32, src: u8) needs Alloc {
+    emit_rex(inout cb, true, src, 0u8, base, false)
+    emit_u8(inout cb, 0x89u8)
+    emit_mem_disp(inout cb, src, base, disp)
+    if cb.peephole_enabled and (base == RBP) {
+        cb.last_rbp_store_valid = true
+        cb.last_rbp_store_disp = disp
+        cb.last_rbp_store_reg = src
+        cb.last_rbp_store_width = 8u8
+        cb.last_rbp_store_zext = true
+    }
+}
+
+pub fn mov_rm32(inout cb: CodeBuf, dst: u8, base: u8, disp: i32) needs Alloc {
+    if cb.peephole_enabled and cb.last_rbp_store_valid and (base == RBP) and (disp == cb.last_rbp_store_disp) and (cb.last_rbp_store_width == 4u8) {
+        let sreg = cb.last_rbp_store_reg
+        mov_rr32(inout cb, dst, sreg)
+        return
+    }
+    emit_rex(inout cb, false, dst, 0u8, base, false)
+    emit_u8(inout cb, 0x8Bu8)
+    emit_mem_disp(inout cb, dst, base, disp)
+}
+
+pub fn mov_mr32(inout cb: CodeBuf, base: u8, disp: i32, src: u8) needs Alloc {
+    emit_rex(inout cb, false, src, 0u8, base, false)
+    emit_u8(inout cb, 0x89u8)
+    emit_mem_disp(inout cb, src, base, disp)
+    if cb.peephole_enabled and (base == RBP) {
+        cb.last_rbp_store_valid = true
+        cb.last_rbp_store_disp = disp
+        cb.last_rbp_store_reg = src
+        cb.last_rbp_store_width = 4u8
+        cb.last_rbp_store_zext = false
+    }
+}
+
+pub fn mov_mr16(inout cb: CodeBuf, base: u8, disp: i32, src: u8) needs Alloc {
+    emit_u8(inout cb, 0x66u8)
+    emit_rex(inout cb, false, src, 0u8, base, false)
+    emit_u8(inout cb, 0x89u8)
+    emit_mem_disp(inout cb, src, base, disp)
+    if cb.peephole_enabled and (base == RBP) {
+        cb.last_rbp_store_valid = true
+        cb.last_rbp_store_disp = disp
+        cb.last_rbp_store_reg = src
+        cb.last_rbp_store_width = 2u8
+        cb.last_rbp_store_zext = false
+    }
+}
+
+pub fn mov_mr8(inout cb: CodeBuf, base: u8, disp: i32, src: u8) needs Alloc {
+    let was_zext8 = cb.last_zext8_valid and (cb.last_zext8_reg == src)
+    let need_rex = (src >= 4u8) and (src <= 7u8)
+    emit_rex(inout cb, false, src, 0u8, base, need_rex)
+    emit_u8(inout cb, 0x88u8)
+    emit_mem_disp(inout cb, src, base, disp)
+    if cb.peephole_enabled and (base == RBP) {
+        cb.last_rbp_store_valid = true
+        cb.last_rbp_store_disp = disp
+        cb.last_rbp_store_reg = src
+        cb.last_rbp_store_width = 1u8
+        cb.last_rbp_store_zext = was_zext8
+    }
+}
+
+pub fn mov_rm64_sib(inout cb: CodeBuf, dst: u8, base: u8, idx: u8, scale: u8, disp: i32) needs Alloc {
+    emit_rex(inout cb, true, dst, idx, base, false)
+    emit_u8(inout cb, 0x8Bu8)
+    emit_mem_sib(inout cb, dst, base, idx, scale, disp)
+}
+
+pub fn mov_mr64_sib(inout cb: CodeBuf, base: u8, idx: u8, scale: u8, disp: i32, src: u8) needs Alloc {
+    emit_rex(inout cb, true, src, idx, base, false)
+    emit_u8(inout cb, 0x89u8)
+    emit_mem_sib(inout cb, src, base, idx, scale, disp)
+}
+
+pub fn movzx_r64_m8(inout cb: CodeBuf, dst: u8, base: u8, disp: i32) needs Alloc {
+    if cb.peephole_enabled and cb.last_rbp_store_valid and (base == RBP) and (disp == cb.last_rbp_store_disp) and (cb.last_rbp_store_width == 1u8) {
+        let sreg = cb.last_rbp_store_reg
+        let szext = cb.last_rbp_store_zext
+        if szext {
+            if dst != sreg {
+                mov_rr64(inout cb, dst, sreg)
+            }
+            cb.last_zext8_valid = true
+            cb.last_zext8_reg = dst
+            return
+        }
+        movzx_r64_r8(inout cb, dst, sreg)
+        cb.last_zext8_valid = true
+        cb.last_zext8_reg = dst
+        return
+    }
+    emit_rex(inout cb, false, dst, 0u8, base, false)
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0xB6u8)
+    emit_mem_disp(inout cb, dst, base, disp)
+    if cb.peephole_enabled {
+        cb.last_zext8_valid = true
+        cb.last_zext8_reg = dst
+    }
+}
+
+pub fn movzx_r64_m8_sib(inout cb: CodeBuf, dst: u8, base: u8, idx: u8, scale: u8, disp: i32) needs Alloc {
+    emit_rex(inout cb, false, dst, idx, base, false)
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0xB6u8)
+    emit_mem_sib(inout cb, dst, base, idx, scale, disp)
+    if cb.peephole_enabled {
+        cb.last_zext8_valid = true
+        cb.last_zext8_reg = dst
+    }
+}
+
+pub fn mov_mr8_sib(inout cb: CodeBuf, base: u8, idx: u8, scale: u8, disp: i32, src: u8) needs Alloc {
+    let need_rex = (src >= 4u8) and (src <= 7u8)
+    emit_rex(inout cb, false, src, idx, base, need_rex)
+    emit_u8(inout cb, 0x88u8)
+    emit_mem_sib(inout cb, src, base, idx, scale, disp)
+}
+
+pub fn mov_m8_i8(inout cb: CodeBuf, base: u8, disp: i32, imm: u8) needs Alloc {
+    emit_rex(inout cb, false, 0u8, 0u8, base, false)
+    emit_u8(inout cb, 0xC6u8)
+    emit_mem_disp(inout cb, 0u8, base, disp)
+    emit_u8(inout cb, imm)
+}
+
+pub fn mov_m8_sib_i8(inout cb: CodeBuf, base: u8, idx: u8, scale: u8, disp: i32, imm: u8) needs Alloc {
+    emit_rex(inout cb, false, 0u8, idx, base, false)
+    emit_u8(inout cb, 0xC6u8)
+    emit_mem_sib(inout cb, 0u8, base, idx, scale, disp)
+    emit_u8(inout cb, imm)
+}
+
+pub fn mov_m16_sib_i16(inout cb: CodeBuf, base: u8, idx: u8, scale: u8, disp: i32, imm: u16) needs Alloc {
+    emit_u8(inout cb, 0x66u8)
+    emit_rex(inout cb, false, 0u8, idx, base, false)
+    emit_u8(inout cb, 0xC7u8)
+    emit_mem_sib(inout cb, 0u8, base, idx, scale, disp)
+    emit_u16(inout cb, imm)
+}
+
+pub fn mov_m32_sib_i32(inout cb: CodeBuf, base: u8, idx: u8, scale: u8, disp: i32, imm: u32) needs Alloc {
+    emit_rex(inout cb, false, 0u8, idx, base, false)
+    emit_u8(inout cb, 0xC7u8)
+    emit_mem_sib(inout cb, 0u8, base, idx, scale, disp)
+    emit_u32(inout cb, imm)
+}
+
+pub fn mov_m64_sib_i32(inout cb: CodeBuf, base: u8, idx: u8, scale: u8, disp: i32, imm: i32) needs Alloc {
+    emit_rex(inout cb, true, 0u8, idx, base, false)
+    emit_u8(inout cb, 0xC7u8)
+    emit_mem_sib(inout cb, 0u8, base, idx, scale, disp)
+    emit_i32(inout cb, imm)
+}
+
+pub fn mov_rm32_sib(inout cb: CodeBuf, dst: u8, base: u8, idx: u8, scale: u8, disp: i32) needs Alloc {
+    emit_rex(inout cb, false, dst, idx, base, false)
+    emit_u8(inout cb, 0x8Bu8)
+    emit_mem_sib(inout cb, dst, base, idx, scale, disp)
+}
+
+pub fn mov_mr32_sib(inout cb: CodeBuf, base: u8, idx: u8, scale: u8, disp: i32, src: u8) needs Alloc {
+    emit_rex(inout cb, false, src, idx, base, false)
+    emit_u8(inout cb, 0x89u8)
+    emit_mem_sib(inout cb, src, base, idx, scale, disp)
+}
+
+pub fn mov_mr16_sib(inout cb: CodeBuf, base: u8, idx: u8, scale: u8, disp: i32, src: u8) needs Alloc {
+    emit_u8(inout cb, 0x66u8)
+    emit_rex(inout cb, false, src, idx, base, false)
+    emit_u8(inout cb, 0x89u8)
+    emit_mem_sib(inout cb, src, base, idx, scale, disp)
+}
+
+pub fn movzx_r64_m16_sib(inout cb: CodeBuf, dst: u8, base: u8, idx: u8, scale: u8, disp: i32) needs Alloc {
+    emit_rex(inout cb, false, dst, idx, base, false)
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0xB7u8)
+    emit_mem_sib(inout cb, dst, base, idx, scale, disp)
+}
+
+pub fn movsx_r64_m8_sib(inout cb: CodeBuf, dst: u8, base: u8, idx: u8, scale: u8, disp: i32) needs Alloc {
+    emit_rex(inout cb, true, dst, idx, base, false)
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0xBEu8)
+    emit_mem_sib(inout cb, dst, base, idx, scale, disp)
+}
+
+pub fn movsx_r64_m16_sib(inout cb: CodeBuf, dst: u8, base: u8, idx: u8, scale: u8, disp: i32) needs Alloc {
+    emit_rex(inout cb, true, dst, idx, base, false)
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0xBFu8)
+    emit_mem_sib(inout cb, dst, base, idx, scale, disp)
+}
+
+pub fn movsx_r64_m32_sib(inout cb: CodeBuf, dst: u8, base: u8, idx: u8, scale: u8, disp: i32) needs Alloc {
+    emit_rex(inout cb, true, dst, idx, base, false)
+    emit_u8(inout cb, 0x63u8)
+    emit_mem_sib(inout cb, dst, base, idx, scale, disp)
+}
+
+pub fn movzx_r64_m16(inout cb: CodeBuf, dst: u8, base: u8, disp: i32) needs Alloc {
+    if cb.peephole_enabled and cb.last_rbp_store_valid and (base == RBP) and (disp == cb.last_rbp_store_disp) and (cb.last_rbp_store_width == 2u8) {
+        let sreg = cb.last_rbp_store_reg
+        movzx_r64_r16(inout cb, dst, sreg)
+        return
+    }
+    emit_rex(inout cb, false, dst, 0u8, base, false)
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0xB7u8)
+    emit_mem_disp(inout cb, dst, base, disp)
+}
+
+pub fn movsx_r64_m8(inout cb: CodeBuf, dst: u8, base: u8, disp: i32) needs Alloc {
+    if cb.peephole_enabled and cb.last_rbp_store_valid and (base == RBP) and (disp == cb.last_rbp_store_disp) and (cb.last_rbp_store_width == 1u8) {
+        let sreg = cb.last_rbp_store_reg
+        movsx_r64_r8(inout cb, dst, sreg)
+        return
+    }
+    emit_rex(inout cb, true, dst, 0u8, base, false)
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0xBEu8)
+    emit_mem_disp(inout cb, dst, base, disp)
+}
+
+pub fn movsx_r64_m16(inout cb: CodeBuf, dst: u8, base: u8, disp: i32) needs Alloc {
+    if cb.peephole_enabled and cb.last_rbp_store_valid and (base == RBP) and (disp == cb.last_rbp_store_disp) and (cb.last_rbp_store_width == 2u8) {
+        let sreg = cb.last_rbp_store_reg
+        movsx_r64_r16(inout cb, dst, sreg)
+        return
+    }
+    emit_rex(inout cb, true, dst, 0u8, base, false)
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0xBFu8)
+    emit_mem_disp(inout cb, dst, base, disp)
+}
+
+pub fn movsx_r64_m32(inout cb: CodeBuf, dst: u8, base: u8, disp: i32) needs Alloc {
+    if cb.peephole_enabled and cb.last_rbp_store_valid and (base == RBP) and (disp == cb.last_rbp_store_disp) and (cb.last_rbp_store_width == 4u8) {
+        let sreg = cb.last_rbp_store_reg
+        movsx_r64_r32(inout cb, dst, sreg)
+        return
+    }
+    emit_rex(inout cb, true, dst, 0u8, base, false)
+    emit_u8(inout cb, 0x63u8)
+    emit_mem_disp(inout cb, dst, base, disp)
+}
+
+pub fn movzx_r64_r8(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc {
+    let need_rex = (src >= 4u8) and (src <= 7u8)
+    emit_rex(inout cb, false, dst, 0u8, src, need_rex)
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0xB6u8)
+    emit_modrm(inout cb, 3u8, dst, src)
+}
+
+pub fn movzx_r64_r16(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc {
+    emit_rex(inout cb, false, dst, 0u8, src, false)
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0xB7u8)
+    emit_modrm(inout cb, 3u8, dst, src)
+}
+
+pub fn movsx_r64_r8(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc {
+    emit_rex(inout cb, true, dst, 0u8, src, false)
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0xBEu8)
+    emit_modrm(inout cb, 3u8, dst, src)
+}
+
+pub fn movsx_r64_r16(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc {
+    emit_rex(inout cb, true, dst, 0u8, src, false)
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0xBFu8)
+    emit_modrm(inout cb, 3u8, dst, src)
+}
+
+pub fn movsx_r64_r32(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc {
+    emit_rex(inout cb, true, dst, 0u8, src, false)
+    emit_u8(inout cb, 0x63u8)
+    emit_modrm(inout cb, 3u8, dst, src)
+}
+
+pub fn lea_rm64(inout cb: CodeBuf, dst: u8, base: u8, disp: i32) needs Alloc {
+    emit_rex(inout cb, true, dst, 0u8, base, false)
+    emit_u8(inout cb, 0x8Du8)
+    emit_mem_disp(inout cb, dst, base, disp)
+}
+
+pub fn lea_rm64_sib(inout cb: CodeBuf, dst: u8, base: u8, idx: u8, scale: u8, disp: i32) needs Alloc {
+    emit_rex(inout cb, true, dst, idx, base, false)
+    emit_u8(inout cb, 0x8Du8)
+    emit_mem_sib(inout cb, dst, base, idx, scale, disp)
+}
+
+// Emits lea dst, [idx * scale + disp32] without a base register.
+pub fn lea_rm64_scaled_disp(inout cb: CodeBuf, dst: u8, idx: u8, scale: u8, disp: i32) needs Alloc {
+    if (idx == RSP) or ((scale != 1u8) and (scale != 2u8) and (scale != 4u8) and (scale != 8u8)) {
+        cb.has_error = true
+        return
+    }
+    emit_rex(inout cb, true, dst, idx, 0u8, false)
+    emit_u8(inout cb, 0x8Du8)
+    emit_modrm(inout cb, 0u8, dst, 4u8)
+    emit_sib(inout cb, scale_to_bits(scale), idx, 5u8)
+    emit_i32(inout cb, disp)
+}
+
+// Emits lea dst, [rip + disp32] and records a .rodata relocation fixup.
+pub fn lea_rip_rodata(inout cb: CodeBuf, dst: u8, rodata_off: u32) needs Alloc {
+    emit_rex(inout cb, true, dst, 0u8, 0u8, false)
+    emit_u8(inout cb, 0x8Du8)
+    emit_modrm(inout cb, 0u8, dst, 5u8)
+    let patch_off = pos(cb)
+    emit_i32(inout cb, 0)
+    let next_ip = pos(cb)
+    let _ = stable_vec.StableVec.push(
+        inout cb.rodata_fixups,
+        RodataFixup.{ patch_offset: patch_off, next_ip_offset: next_ip, rodata_offset: rodata_off },
+    )
+}
+
+// Emits lea dst, [rip + disp32] and records a .data/.bss relocation fixup.
+pub fn lea_rip_rw(inout cb: CodeBuf, dst: u8, rw_off: u32) needs Alloc {
+    emit_rex(inout cb, true, dst, 0u8, 0u8, false)
+    emit_u8(inout cb, 0x8Du8)
+    emit_modrm(inout cb, 0u8, dst, 5u8)
+    let patch_off = pos(cb)
+    emit_i32(inout cb, 0)
+    let next_ip = pos(cb)
+    let _ = stable_vec.StableVec.push(
+        inout cb.rw_fixups,
+        RwFixup.{ patch_offset: patch_off, next_ip_offset: next_ip, rw_offset: rw_off },
+    )
+}
+
+// Emits lea dst, [rip + rel32] targeting a code label.
+pub fn lea_rip_label(inout cb: CodeBuf, dst: u8, lbl: u32) needs Alloc {
+    emit_rex(inout cb, true, dst, 0u8, 0u8, false)
+    emit_u8(inout cb, 0x8Du8)
+    emit_modrm(inout cb, 0u8, dst, 5u8)
+    let patch_off = pos(cb)
+    emit_i32(inout cb, 0)
+    let next_ip = pos(cb)
+    let _ = stable_vec.StableVec.push(
+        inout cb.fixups,
+        LabelFixup.{ patch_offset: patch_off, next_ip_offset: next_ip, label_id: lbl },
+    )
+}
+
+// Emits xchg [base + disp], reg (8-bit, implicitly locked on x86-64).
+pub fn xchg_rm8(inout cb: CodeBuf, reg: u8, base: u8, disp: i32) needs Alloc {
+    let need_rex = (reg >= 4u8) and (reg <= 7u8)
+    emit_rex(inout cb, false, reg, 0u8, base, need_rex)
+    emit_u8(inout cb, 0x86u8)
+    emit_mem_disp(inout cb, reg, base, disp)
+}
+
+// Emits xchg [base + disp], reg (16-bit, implicitly locked on x86-64).
+pub fn xchg_rm16(inout cb: CodeBuf, reg: u8, base: u8, disp: i32) needs Alloc {
+    emit_u8(inout cb, 0x66u8)
+    emit_rex(inout cb, false, reg, 0u8, base, false)
+    emit_u8(inout cb, 0x87u8)
+    emit_mem_disp(inout cb, reg, base, disp)
+}
+
+// Emits xchg [base + disp], reg (32-bit, implicitly locked on x86-64).
+pub fn xchg_rm32(inout cb: CodeBuf, reg: u8, base: u8, disp: i32) needs Alloc {
+    emit_rex(inout cb, false, reg, 0u8, base, false)
+    emit_u8(inout cb, 0x87u8)
+    emit_mem_disp(inout cb, reg, base, disp)
+}
+
+// Emits xchg [base + disp], reg (64-bit, implicitly locked on x86-64).
+pub fn xchg_rm64(inout cb: CodeBuf, reg: u8, base: u8, disp: i32) needs Alloc {
+    emit_rex(inout cb, true, reg, 0u8, base, false)
+    emit_u8(inout cb, 0x87u8)
+    emit_mem_disp(inout cb, reg, base, disp)
+}
+
+// Emits lock xadd [base + disp], reg (8-bit atomic fetch-add, leaving old value in reg).
+pub fn lock_xadd_mr8(inout cb: CodeBuf, base: u8, disp: i32, reg: u8) needs Alloc {
+    emit_u8(inout cb, 0xF0u8)
+    let need_rex = (reg >= 4u8) and (reg <= 7u8)
+    emit_rex(inout cb, false, reg, 0u8, base, need_rex)
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0xC0u8)
+    emit_mem_disp(inout cb, reg, base, disp)
+}
+
+// Emits lock xadd [base + disp], reg (16-bit atomic fetch-add, leaving old value in reg).
+pub fn lock_xadd_mr16(inout cb: CodeBuf, base: u8, disp: i32, reg: u8) needs Alloc {
+    emit_u8(inout cb, 0xF0u8)
+    emit_u8(inout cb, 0x66u8)
+    emit_rex(inout cb, false, reg, 0u8, base, false)
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0xC1u8)
+    emit_mem_disp(inout cb, reg, base, disp)
+}
+
+// Emits lock xadd [base + disp], reg (32-bit atomic fetch-add, leaving old value in reg).
+pub fn lock_xadd_mr32(inout cb: CodeBuf, base: u8, disp: i32, reg: u8) needs Alloc {
+    emit_u8(inout cb, 0xF0u8)
+    emit_rex(inout cb, false, reg, 0u8, base, false)
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0xC1u8)
+    emit_mem_disp(inout cb, reg, base, disp)
+}
+
+// Emits lock xadd [base + disp], reg (64-bit atomic fetch-add, leaving old value in reg).
+pub fn lock_xadd_mr64(inout cb: CodeBuf, base: u8, disp: i32, reg: u8) needs Alloc {
+    emit_u8(inout cb, 0xF0u8)
+    emit_rex(inout cb, true, reg, 0u8, base, false)
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0xC1u8)
+    emit_mem_disp(inout cb, reg, base, disp)
+}
+
+// Emits lock cmpxchg [base + disp], reg (8-bit, comparing against AL).
+pub fn lock_cmpxchg_mr8(inout cb: CodeBuf, base: u8, disp: i32, reg: u8) needs Alloc {
+    emit_u8(inout cb, 0xF0u8)
+    let need_rex = (reg >= 4u8) and (reg <= 7u8)
+    emit_rex(inout cb, false, reg, 0u8, base, need_rex)
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0xB0u8)
+    emit_mem_disp(inout cb, reg, base, disp)
+}
+
+// Emits lock cmpxchg [base + disp], reg (16-bit, comparing against AX).
+pub fn lock_cmpxchg_mr16(inout cb: CodeBuf, base: u8, disp: i32, reg: u8) needs Alloc {
+    emit_u8(inout cb, 0xF0u8)
+    emit_u8(inout cb, 0x66u8)
+    emit_rex(inout cb, false, reg, 0u8, base, false)
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0xB1u8)
+    emit_mem_disp(inout cb, reg, base, disp)
+}
+
+// Emits lock cmpxchg [base + disp], reg (32-bit, comparing against EAX).
+pub fn lock_cmpxchg_mr32(inout cb: CodeBuf, base: u8, disp: i32, reg: u8) needs Alloc {
+    emit_u8(inout cb, 0xF0u8)
+    emit_rex(inout cb, false, reg, 0u8, base, false)
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0xB1u8)
+    emit_mem_disp(inout cb, reg, base, disp)
+}
+
+// Emits lock cmpxchg [base + disp], reg (64-bit, comparing against RAX).
+pub fn lock_cmpxchg_mr64(inout cb: CodeBuf, base: u8, disp: i32, reg: u8) needs Alloc {
+    emit_u8(inout cb, 0xF0u8)
+    emit_rex(inout cb, true, reg, 0u8, base, false)
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0xB1u8)
+    emit_mem_disp(inout cb, reg, base, disp)
+}
+
+pub fn push_r(inout cb: CodeBuf, r: u8) needs Alloc {
+    emit_rex(inout cb, false, 0u8, 0u8, r, false)
+    emit_u8(inout cb, 0x50u8 | (r & 7u8))
+}
+
+pub fn pop_r(inout cb: CodeBuf, r: u8) needs Alloc {
+    emit_rex(inout cb, false, 0u8, 0u8, r, false)
+    emit_u8(inout cb, 0x58u8 | (r & 7u8))
+}
+
+// ============================================================================
+// Integer Arithmetic, Logic, Shifts, and Comparisons
+// ============================================================================
+
+fn emit_alu_rr(inout cb: CodeBuf, w: bool, opcode: u8, dst: u8, src: u8) needs Alloc {
+    emit_rex(inout cb, w, src, 0u8, dst, false)
+    emit_u8(inout cb, opcode)
+    emit_modrm(inout cb, 3u8, src, dst)
+}
+
+fn emit_alu_ri(inout cb: CodeBuf, w: bool, subop: u8, dst: u8, imm: i32) needs Alloc {
+    emit_rex(inout cb, w, 0u8, 0u8, dst, false)
+    if (imm >= -128) and (imm <= 127) {
+        emit_u8(inout cb, 0x83u8)
+        emit_modrm(inout cb, 3u8, subop, dst)
+        emit_u8(inout cb, u8.trunc(bitcast.[u32](imm) & 0xFFu32))
+    } else {
+        emit_u8(inout cb, 0x81u8)
+        emit_modrm(inout cb, 3u8, subop, dst)
+        emit_i32(inout cb, imm)
+    }
+}
+
+pub fn add_rr64(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_alu_rr(inout cb, true, 0x01u8, dst, src) }
+pub fn add_rr32(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_alu_rr(inout cb, false, 0x01u8, dst, src) }
+pub fn adc_rr64(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_alu_rr(inout cb, true, 0x11u8, dst, src) }
+pub fn sbb_rr64(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_alu_rr(inout cb, true, 0x19u8, dst, src) }
+pub fn sub_rr64(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_alu_rr(inout cb, true, 0x29u8, dst, src) }
+pub fn sub_rr32(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_alu_rr(inout cb, false, 0x29u8, dst, src) }
+pub fn and_rr64(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_alu_rr(inout cb, true, 0x21u8, dst, src) }
+pub fn or_rr64(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_alu_rr(inout cb, true, 0x09u8, dst, src) }
+pub fn xor_rr64(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_alu_rr(inout cb, true, 0x31u8, dst, src) }
+pub fn xor_rr32(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_alu_rr(inout cb, false, 0x31u8, dst, src) }
+pub fn cmp_rr64(inout cb: CodeBuf, lhs: u8, rhs: u8) needs Alloc { emit_alu_rr(inout cb, true, 0x39u8, lhs, rhs) }
+pub fn cmp_rr32(inout cb: CodeBuf, lhs: u8, rhs: u8) needs Alloc { emit_alu_rr(inout cb, false, 0x39u8, lhs, rhs) }
+
+pub fn add_ri64(inout cb: CodeBuf, dst: u8, imm: i32) needs Alloc { emit_alu_ri(inout cb, true, 0u8, dst, imm) }
+pub fn add_ri32(inout cb: CodeBuf, dst: u8, imm: i32) needs Alloc { emit_alu_ri(inout cb, false, 0u8, dst, imm) }
+pub fn adc_ri64(inout cb: CodeBuf, dst: u8, imm: i32) needs Alloc { emit_alu_ri(inout cb, true, 2u8, dst, imm) }
+pub fn sbb_ri64(inout cb: CodeBuf, dst: u8, imm: i32) needs Alloc { emit_alu_ri(inout cb, true, 3u8, dst, imm) }
+pub fn or_ri64(inout cb: CodeBuf, dst: u8, imm: i32) needs Alloc { emit_alu_ri(inout cb, true, 1u8, dst, imm) }
+pub fn or_ri32(inout cb: CodeBuf, dst: u8, imm: i32) needs Alloc { emit_alu_ri(inout cb, false, 1u8, dst, imm) }
+pub fn and_ri64(inout cb: CodeBuf, dst: u8, imm: i32) needs Alloc { emit_alu_ri(inout cb, true, 4u8, dst, imm) }
+pub fn and_ri32(inout cb: CodeBuf, dst: u8, imm: i32) needs Alloc { emit_alu_ri(inout cb, false, 4u8, dst, imm) }
+pub fn sub_ri64(inout cb: CodeBuf, dst: u8, imm: i32) needs Alloc { emit_alu_ri(inout cb, true, 5u8, dst, imm) }
+pub fn sub_ri32(inout cb: CodeBuf, dst: u8, imm: i32) needs Alloc { emit_alu_ri(inout cb, false, 5u8, dst, imm) }
+pub fn xor_ri64(inout cb: CodeBuf, dst: u8, imm: i32) needs Alloc { emit_alu_ri(inout cb, true, 6u8, dst, imm) }
+pub fn xor_ri32(inout cb: CodeBuf, dst: u8, imm: i32) needs Alloc { emit_alu_ri(inout cb, false, 6u8, dst, imm) }
+pub fn cmp_ri64(inout cb: CodeBuf, lhs: u8, imm: i32) needs Alloc {
+    if imm == 0 {
+        test_rr64(inout cb, lhs, lhs)
+        return
+    }
+    emit_alu_ri(inout cb, true, 7u8, lhs, imm)
+}
+
+pub fn cmp_ri32(inout cb: CodeBuf, lhs: u8, imm: i32) needs Alloc {
+    if imm == 0 {
+        test_rr32(inout cb, lhs, lhs)
+        return
+    }
+    emit_alu_ri(inout cb, false, 7u8, lhs, imm)
+}
+
+pub fn inc_r64(inout cb: CodeBuf, dst: u8) needs Alloc {
+    emit_rex(inout cb, true, 0u8, 0u8, dst, false)
+    emit_u8(inout cb, 0xFFu8)
+    emit_modrm(inout cb, 3u8, 0u8, dst)
+}
+
+pub fn dec_r64(inout cb: CodeBuf, dst: u8) needs Alloc {
+    emit_rex(inout cb, true, 0u8, 0u8, dst, false)
+    emit_u8(inout cb, 0xFFu8)
+    emit_modrm(inout cb, 3u8, 1u8, dst)
+}
+
+pub fn inc_r32(inout cb: CodeBuf, dst: u8) needs Alloc {
+    emit_rex(inout cb, false, 0u8, 0u8, dst, false)
+    emit_u8(inout cb, 0xFFu8)
+    emit_modrm(inout cb, 3u8, 0u8, dst)
+}
+
+pub fn dec_r32(inout cb: CodeBuf, dst: u8) needs Alloc {
+    emit_rex(inout cb, false, 0u8, 0u8, dst, false)
+    emit_u8(inout cb, 0xFFu8)
+    emit_modrm(inout cb, 3u8, 1u8, dst)
+}
+
+pub fn dec_m64(inout cb: CodeBuf, base: u8, disp: i32) needs Alloc {
+    emit_rex(inout cb, true, 0u8, 0u8, base, false)
+    emit_u8(inout cb, 0xFFu8)
+    emit_mem_disp(inout cb, 1u8, base, disp)
+}
+
+// Emits sub dst, imm32 with a fixed 4-byte immediate and returns its patch offset.
+pub fn sub_ri64_patchable(inout cb: CodeBuf, dst: u8, imm: i32) -> u32 needs Alloc {
+    emit_rex(inout cb, true, 0u8, 0u8, dst, false)
+    emit_u8(inout cb, 0x81u8)
+    emit_modrm(inout cb, 3u8, 5u8, dst)
+    let off = pos(cb)
+    emit_i32(inout cb, imm)
+    off
+}
+
+pub fn cmp_m8_i8(inout cb: CodeBuf, base: u8, disp: i32, imm: u8) needs Alloc {
+    emit_rex(inout cb, false, 0u8, 0u8, base, false)
+    emit_u8(inout cb, 0x80u8)
+    emit_mem_disp(inout cb, 7u8, base, disp)
+    emit_u8(inout cb, imm)
+}
+
+pub fn test_rr64(inout cb: CodeBuf, lhs: u8, rhs: u8) needs Alloc {
+    emit_rex(inout cb, true, rhs, 0u8, lhs, false)
+    emit_u8(inout cb, 0x85u8)
+    emit_modrm(inout cb, 3u8, rhs, lhs)
+}
+
+pub fn test_rr32(inout cb: CodeBuf, lhs: u8, rhs: u8) needs Alloc {
+    emit_rex(inout cb, false, rhs, 0u8, lhs, false)
+    emit_u8(inout cb, 0x85u8)
+    emit_modrm(inout cb, 3u8, rhs, lhs)
+}
+
+pub fn imul_rr64(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc {
+    emit_rex(inout cb, true, dst, 0u8, src, false)
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0xAFu8)
+    emit_modrm(inout cb, 3u8, dst, src)
+}
+
+pub fn imul_rr32(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc {
+    emit_rex(inout cb, false, dst, 0u8, src, false)
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0xAFu8)
+    emit_modrm(inout cb, 3u8, dst, src)
+}
+
+pub fn imul_rri64(inout cb: CodeBuf, dst: u8, src: u8, imm: i32) needs Alloc {
+    emit_rex(inout cb, true, dst, 0u8, src, false)
+    if (imm >= -128) and (imm <= 127) {
+        emit_u8(inout cb, 0x6Bu8)
+        emit_modrm(inout cb, 3u8, dst, src)
+        emit_u8(inout cb, u8.trunc(bitcast.[u32](imm) & 0xFFu32))
+    } else {
+        emit_u8(inout cb, 0x69u8)
+        emit_modrm(inout cb, 3u8, dst, src)
+        emit_i32(inout cb, imm)
+    }
+}
+
+pub fn mul_r64(inout cb: CodeBuf, src: u8) needs Alloc {
+    emit_rex(inout cb, true, 0u8, 0u8, src, false)
+    emit_u8(inout cb, 0xF7u8)
+    emit_modrm(inout cb, 3u8, 4u8, src)
+}
+
+pub fn imul_r64(inout cb: CodeBuf, src: u8) needs Alloc {
+    emit_rex(inout cb, true, 0u8, 0u8, src, false)
+    emit_u8(inout cb, 0xF7u8)
+    emit_modrm(inout cb, 3u8, 5u8, src)
+}
+
+pub fn mul_r32(inout cb: CodeBuf, src: u8) needs Alloc {
+    emit_rex(inout cb, false, 0u8, 0u8, src, false)
+    emit_u8(inout cb, 0xF7u8)
+    emit_modrm(inout cb, 3u8, 4u8, src)
+}
+
+pub fn div_r64(inout cb: CodeBuf, src: u8) needs Alloc {
+    emit_rex(inout cb, true, 0u8, 0u8, src, false)
+    emit_u8(inout cb, 0xF7u8)
+    emit_modrm(inout cb, 3u8, 6u8, src)
+}
+
+pub fn idiv_r64(inout cb: CodeBuf, src: u8) needs Alloc {
+    emit_rex(inout cb, true, 0u8, 0u8, src, false)
+    emit_u8(inout cb, 0xF7u8)
+    emit_modrm(inout cb, 3u8, 7u8, src)
+}
+
+pub fn div_r32(inout cb: CodeBuf, src: u8) needs Alloc {
+    emit_rex(inout cb, false, 0u8, 0u8, src, false)
+    emit_u8(inout cb, 0xF7u8)
+    emit_modrm(inout cb, 3u8, 6u8, src)
+}
+
+pub fn idiv_r32(inout cb: CodeBuf, src: u8) needs Alloc {
+    emit_rex(inout cb, false, 0u8, 0u8, src, false)
+    emit_u8(inout cb, 0xF7u8)
+    emit_modrm(inout cb, 3u8, 7u8, src)
+}
+
+pub fn cqo(inout cb: CodeBuf) needs Alloc {
+    emit_u8(inout cb, 0x48u8)
+    emit_u8(inout cb, 0x99u8)
+}
+
+pub fn cdq(inout cb: CodeBuf) needs Alloc {
+    emit_u8(inout cb, 0x99u8)
+}
+
+pub fn not_r64(inout cb: CodeBuf, dst: u8) needs Alloc {
+    emit_rex(inout cb, true, 0u8, 0u8, dst, false)
+    emit_u8(inout cb, 0xF7u8)
+    emit_modrm(inout cb, 3u8, 2u8, dst)
+}
+
+pub fn neg_r64(inout cb: CodeBuf, dst: u8) needs Alloc {
+    emit_rex(inout cb, true, 0u8, 0u8, dst, false)
+    emit_u8(inout cb, 0xF7u8)
+    emit_modrm(inout cb, 3u8, 3u8, dst)
+}
+
+pub fn neg_r32(inout cb: CodeBuf, dst: u8) needs Alloc {
+    emit_rex(inout cb, false, 0u8, 0u8, dst, false)
+    emit_u8(inout cb, 0xF7u8)
+    emit_modrm(inout cb, 3u8, 3u8, dst)
+}
+
+fn emit_shift_cl(inout cb: CodeBuf, w: bool, subop: u8, dst: u8) needs Alloc {
+    emit_rex(inout cb, w, 0u8, 0u8, dst, false)
+    emit_u8(inout cb, 0xD3u8)
+    emit_modrm(inout cb, 3u8, subop, dst)
+}
+
+fn emit_shift_imm(inout cb: CodeBuf, w: bool, subop: u8, dst: u8, imm: u8) needs Alloc {
+    emit_rex(inout cb, w, 0u8, 0u8, dst, false)
+    emit_u8(inout cb, 0xC1u8)
+    emit_modrm(inout cb, 3u8, subop, dst)
+    emit_u8(inout cb, imm)
+}
+
+pub fn shl_cl64(inout cb: CodeBuf, dst: u8) needs Alloc { emit_shift_cl(inout cb, true, 4u8, dst) }
+pub fn shr_cl64(inout cb: CodeBuf, dst: u8) needs Alloc { emit_shift_cl(inout cb, true, 5u8, dst) }
+pub fn sar_cl64(inout cb: CodeBuf, dst: u8) needs Alloc { emit_shift_cl(inout cb, true, 7u8, dst) }
+pub fn shl_cl32(inout cb: CodeBuf, dst: u8) needs Alloc { emit_shift_cl(inout cb, false, 4u8, dst) }
+pub fn shr_cl32(inout cb: CodeBuf, dst: u8) needs Alloc { emit_shift_cl(inout cb, false, 5u8, dst) }
+pub fn sar_cl32(inout cb: CodeBuf, dst: u8) needs Alloc { emit_shift_cl(inout cb, false, 7u8, dst) }
+
+pub fn shl_ri64(inout cb: CodeBuf, dst: u8, imm: u8) needs Alloc { emit_shift_imm(inout cb, true, 4u8, dst, imm) }
+pub fn shr_ri64(inout cb: CodeBuf, dst: u8, imm: u8) needs Alloc { emit_shift_imm(inout cb, true, 5u8, dst, imm) }
+pub fn sar_ri64(inout cb: CodeBuf, dst: u8, imm: u8) needs Alloc { emit_shift_imm(inout cb, true, 7u8, dst, imm) }
+pub fn shl_ri32(inout cb: CodeBuf, dst: u8, imm: u8) needs Alloc { emit_shift_imm(inout cb, false, 4u8, dst, imm) }
+pub fn shr_ri32(inout cb: CodeBuf, dst: u8, imm: u8) needs Alloc { emit_shift_imm(inout cb, false, 5u8, dst, imm) }
+pub fn sar_ri32(inout cb: CodeBuf, dst: u8, imm: u8) needs Alloc { emit_shift_imm(inout cb, false, 7u8, dst, imm) }
+
+pub fn rol_ri64(inout cb: CodeBuf, dst: u8, imm: u8) needs Alloc { emit_shift_imm(inout cb, true, 0u8, dst, imm) }
+pub fn ror_ri64(inout cb: CodeBuf, dst: u8, imm: u8) needs Alloc { emit_shift_imm(inout cb, true, 1u8, dst, imm) }
+pub fn rol_ri32(inout cb: CodeBuf, dst: u8, imm: u8) needs Alloc { emit_shift_imm(inout cb, false, 0u8, dst, imm) }
+pub fn ror_ri32(inout cb: CodeBuf, dst: u8, imm: u8) needs Alloc { emit_shift_imm(inout cb, false, 1u8, dst, imm) }
+pub fn rol_cl64(inout cb: CodeBuf, dst: u8) needs Alloc { emit_shift_cl(inout cb, true, 0u8, dst) }
+pub fn ror_cl64(inout cb: CodeBuf, dst: u8) needs Alloc { emit_shift_cl(inout cb, true, 1u8, dst) }
+pub fn rol_cl32(inout cb: CodeBuf, dst: u8) needs Alloc { emit_shift_cl(inout cb, false, 0u8, dst) }
+pub fn ror_cl32(inout cb: CodeBuf, dst: u8) needs Alloc { emit_shift_cl(inout cb, false, 1u8, dst) }
+
+pub fn shld_cl64(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc {
+    emit_rex(inout cb, true, src, 0u8, dst, false)
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0xA5u8)
+    emit_modrm(inout cb, 3u8, src, dst)
+}
+
+pub fn shrd_cl64(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc {
+    emit_rex(inout cb, true, src, 0u8, dst, false)
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0xADu8)
+    emit_modrm(inout cb, 3u8, src, dst)
+}
+
+pub fn add_rm64(inout cb: CodeBuf, dst: u8, base: u8, disp: i32) needs Alloc {
+    emit_rex(inout cb, true, dst, 0u8, base, false)
+    emit_u8(inout cb, 0x03u8)
+    emit_mem_disp(inout cb, dst, base, disp)
+}
+
+pub fn sub_rm64(inout cb: CodeBuf, dst: u8, base: u8, disp: i32) needs Alloc {
+    emit_rex(inout cb, true, dst, 0u8, base, false)
+    emit_u8(inout cb, 0x2Bu8)
+    emit_mem_disp(inout cb, dst, base, disp)
+}
+
+pub fn cmp_rm64(inout cb: CodeBuf, lhs: u8, base: u8, disp: i32) needs Alloc {
+    emit_rex(inout cb, true, lhs, 0u8, base, false)
+    emit_u8(inout cb, 0x3Bu8)
+    emit_mem_disp(inout cb, lhs, base, disp)
+}
+
+pub fn bsr_rr64(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc {
+    emit_rex(inout cb, true, dst, 0u8, src, false)
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0xBDu8)
+    emit_modrm(inout cb, 3u8, dst, src)
+}
+
+pub fn bsf_rr64(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc {
+    emit_rex(inout cb, true, dst, 0u8, src, false)
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0xBCu8)
+    emit_modrm(inout cb, 3u8, dst, src)
+}
+
+pub fn bsr_rr32(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc {
+    emit_rex(inout cb, false, dst, 0u8, src, false)
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0xBDu8)
+    emit_modrm(inout cb, 3u8, dst, src)
+}
+
+pub fn bsf_rr32(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc {
+    emit_rex(inout cb, false, dst, 0u8, src, false)
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0xBCu8)
+    emit_modrm(inout cb, 3u8, dst, src)
+}
+
+pub fn stmxcsr_m(inout cb: CodeBuf, base: u8, disp: i32) needs Alloc {
+    if base >= 8u8 {
+        emit_rex(inout cb, false, 0u8, 0u8, base, false)
+    }
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0xAEu8)
+    emit_mem_disp(inout cb, 3u8, base, disp)
+}
+
+pub fn ldmxcsr_m(inout cb: CodeBuf, base: u8, disp: i32) needs Alloc {
+    if base >= 8u8 {
+        emit_rex(inout cb, false, 0u8, 0u8, base, false)
+    }
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0xAEu8)
+    emit_mem_disp(inout cb, 2u8, base, disp)
+}
+
+pub fn bswap_r32(inout cb: CodeBuf, reg: u8) needs Alloc {
+    if reg >= 8u8 {
+        emit_rex(inout cb, false, 0u8, 0u8, reg, false)
+    }
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0xC8u8 + (reg & 7u8))
+}
+
+pub fn bswap_r64(inout cb: CodeBuf, reg: u8) needs Alloc {
+    emit_rex(inout cb, true, 0u8, 0u8, reg, false)
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0xC8u8 + (reg & 7u8))
+}
+
+pub fn test_ri64(inout cb: CodeBuf, lhs: u8, imm: i32) needs Alloc {
+    emit_rex(inout cb, true, 0u8, 0u8, lhs, false)
+    emit_u8(inout cb, 0xF7u8)
+    emit_modrm(inout cb, 3u8, 0u8, lhs)
+    emit_i32(inout cb, imm)
+}
+
+pub fn test_ri32(inout cb: CodeBuf, lhs: u8, imm: u32) needs Alloc {
+    emit_rex(inout cb, false, 0u8, 0u8, lhs, false)
+    emit_u8(inout cb, 0xF7u8)
+    emit_modrm(inout cb, 3u8, 0u8, lhs)
+    emit_u32(inout cb, imm)
+}
+
+// Emits canonical 1..9-byte multi-byte NOPs to align (pos(cb) + base_offset) to align (power of two).
+// When max_pad is non-zero, skips padding if the required pad distance exceeds max_pad bytes.
+pub fn emit_align_nop_at(inout cb: CodeBuf, base_offset: u32, align: u32, max_pad: u32) needs Alloc {
+    if align <= 1u32 { return }
+    let mask = align - 1u32
+    if (align & mask) != 0u32 {
+        cb.has_error = true
+        return
+    }
+    let rem = (pos(cb) +% base_offset) & mask
+    if rem == 0u32 { return }
+    var pad = align - rem
+    if (max_pad != 0u32) and (pad > max_pad) { return }
+    loop {
+        if pad == 0u32 { break }
+        if pad >= 9u32 {
+            emit_u8(inout cb, 0x66u8)
+            emit_u8(inout cb, 0x0Fu8)
+            emit_u8(inout cb, 0x1Fu8)
+            emit_u8(inout cb, 0x84u8)
+            emit_u8(inout cb, 0x00u8)
+            emit_u32(inout cb, 0u32)
+            pad = pad - 9u32
+        } else if pad == 8u32 {
+            emit_u8(inout cb, 0x0Fu8)
+            emit_u8(inout cb, 0x1Fu8)
+            emit_u8(inout cb, 0x84u8)
+            emit_u8(inout cb, 0x00u8)
+            emit_u32(inout cb, 0u32)
+            pad = 0u32
+        } else if pad == 7u32 {
+            emit_u8(inout cb, 0x0Fu8)
+            emit_u8(inout cb, 0x1Fu8)
+            emit_u8(inout cb, 0x80u8)
+            emit_u32(inout cb, 0u32)
+            pad = 0u32
+        } else if pad == 6u32 {
+            emit_u8(inout cb, 0x66u8)
+            emit_u8(inout cb, 0x0Fu8)
+            emit_u8(inout cb, 0x1Fu8)
+            emit_u8(inout cb, 0x44u8)
+            emit_u8(inout cb, 0x00u8)
+            emit_u8(inout cb, 0x00u8)
+            pad = 0u32
+        } else if pad == 5u32 {
+            emit_u8(inout cb, 0x0Fu8)
+            emit_u8(inout cb, 0x1Fu8)
+            emit_u8(inout cb, 0x44u8)
+            emit_u8(inout cb, 0x00u8)
+            emit_u8(inout cb, 0x00u8)
+            pad = 0u32
+        } else if pad == 4u32 {
+            emit_u8(inout cb, 0x0Fu8)
+            emit_u8(inout cb, 0x1Fu8)
+            emit_u8(inout cb, 0x40u8)
+            emit_u8(inout cb, 0x00u8)
+            pad = 0u32
+        } else if pad == 3u32 {
+            emit_u8(inout cb, 0x0Fu8)
+            emit_u8(inout cb, 0x1Fu8)
+            emit_u8(inout cb, 0x00u8)
+            pad = 0u32
+        } else if pad == 2u32 {
+            emit_u8(inout cb, 0x66u8)
+            emit_u8(inout cb, 0x90u8)
+            pad = 0u32
+        } else {
+            emit_u8(inout cb, 0x90u8)
+            pad = 0u32
+        }
+    }
+}
+
+// Emits canonical 1..9-byte multi-byte NOPs to align the next instruction to align bytes.
+pub fn emit_align_nop(inout cb: CodeBuf, align: u32) needs Alloc {
+    emit_align_nop_at(inout cb, 0u32, align, 0u32)
+}
+
+// Emits canonical multi-byte NOPs to align the next emitted instruction to align_bytes (power of two).
+pub fn align_code(inout cb: CodeBuf, align_bytes: u32) needs Alloc {
+    emit_align_nop(inout cb, align_bytes)
+}
+
+pub fn setcc(inout cb: CodeBuf, cc: u8, dst: u8) needs Alloc {
+    let need_rex = (dst >= 4u8) and (dst <= 7u8)
+    emit_rex(inout cb, false, 0u8, 0u8, dst, need_rex)
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0x90u8 | (cc & 0x0Fu8))
+    emit_modrm(inout cb, 3u8, 0u8, dst)
+}
+
+pub fn cmovcc64(inout cb: CodeBuf, cc: u8, dst: u8, src: u8) needs Alloc {
+    emit_rex(inout cb, true, dst, 0u8, src, false)
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0x40u8 | (cc & 0x0Fu8))
+    emit_modrm(inout cb, 3u8, dst, src)
+}
+
+// ============================================================================
+// Branches, Calls, Returns, and System Instructions
+// ============================================================================
+
+pub fn jmp_label(inout cb: CodeBuf, lbl: u32) needs Alloc {
+    let li = usize.from(lbl)
+    if (li < Vec.len(cb.labels)) and (cb.labels[li] != INVALID_POS) {
+        let rel = i64.from(cb.labels[li]) - i64.from(pos(cb) + 2u32)
+        if (rel >= -128i64) and (rel <= 127i64) {
+            emit_u8(inout cb, 0xEBu8)
+            emit_u8(inout cb, u8.trunc(bitcast.[u32](i32.trunc(rel)) & 0xFFu32))
+            return
+        }
+    }
+    emit_u8(inout cb, 0xE9u8)
+    let patch_off = pos(cb)
+    emit_i32(inout cb, 0)
+    let next_ip = pos(cb)
+    let _ = stable_vec.StableVec.push(inout cb.fixups, LabelFixup.{ patch_offset: patch_off, next_ip_offset: next_ip, label_id: lbl })
+}
+
+pub fn jcc_label(inout cb: CodeBuf, cc: u8, lbl: u32) needs Alloc {
+    let li = usize.from(lbl)
+    if (li < Vec.len(cb.labels)) and (cb.labels[li] != INVALID_POS) {
+        let rel = i64.from(cb.labels[li]) - i64.from(pos(cb) + 2u32)
+        if (rel >= -128i64) and (rel <= 127i64) {
+            emit_u8(inout cb, 0x70u8 | (cc & 0x0Fu8))
+            emit_u8(inout cb, u8.trunc(bitcast.[u32](i32.trunc(rel)) & 0xFFu32))
+            return
+        }
+    }
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0x80u8 | (cc & 0x0Fu8))
+    let patch_off = pos(cb)
+    emit_i32(inout cb, 0)
+    let next_ip = pos(cb)
+    let _ = stable_vec.StableVec.push(inout cb.fixups, LabelFixup.{ patch_offset: patch_off, next_ip_offset: next_ip, label_id: lbl })
+}
+
+pub fn call_label(inout cb: CodeBuf, lbl: u32) needs Alloc {
+    emit_u8(inout cb, 0xE8u8)
+    let patch_off = pos(cb)
+    emit_i32(inout cb, 0)
+    let next_ip = pos(cb)
+    let _ = stable_vec.StableVec.push(inout cb.fixups, LabelFixup.{ patch_offset: patch_off, next_ip_offset: next_ip, label_id: lbl })
+}
+
+pub fn call_r(inout cb: CodeBuf, r: u8) needs Alloc {
+    emit_rex(inout cb, false, 0u8, 0u8, r, false)
+    emit_u8(inout cb, 0xFFu8)
+    emit_modrm(inout cb, 3u8, 2u8, r)
+}
+
+// Emits call qword ptr [rip + disp32] targeting GOT slot got_index.
+pub fn call_rip_got(inout cb: CodeBuf, got_index: u32) needs Alloc {
+    emit_u8(inout cb, 0xFFu8)
+    emit_u8(inout cb, 0x15u8)
+    let patch_off = pos(cb)
+    emit_i32(inout cb, 0)
+    let next_ip = pos(cb)
+    let _ = stable_vec.StableVec.push(
+        inout cb.got_fixups,
+        GotFixup.{ patch_offset: patch_off, next_ip_offset: next_ip, got_index: got_index },
+    )
+}
+
+pub fn jmp_r(inout cb: CodeBuf, r: u8) needs Alloc {
+    emit_rex(inout cb, false, 0u8, 0u8, r, false)
+    emit_u8(inout cb, 0xFFu8)
+    emit_modrm(inout cb, 3u8, 4u8, r)
+}
+
+pub fn pause(inout cb: CodeBuf) needs Alloc {
+    emit_u8(inout cb, 0xF3u8)
+    emit_u8(inout cb, 0x90u8)
+}
+
+pub fn mfence(inout cb: CodeBuf) needs Alloc {
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0xAEu8)
+    emit_u8(inout cb, 0xF0u8)
+}
+
+pub fn ret(inout cb: CodeBuf) needs Alloc {
+    emit_u8(inout cb, 0xC3u8)
+}
+
+pub fn syscall(inout cb: CodeBuf) needs Alloc {
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0x05u8)
+}
+
+pub fn ud2(inout cb: CodeBuf) needs Alloc {
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0x0Bu8)
+}
+
+pub fn nop(inout cb: CodeBuf) needs Alloc {
+    emit_u8(inout cb, 0x90u8)
+}
+
+pub fn cld(inout cb: CodeBuf) needs Alloc {
+    emit_u8(inout cb, 0xFCu8)
+}
+
+pub fn rep_movsb(inout cb: CodeBuf) needs Alloc {
+    emit_u8(inout cb, 0xF3u8)
+    emit_u8(inout cb, 0xA4u8)
+}
+
+pub fn rep_stosb(inout cb: CodeBuf) needs Alloc {
+    emit_u8(inout cb, 0xF3u8)
+    emit_u8(inout cb, 0xAAu8)
+}
+
+pub fn cpuid(inout cb: CodeBuf) needs Alloc {
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0xA2u8)
+}
+
+pub fn xgetbv(inout cb: CodeBuf) needs Alloc {
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0x01u8)
+    emit_u8(inout cb, 0xD0u8)
+}
+
+pub fn vzeroupper(inout cb: CodeBuf) needs Alloc {
+    emit_u8(inout cb, 0xC5u8)
+    emit_u8(inout cb, 0xF8u8)
+    emit_u8(inout cb, 0x77u8)
+}
+
+// ============================================================================
+// SSE2 Scalar and 128-bit SIMD Instructions
+// ============================================================================
+
+fn emit_sse_xx(inout cb: CodeBuf, prefix: u8, opcode: u8, dst: u8, src: u8) needs Alloc {
+    if prefix != 0u8 {
+        emit_u8(inout cb, prefix)
+    }
+    emit_rex(inout cb, false, dst, 0u8, src, false)
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, opcode)
+    emit_modrm(inout cb, 3u8, dst, src)
+}
+
+fn emit_sse_xm(inout cb: CodeBuf, prefix: u8, opcode: u8, dst_xmm: u8, base: u8, disp: i32) needs Alloc {
+    if prefix != 0u8 {
+        emit_u8(inout cb, prefix)
+    }
+    emit_rex(inout cb, false, dst_xmm, 0u8, base, false)
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, opcode)
+    emit_mem_disp(inout cb, dst_xmm, base, disp)
+}
+
+fn emit_sse_rip_rodata(inout cb: CodeBuf, prefix: u8, opcode: u8, xmm_reg: u8, rodata_off: u32) needs Alloc {
+    if prefix != 0u8 {
+        emit_u8(inout cb, prefix)
+    }
+    emit_rex(inout cb, false, xmm_reg, 0u8, 0u8, false)
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, opcode)
+    emit_modrm(inout cb, 0u8, xmm_reg, 5u8)
+    let patch_off = pos(cb)
+    emit_i32(inout cb, 0)
+    let next_ip = pos(cb)
+    let _ = stable_vec.StableVec.push(
+        inout cb.rodata_fixups,
+        RodataFixup.{ patch_offset: patch_off, next_ip_offset: next_ip, rodata_offset: rodata_off },
+    )
+}
+
+pub fn movaps_xx(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc {
+    if dst == src { return }
+    emit_sse_xx(inout cb, 0u8, 0x28u8, dst, src)
+}
+
+pub fn movss_xx(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc {
+    if dst == src { return }
+    emit_sse_xx(inout cb, 0xF3u8, 0x10u8, dst, src)
+}
+// Loads a scalar f32 from memory into dst. Upper lanes of dst are unspecified when forwarding from a prior RBP store.
+pub fn movss_xm(inout cb: CodeBuf, dst: u8, base: u8, disp: i32) needs Alloc {
+    if cb.peephole_enabled and cb.last_rbp_store_valid and (base == RBP) and (disp == cb.last_rbp_store_disp) and (cb.last_rbp_store_width == 14u8) {
+        let sreg = cb.last_rbp_store_reg
+        if dst == sreg { return }
+        movaps_xx(inout cb, dst, sreg)
+        return
+    }
+    emit_sse_xm(inout cb, 0xF3u8, 0x10u8, dst, base, disp)
+}
+pub fn movss_mx(inout cb: CodeBuf, base: u8, disp: i32, src: u8) needs Alloc {
+    emit_sse_xm(inout cb, 0xF3u8, 0x11u8, src, base, disp)
+    if cb.peephole_enabled and (base == RBP) {
+        cb.last_rbp_store_valid = true
+        cb.last_rbp_store_disp = disp
+        cb.last_rbp_store_reg = src
+        cb.last_rbp_store_width = 14u8
+        cb.last_rbp_store_zext = false
+    }
+}
+pub fn movss_rip_rodata(inout cb: CodeBuf, dst: u8, rodata_off: u32) needs Alloc { emit_sse_rip_rodata(inout cb, 0xF3u8, 0x10u8, dst, rodata_off) }
+
+pub fn movsd_xx(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc {
+    if dst == src { return }
+    emit_sse_xx(inout cb, 0xF2u8, 0x10u8, dst, src)
+}
+// Loads a scalar f64 from memory into dst. Upper lanes of dst are unspecified when forwarding from a prior RBP store.
+pub fn movsd_xm(inout cb: CodeBuf, dst: u8, base: u8, disp: i32) needs Alloc {
+    if cb.peephole_enabled and cb.last_rbp_store_valid and (base == RBP) and (disp == cb.last_rbp_store_disp) and (cb.last_rbp_store_width == 18u8) {
+        let sreg = cb.last_rbp_store_reg
+        if dst == sreg { return }
+        movaps_xx(inout cb, dst, sreg)
+        return
+    }
+    emit_sse_xm(inout cb, 0xF2u8, 0x10u8, dst, base, disp)
+}
+pub fn movsd_mx(inout cb: CodeBuf, base: u8, disp: i32, src: u8) needs Alloc {
+    emit_sse_xm(inout cb, 0xF2u8, 0x11u8, src, base, disp)
+    if cb.peephole_enabled and (base == RBP) {
+        cb.last_rbp_store_valid = true
+        cb.last_rbp_store_disp = disp
+        cb.last_rbp_store_reg = src
+        cb.last_rbp_store_width = 18u8
+        cb.last_rbp_store_zext = false
+    }
+}
+pub fn movsd_rip_rodata(inout cb: CodeBuf, dst: u8, rodata_off: u32) needs Alloc { emit_sse_rip_rodata(inout cb, 0xF2u8, 0x10u8, dst, rodata_off) }
+
+pub fn movd_xr(inout cb: CodeBuf, dst_xmm: u8, src_r32: u8) needs Alloc {
+    emit_u8(inout cb, 0x66u8)
+    emit_rex(inout cb, false, dst_xmm, 0u8, src_r32, false)
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0x6Eu8)
+    emit_modrm(inout cb, 3u8, dst_xmm, src_r32)
+}
+
+pub fn movd_rx(inout cb: CodeBuf, dst_r32: u8, src_xmm: u8) needs Alloc {
+    emit_u8(inout cb, 0x66u8)
+    emit_rex(inout cb, false, src_xmm, 0u8, dst_r32, false)
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0x7Eu8)
+    emit_modrm(inout cb, 3u8, src_xmm, dst_r32)
+}
+
+pub fn movq_xr(inout cb: CodeBuf, dst_xmm: u8, src_r64: u8) needs Alloc {
+    emit_u8(inout cb, 0x66u8)
+    emit_rex(inout cb, true, dst_xmm, 0u8, src_r64, false)
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0x6Eu8)
+    emit_modrm(inout cb, 3u8, dst_xmm, src_r64)
+}
+
+pub fn movq_rx(inout cb: CodeBuf, dst_r64: u8, src_xmm: u8) needs Alloc {
+    emit_u8(inout cb, 0x66u8)
+    emit_rex(inout cb, true, src_xmm, 0u8, dst_r64, false)
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0x7Eu8)
+    emit_modrm(inout cb, 3u8, src_xmm, dst_r64)
+}
+
+pub fn movq_xx(inout cb: CodeBuf, dst_xmm: u8, src_xmm: u8) needs Alloc {
+    emit_sse_xx(inout cb, 0xF3u8, 0x7Eu8, dst_xmm, src_xmm)
+}
+
+pub fn movdqu_xx(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc {
+    if dst == src { return }
+    emit_sse_xx(inout cb, 0xF3u8, 0x6Fu8, dst, src)
+}
+pub fn movdqu_xm(inout cb: CodeBuf, dst: u8, base: u8, disp: i32) needs Alloc { emit_sse_xm(inout cb, 0xF3u8, 0x6Fu8, dst, base, disp) }
+pub fn movdqu_mx(inout cb: CodeBuf, base: u8, disp: i32, src: u8) needs Alloc { emit_sse_xm(inout cb, 0xF3u8, 0x7Fu8, src, base, disp) }
+
+pub fn addss(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0xF3u8, 0x58u8, dst, src) }
+pub fn subss(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0xF3u8, 0x5Cu8, dst, src) }
+pub fn mulss(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0xF3u8, 0x59u8, dst, src) }
+pub fn divss(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0xF3u8, 0x5Eu8, dst, src) }
+pub fn sqrtss(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0xF3u8, 0x51u8, dst, src) }
+pub fn minss(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0xF3u8, 0x5Du8, dst, src) }
+pub fn maxss(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0xF3u8, 0x5Fu8, dst, src) }
+
+pub fn addss_xm(inout cb: CodeBuf, dst: u8, base: u8, disp: i32) needs Alloc { emit_sse_xm(inout cb, 0xF3u8, 0x58u8, dst, base, disp) }
+pub fn subss_xm(inout cb: CodeBuf, dst: u8, base: u8, disp: i32) needs Alloc { emit_sse_xm(inout cb, 0xF3u8, 0x5Cu8, dst, base, disp) }
+pub fn mulss_xm(inout cb: CodeBuf, dst: u8, base: u8, disp: i32) needs Alloc { emit_sse_xm(inout cb, 0xF3u8, 0x59u8, dst, base, disp) }
+pub fn divss_xm(inout cb: CodeBuf, dst: u8, base: u8, disp: i32) needs Alloc { emit_sse_xm(inout cb, 0xF3u8, 0x5Eu8, dst, base, disp) }
+pub fn addss_rip_rodata(inout cb: CodeBuf, dst: u8, rodata_off: u32) needs Alloc { emit_sse_rip_rodata(inout cb, 0xF3u8, 0x58u8, dst, rodata_off) }
+pub fn subss_rip_rodata(inout cb: CodeBuf, dst: u8, rodata_off: u32) needs Alloc { emit_sse_rip_rodata(inout cb, 0xF3u8, 0x5Cu8, dst, rodata_off) }
+pub fn mulss_rip_rodata(inout cb: CodeBuf, dst: u8, rodata_off: u32) needs Alloc { emit_sse_rip_rodata(inout cb, 0xF3u8, 0x59u8, dst, rodata_off) }
+pub fn divss_rip_rodata(inout cb: CodeBuf, dst: u8, rodata_off: u32) needs Alloc { emit_sse_rip_rodata(inout cb, 0xF3u8, 0x5Eu8, dst, rodata_off) }
+
+pub fn addsd(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0xF2u8, 0x58u8, dst, src) }
+pub fn subsd(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0xF2u8, 0x5Cu8, dst, src) }
+pub fn mulsd(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0xF2u8, 0x59u8, dst, src) }
+pub fn divsd(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0xF2u8, 0x5Eu8, dst, src) }
+pub fn sqrtsd(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0xF2u8, 0x51u8, dst, src) }
+pub fn minsd(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0xF2u8, 0x5Du8, dst, src) }
+pub fn maxsd(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0xF2u8, 0x5Fu8, dst, src) }
+
+pub fn addsd_xm(inout cb: CodeBuf, dst: u8, base: u8, disp: i32) needs Alloc { emit_sse_xm(inout cb, 0xF2u8, 0x58u8, dst, base, disp) }
+pub fn subsd_xm(inout cb: CodeBuf, dst: u8, base: u8, disp: i32) needs Alloc { emit_sse_xm(inout cb, 0xF2u8, 0x5Cu8, dst, base, disp) }
+pub fn mulsd_xm(inout cb: CodeBuf, dst: u8, base: u8, disp: i32) needs Alloc { emit_sse_xm(inout cb, 0xF2u8, 0x59u8, dst, base, disp) }
+pub fn divsd_xm(inout cb: CodeBuf, dst: u8, base: u8, disp: i32) needs Alloc { emit_sse_xm(inout cb, 0xF2u8, 0x5Eu8, dst, base, disp) }
+pub fn addsd_rip_rodata(inout cb: CodeBuf, dst: u8, rodata_off: u32) needs Alloc { emit_sse_rip_rodata(inout cb, 0xF2u8, 0x58u8, dst, rodata_off) }
+pub fn subsd_rip_rodata(inout cb: CodeBuf, dst: u8, rodata_off: u32) needs Alloc { emit_sse_rip_rodata(inout cb, 0xF2u8, 0x5Cu8, dst, rodata_off) }
+pub fn mulsd_rip_rodata(inout cb: CodeBuf, dst: u8, rodata_off: u32) needs Alloc { emit_sse_rip_rodata(inout cb, 0xF2u8, 0x59u8, dst, rodata_off) }
+pub fn divsd_rip_rodata(inout cb: CodeBuf, dst: u8, rodata_off: u32) needs Alloc { emit_sse_rip_rodata(inout cb, 0xF2u8, 0x5Eu8, dst, rodata_off) }
+
+pub fn ucomiss(inout cb: CodeBuf, lhs: u8, rhs: u8) needs Alloc { emit_sse_xx(inout cb, 0u8, 0x2Eu8, lhs, rhs) }
+pub fn ucomisd(inout cb: CodeBuf, lhs: u8, rhs: u8) needs Alloc { emit_sse_xx(inout cb, 0x66u8, 0x2Eu8, lhs, rhs) }
+pub fn ucomiss_xm(inout cb: CodeBuf, lhs: u8, base: u8, disp: i32) needs Alloc { emit_sse_xm(inout cb, 0u8, 0x2Eu8, lhs, base, disp) }
+pub fn ucomisd_xm(inout cb: CodeBuf, lhs: u8, base: u8, disp: i32) needs Alloc { emit_sse_xm(inout cb, 0x66u8, 0x2Eu8, lhs, base, disp) }
+pub fn ucomiss_rip_rodata(inout cb: CodeBuf, lhs: u8, rodata_off: u32) needs Alloc { emit_sse_rip_rodata(inout cb, 0u8, 0x2Eu8, lhs, rodata_off) }
+pub fn ucomisd_rip_rodata(inout cb: CodeBuf, lhs: u8, rodata_off: u32) needs Alloc { emit_sse_rip_rodata(inout cb, 0x66u8, 0x2Eu8, lhs, rodata_off) }
+pub fn andps_rip_rodata(inout cb: CodeBuf, dst: u8, rodata_off: u32) needs Alloc { emit_sse_rip_rodata(inout cb, 0u8, 0x54u8, dst, rodata_off) }
+pub fn andpd_rip_rodata(inout cb: CodeBuf, dst: u8, rodata_off: u32) needs Alloc { emit_sse_rip_rodata(inout cb, 0x66u8, 0x54u8, dst, rodata_off) }
+pub fn xorps_rip_rodata(inout cb: CodeBuf, dst: u8, rodata_off: u32) needs Alloc { emit_sse_rip_rodata(inout cb, 0u8, 0x57u8, dst, rodata_off) }
+pub fn xorpd_rip_rodata(inout cb: CodeBuf, dst: u8, rodata_off: u32) needs Alloc { emit_sse_rip_rodata(inout cb, 0x66u8, 0x57u8, dst, rodata_off) }
+
+pub fn cvtsi2ss_r64(inout cb: CodeBuf, dst_xmm: u8, src_r64: u8) needs Alloc {
+    emit_u8(inout cb, 0xF3u8)
+    emit_rex(inout cb, true, dst_xmm, 0u8, src_r64, false)
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0x2Au8)
+    emit_modrm(inout cb, 3u8, dst_xmm, src_r64)
+}
+
+pub fn cvtsi2sd_r64(inout cb: CodeBuf, dst_xmm: u8, src_r64: u8) needs Alloc {
+    emit_u8(inout cb, 0xF2u8)
+    emit_rex(inout cb, true, dst_xmm, 0u8, src_r64, false)
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0x2Au8)
+    emit_modrm(inout cb, 3u8, dst_xmm, src_r64)
+}
+
+pub fn cvttss2si_r64(inout cb: CodeBuf, dst_r64: u8, src_xmm: u8) needs Alloc {
+    emit_u8(inout cb, 0xF3u8)
+    emit_rex(inout cb, true, dst_r64, 0u8, src_xmm, false)
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0x2Cu8)
+    emit_modrm(inout cb, 3u8, dst_r64, src_xmm)
+}
+
+pub fn cvttsd2si_r64(inout cb: CodeBuf, dst_r64: u8, src_xmm: u8) needs Alloc {
+    emit_u8(inout cb, 0xF2u8)
+    emit_rex(inout cb, true, dst_r64, 0u8, src_xmm, false)
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0x2Cu8)
+    emit_modrm(inout cb, 3u8, dst_r64, src_xmm)
+}
+
+pub fn cvttss2si_r32(inout cb: CodeBuf, dst_r32: u8, src_xmm: u8) needs Alloc {
+    emit_u8(inout cb, 0xF3u8)
+    emit_rex(inout cb, false, dst_r32, 0u8, src_xmm, false)
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0x2Cu8)
+    emit_modrm(inout cb, 3u8, dst_r32, src_xmm)
+}
+
+pub fn cvttsd2si_r32(inout cb: CodeBuf, dst_r32: u8, src_xmm: u8) needs Alloc {
+    emit_u8(inout cb, 0xF2u8)
+    emit_rex(inout cb, false, dst_r32, 0u8, src_xmm, false)
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0x2Cu8)
+    emit_modrm(inout cb, 3u8, dst_r32, src_xmm)
+}
+
+pub fn cvtss2sd(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0xF3u8, 0x5Au8, dst, src) }
+pub fn cvtsd2ss(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0xF2u8, 0x5Au8, dst, src) }
+
+pub fn pxor(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0x66u8, 0xEFu8, dst, src) }
+pub fn xorps(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0u8, 0x57u8, dst, src) }
+pub fn xorpd(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0x66u8, 0x57u8, dst, src) }
+pub fn paddb(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0x66u8, 0xFCu8, dst, src) }
+pub fn psubb(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0x66u8, 0xF8u8, dst, src) }
+pub fn paddusb(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0x66u8, 0xDCu8, dst, src) }
+pub fn psubusb(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0x66u8, 0xD8u8, dst, src) }
+pub fn pmaxub(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0x66u8, 0xDEu8, dst, src) }
+pub fn pminub(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0x66u8, 0xDAu8, dst, src) }
+pub fn punpcklbw(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0x66u8, 0x60u8, dst, src) }
+pub fn punpcklwd(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0x66u8, 0x61u8, dst, src) }
+pub fn punpcklqdq(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0x66u8, 0x6Cu8, dst, src) }
+
+pub fn addps(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0u8, 0x58u8, dst, src) }
+pub fn subps(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0u8, 0x5Cu8, dst, src) }
+pub fn mulps(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0u8, 0x59u8, dst, src) }
+pub fn divps(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0u8, 0x5Eu8, dst, src) }
+pub fn addpd(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0x66u8, 0x58u8, dst, src) }
+pub fn subpd(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0x66u8, 0x5Cu8, dst, src) }
+pub fn mulpd(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0x66u8, 0x59u8, dst, src) }
+pub fn divpd(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0x66u8, 0x5Eu8, dst, src) }
+
+fn emit_sse_xm_sib(inout cb: CodeBuf, prefix: u8, opcode: u8, xmm_reg: u8, base: u8, idx: u8, scale: u8, disp: i32) needs Alloc {
+    if prefix != 0u8 {
+        emit_u8(inout cb, prefix)
+    }
+    emit_rex(inout cb, false, xmm_reg, idx, base, false)
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, opcode)
+    emit_mem_sib(inout cb, xmm_reg, base, idx, scale, disp)
+}
+
+pub fn movdqu_xm_sib(inout cb: CodeBuf, dst_xmm: u8, base: u8, idx: u8, scale: u8, disp: i32) needs Alloc {
+    emit_sse_xm_sib(inout cb, 0xF3u8, 0x6Fu8, dst_xmm, base, idx, scale, disp)
+}
+
+pub fn movdqu_mx_sib(inout cb: CodeBuf, base: u8, idx: u8, scale: u8, disp: i32, src_xmm: u8) needs Alloc {
+    emit_sse_xm_sib(inout cb, 0xF3u8, 0x7Fu8, src_xmm, base, idx, scale, disp)
+}
+
+pub fn movss_xm_sib(inout cb: CodeBuf, dst_xmm: u8, base: u8, idx: u8, scale: u8, disp: i32) needs Alloc {
+    emit_sse_xm_sib(inout cb, 0xF3u8, 0x10u8, dst_xmm, base, idx, scale, disp)
+}
+
+pub fn movss_mx_sib(inout cb: CodeBuf, base: u8, idx: u8, scale: u8, disp: i32, src_xmm: u8) needs Alloc {
+    emit_sse_xm_sib(inout cb, 0xF3u8, 0x11u8, src_xmm, base, idx, scale, disp)
+}
+
+pub fn movsd_xm_sib(inout cb: CodeBuf, dst_xmm: u8, base: u8, idx: u8, scale: u8, disp: i32) needs Alloc {
+    emit_sse_xm_sib(inout cb, 0xF2u8, 0x10u8, dst_xmm, base, idx, scale, disp)
+}
+
+pub fn movsd_mx_sib(inout cb: CodeBuf, base: u8, idx: u8, scale: u8, disp: i32, src_xmm: u8) needs Alloc {
+    emit_sse_xm_sib(inout cb, 0xF2u8, 0x11u8, src_xmm, base, idx, scale, disp)
+}
+
+pub fn pshufd(inout cb: CodeBuf, dst: u8, src: u8, imm: u8) needs Alloc {
+    emit_sse_xx(inout cb, 0x66u8, 0x70u8, dst, src)
+    emit_u8(inout cb, imm)
+}
+
+pub fn paddw(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0x66u8, 0xFDu8, dst, src) }
+pub fn paddd(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0x66u8, 0xFEu8, dst, src) }
+pub fn paddq(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0x66u8, 0xD4u8, dst, src) }
+pub fn psubw(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0x66u8, 0xF9u8, dst, src) }
+pub fn psubd(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0x66u8, 0xFAu8, dst, src) }
+pub fn psubq(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0x66u8, 0xFBu8, dst, src) }
+pub fn pand(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0x66u8, 0xDBu8, dst, src) }
+pub fn por(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0x66u8, 0xEBu8, dst, src) }
+pub fn psadbw(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0x66u8, 0xF6u8, dst, src) }
+pub fn unpcklps(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0u8, 0x14u8, dst, src) }
+pub fn unpcklpd(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0x66u8, 0x14u8, dst, src) }
+pub fn movlhps(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0u8, 0x16u8, dst, src) }
+
+pub fn pinsrw(inout cb: CodeBuf, dst_xmm: u8, src_r32: u8, imm: u8) needs Alloc {
+    emit_u8(inout cb, 0x66u8)
+    emit_rex(inout cb, false, dst_xmm, 0u8, src_r32, false)
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0xC4u8)
+    emit_modrm(inout cb, 3u8, dst_xmm, src_r32)
+    emit_u8(inout cb, imm)
+}
+
+pub fn shufps(inout cb: CodeBuf, dst: u8, src: u8, imm: u8) needs Alloc {
+    emit_sse_xx(inout cb, 0u8, 0xC6u8, dst, src)
+    emit_u8(inout cb, imm)
+}
+
+pub fn psrldq(inout cb: CodeBuf, dst: u8, imm: u8) needs Alloc {
+    emit_u8(inout cb, 0x66u8)
+    emit_rex(inout cb, false, 0u8, 0u8, dst, false)
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0x73u8)
+    emit_modrm(inout cb, 3u8, 3u8, dst)
+    emit_u8(inout cb, imm)
+}
+
+pub fn addss_xm_sib(inout cb: CodeBuf, dst: u8, base: u8, idx: u8, scale: u8, disp: i32) needs Alloc {
+    emit_sse_xm_sib(inout cb, 0xF3u8, 0x58u8, dst, base, idx, scale, disp)
+}
+pub fn subss_xm_sib(inout cb: CodeBuf, dst: u8, base: u8, idx: u8, scale: u8, disp: i32) needs Alloc {
+    emit_sse_xm_sib(inout cb, 0xF3u8, 0x5Cu8, dst, base, idx, scale, disp)
+}
+pub fn mulss_xm_sib(inout cb: CodeBuf, dst: u8, base: u8, idx: u8, scale: u8, disp: i32) needs Alloc {
+    emit_sse_xm_sib(inout cb, 0xF3u8, 0x59u8, dst, base, idx, scale, disp)
+}
+pub fn divss_xm_sib(inout cb: CodeBuf, dst: u8, base: u8, idx: u8, scale: u8, disp: i32) needs Alloc {
+    emit_sse_xm_sib(inout cb, 0xF3u8, 0x5Eu8, dst, base, idx, scale, disp)
+}
+pub fn addsd_xm_sib(inout cb: CodeBuf, dst: u8, base: u8, idx: u8, scale: u8, disp: i32) needs Alloc {
+    emit_sse_xm_sib(inout cb, 0xF2u8, 0x58u8, dst, base, idx, scale, disp)
+}
+pub fn subsd_xm_sib(inout cb: CodeBuf, dst: u8, base: u8, idx: u8, scale: u8, disp: i32) needs Alloc {
+    emit_sse_xm_sib(inout cb, 0xF2u8, 0x5Cu8, dst, base, idx, scale, disp)
+}
+pub fn mulsd_xm_sib(inout cb: CodeBuf, dst: u8, base: u8, idx: u8, scale: u8, disp: i32) needs Alloc {
+    emit_sse_xm_sib(inout cb, 0xF2u8, 0x59u8, dst, base, idx, scale, disp)
+}
+pub fn divsd_xm_sib(inout cb: CodeBuf, dst: u8, base: u8, idx: u8, scale: u8, disp: i32) needs Alloc {
+    emit_sse_xm_sib(inout cb, 0xF2u8, 0x5Eu8, dst, base, idx, scale, disp)
+}
+pub fn movups_xm_sib(inout cb: CodeBuf, dst_xmm: u8, base: u8, idx: u8, scale: u8, disp: i32) needs Alloc {
+    emit_sse_xm_sib(inout cb, 0u8, 0x10u8, dst_xmm, base, idx, scale, disp)
+}
+pub fn movups_mx_sib(inout cb: CodeBuf, base: u8, idx: u8, scale: u8, disp: i32, src_xmm: u8) needs Alloc {
+    emit_sse_xm_sib(inout cb, 0u8, 0x11u8, src_xmm, base, idx, scale, disp)
+}
+pub fn movupd_xm_sib(inout cb: CodeBuf, dst_xmm: u8, base: u8, idx: u8, scale: u8, disp: i32) needs Alloc {
+    emit_sse_xm_sib(inout cb, 0x66u8, 0x10u8, dst_xmm, base, idx, scale, disp)
+}
+pub fn movupd_mx_sib(inout cb: CodeBuf, base: u8, idx: u8, scale: u8, disp: i32, src_xmm: u8) needs Alloc {
+    emit_sse_xm_sib(inout cb, 0x66u8, 0x11u8, src_xmm, base, idx, scale, disp)
+}
+
+pub fn movups_xm(inout cb: CodeBuf, dst: u8, base: u8, disp: i32) needs Alloc { emit_sse_xm(inout cb, 0u8, 0x10u8, dst, base, disp) }
+pub fn movups_mx(inout cb: CodeBuf, base: u8, disp: i32, src: u8) needs Alloc { emit_sse_xm(inout cb, 0u8, 0x11u8, src, base, disp) }
+pub fn movupd_xm(inout cb: CodeBuf, dst: u8, base: u8, disp: i32) needs Alloc { emit_sse_xm(inout cb, 0x66u8, 0x10u8, dst, base, disp) }
+pub fn movupd_mx(inout cb: CodeBuf, base: u8, disp: i32, src: u8) needs Alloc { emit_sse_xm(inout cb, 0x66u8, 0x11u8, src, base, disp) }
+pub fn movq_xm(inout cb: CodeBuf, dst: u8, base: u8, disp: i32) needs Alloc { emit_sse_xm(inout cb, 0xF3u8, 0x7Eu8, dst, base, disp) }
+pub fn movq_mx(inout cb: CodeBuf, base: u8, disp: i32, src: u8) needs Alloc { emit_sse_xm(inout cb, 0x66u8, 0xD6u8, src, base, disp) }
+
+pub fn minps(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0u8, 0x5Du8, dst, src) }
+pub fn maxps(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0u8, 0x5Fu8, dst, src) }
+pub fn sqrtps(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0u8, 0x51u8, dst, src) }
+pub fn minpd(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0x66u8, 0x5Du8, dst, src) }
+pub fn maxpd(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0x66u8, 0x5Fu8, dst, src) }
+pub fn sqrtpd(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0x66u8, 0x51u8, dst, src) }
+pub fn andps(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0u8, 0x54u8, dst, src) }
+pub fn andnps(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0u8, 0x55u8, dst, src) }
+pub fn orps(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0u8, 0x56u8, dst, src) }
+pub fn andpd(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0x66u8, 0x54u8, dst, src) }
+pub fn andnpd(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0x66u8, 0x55u8, dst, src) }
+pub fn orpd(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0x66u8, 0x56u8, dst, src) }
+pub fn pandn(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0x66u8, 0xDFu8, dst, src) }
+pub fn unpckhpd(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0x66u8, 0x15u8, dst, src) }
+pub fn punpckldq(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0x66u8, 0x62u8, dst, src) }
+
+pub fn cmpps(inout cb: CodeBuf, dst: u8, src: u8, imm: u8) needs Alloc {
+    emit_sse_xx(inout cb, 0u8, 0xC2u8, dst, src)
+    emit_u8(inout cb, imm)
+}
+pub fn cmppd(inout cb: CodeBuf, dst: u8, src: u8, imm: u8) needs Alloc {
+    emit_sse_xx(inout cb, 0x66u8, 0xC2u8, dst, src)
+    emit_u8(inout cb, imm)
+}
+pub fn pcmpeqb(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0x66u8, 0x74u8, dst, src) }
+pub fn pcmpeqw(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0x66u8, 0x75u8, dst, src) }
+pub fn pcmpeqd(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0x66u8, 0x76u8, dst, src) }
+pub fn pcmpgtb(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0x66u8, 0x64u8, dst, src) }
+pub fn pcmpgtw(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0x66u8, 0x65u8, dst, src) }
+pub fn pcmpgtd(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0x66u8, 0x66u8, dst, src) }
+pub fn paddsb(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0x66u8, 0xECu8, dst, src) }
+pub fn psubsb(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0x66u8, 0xE8u8, dst, src) }
+pub fn paddusw(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0x66u8, 0xDDu8, dst, src) }
+pub fn psubusw(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0x66u8, 0xD9u8, dst, src) }
+pub fn paddsw(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0x66u8, 0xEDu8, dst, src) }
+pub fn psubsw(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0x66u8, 0xE9u8, dst, src) }
+pub fn pmullw(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0x66u8, 0xD5u8, dst, src) }
+pub fn pmuludq(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0x66u8, 0xF4u8, dst, src) }
+
+fn emit_sse_shift_imm(inout cb: CodeBuf, opcode: u8, reg_ext: u8, dst: u8, imm: u8) needs Alloc {
+    emit_u8(inout cb, 0x66u8)
+    emit_rex(inout cb, false, 0u8, 0u8, dst, false)
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, opcode)
+    emit_modrm(inout cb, 3u8, reg_ext, dst)
+    emit_u8(inout cb, imm)
+}
+pub fn psllw_i(inout cb: CodeBuf, dst: u8, imm: u8) needs Alloc { emit_sse_shift_imm(inout cb, 0x71u8, 6u8, dst, imm) }
+pub fn psrlw_i(inout cb: CodeBuf, dst: u8, imm: u8) needs Alloc { emit_sse_shift_imm(inout cb, 0x71u8, 2u8, dst, imm) }
+pub fn pslld_i(inout cb: CodeBuf, dst: u8, imm: u8) needs Alloc { emit_sse_shift_imm(inout cb, 0x72u8, 6u8, dst, imm) }
+pub fn psrld_i(inout cb: CodeBuf, dst: u8, imm: u8) needs Alloc { emit_sse_shift_imm(inout cb, 0x72u8, 2u8, dst, imm) }
+pub fn psrad_i(inout cb: CodeBuf, dst: u8, imm: u8) needs Alloc { emit_sse_shift_imm(inout cb, 0x72u8, 4u8, dst, imm) }
+pub fn psllq_i(inout cb: CodeBuf, dst: u8, imm: u8) needs Alloc { emit_sse_shift_imm(inout cb, 0x73u8, 6u8, dst, imm) }
+pub fn psrlq_i(inout cb: CodeBuf, dst: u8, imm: u8) needs Alloc { emit_sse_shift_imm(inout cb, 0x73u8, 2u8, dst, imm) }
+
+pub fn pmovmskb(inout cb: CodeBuf, dst_r32: u8, src_xmm: u8) needs Alloc {
+    emit_sse_xx(inout cb, 0x66u8, 0xD7u8, dst_r32, src_xmm)
+}
+pub fn movmskps(inout cb: CodeBuf, dst_r32: u8, src_xmm: u8) needs Alloc {
+    emit_sse_xx(inout cb, 0u8, 0x50u8, dst_r32, src_xmm)
+}
+pub fn movmskpd(inout cb: CodeBuf, dst_r32: u8, src_xmm: u8) needs Alloc {
+    emit_sse_xx(inout cb, 0x66u8, 0x50u8, dst_r32, src_xmm)
+}
+
+// ============================================================================
+// VEX 256-bit AVX2 and FMA Instructions
+// ============================================================================
+
+const VEX_MAP_0F: u8 = 1u8
+const VEX_MAP_0F38: u8 = 2u8
+const VEX_MAP_0F3A: u8 = 3u8
+
+const VEX_PP_NONE: u8 = 0u8
+const VEX_PP_66: u8 = 1u8
+const VEX_PP_F3: u8 = 2u8
+const VEX_PP_F2: u8 = 3u8
+
+// Emits a 2-byte (C5) or 3-byte (C4) VEX prefix with inverted R/X/B and vvvv fields.
+fn emit_vex(
+    inout cb: CodeBuf,
+    mmmmm: u8,
+    pp: u8,
+    w: bool,
+    l256: bool,
+    reg: u8,
+    vvvv: u8,
+    idx: u8,
+    rm: u8,
+) needs Alloc {
+    let r_inv: u8 = if (reg & 8u8) == 0u8 { 1u8 } else { 0u8 }
+    let x_inv: u8 = if (idx & 8u8) == 0u8 { 1u8 } else { 0u8 }
+    let b_inv: u8 = if (rm & 8u8) == 0u8 { 1u8 } else { 0u8 }
+    let v_inv: u8 = (vvvv ^ 0x0Fu8) & 0x0Fu8
+    let l_bit: u8 = if l256 { 1u8 } else { 0u8 }
+    let w_bit: u8 = if w { 1u8 } else { 0u8 }
+    if (mmmmm == VEX_MAP_0F) and (!w) and (x_inv == 1u8) and (b_inv == 1u8) {
+        emit_u8(inout cb, 0xC5u8)
+        let b1 = (r_inv << 7u8) | (v_inv << 3u8) | (l_bit << 2u8) | (pp & 3u8)
+        emit_u8(inout cb, b1)
+    } else {
+        emit_u8(inout cb, 0xC4u8)
+        let b1 = (r_inv << 7u8) | (x_inv << 6u8) | (b_inv << 5u8) | (mmmmm & 0x1Fu8)
+        let b2 = (w_bit << 7u8) | (v_inv << 3u8) | (l_bit << 2u8) | (pp & 3u8)
+        emit_u8(inout cb, b1)
+        emit_u8(inout cb, b2)
+    }
+}
+
+fn emit_vex128_rrr(inout cb: CodeBuf, mmmmm: u8, pp: u8, w: bool, opcode: u8, dst: u8, src1: u8, src2: u8) needs Alloc {
+    emit_vex(inout cb, mmmmm, pp, w, false, dst, src1, 0u8, src2)
+    emit_u8(inout cb, opcode)
+    emit_modrm(inout cb, 3u8, dst, src2)
+}
+
+fn emit_vex256_rrr(inout cb: CodeBuf, mmmmm: u8, pp: u8, w: bool, opcode: u8, dst: u8, src1: u8, src2: u8) needs Alloc {
+    emit_vex(inout cb, mmmmm, pp, w, true, dst, src1, 0u8, src2)
+    emit_u8(inout cb, opcode)
+    emit_modrm(inout cb, 3u8, dst, src2)
+}
+
+fn emit_vex256_rm(inout cb: CodeBuf, mmmmm: u8, pp: u8, opcode: u8, reg_field: u8, base: u8, disp: i32) needs Alloc {
+    emit_vex(inout cb, mmmmm, pp, false, true, reg_field, 0u8, 0u8, base)
+    emit_u8(inout cb, opcode)
+    emit_mem_disp(inout cb, reg_field, base, disp)
+}
+
+fn emit_vex256_rm_sib(
+    inout cb: CodeBuf,
+    mmmmm: u8,
+    pp: u8,
+    opcode: u8,
+    reg_field: u8,
+    base: u8,
+    idx: u8,
+    scale: u8,
+    disp: i32,
+) needs Alloc {
+    emit_vex(inout cb, mmmmm, pp, false, true, reg_field, 0u8, idx, base)
+    emit_u8(inout cb, opcode)
+    emit_mem_sib(inout cb, reg_field, base, idx, scale, disp)
+}
+
+pub fn vmovdqu_yy(inout cb: CodeBuf, dst_ymm: u8, src_ymm: u8) needs Alloc {
+    emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_F3, false, 0x6Fu8, dst_ymm, 0u8, src_ymm)
+}
+
+pub fn vmovdqu_ym(inout cb: CodeBuf, dst_ymm: u8, base: u8, disp: i32) needs Alloc {
+    emit_vex256_rm(inout cb, VEX_MAP_0F, VEX_PP_F3, 0x6Fu8, dst_ymm, base, disp)
+}
+
+pub fn vmovdqu_my(inout cb: CodeBuf, base: u8, disp: i32, src_ymm: u8) needs Alloc {
+    emit_vex256_rm(inout cb, VEX_MAP_0F, VEX_PP_F3, 0x7Fu8, src_ymm, base, disp)
+}
+
+pub fn vmovdqu_ym_sib(inout cb: CodeBuf, dst_ymm: u8, base: u8, idx: u8, scale: u8, disp: i32) needs Alloc {
+    emit_vex256_rm_sib(inout cb, VEX_MAP_0F, VEX_PP_F3, 0x6Fu8, dst_ymm, base, idx, scale, disp)
+}
+
+pub fn vmovdqu_my_sib(inout cb: CodeBuf, base: u8, idx: u8, scale: u8, disp: i32, src_ymm: u8) needs Alloc {
+    emit_vex256_rm_sib(inout cb, VEX_MAP_0F, VEX_PP_F3, 0x7Fu8, src_ymm, base, idx, scale, disp)
+}
+
+pub fn vmovups_ym(inout cb: CodeBuf, dst_ymm: u8, base: u8, disp: i32) needs Alloc {
+    emit_vex256_rm(inout cb, VEX_MAP_0F, VEX_PP_NONE, 0x10u8, dst_ymm, base, disp)
+}
+
+pub fn vmovups_my(inout cb: CodeBuf, base: u8, disp: i32, src_ymm: u8) needs Alloc {
+    emit_vex256_rm(inout cb, VEX_MAP_0F, VEX_PP_NONE, 0x11u8, src_ymm, base, disp)
+}
+
+pub fn vmovups_ym_sib(inout cb: CodeBuf, dst_ymm: u8, base: u8, idx: u8, scale: u8, disp: i32) needs Alloc {
+    emit_vex256_rm_sib(inout cb, VEX_MAP_0F, VEX_PP_NONE, 0x10u8, dst_ymm, base, idx, scale, disp)
+}
+
+pub fn vmovups_my_sib(inout cb: CodeBuf, base: u8, idx: u8, scale: u8, disp: i32, src_ymm: u8) needs Alloc {
+    emit_vex256_rm_sib(inout cb, VEX_MAP_0F, VEX_PP_NONE, 0x11u8, src_ymm, base, idx, scale, disp)
+}
+
+pub fn vmovupd_ym(inout cb: CodeBuf, dst_ymm: u8, base: u8, disp: i32) needs Alloc {
+    emit_vex256_rm(inout cb, VEX_MAP_0F, VEX_PP_66, 0x10u8, dst_ymm, base, disp)
+}
+
+pub fn vmovupd_my(inout cb: CodeBuf, base: u8, disp: i32, src_ymm: u8) needs Alloc {
+    emit_vex256_rm(inout cb, VEX_MAP_0F, VEX_PP_66, 0x11u8, src_ymm, base, disp)
+}
+
+pub fn vmovupd_ym_sib(inout cb: CodeBuf, dst_ymm: u8, base: u8, idx: u8, scale: u8, disp: i32) needs Alloc {
+    emit_vex256_rm_sib(inout cb, VEX_MAP_0F, VEX_PP_66, 0x10u8, dst_ymm, base, idx, scale, disp)
+}
+
+pub fn vmovupd_my_sib(inout cb: CodeBuf, base: u8, idx: u8, scale: u8, disp: i32, src_ymm: u8) needs Alloc {
+    emit_vex256_rm_sib(inout cb, VEX_MAP_0F, VEX_PP_66, 0x11u8, src_ymm, base, idx, scale, disp)
+}
+
+pub fn vpaddb(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_66, false, 0xFCu8, dst, src1, src2) }
+pub fn vpaddw(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_66, false, 0xFDu8, dst, src1, src2) }
+pub fn vpaddd(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_66, false, 0xFEu8, dst, src1, src2) }
+pub fn vpaddq(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_66, false, 0xD4u8, dst, src1, src2) }
+pub fn vpsubb(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_66, false, 0xF8u8, dst, src1, src2) }
+pub fn vpsubw(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_66, false, 0xF9u8, dst, src1, src2) }
+pub fn vpsubd(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_66, false, 0xFAu8, dst, src1, src2) }
+pub fn vpsubq(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_66, false, 0xFBu8, dst, src1, src2) }
+pub fn vpaddusb(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_66, false, 0xDCu8, dst, src1, src2) }
+pub fn vpsubusb(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_66, false, 0xD8u8, dst, src1, src2) }
+pub fn vpsadbw(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_66, false, 0xF6u8, dst, src1, src2) }
+pub fn vpmulld(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F38, VEX_PP_66, false, 0x40u8, dst, src1, src2) }
+pub fn vpand(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_66, false, 0xDBu8, dst, src1, src2) }
+pub fn vpor(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_66, false, 0xEBu8, dst, src1, src2) }
+pub fn vpxor(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_66, false, 0xEFu8, dst, src1, src2) }
+
+pub fn vaddps(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_NONE, false, 0x58u8, dst, src1, src2) }
+pub fn vsubps(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_NONE, false, 0x5Cu8, dst, src1, src2) }
+pub fn vmulps(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_NONE, false, 0x59u8, dst, src1, src2) }
+pub fn vaddpd(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_66, false, 0x58u8, dst, src1, src2) }
+pub fn vsubpd(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_66, false, 0x5Cu8, dst, src1, src2) }
+pub fn vmulpd(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_66, false, 0x59u8, dst, src1, src2) }
+pub fn vfmadd231ps(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F38, VEX_PP_66, false, 0xB8u8, dst, src1, src2) }
+pub fn vfmadd231pd(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F38, VEX_PP_66, true, 0xB8u8, dst, src1, src2) }
+
+pub fn vpbroadcastb(inout cb: CodeBuf, dst_ymm: u8, src_xmm: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F38, VEX_PP_66, false, 0x78u8, dst_ymm, 0u8, src_xmm) }
+pub fn vpbroadcastw(inout cb: CodeBuf, dst_ymm: u8, src_xmm: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F38, VEX_PP_66, false, 0x79u8, dst_ymm, 0u8, src_xmm) }
+pub fn vpbroadcastd(inout cb: CodeBuf, dst_ymm: u8, src_xmm: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F38, VEX_PP_66, false, 0x58u8, dst_ymm, 0u8, src_xmm) }
+pub fn vpbroadcastq(inout cb: CodeBuf, dst_ymm: u8, src_xmm: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F38, VEX_PP_66, false, 0x59u8, dst_ymm, 0u8, src_xmm) }
+pub fn vbroadcastss(inout cb: CodeBuf, dst_ymm: u8, src_xmm: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F38, VEX_PP_66, false, 0x18u8, dst_ymm, 0u8, src_xmm) }
+pub fn vbroadcastsd(inout cb: CodeBuf, dst_ymm: u8, src_xmm: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F38, VEX_PP_66, false, 0x19u8, dst_ymm, 0u8, src_xmm) }
+
+pub fn vextracti128(inout cb: CodeBuf, dst_xmm: u8, src_ymm: u8, imm: u8) needs Alloc {
+    emit_vex(inout cb, VEX_MAP_0F3A, VEX_PP_66, false, true, src_ymm, 0u8, 0u8, dst_xmm)
+    emit_u8(inout cb, 0x39u8)
+    emit_modrm(inout cb, 3u8, src_ymm, dst_xmm)
+    emit_u8(inout cb, imm)
+}
+
+pub fn vextractf128(inout cb: CodeBuf, dst_xmm: u8, src_ymm: u8, imm: u8) needs Alloc {
+    emit_vex(inout cb, VEX_MAP_0F3A, VEX_PP_66, false, true, src_ymm, 0u8, 0u8, dst_xmm)
+    emit_u8(inout cb, 0x19u8)
+    emit_modrm(inout cb, 3u8, src_ymm, dst_xmm)
+    emit_u8(inout cb, imm)
+}
+
+pub fn vfmadd231ss(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc {
+    emit_vex128_rrr(inout cb, VEX_MAP_0F38, VEX_PP_66, false, 0xB9u8, dst, src1, src2)
+}
+pub fn vfmadd231sd(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc {
+    emit_vex128_rrr(inout cb, VEX_MAP_0F38, VEX_PP_66, true, 0xB9u8, dst, src1, src2)
+}
+pub fn vfmadd231ps_128(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc {
+    emit_vex128_rrr(inout cb, VEX_MAP_0F38, VEX_PP_66, false, 0xB8u8, dst, src1, src2)
+}
+pub fn vfmadd231pd_128(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc {
+    emit_vex128_rrr(inout cb, VEX_MAP_0F38, VEX_PP_66, true, 0xB8u8, dst, src1, src2)
+}
+
+pub fn vinserti128(inout cb: CodeBuf, dst_ymm: u8, src1_ymm: u8, src2_xmm: u8, imm: u8) needs Alloc {
+    emit_vex256_rrr(inout cb, VEX_MAP_0F3A, VEX_PP_66, false, 0x38u8, dst_ymm, src1_ymm, src2_xmm)
+    emit_u8(inout cb, imm)
+}
+pub fn vpermq(inout cb: CodeBuf, dst_ymm: u8, src_ymm: u8, imm: u8) needs Alloc {
+    emit_vex256_rrr(inout cb, VEX_MAP_0F3A, VEX_PP_66, true, 0x00u8, dst_ymm, 0u8, src_ymm)
+    emit_u8(inout cb, imm)
+}
+pub fn vsqrtps(inout cb: CodeBuf, dst_ymm: u8, src_ymm: u8) needs Alloc {
+    emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_NONE, false, 0x51u8, dst_ymm, 0u8, src_ymm)
+}
+pub fn vsqrtpd(inout cb: CodeBuf, dst_ymm: u8, src_ymm: u8) needs Alloc {
+    emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_66, false, 0x51u8, dst_ymm, 0u8, src_ymm)
+}
+
+pub fn vdivps(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_NONE, false, 0x5Eu8, dst, src1, src2) }
+pub fn vdivpd(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_66, false, 0x5Eu8, dst, src1, src2) }
+pub fn vminps(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_NONE, false, 0x5Du8, dst, src1, src2) }
+pub fn vmaxps(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_NONE, false, 0x5Fu8, dst, src1, src2) }
+pub fn vminpd(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_66, false, 0x5Du8, dst, src1, src2) }
+pub fn vmaxpd(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_66, false, 0x5Fu8, dst, src1, src2) }
+pub fn vandps(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_NONE, false, 0x54u8, dst, src1, src2) }
+pub fn vandnps(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_NONE, false, 0x55u8, dst, src1, src2) }
+pub fn vorps(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_NONE, false, 0x56u8, dst, src1, src2) }
+pub fn vxorps(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_NONE, false, 0x57u8, dst, src1, src2) }
+pub fn vandpd(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_66, false, 0x54u8, dst, src1, src2) }
+pub fn vandnpd(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_66, false, 0x55u8, dst, src1, src2) }
+pub fn vorpd(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_66, false, 0x56u8, dst, src1, src2) }
+pub fn vxorpd(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_66, false, 0x57u8, dst, src1, src2) }
+pub fn vcmpps(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8, imm: u8) needs Alloc {
+    emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_NONE, false, 0xC2u8, dst, src1, src2)
+    emit_u8(inout cb, imm)
+}
+pub fn vcmppd(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8, imm: u8) needs Alloc {
+    emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_66, false, 0xC2u8, dst, src1, src2)
+    emit_u8(inout cb, imm)
+}
+pub fn vpandn(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_66, false, 0xDFu8, dst, src1, src2) }
+pub fn vpcmpeqb(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_66, false, 0x74u8, dst, src1, src2) }
+pub fn vpcmpeqw(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_66, false, 0x75u8, dst, src1, src2) }
+pub fn vpcmpeqd(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_66, false, 0x76u8, dst, src1, src2) }
+pub fn vpcmpeqq(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F38, VEX_PP_66, false, 0x29u8, dst, src1, src2) }
+pub fn vpcmpgtd(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_66, false, 0x66u8, dst, src1, src2) }
+pub fn vpcmpgtq(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F38, VEX_PP_66, false, 0x37u8, dst, src1, src2) }
+pub fn vpaddsb(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_66, false, 0xECu8, dst, src1, src2) }
+pub fn vpsubsb(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_66, false, 0xE8u8, dst, src1, src2) }
+pub fn vpaddsw(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_66, false, 0xEDu8, dst, src1, src2) }
+pub fn vpsubsw(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_66, false, 0xE9u8, dst, src1, src2) }
+pub fn vpaddusw(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_66, false, 0xDDu8, dst, src1, src2) }
+pub fn vpsubusw(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_66, false, 0xD9u8, dst, src1, src2) }
+pub fn vpmullw(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_66, false, 0xD5u8, dst, src1, src2) }
+pub fn vpminsb(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F38, VEX_PP_66, false, 0x38u8, dst, src1, src2) }
+pub fn vpmaxsb(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F38, VEX_PP_66, false, 0x3Cu8, dst, src1, src2) }
+pub fn vpminub(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_66, false, 0xDAu8, dst, src1, src2) }
+pub fn vpmaxub(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_66, false, 0xDEu8, dst, src1, src2) }
+pub fn vpminsw(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_66, false, 0xEAu8, dst, src1, src2) }
+pub fn vpmaxsw(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F, VEX_PP_66, false, 0xEEu8, dst, src1, src2) }
+pub fn vpminuw(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F38, VEX_PP_66, false, 0x3Au8, dst, src1, src2) }
+pub fn vpmaxuw(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F38, VEX_PP_66, false, 0x3Eu8, dst, src1, src2) }
+pub fn vpminsd(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F38, VEX_PP_66, false, 0x39u8, dst, src1, src2) }
+pub fn vpmaxsd(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F38, VEX_PP_66, false, 0x3Du8, dst, src1, src2) }
+pub fn vpminud(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F38, VEX_PP_66, false, 0x3Bu8, dst, src1, src2) }
+pub fn vpmaxud(inout cb: CodeBuf, dst: u8, src1: u8, src2: u8) needs Alloc { emit_vex256_rrr(inout cb, VEX_MAP_0F38, VEX_PP_66, false, 0x3Fu8, dst, src1, src2) }
+
+fn emit_vex256_shift_imm(inout cb: CodeBuf, opcode: u8, reg_ext: u8, dst: u8, src: u8, imm: u8) needs Alloc {
+    emit_vex(inout cb, VEX_MAP_0F, VEX_PP_66, false, true, 0u8, dst, 0u8, src)
+    emit_u8(inout cb, opcode)
+    emit_modrm(inout cb, 3u8, reg_ext, src)
+    emit_u8(inout cb, imm)
+}
+pub fn vpsllw_i(inout cb: CodeBuf, dst: u8, src: u8, imm: u8) needs Alloc { emit_vex256_shift_imm(inout cb, 0x71u8, 6u8, dst, src, imm) }
+pub fn vpsrlw_i(inout cb: CodeBuf, dst: u8, src: u8, imm: u8) needs Alloc { emit_vex256_shift_imm(inout cb, 0x71u8, 2u8, dst, src, imm) }
+pub fn vpslld_i(inout cb: CodeBuf, dst: u8, src: u8, imm: u8) needs Alloc { emit_vex256_shift_imm(inout cb, 0x72u8, 6u8, dst, src, imm) }
+pub fn vpsrld_i(inout cb: CodeBuf, dst: u8, src: u8, imm: u8) needs Alloc { emit_vex256_shift_imm(inout cb, 0x72u8, 2u8, dst, src, imm) }
+pub fn vpsrad_i(inout cb: CodeBuf, dst: u8, src: u8, imm: u8) needs Alloc { emit_vex256_shift_imm(inout cb, 0x72u8, 4u8, dst, src, imm) }
+pub fn vpsllq_i(inout cb: CodeBuf, dst: u8, src: u8, imm: u8) needs Alloc { emit_vex256_shift_imm(inout cb, 0x73u8, 6u8, dst, src, imm) }
+pub fn vpsrlq_i(inout cb: CodeBuf, dst: u8, src: u8, imm: u8) needs Alloc { emit_vex256_shift_imm(inout cb, 0x73u8, 2u8, dst, src, imm) }
+
+pub fn vmovmskps(inout cb: CodeBuf, dst_r32: u8, src_ymm: u8) needs Alloc {
+    emit_vex(inout cb, VEX_MAP_0F, VEX_PP_NONE, false, true, dst_r32, 0u8, 0u8, src_ymm)
+    emit_u8(inout cb, 0x50u8)
+    emit_modrm(inout cb, 3u8, dst_r32, src_ymm)
+}
+pub fn vmovmskpd(inout cb: CodeBuf, dst_r32: u8, src_ymm: u8) needs Alloc {
+    emit_vex(inout cb, VEX_MAP_0F, VEX_PP_66, false, true, dst_r32, 0u8, 0u8, src_ymm)
+    emit_u8(inout cb, 0x50u8)
+    emit_modrm(inout cb, 3u8, dst_r32, src_ymm)
+}
+pub fn vpmovmskb(inout cb: CodeBuf, dst_r32: u8, src_ymm: u8) needs Alloc {
+    emit_vex(inout cb, VEX_MAP_0F, VEX_PP_66, false, true, dst_r32, 0u8, 0u8, src_ymm)
+    emit_u8(inout cb, 0xD7u8)
+    emit_modrm(inout cb, 3u8, dst_r32, src_ymm)
+}
+
+test "x86_64 encoder emits exact GP, branch, RIP-relative, and SSE2 bytes" {
+    var cb = new_buf()
+    // push rbp; mov rbp, rsp; ret => 55 48 89 E5 C3
+    push_r(inout cb, RBP)
+    mov_rr64(inout cb, RBP, RSP)
+    ret(inout cb)
+    assert(Vec.len(cb.bytes) == 5usize)
+    assert(cb.bytes[0usize] == 0x55u8)
+    assert(cb.bytes[1usize] == 0x48u8)
+    assert(cb.bytes[2usize] == 0x89u8)
+    assert(cb.bytes[3usize] == 0xE5u8)
+    assert(cb.bytes[4usize] == 0xC3u8)
+
+    // Verify REX + SIB for [rsp + 0] and [rbp + 0] disp8 encoding.
+    var m = new_buf()
+    mov_rm64(inout m, R8, RSP, 0)
+    // 4C 8B 04 24
+    assert(Vec.len(m.bytes) == 4usize)
+    assert(m.bytes[0usize] == 0x4Cu8)
+    assert(m.bytes[1usize] == 0x8Bu8)
+    assert(m.bytes[2usize] == 0x04u8)
+    assert(m.bytes[3usize] == 0x24u8)
+
+    var b = new_buf()
+    mov_rm64(inout b, RAX, RBP, 0)
+    // 48 8B 45 00
+    assert(Vec.len(b.bytes) == 4usize)
+    assert(b.bytes[0usize] == 0x48u8)
+    assert(b.bytes[1usize] == 0x8Bu8)
+    assert(b.bytes[2usize] == 0x45u8)
+    assert(b.bytes[3usize] == 0x00u8)
+
+    // Verify forward/backward jump label patching.
+    var j = new_buf()
+    let target = new_label(inout j)
+    jmp_label(inout j, target)
+    nop(inout j)
+    nop(inout j)
+    bind_label(inout j, target)
+    syscall(inout j)
+    assert(patch_labels(inout j))
+    // E9 02 00 00 00 90 90 0F 05
+    assert(j.bytes[0usize] == 0xE9u8)
+    assert(j.bytes[1usize] == 0x02u8)
+    assert(j.bytes[2usize] == 0x00u8)
+    assert(j.bytes[7usize] == 0x0Fu8)
+    assert(j.bytes[8usize] == 0x05u8)
+
+    // Verify SSE2 encodings: addsd xmm0, xmm1 (F2 0F 58 C1), paddusb xmm0, xmm1 (66 0F DC C1), movdqu xmm0, [rdi] (F3 0F 6F 07).
+    var s = new_buf()
+    addsd(inout s, XMM0, XMM1)
+    paddusb(inout s, XMM0, XMM1)
+    movdqu_xm(inout s, XMM0, RDI, 0)
+    assert(Vec.len(s.bytes) == 12usize)
+    assert((s.bytes[0usize] == 0xF2u8) and (s.bytes[1usize] == 0x0Fu8) and (s.bytes[2usize] == 0x58u8) and (s.bytes[3usize] == 0xC1u8))
+    assert((s.bytes[4usize] == 0x66u8) and (s.bytes[5usize] == 0x0Fu8) and (s.bytes[6usize] == 0xDCu8) and (s.bytes[7usize] == 0xC1u8))
+    assert((s.bytes[8usize] == 0xF3u8) and (s.bytes[9usize] == 0x0Fu8) and (s.bytes[10usize] == 0x6Fu8) and (s.bytes[11usize] == 0x07u8))
+
+    // Verify setcc emits REX 0x40 for sil/dil so it never encodes ah/bh.
+    var sc = new_buf()
+    setcc(inout sc, CC_E, RDI)
+    assert(Vec.len(sc.bytes) == 4usize)
+    assert((sc.bytes[0usize] == 0x40u8) and (sc.bytes[1usize] == 0x0Fu8) and (sc.bytes[2usize] == 0x94u8) and (sc.bytes[3usize] == 0xC7u8))
+
+    // Verify lea_rip_rodata records a relocation fixup.
+    var rp = new_buf()
+    lea_rip_rodata(inout rp, RDI, 24u32)
+    assert(Vec.len(rp.bytes) == 7usize)
+    assert((rp.bytes[0usize] == 0x48u8) and (rp.bytes[1usize] == 0x8Du8) and (rp.bytes[2usize] == 0x3Du8))
+    assert(stable_vec.StableVec.len(rp.rodata_fixups) == 1usize)
+    assert(stable_vec.StableVec.elem_slice(rp.rodata_fixups, 0usize)[0usize].rodata_offset == 24u32)
+
+    // Verify inc/dec and 32-bit immediate shift encodings.
+    var id = new_buf()
+    inc_r64(inout id, R12)
+    dec_r64(inout id, RBX)
+    shl_ri32(inout id, RAX, 3u8)
+    shr_ri32(inout id, R12, 5u8)
+    // 49 FF C4 | 48 FF CB | C1 E0 03 | 41 C1 EC 05
+    assert(Vec.len(id.bytes) == 13usize)
+    assert((id.bytes[0usize] == 0x49u8) and (id.bytes[1usize] == 0xFFu8) and (id.bytes[2usize] == 0xC4u8))
+    assert((id.bytes[3usize] == 0x48u8) and (id.bytes[4usize] == 0xFFu8) and (id.bytes[5usize] == 0xCBu8))
+    assert((id.bytes[6usize] == 0xC1u8) and (id.bytes[7usize] == 0xE0u8) and (id.bytes[8usize] == 0x03u8))
+    assert((id.bytes[9usize] == 0x41u8) and (id.bytes[10usize] == 0xC1u8) and (id.bytes[11usize] == 0xECu8) and (id.bytes[12usize] == 0x05u8))
+}
+
+test "x86_64 extended sib rotate align encoders" {
+    var cb = new_buf()
+    // rol r9, 45 => 49 C1 C1 2D
+    rol_ri64(inout cb, R9, 45u8)
+    assert(Vec.len(cb.bytes) == 4usize)
+    assert((cb.bytes[0usize] == 0x49u8) and (cb.bytes[1usize] == 0xC1u8) and (cb.bytes[2usize] == 0xC1u8) and (cb.bytes[3usize] == 0x2Du8))
+
+    // mov word [rdi + r11], 0x96e2 => 66 42 C7 04 1F E2 96
+    var m16 = new_buf()
+    mov_m16_sib_i16(inout m16, RDI, R11, 1u8, 0, 0x96E2u16)
+    assert(Vec.len(m16.bytes) == 7usize)
+    assert((m16.bytes[0usize] == 0x66u8) and (m16.bytes[1usize] == 0x42u8) and (m16.bytes[2usize] == 0xC7u8) and
+        (m16.bytes[3usize] == 0x04u8) and (m16.bytes[4usize] == 0x1Fu8) and (m16.bytes[5usize] == 0xE2u8) and
+        (m16.bytes[6usize] == 0x96u8))
+
+    // mov byte [rdi + r11 + 2], 0x80 => 42 C6 44 1F 02 80
+    var m8 = new_buf()
+    mov_m8_sib_i8(inout m8, RDI, R11, 1u8, 2, 0x80u8)
+    assert(Vec.len(m8.bytes) == 6usize)
+    assert((m8.bytes[0usize] == 0x42u8) and (m8.bytes[1usize] == 0xC6u8) and (m8.bytes[2usize] == 0x44u8) and
+        (m8.bytes[3usize] == 0x1Fu8) and (m8.bytes[4usize] == 0x02u8) and (m8.bytes[5usize] == 0x80u8))
+
+    // cmp rdi, [rbp - 0x40] => 48 3B 7D C0
+    var cm = new_buf()
+    cmp_rm64(inout cm, RDI, RBP, -64)
+    assert(Vec.len(cm.bytes) == 4usize)
+    assert((cm.bytes[0usize] == 0x48u8) and (cm.bytes[1usize] == 0x3Bu8) and (cm.bytes[2usize] == 0x7Du8) and (cm.bytes[3usize] == 0xC0u8))
+
+    // dec qword [rbp - 0x58] => 48 FF 4D A8
+    var dm = new_buf()
+    dec_m64(inout dm, RBP, -88)
+    assert(Vec.len(dm.bytes) == 4usize)
+    assert((dm.bytes[0usize] == 0x48u8) and (dm.bytes[1usize] == 0xFFu8) and (dm.bytes[2usize] == 0x4Du8) and (dm.bytes[3usize] == 0xA8u8))
+
+    // punpcklqdq xmm4, xmm1 => 66 0F 6C E1
+    var px = new_buf()
+    punpcklqdq(inout px, XMM4, XMM1)
+    assert(Vec.len(px.bytes) == 4usize)
+    assert((px.bytes[0usize] == 0x66u8) and (px.bytes[1usize] == 0x0Fu8) and (px.bytes[2usize] == 0x6Cu8) and (px.bytes[3usize] == 0xE1u8))
+
+    // align_code pads to 16-byte boundary using multi-byte NOPs.
+    var al = new_buf()
+    nop(inout al)
+    align_code(inout al, 16u32)
+    assert((Vec.len(al.bytes) % 16usize) == 0usize)
+    assert(!al.has_error)
+
+    // mov_ri64_fast encodes zero as xor r32, r32 (31 C0 for RAX, 45 31 C0 for R8).
+    var mf = new_buf()
+    mov_ri64_fast(inout mf, RAX, 0u64)
+    mov_ri64_fast(inout mf, R8, 0u64)
+    mov_ri64_fast(inout mf, RDI, 42u64)
+    assert(Vec.len(mf.bytes) == 10usize)
+    assert((mf.bytes[0usize] == 0x31u8) and (mf.bytes[1usize] == 0xC0u8))
+    assert((mf.bytes[2usize] == 0x45u8) and (mf.bytes[3usize] == 0x31u8) and (mf.bytes[4usize] == 0xC0u8))
+    assert((mf.bytes[5usize] == 0xBFu8) and (mf.bytes[6usize] == 42u8))
+
+    // Invalid SIB scale fails closed by setting has_error.
+    var bad = new_buf()
+    lea_rm64_sib(inout bad, RAX, RDI, RSI, 3u8, 0)
+    assert(bad.has_error)
+}
+
+test "x86_64 cpuid xgetbv vzeroupper and vex256 avx2 fma encoders" {
+    // cpuid (0F A2), xgetbv (0F 01 D0), vzeroupper (C5 F8 77).
+    var sys = new_buf()
+    cpuid(inout sys)
+    xgetbv(inout sys)
+    vzeroupper(inout sys)
+    assert(Vec.len(sys.bytes) == 8usize)
+    assert((sys.bytes[0usize] == 0x0Fu8) and (sys.bytes[1usize] == 0xA2u8))
+    assert((sys.bytes[2usize] == 0x0Fu8) and (sys.bytes[3usize] == 0x01u8) and (sys.bytes[4usize] == 0xD0u8))
+    assert((sys.bytes[5usize] == 0xC5u8) and (sys.bytes[6usize] == 0xF8u8) and (sys.bytes[7usize] == 0x77u8))
+
+    // vmovdqu ymm0, [rdi] => C5 FE 6F 07; vmovdqu [rdi], ymm0 => C5 FE 7F 07.
+    var ld = new_buf()
+    vmovdqu_ym(inout ld, YMM0, RDI, 0)
+    vmovdqu_my(inout ld, RDI, 0, YMM0)
+    assert(Vec.len(ld.bytes) == 8usize)
+    assert((ld.bytes[0usize] == 0xC5u8) and (ld.bytes[1usize] == 0xFEu8) and (ld.bytes[2usize] == 0x6Fu8) and (ld.bytes[3usize] == 0x07u8))
+    assert((ld.bytes[4usize] == 0xC5u8) and (ld.bytes[5usize] == 0xFEu8) and (ld.bytes[6usize] == 0x7Fu8) and (ld.bytes[7usize] == 0x07u8))
+
+    // Extended registers force 3-byte VEX: vmovdqu ymm8, [r8] => C4 41 7E 6F 00.
+    var ext = new_buf()
+    vmovdqu_ym(inout ext, YMM8, R8, 0)
+    assert(Vec.len(ext.bytes) == 5usize)
+    assert((ext.bytes[0usize] == 0xC4u8) and (ext.bytes[1usize] == 0x41u8) and (ext.bytes[2usize] == 0x7Eu8) and
+        (ext.bytes[3usize] == 0x6Fu8) and (ext.bytes[4usize] == 0x00u8))
+
+    // vpaddd ymm0, ymm1, ymm2 => C5 F5 FE C2; vpmulld ymm0, ymm1, ymm2 => C4 E2 75 40 C2.
+    var alu = new_buf()
+    vpaddd(inout alu, YMM0, YMM1, YMM2)
+    vpmulld(inout alu, YMM0, YMM1, YMM2)
+    vpxor(inout alu, YMM0, YMM0, YMM0)
+    assert(Vec.len(alu.bytes) == 13usize)
+    assert((alu.bytes[0usize] == 0xC5u8) and (alu.bytes[1usize] == 0xF5u8) and (alu.bytes[2usize] == 0xFEu8) and (alu.bytes[3usize] == 0xC2u8))
+    assert((alu.bytes[4usize] == 0xC4u8) and (alu.bytes[5usize] == 0xE2u8) and (alu.bytes[6usize] == 0x75u8) and
+        (alu.bytes[7usize] == 0x40u8) and (alu.bytes[8usize] == 0xC2u8))
+    assert((alu.bytes[9usize] == 0xC5u8) and (alu.bytes[10usize] == 0xFDu8) and (alu.bytes[11usize] == 0xEFu8) and (alu.bytes[12usize] == 0xC0u8))
+
+    // vfmadd231ps ymm0, ymm1, ymm2 => C4 E2 75 B8 C2; vfmadd231pd ymm0, ymm1, ymm2 => C4 E2 F5 B8 C2.
+    var fma = new_buf()
+    vfmadd231ps(inout fma, YMM0, YMM1, YMM2)
+    vfmadd231pd(inout fma, YMM0, YMM1, YMM2)
+    assert(Vec.len(fma.bytes) == 10usize)
+    assert((fma.bytes[0usize] == 0xC4u8) and (fma.bytes[1usize] == 0xE2u8) and (fma.bytes[2usize] == 0x75u8) and
+        (fma.bytes[3usize] == 0xB8u8) and (fma.bytes[4usize] == 0xC2u8))
+    assert((fma.bytes[5usize] == 0xC4u8) and (fma.bytes[6usize] == 0xE2u8) and (fma.bytes[7usize] == 0xF5u8) and
+        (fma.bytes[8usize] == 0xB8u8) and (fma.bytes[9usize] == 0xC2u8))
+
+    // vpbroadcastd ymm0, xmm1 => C4 E2 7D 58 C1; vextracti128 xmm1, ymm0, 1 => C4 E3 7D 39 C1 01.
+    var br = new_buf()
+    vpbroadcastd(inout br, YMM0, XMM1)
+    vextracti128(inout br, XMM1, YMM0, 1u8)
+    assert(Vec.len(br.bytes) == 11usize)
+    assert((br.bytes[0usize] == 0xC4u8) and (br.bytes[1usize] == 0xE2u8) and (br.bytes[2usize] == 0x7Du8) and
+        (br.bytes[3usize] == 0x58u8) and (br.bytes[4usize] == 0xC1u8))
+    assert((br.bytes[5usize] == 0xC4u8) and (br.bytes[6usize] == 0xE3u8) and (br.bytes[7usize] == 0x7Du8) and
+        (br.bytes[8usize] == 0x39u8) and (br.bytes[9usize] == 0xC1u8) and (br.bytes[10usize] == 0x01u8))
+}
+
+test "x86_64 cmovcc, emit_align_nop, movzx32, lea_scaled_disp, and self-move elision" {
+    // Verify cmovcc64 encodings across all standard condition codes and extended registers.
+    var cm = new_buf()
+    cmovcc64(inout cm, CC_E, RAX, RCX)   // 48 0F 44 C1
+    cmovcc64(inout cm, CC_NE, RDX, RSI)  // 48 0F 45 D6
+    cmovcc64(inout cm, CC_L, R8, R9)     // 4D 0F 4C C1
+    cmovcc64(inout cm, CC_LE, R10, RAX)  // 4C 0F 4E D0
+    cmovcc64(inout cm, CC_G, RAX, R11)   // 49 0F 4F C3
+    cmovcc64(inout cm, CC_GE, RDI, RBX)  // 48 0F 4D FB
+    cmovcc64(inout cm, CC_B, RCX, RDX)   // 48 0F 42 CA
+    cmovcc64(inout cm, CC_BE, RSI, RDI)  // 48 0F 46 F7
+    cmovcc64(inout cm, CC_A, R12, R13)   // 4D 0F 47 E5
+    cmovcc64(inout cm, CC_AE, R14, R15)  // 4D 0F 43 F7
+    assert(Vec.len(cm.bytes) == 40usize)
+    assert((cm.bytes[0usize] == 0x48u8) and (cm.bytes[1usize] == 0x0Fu8) and (cm.bytes[2usize] == 0x44u8) and (cm.bytes[3usize] == 0xC1u8))
+    assert((cm.bytes[4usize] == 0x48u8) and (cm.bytes[5usize] == 0x0Fu8) and (cm.bytes[6usize] == 0x45u8) and (cm.bytes[7usize] == 0xD6u8))
+    assert((cm.bytes[8usize] == 0x4Du8) and (cm.bytes[9usize] == 0x0Fu8) and (cm.bytes[10usize] == 0x4Cu8) and (cm.bytes[11usize] == 0xC1u8))
+    assert((cm.bytes[12usize] == 0x4Cu8) and (cm.bytes[13usize] == 0x0Fu8) and (cm.bytes[14usize] == 0x4Eu8) and (cm.bytes[15usize] == 0xD0u8))
+    assert((cm.bytes[16usize] == 0x49u8) and (cm.bytes[17usize] == 0x0Fu8) and (cm.bytes[18usize] == 0x4Fu8) and (cm.bytes[19usize] == 0xC3u8))
+    assert((cm.bytes[20usize] == 0x48u8) and (cm.bytes[21usize] == 0x0Fu8) and (cm.bytes[22usize] == 0x4Du8) and (cm.bytes[23usize] == 0xFBu8))
+    assert((cm.bytes[24usize] == 0x48u8) and (cm.bytes[25usize] == 0x0Fu8) and (cm.bytes[26usize] == 0x42u8) and (cm.bytes[27usize] == 0xCAu8))
+    assert((cm.bytes[28usize] == 0x48u8) and (cm.bytes[29usize] == 0x0Fu8) and (cm.bytes[30usize] == 0x46u8) and (cm.bytes[31usize] == 0xF7u8))
+    assert((cm.bytes[32usize] == 0x4Du8) and (cm.bytes[33usize] == 0x0Fu8) and (cm.bytes[34usize] == 0x47u8) and (cm.bytes[35usize] == 0xE5u8))
+    assert((cm.bytes[36usize] == 0x4Du8) and (cm.bytes[37usize] == 0x0Fu8) and (cm.bytes[38usize] == 0x43u8) and (cm.bytes[39usize] == 0xF7u8))
+
+    // Verify canonical 1..9-byte multi-byte NOP encodings emitted by emit_align_nop.
+    var n1 = new_buf()
+    for _ in 0u32..15u32 { nop(inout n1) }
+    emit_align_nop(inout n1, 16u32)
+    assert((Vec.len(n1.bytes) == 16usize) and (n1.bytes[15usize] == 0x90u8))
+
+    var n2 = new_buf()
+    for _ in 0u32..14u32 { nop(inout n2) }
+    emit_align_nop(inout n2, 16u32)
+    assert((Vec.len(n2.bytes) == 16usize) and (n2.bytes[14usize] == 0x66u8) and (n2.bytes[15usize] == 0x90u8))
+
+    var n3 = new_buf()
+    for _ in 0u32..13u32 { nop(inout n3) }
+    emit_align_nop(inout n3, 16u32)
+    assert((Vec.len(n3.bytes) == 16usize) and (n3.bytes[13usize] == 0x0Fu8) and (n3.bytes[14usize] == 0x1Fu8) and (n3.bytes[15usize] == 0x00u8))
+
+    var n4 = new_buf()
+    for _ in 0u32..12u32 { nop(inout n4) }
+    emit_align_nop(inout n4, 16u32)
+    assert((Vec.len(n4.bytes) == 16usize) and (n4.bytes[12usize] == 0x0Fu8) and (n4.bytes[13usize] == 0x1Fu8) and
+        (n4.bytes[14usize] == 0x40u8) and (n4.bytes[15usize] == 0x00u8))
+
+    var n5 = new_buf()
+    for _ in 0u32..11u32 { nop(inout n5) }
+    emit_align_nop(inout n5, 16u32)
+    assert((Vec.len(n5.bytes) == 16usize) and (n5.bytes[11usize] == 0x0Fu8) and (n5.bytes[12usize] == 0x1Fu8) and
+        (n5.bytes[13usize] == 0x44u8) and (n5.bytes[14usize] == 0x00u8) and (n5.bytes[15usize] == 0x00u8))
+
+    var n6 = new_buf()
+    for _ in 0u32..10u32 { nop(inout n6) }
+    emit_align_nop(inout n6, 16u32)
+    assert((Vec.len(n6.bytes) == 16usize) and (n6.bytes[10usize] == 0x66u8) and (n6.bytes[11usize] == 0x0Fu8) and
+        (n6.bytes[12usize] == 0x1Fu8) and (n6.bytes[13usize] == 0x44u8) and (n6.bytes[14usize] == 0x00u8) and (n6.bytes[15usize] == 0x00u8))
+
+    var n7 = new_buf()
+    for _ in 0u32..9u32 { nop(inout n7) }
+    emit_align_nop(inout n7, 16u32)
+    assert((Vec.len(n7.bytes) == 16usize) and (n7.bytes[9usize] == 0x0Fu8) and (n7.bytes[10usize] == 0x1Fu8) and
+        (n7.bytes[11usize] == 0x80u8) and (n7.bytes[12usize] == 0x00u8) and (n7.bytes[15usize] == 0x00u8))
+
+    var n8 = new_buf()
+    for _ in 0u32..8u32 { nop(inout n8) }
+    emit_align_nop(inout n8, 16u32)
+    assert((Vec.len(n8.bytes) == 16usize) and (n8.bytes[8usize] == 0x0Fu8) and (n8.bytes[9usize] == 0x1Fu8) and
+        (n8.bytes[10usize] == 0x84u8) and (n8.bytes[11usize] == 0x00u8) and (n8.bytes[15usize] == 0x00u8))
+
+    var n9 = new_buf()
+    for _ in 0u32..7u32 { nop(inout n9) }
+    emit_align_nop(inout n9, 16u32)
+    assert((Vec.len(n9.bytes) == 16usize) and (n9.bytes[7usize] == 0x66u8) and (n9.bytes[8usize] == 0x0Fu8) and
+        (n9.bytes[9usize] == 0x1Fu8) and (n9.bytes[10usize] == 0x84u8) and (n9.bytes[11usize] == 0x00u8) and (n9.bytes[15usize] == 0x00u8))
+
+    // Verify 32-byte alignment with base_offset = 16 (matching ELF .text at 0x4000F0).
+    var a32 = new_buf()
+    nop(inout a32)
+    emit_align_nop_at(inout a32, 16u32, 32u32, 0u32)
+    assert(((pos(a32) + 16u32) & 31u32) == 0u32)
+    assert(!a32.has_error)
+
+    // Verify self-move elision, preserve-flags zero load, 32-bit zero-extending mov, movzx, and lea_scaled_disp.
+    var pp = new_buf()
+    mov_rr64(inout pp, RAX, RAX)
+    movss_xx(inout pp, XMM0, XMM0)
+    movsd_xx(inout pp, XMM1, XMM1)
+    movdqu_xx(inout pp, XMM2, XMM2)
+    assert(Vec.len(pp.bytes) == 0usize)
+
+    mov_ri64_preserve_flags(inout pp, RAX, 0u64) // B8 00 00 00 00
+    assert((Vec.len(pp.bytes) == 5usize) and (pp.bytes[0usize] == 0xB8u8))
+
+    var mz = new_buf()
+    movzx_r64_r8(inout mz, RAX, RAX) // 0F B6 C0 (3 bytes)
+    movzx_r64_r8(inout mz, RAX, RDI) // 40 0F B6 C7 (4 bytes)
+    lea_rm64_scaled_disp(inout mz, RAX, RDI, 4u8, 16) // 48 8D 04 BD 10 00 00 00 (8 bytes)
+    assert(Vec.len(mz.bytes) == 15usize)
+    assert((mz.bytes[0usize] == 0x0Fu8) and (mz.bytes[1usize] == 0xB6u8) and (mz.bytes[2usize] == 0xC0u8))
+    assert((mz.bytes[3usize] == 0x40u8) and (mz.bytes[4usize] == 0x0Fu8) and (mz.bytes[5usize] == 0xB6u8) and (mz.bytes[6usize] == 0xC7u8))
+    assert((mz.bytes[7usize] == 0x48u8) and (mz.bytes[8usize] == 0x8Du8) and (mz.bytes[9usize] == 0x04u8) and
+        (mz.bytes[10usize] == 0xBDu8) and (mz.bytes[11usize] == 0x10u8))
+
+    // Verify all 26 scalar SSE2 memory, SIB, and RIP-relative .rodata encoders byte-for-byte.
+    var sf = new_buf()
+    movss_rip_rodata(inout sf, XMM10, 16u32)
+    movsd_rip_rodata(inout sf, XMM11, 24u32)
+    addss_xm(inout sf, XMM4, RBP, -16)
+    subss_xm(inout sf, XMM12, R13, 0)
+    mulss_xm(inout sf, XMM5, R9, 256)
+    divss_xm(inout sf, XMM13, R12, 8)
+    addss_rip_rodata(inout sf, XMM8, 32u32)
+    subss_rip_rodata(inout sf, XMM1, 40u32)
+    mulss_rip_rodata(inout sf, XMM9, 48u32)
+    divss_rip_rodata(inout sf, XMM2, 56u32)
+    addsd_xm(inout sf, XMM6, RBP, -32)
+    subsd_xm(inout sf, XMM14, R13, 0)
+    mulsd_xm(inout sf, XMM7, R10, 512)
+    divsd_xm(inout sf, XMM15, R8, -8)
+    addsd_rip_rodata(inout sf, XMM10, 64u32)
+    subsd_rip_rodata(inout sf, XMM3, 72u32)
+    mulsd_rip_rodata(inout sf, XMM11, 80u32)
+    divsd_rip_rodata(inout sf, XMM4, 88u32)
+    ucomiss_xm(inout sf, XMM6, RBP, -12)
+    ucomisd_xm(inout sf, XMM14, R13, 0)
+    ucomiss_rip_rodata(inout sf, XMM8, 96u32)
+    ucomisd_rip_rodata(inout sf, XMM15, 104u32)
+    movss_xm_sib(inout sf, XMM0, RCX, RBX, 4u8, 0)
+    movss_mx_sib(inout sf, R13, R10, 4u8, 0, XMM9)
+    movsd_xm_sib(inout sf, XMM12, R8, R11, 8u8, 16)
+    movsd_mx_sib(inout sf, R12, R14, 8u8, 256, XMM13)
+
+    let exp_sf: [u8; 195] = [
+        // 0x00: movss xmm10, [rip+0]
+        0xF3u8, 0x44u8, 0x0Fu8, 0x10u8, 0x15u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        // 0x09: movsd xmm11, [rip+0]
+        0xF2u8, 0x44u8, 0x0Fu8, 0x10u8, 0x1Du8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        // 0x12: addss xmm4, [rbp-16]
+        0xF3u8, 0x0Fu8, 0x58u8, 0x65u8, 0xF0u8,
+        // 0x17: subss xmm12, [r13+0]
+        0xF3u8, 0x45u8, 0x0Fu8, 0x5Cu8, 0x65u8, 0x00u8,
+        // 0x1d: mulss xmm5, [r9+256]
+        0xF3u8, 0x41u8, 0x0Fu8, 0x59u8, 0xA9u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8,
+        // 0x26: divss xmm13, [r12+8]
+        0xF3u8, 0x45u8, 0x0Fu8, 0x5Eu8, 0x6Cu8, 0x24u8, 0x08u8,
+        // 0x2d: addss xmm8, [rip+0]
+        0xF3u8, 0x44u8, 0x0Fu8, 0x58u8, 0x05u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        // 0x36: subss xmm1, [rip+0]
+        0xF3u8, 0x0Fu8, 0x5Cu8, 0x0Du8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        // 0x3e: mulss xmm9, [rip+0]
+        0xF3u8, 0x44u8, 0x0Fu8, 0x59u8, 0x0Du8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        // 0x47: divss xmm2, [rip+0]
+        0xF3u8, 0x0Fu8, 0x5Eu8, 0x15u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        // 0x4f: addsd xmm6, [rbp-32]
+        0xF2u8, 0x0Fu8, 0x58u8, 0x75u8, 0xE0u8,
+        // 0x54: subsd xmm14, [r13+0]
+        0xF2u8, 0x45u8, 0x0Fu8, 0x5Cu8, 0x75u8, 0x00u8,
+        // 0x5a: mulsd xmm7, [r10+512]
+        0xF2u8, 0x41u8, 0x0Fu8, 0x59u8, 0xBAu8, 0x00u8, 0x02u8, 0x00u8, 0x00u8,
+        // 0x63: divsd xmm15, [r8-8]
+        0xF2u8, 0x45u8, 0x0Fu8, 0x5Eu8, 0x78u8, 0xF8u8,
+        // 0x69: addsd xmm10, [rip+0]
+        0xF2u8, 0x44u8, 0x0Fu8, 0x58u8, 0x15u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        // 0x72: subsd xmm3, [rip+0]
+        0xF2u8, 0x0Fu8, 0x5Cu8, 0x1Du8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        // 0x7a: mulsd xmm11, [rip+0]
+        0xF2u8, 0x44u8, 0x0Fu8, 0x59u8, 0x1Du8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        // 0x83: divsd xmm4, [rip+0]
+        0xF2u8, 0x0Fu8, 0x5Eu8, 0x25u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        // 0x8b: ucomiss xmm6, [rbp-12]
+        0x0Fu8, 0x2Eu8, 0x75u8, 0xF4u8,
+        // 0x8f: ucomisd xmm14, [r13+0]
+        0x66u8, 0x45u8, 0x0Fu8, 0x2Eu8, 0x75u8, 0x00u8,
+        // 0x95: ucomiss xmm8, [rip+0]
+        0x44u8, 0x0Fu8, 0x2Eu8, 0x05u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        // 0x9d: ucomisd xmm15, [rip+0]
+        0x66u8, 0x44u8, 0x0Fu8, 0x2Eu8, 0x3Du8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        // 0xa6: movss xmm0, [rcx+rbx*4]
+        0xF3u8, 0x0Fu8, 0x10u8, 0x04u8, 0x99u8,
+        // 0xab: movss [r13+r10*4+0], xmm9
+        0xF3u8, 0x47u8, 0x0Fu8, 0x11u8, 0x4Cu8, 0x95u8, 0x00u8,
+        // 0xb2: movsd xmm12, [r8+r11*8+16]
+        0xF2u8, 0x47u8, 0x0Fu8, 0x10u8, 0x64u8, 0xD8u8, 0x10u8,
+        // 0xb9: movsd [r12+r14*8+256], xmm13
+        0xF2u8, 0x47u8, 0x0Fu8, 0x11u8, 0xACu8, 0xF4u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8,
+    ]
+    assert(Vec.len(sf.bytes) == 195usize)
+    for i in 0usize..195usize {
+        assert(sf.bytes[i] == exp_sf[i])
+    }
+    let exp_patch: [u32; 12] = [5u32, 14u32, 50u32, 58u32, 67u32, 75u32, 110u32, 118u32, 127u32, 135u32, 153u32, 162u32]
+    let exp_ro: [u32; 12] = [16u32, 24u32, 32u32, 40u32, 48u32, 56u32, 64u32, 72u32, 80u32, 88u32, 96u32, 104u32]
+    assert(stable_vec.StableVec.len(sf.rodata_fixups) == 12usize)
+    for fi in 0usize..12usize {
+        let fx = stable_vec.StableVec.elem_slice(sf.rodata_fixups, fi)[0usize]
+        assert(fx.patch_offset == exp_patch[fi])
+        assert(fx.next_ip_offset == (exp_patch[fi] + 4u32))
+        assert(fx.rodata_offset == exp_ro[fi])
+    }
+
+    // Verify bsr_rr64 encodings, including asymmetric REX.R and REX.B combinations.
+    var bs = new_buf()
+    bsr_rr64(inout bs, RCX, RAX)
+    bsr_rr64(inout bs, R8, R9)
+    bsr_rr64(inout bs, R8, RAX)
+    bsr_rr64(inout bs, RAX, R9)
+    let exp_bs: [u8; 16] = [
+        0x48u8, 0x0Fu8, 0xBDu8, 0xC8u8,
+        0x4Du8, 0x0Fu8, 0xBDu8, 0xC1u8,
+        0x4Cu8, 0x0Fu8, 0xBDu8, 0xC0u8,
+        0x49u8, 0x0Fu8, 0xBDu8, 0xC1u8,
+    ]
+    assert(Vec.len(bs.bytes) == 16usize)
+    for i in 0usize..16usize {
+        assert(bs.bytes[i] == exp_bs[i])
+    }
+}
+
+test "x86_64 rbp store-to-load forwarding peephole positive and negative cases" {
+    // 1. 64-bit store-to-load forwarding (same reg elides load, different reg forwards via mov_rr64).
+    var b1 = new_buf()
+    b1.peephole_enabled = true
+    mov_mr64(inout b1, RBP, -8, RAX)
+    let p_after_st64 = Vec.len(b1.bytes)
+    mov_rm64(inout b1, RAX, RBP, -8)
+    assert(Vec.len(b1.bytes) == p_after_st64)
+    mov_mr64(inout b1, RBP, -8, RAX)
+    let p_before_fwd64 = Vec.len(b1.bytes)
+    mov_rm64(inout b1, RCX, RBP, -8)
+    assert((Vec.len(b1.bytes) - p_before_fwd64) == 3usize)
+    assert((b1.bytes[p_before_fwd64] == 0x48u8) and (b1.bytes[p_before_fwd64 + 1usize] == 0x89u8) and (b1.bytes[p_before_fwd64 + 2usize] == 0xC1u8))
+
+    // 2. 32-bit store-to-load forwarding emits mov_rr32 (zero-extending into 64-bit dst).
+    var b2 = new_buf()
+    b2.peephole_enabled = true
+    mov_mr32(inout b2, RBP, -12, RAX)
+    let p_before_fwd32 = Vec.len(b2.bytes)
+    mov_rm32(inout b2, RCX, RBP, -12)
+    assert((Vec.len(b2.bytes) - p_before_fwd32) == 2usize)
+    assert((b2.bytes[p_before_fwd32] == 0x89u8) and (b2.bytes[p_before_fwd32 + 1usize] == 0xC1u8))
+
+    // 3. 8-bit movzx forwarding with and without last_zext8_valid.
+    var b3 = new_buf()
+    b3.peephole_enabled = true
+    // Without zext8: mov_mr8 followed by movzx_r64_m8 must emit movzx_r64_r8 (0F B6 C8).
+    mov_mr8(inout b3, RBP, -1, RAX)
+    let p_nz = Vec.len(b3.bytes)
+    movzx_r64_m8(inout b3, RCX, RBP, -1)
+    assert((Vec.len(b3.bytes) - p_nz) == 3usize)
+    assert((b3.bytes[p_nz] == 0x0Fu8) and (b3.bytes[p_nz + 1usize] == 0xB6u8) and (b3.bytes[p_nz + 2usize] == 0xC8u8))
+    // With zext8 (just set on RCX by movzx_r64_m8): same-reg elides load, diff-reg emits mov_rr64.
+    mov_mr8(inout b3, RBP, -2, RCX)
+    let p_zsame = Vec.len(b3.bytes)
+    movzx_r64_m8(inout b3, RCX, RBP, -2)
+    assert(Vec.len(b3.bytes) == p_zsame)
+    mov_mr8(inout b3, RBP, -2, RCX)
+    let p_zdiff = Vec.len(b3.bytes)
+    movzx_r64_m8(inout b3, RDX, RBP, -2)
+    assert((Vec.len(b3.bytes) - p_zdiff) == 3usize)
+    assert((b3.bytes[p_zdiff] == 0x48u8) and (b3.bytes[p_zdiff + 1usize] == 0x89u8) and (b3.bytes[p_zdiff + 2usize] == 0xCAu8))
+
+    // 4. Sign-extending forwarding (movsx_r64_m8, movsx_r64_m16, movsx_r64_m32).
+    var b4 = new_buf()
+    b4.peephole_enabled = true
+    mov_mr8(inout b4, RBP, -4, RAX)
+    let ps8 = Vec.len(b4.bytes)
+    movsx_r64_m8(inout b4, RCX, RBP, -4)
+    assert((Vec.len(b4.bytes) - ps8) == 4usize)
+    assert((b4.bytes[ps8] == 0x48u8) and (b4.bytes[ps8 + 1usize] == 0x0Fu8) and (b4.bytes[ps8 + 2usize] == 0xBEu8) and (b4.bytes[ps8 + 3usize] == 0xC8u8))
+    mov_mr16(inout b4, RBP, -6, RAX)
+    let ps16 = Vec.len(b4.bytes)
+    movsx_r64_m16(inout b4, RCX, RBP, -6)
+    assert((Vec.len(b4.bytes) - ps16) == 4usize)
+    assert((b4.bytes[ps16] == 0x48u8) and (b4.bytes[ps16 + 1usize] == 0x0Fu8) and (b4.bytes[ps16 + 2usize] == 0xBFu8) and (b4.bytes[ps16 + 3usize] == 0xC8u8))
+    mov_mr32(inout b4, RBP, -16, RAX)
+    let ps32 = Vec.len(b4.bytes)
+    movsx_r64_m32(inout b4, RCX, RBP, -16)
+    assert((Vec.len(b4.bytes) - ps32) == 3usize)
+    assert((b4.bytes[ps32] == 0x48u8) and (b4.bytes[ps32 + 1usize] == 0x63u8) and (b4.bytes[ps32 + 2usize] == 0xC8u8))
+
+    // 5. Scalar float forwarding emits movaps_xx (0F 28 /r) on different reg and elides on same reg.
+    var b5 = new_buf()
+    b5.peephole_enabled = true
+    movss_mx(inout b5, RBP, -8, XMM0)
+    let p_ss_same = Vec.len(b5.bytes)
+    movss_xm(inout b5, XMM0, RBP, -8)
+    assert(Vec.len(b5.bytes) == p_ss_same)
+    movss_mx(inout b5, RBP, -8, XMM0)
+    let p_ss_diff = Vec.len(b5.bytes)
+    movss_xm(inout b5, XMM1, RBP, -8)
+    assert((Vec.len(b5.bytes) - p_ss_diff) == 3usize)
+    assert((b5.bytes[p_ss_diff] == 0x0Fu8) and (b5.bytes[p_ss_diff + 1usize] == 0x28u8) and (b5.bytes[p_ss_diff + 2usize] == 0xC8u8))
+    movsd_mx(inout b5, RBP, -16, XMM2)
+    let p_sd_same = Vec.len(b5.bytes)
+    movsd_xm(inout b5, XMM2, RBP, -16)
+    assert(Vec.len(b5.bytes) == p_sd_same)
+    movsd_mx(inout b5, RBP, -16, XMM2)
+    let p_sd_diff = Vec.len(b5.bytes)
+    movsd_xm(inout b5, XMM3, RBP, -16)
+    assert((Vec.len(b5.bytes) - p_sd_diff) == 3usize)
+    assert((b5.bytes[p_sd_diff] == 0x0Fu8) and (b5.bytes[p_sd_diff + 1usize] == 0x28u8) and (b5.bytes[p_sd_diff + 2usize] == 0xDAu8))
+
+    // 6. Negative cases: bind_label, intervening write, width mismatch, and peephole disabled must emit full load.
+    var b6 = new_buf()
+    b6.peephole_enabled = true
+    let lbl = new_label(inout b6)
+    mov_mr64(inout b6, RBP, -8, RAX)
+    bind_label(inout b6, lbl)
+    let p_lbl = Vec.len(b6.bytes)
+    mov_rm64(inout b6, RAX, RBP, -8)
+    assert((Vec.len(b6.bytes) - p_lbl) == 4usize)
+    assert((b6.bytes[p_lbl] == 0x48u8) and (b6.bytes[p_lbl + 1usize] == 0x8Bu8))
+
+    mov_mr64(inout b6, RBP, -8, RAX)
+    add_ri64(inout b6, RAX, 1)
+    let p_inter = Vec.len(b6.bytes)
+    mov_rm64(inout b6, RAX, RBP, -8)
+    assert((Vec.len(b6.bytes) - p_inter) == 4usize)
+    assert((b6.bytes[p_inter] == 0x48u8) and (b6.bytes[p_inter + 1usize] == 0x8Bu8))
+
+    mov_mr64(inout b6, RBP, -8, RAX)
+    let p_wmis = Vec.len(b6.bytes)
+    mov_rm32(inout b6, RCX, RBP, -8)
+    assert((Vec.len(b6.bytes) - p_wmis) == 3usize)
+    assert(b6.bytes[p_wmis] == 0x8Bu8)
+
+    b6.peephole_enabled = false
+    mov_mr64(inout b6, RBP, -8, RAX)
+    let p_off = Vec.len(b6.bytes)
+    mov_rm64(inout b6, RAX, RBP, -8)
+    assert((Vec.len(b6.bytes) - p_off) == 4usize)
+    assert((b6.bytes[p_off] == 0x48u8) and (b6.bytes[p_off + 1usize] == 0x8Bu8))
+}
+
+test "x86_64 lock_xadd_mr32 encodes basic, extended, and SIB displacements" {
+    var b = new_buf()
+    // lock xadd [rdi], esi -> F0 0F C1 37
+    lock_xadd_mr32(inout b, RDI, 0, RSI)
+    // lock xadd [r12+8], r9d -> F0 45 0F C1 4C 24 08
+    lock_xadd_mr32(inout b, R12, 8, R9)
+    // lock xadd [rbp+0], eax -> F0 0F C1 45 00
+    lock_xadd_mr32(inout b, RBP, 0, RAX)
+    let exp: [u8; 16] = [
+        0xF0u8, 0x0Fu8, 0xC1u8, 0x37u8,
+        0xF0u8, 0x45u8, 0x0Fu8, 0xC1u8, 0x4Cu8, 0x24u8, 0x08u8,
+        0xF0u8, 0x0Fu8, 0xC1u8, 0x45u8, 0x00u8,
+    ]
+    assert(Vec.len(b.bytes) == 16usize)
+    for i in 0usize..16usize {
+        assert(b.bytes[i] == exp[i])
+    }
+}
+
+test "x86_64 lock_xadd_mr64, pause, and jmp_r match GNU as encodings" {
+    var b = new_buf()
+    // lock xadd qword ptr [rdi], rsi -> F0 48 0F C1 37
+    lock_xadd_mr64(inout b, RDI, 0, RSI)
+    // lock xadd qword ptr [r12+64], rax -> F0 49 0F C1 44 24 40
+    lock_xadd_mr64(inout b, R12, 64, RAX)
+    // lock xadd qword ptr [rbp+0], r11 -> F0 4C 0F C1 5D 00
+    lock_xadd_mr64(inout b, RBP, 0, R11)
+    // pause -> F3 90
+    pause(inout b)
+    // jmp rax -> FF E0
+    jmp_r(inout b, RAX)
+    // jmp r11 -> 41 FF E3
+    jmp_r(inout b, R11)
+    let exp: [u8; 25] = [
+        0xF0u8, 0x48u8, 0x0Fu8, 0xC1u8, 0x37u8,
+        0xF0u8, 0x49u8, 0x0Fu8, 0xC1u8, 0x44u8, 0x24u8, 0x40u8,
+        0xF0u8, 0x4Cu8, 0x0Fu8, 0xC1u8, 0x5Du8, 0x00u8,
+        0xF3u8, 0x90u8,
+        0xFFu8, 0xE0u8,
+        0x41u8, 0xFFu8, 0xE3u8,
+    ]
+    assert(Vec.len(b.bytes) == 25usize)
+    for i in 0usize..25usize {
+        assert(b.bytes[i] == exp[i])
+    }
+}
+
+test "x86_64 packed SSE2, SIB float, and VEX/FMA encoders match GNU as byte-for-byte" {
+    var b = new_buf()
+    // addss xmm11, [rcx+rbx*4] -> F3 44 0F 58 1C 99
+    addss_xm_sib(inout b, XMM11, RCX, RBX, 4u8, 0)
+    // subss xmm12, [r12+r13*4+8] -> F3 47 0F 5C 64 AC 08
+    subss_xm_sib(inout b, XMM12, R12, R13, 4u8, 8)
+    // mulss xmm0, [rbp+rax*4+0] -> F3 0F 59 44 85 00
+    mulss_xm_sib(inout b, XMM0, RBP, RAX, 4u8, 0)
+    // addsd xmm9, [rcx+rbx*8] -> F2 44 0F 58 0C D9
+    addsd_xm_sib(inout b, XMM9, RCX, RBX, 8u8, 0)
+    // movups xmm10, [r8+r9*4] -> 47 0F 10 14 88
+    movups_xm_sib(inout b, XMM10, R8, R9, 4u8, 0)
+    // movups [r8+r9*4], xmm10 -> 47 0F 11 14 88
+    movups_mx_sib(inout b, R8, R9, 4u8, 0, XMM10)
+    // minps xmm0, xmm9 -> 41 0F 5D C1
+    minps(inout b, XMM0, XMM9)
+    // maxps xmm10, xmm1 -> 44 0F 5F D1
+    maxps(inout b, XMM10, XMM1)
+    // cmpps xmm0, xmm1, 3 -> 0F C2 C1 03
+    cmpps(inout b, XMM0, XMM1, 3u8)
+    // cmppd xmm8, xmm9, 0 -> 66 45 0F C2 C1 00
+    cmppd(inout b, XMM8, XMM9, 0u8)
+    // pcmpeqd xmm8, xmm9 -> 66 45 0F 76 C1
+    pcmpeqd(inout b, XMM8, XMM9)
+    // pslld xmm1, 31 -> 66 0F 72 F1 1F
+    pslld_i(inout b, XMM1, 31u8)
+    // psrld xmm9, 1 -> 66 41 0F 72 D1 01
+    psrld_i(inout b, XMM9, 1u8)
+    // psrlq xmm9, 1 -> 66 41 0F 73 D1 01
+    psrlq_i(inout b, XMM9, 1u8)
+    // pmovmskb r8d, xmm9 -> 66 45 0F D7 C1
+    pmovmskb(inout b, R8, XMM9)
+    // movmskps r8d, xmm9 -> 45 0F 50 C1
+    movmskps(inout b, R8, XMM9)
+    // movmskpd r8d, xmm9 -> 66 45 0F 50 C1
+    movmskpd(inout b, R8, XMM9)
+    // vfmadd231ss xmm0, xmm1, xmm2 -> C4 E2 71 B9 C2
+    vfmadd231ss(inout b, XMM0, XMM1, XMM2)
+    // vfmadd231sd xmm0, xmm1, xmm2 -> C4 E2 F1 B9 C2
+    vfmadd231sd(inout b, XMM0, XMM1, XMM2)
+    // vfmadd231ps xmm8, xmm9, xmm10 -> C4 42 31 B8 C2
+    vfmadd231ps_128(inout b, XMM8, XMM9, XMM10)
+    // vdivps ymm0, ymm1, ymm2 -> C5 F4 5E C2
+    vdivps(inout b, YMM0, YMM1, YMM2)
+    // vcmpps ymm0, ymm1, ymm2, 3 -> C5 F4 C2 C2 03
+    vcmpps(inout b, YMM0, YMM1, YMM2, 3u8)
+    // vpminsd ymm0, ymm1, ymm2 -> C4 E2 75 39 C2
+    vpminsd(inout b, YMM0, YMM1, YMM2)
+    // vpslld ymm0, ymm1, 31 -> C5 FD 72 F1 1F
+    vpslld_i(inout b, YMM0, YMM1, 31u8)
+    // vmovmskps eax, ymm0 -> C5 FC 50 C0
+    vmovmskps(inout b, RAX, YMM0)
+    // vpmovmskb eax, ymm0 -> C5 FD D7 C0
+    vpmovmskb(inout b, RAX, YMM0)
+    // vextractf128 xmm1, ymm0, 1 -> C4 E3 7D 19 C1 01
+    vextractf128(inout b, XMM1, YMM0, 1u8)
+    // psllw xmm2, 8 -> 66 0F 71 F2 08
+    psllw_i(inout b, XMM2, 8u8)
+    // psrlw xmm9, 8 -> 66 41 0F 71 D1 08
+    psrlw_i(inout b, XMM9, 8u8)
+
+    let exp: [u8; 148] = [
+        0xF3u8, 0x44u8, 0x0Fu8, 0x58u8, 0x1Cu8, 0x99u8,
+        0xF3u8, 0x47u8, 0x0Fu8, 0x5Cu8, 0x64u8, 0xACu8, 0x08u8,
+        0xF3u8, 0x0Fu8, 0x59u8, 0x44u8, 0x85u8, 0x00u8,
+        0xF2u8, 0x44u8, 0x0Fu8, 0x58u8, 0x0Cu8, 0xD9u8,
+        0x47u8, 0x0Fu8, 0x10u8, 0x14u8, 0x88u8,
+        0x47u8, 0x0Fu8, 0x11u8, 0x14u8, 0x88u8,
+        0x41u8, 0x0Fu8, 0x5Du8, 0xC1u8,
+        0x44u8, 0x0Fu8, 0x5Fu8, 0xD1u8,
+        0x0Fu8, 0xC2u8, 0xC1u8, 0x03u8,
+        0x66u8, 0x45u8, 0x0Fu8, 0xC2u8, 0xC1u8, 0x00u8,
+        0x66u8, 0x45u8, 0x0Fu8, 0x76u8, 0xC1u8,
+        0x66u8, 0x0Fu8, 0x72u8, 0xF1u8, 0x1Fu8,
+        0x66u8, 0x41u8, 0x0Fu8, 0x72u8, 0xD1u8, 0x01u8,
+        0x66u8, 0x41u8, 0x0Fu8, 0x73u8, 0xD1u8, 0x01u8,
+        0x66u8, 0x45u8, 0x0Fu8, 0xD7u8, 0xC1u8,
+        0x45u8, 0x0Fu8, 0x50u8, 0xC1u8,
+        0x66u8, 0x45u8, 0x0Fu8, 0x50u8, 0xC1u8,
+        0xC4u8, 0xE2u8, 0x71u8, 0xB9u8, 0xC2u8,
+        0xC4u8, 0xE2u8, 0xF1u8, 0xB9u8, 0xC2u8,
+        0xC4u8, 0x42u8, 0x31u8, 0xB8u8, 0xC2u8,
+        0xC5u8, 0xF4u8, 0x5Eu8, 0xC2u8,
+        0xC5u8, 0xF4u8, 0xC2u8, 0xC2u8, 0x03u8,
+        0xC4u8, 0xE2u8, 0x75u8, 0x39u8, 0xC2u8,
+        0xC5u8, 0xFDu8, 0x72u8, 0xF1u8, 0x1Fu8,
+        0xC5u8, 0xFCu8, 0x50u8, 0xC0u8,
+        0xC5u8, 0xFDu8, 0xD7u8, 0xC0u8,
+        0xC4u8, 0xE3u8, 0x7Du8, 0x19u8, 0xC1u8, 0x01u8,
+        0x66u8, 0x0Fu8, 0x71u8, 0xF2u8, 0x08u8,
+        0x66u8, 0x41u8, 0x0Fu8, 0x71u8, 0xD1u8, 0x08u8,
+    ]
+    assert(Vec.len(b.bytes) == 148usize)
+    for i in 0usize..148usize {
+        assert(b.bytes[i] == exp[i])
+    }
+}
+
+test "x86_64 compact zero compare, backward rel8 branches, and mov_m64_sib_i32" {
+    var b = new_buf()
+    // cmp_ri64(RAX, 0) -> test rax, rax (48 85 C0)
+    cmp_ri64(inout b, RAX, 0)
+    // cmp_ri32(R8, 0) -> test r8d, r8d (45 85 C0)
+    cmp_ri32(inout b, R8, 0)
+    // mov qword ptr [rcx + rbx*8], 0 -> 48 C7 04 D9 00 00 00 00
+    mov_m64_sib_i32(inout b, RCX, RBX, 8u8, 0, 0)
+    // mov qword ptr [r8 + r9*8 + 16], -1 -> 4B C7 44 C8 10 FF FF FF FF
+    mov_m64_sib_i32(inout b, R8, R9, 8u8, 16, -1)
+    let lp = new_label(inout b)
+    bind_label(inout b, lp)
+    nop(inout b)
+    // jcc_label(CC_NE, lp) -> 75 FD (-3)
+    jcc_label(inout b, CC_NE, lp)
+    // jmp_label(lp) -> EB FB (-5)
+    jmp_label(inout b, lp)
+    assert(patch_labels(inout b))
+    let exp: [u8; 28] = [
+        0x48u8, 0x85u8, 0xC0u8,
+        0x45u8, 0x85u8, 0xC0u8,
+        0x48u8, 0xC7u8, 0x04u8, 0xD9u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x4Bu8, 0xC7u8, 0x44u8, 0xC8u8, 0x10u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+        0x90u8,
+        0x75u8, 0xFDu8,
+        0xEBu8, 0xFBu8,
+    ]
+    assert(Vec.len(b.bytes) == 28usize)
+    for i in 0usize..28usize {
+        assert(b.bytes[i] == exp[i])
+    }
+}
+
+test "x86_64 lock_xadd narrow, lock_cmpxchg, and mfence match GNU as encodings" {
+    var b = new_buf()
+    // lock xadd byte ptr [rdi], sil -> F0 40 0F C0 37
+    lock_xadd_mr8(inout b, RDI, 0, RSI)
+    // lock xadd word ptr [rdi], si -> F0 66 0F C1 37
+    lock_xadd_mr16(inout b, RDI, 0, RSI)
+    // lock cmpxchg byte ptr [rdi], cl -> F0 0F B0 0F
+    lock_cmpxchg_mr8(inout b, RDI, 0, RCX)
+    // lock cmpxchg word ptr [rdi], cx -> F0 66 0F B1 0F
+    lock_cmpxchg_mr16(inout b, RDI, 0, RCX)
+    // lock cmpxchg dword ptr [rdi], ecx -> F0 0F B1 0F
+    lock_cmpxchg_mr32(inout b, RDI, 0, RCX)
+    // lock cmpxchg qword ptr [rdi], rcx -> F0 48 0F B1 0F
+    lock_cmpxchg_mr64(inout b, RDI, 0, RCX)
+    // mfence -> 0F AE F0
+    mfence(inout b)
+    let exp: [u8; 31] = [
+        0xF0u8, 0x40u8, 0x0Fu8, 0xC0u8, 0x37u8,
+        0xF0u8, 0x66u8, 0x0Fu8, 0xC1u8, 0x37u8,
+        0xF0u8, 0x0Fu8, 0xB0u8, 0x0Fu8,
+        0xF0u8, 0x66u8, 0x0Fu8, 0xB1u8, 0x0Fu8,
+        0xF0u8, 0x0Fu8, 0xB1u8, 0x0Fu8,
+        0xF0u8, 0x48u8, 0x0Fu8, 0xB1u8, 0x0Fu8,
+        0x0Fu8, 0xAEu8, 0xF0u8,
+    ]
+    assert(Vec.len(b.bytes) == 31usize)
+    for i in 0usize..31usize {
+        assert(b.bytes[i] == exp[i])
+    }
+}
+
+test "x86_64 mov_r64_fs_zero matches GNU as encodings" {
+    var b = new_buf()
+    // mov rax, qword ptr fs:[0] -> 64 48 8B 04 25 00 00 00 00
+    mov_r64_fs_zero(inout b, RAX)
+    // mov r10, qword ptr fs:[0] -> 64 4C 8B 14 25 00 00 00 00
+    mov_r64_fs_zero(inout b, R10)
+    // mov r11, qword ptr fs:[0] -> 64 4C 8B 1C 25 00 00 00 00
+    mov_r64_fs_zero(inout b, R11)
+    let exp: [u8; 27] = [
+        0x64u8, 0x48u8, 0x8Bu8, 0x04u8, 0x25u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x64u8, 0x4Cu8, 0x8Bu8, 0x14u8, 0x25u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x64u8, 0x4Cu8, 0x8Bu8, 0x1Cu8, 0x25u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    assert(Vec.len(b.bytes) == 27usize)
+    for i in 0usize..27usize {
+        assert(b.bytes[i] == exp[i])
+    }
+}
