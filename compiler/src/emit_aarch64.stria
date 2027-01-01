@@ -114,8 +114,6 @@ struct ArmExternReloc {
 
 struct Aarch64Emitter {
     cb: lir_isel_a64.A64CodeBuf,
-    rw_fixups: stable_vec.StableVec[obj_formats.Arm64RodataFixup],
-    rodata: Vec[u8],
     embed_rodata_offs: Vec[u32],
     spirv_rodata_offs: Vec[u32],
     spirv_word_counts: Vec[u32],
@@ -148,6 +146,7 @@ struct Aarch64Emitter {
     extern_relocs: Vec[ArmExternReloc],
     in_kernel: bool,
     failed: bool,
+    lir_lowered_count: u32,
 }
 
 fn align_up_u32(v: u32, a: u32) -> u32 {
@@ -391,7 +390,7 @@ fn a64_adrp_add_rw(inout em: Aarch64Emitter, rd: u8, rw_off: u32) needs Alloc {
     emit32(inout em, 0x90000000u32 | u32.from(rd))
     let add_off = pos(em)
     a64_add_imm12(inout em, rd, rd, 0u16, true)
-    let _ = stable_vec.StableVec.push(inout em.rw_fixups, obj_formats.Arm64RodataFixup.{ adrp_offset: adrp_off, add_offset: add_off, rodata_offset: rw_off })
+    let _ = stable_vec.StableVec.push(inout em.cb.rw_fixups, obj_formats.Arm64RodataFixup.{ adrp_offset: adrp_off, add_offset: add_off, rodata_offset: rw_off })
 }
 
 fn a64_adr_label(inout em: Aarch64Emitter, rd: u8, lbl: u32) needs Alloc {
@@ -896,9 +895,9 @@ fn ensure_local_slot(inout em: Aarch64Emitter, in sr: sema.SemaResult, lid: usiz
 }
 
 fn add_rodata_str(inout em: Aarch64Emitter, s: Str) -> u32 needs Alloc {
-    let off = u32.trunc(Vec.len(em.rodata))
-    Vec.extend_from_slice(inout em.rodata, s)
-    Vec.push(inout em.rodata, 0u8)
+    let off = u32.trunc(Vec.len(em.cb.rodata))
+    Vec.extend_from_slice(inout em.cb.rodata, s)
+    Vec.push(inout em.cb.rodata, 0u8)
     off
 }
 
@@ -912,17 +911,17 @@ fn add_rodata_embed(inout em: Aarch64Emitter, in sr: sema.SemaResult, embed_id: 
         return (em.embed_rodata_offs[eid], blen)
     }
     if blen >= 8usize {
-        let rem = Vec.len(em.rodata) % 8usize
+        let rem = Vec.len(em.cb.rodata) % 8usize
         if rem != 0usize {
             let pad = 8usize - rem
             for _ in 0usize..pad {
-                Vec.push(inout em.rodata, 0u8)
+                Vec.push(inout em.cb.rodata, 0u8)
             }
         }
     }
-    let off = u32.trunc(Vec.len(em.rodata))
-    Vec.extend_from_slice(inout em.rodata, Vec.as_slice(sr.embedded_assets[eid].bytes))
-    Vec.push(inout em.rodata, 0u8)
+    let off = u32.trunc(Vec.len(em.cb.rodata))
+    Vec.extend_from_slice(inout em.cb.rodata, Vec.as_slice(sr.embedded_assets[eid].bytes))
+    Vec.push(inout em.cb.rodata, 0u8)
     if eid < Vec.len(em.embed_rodata_offs) {
         em.embed_rodata_offs[eid] = off
     }
@@ -1284,9 +1283,10 @@ fn emit_rt_alloc_stubs(inout em: Aarch64Emitter) needs Alloc {
     bind_label(inout em, free_lbl)
     a64_stp_pre(inout em, FP, LR, SP, -16)
     a64_mov_reg(inout em, FP, SP, true)
+    let bump_free = new_label(inout em)
+    a64_cbz(inout em, X0, bump_free, true)
     a64_adrp_add_rw(inout em, X9, BSS_FREE_FN_OFF)
     a64_ldr64(inout em, X10, X9, 0u32)
-    let bump_free = new_label(inout em)
     a64_cbz(inout em, X10, bump_free, true)
     a64_mov_reg(inout em, X3, X2, true)
     a64_mov_reg(inout em, X2, X1, true)
@@ -6797,18 +6797,18 @@ fn emit_call(
                 return false
             }
             loop {
-                if (Vec.len(em.rodata) % 4usize) == 0usize { break }
-                Vec.push(inout em.rodata, 0u8)
+                if (Vec.len(em.cb.rodata) % 4usize) == 0usize { break }
+                Vec.push(inout em.cb.rodata, 0u8)
             }
-            ro_off = u32.trunc(Vec.len(em.rodata))
+            ro_off = u32.trunc(Vec.len(em.cb.rodata))
             let wn = Vec.len(spv.words)
             ro_len = u32.trunc(wn)
             for wi in 0usize..wn {
                 let w = spv.words[wi]
-                Vec.push(inout em.rodata, u8.trunc(w & 0xFFu32))
-                Vec.push(inout em.rodata, u8.trunc((w >> 8u32) & 0xFFu32))
-                Vec.push(inout em.rodata, u8.trunc((w >> 16u32) & 0xFFu32))
-                Vec.push(inout em.rodata, u8.trunc((w >> 24u32) & 0xFFu32))
+                Vec.push(inout em.cb.rodata, u8.trunc(w & 0xFFu32))
+                Vec.push(inout em.cb.rodata, u8.trunc((w >> 8u32) & 0xFFu32))
+                Vec.push(inout em.cb.rodata, u8.trunc((w >> 16u32) & 0xFFu32))
+                Vec.push(inout em.cb.rodata, u8.trunc((w >> 24u32) & 0xFFu32))
             }
             if ki < Vec.len(em.spirv_rodata_offs) {
                 em.spirv_rodata_offs[ki] = ro_off
@@ -7771,6 +7771,23 @@ fn emit_aarch64_core(
     em.rt_alloc_lbl = ra_lbl
     em.rt_realloc_lbl = rr_lbl
     em.rt_free_lbl = rf_lbl
+    let rt_lbls = lir_isel_a64.A64RtLabels.{
+        alloc: ra_lbl,
+        realloc: rr_lbl,
+        free: rf_lbl,
+        memcpy: new_label(inout em),
+        memset: new_label(inout em),
+        vec_reserve: new_label(inout em),
+        vec_reserve_stack: new_label(inout em),
+        vec_push_slot: new_label(inout em),
+        vec_push_slot_stack: new_label(inout em),
+        string_append: new_label(inout em),
+        string_append_stack: new_label(inout em),
+        utf8_encode_cp: new_label(inout em),
+        drop_buf: new_label(inout em),
+        drop_buf_stack: new_label(inout em),
+    }
+    var rt_state = lir_isel_a64.new_lir_runtime(rt_lbls, BSS_ALLOC_CTX_OFF)
 
     let has_entry_main = (sr.entry_main_fn_idx != sema.INVALID_INDEX) and (usize.from(sr.entry_main_fn_idx) < fn_count)
     let main_is_fallible = has_entry_main and (sr.fns[usize.from(sr.entry_main_fn_idx)].error_type != types.TY_ERROR)
@@ -7872,6 +7889,12 @@ fn emit_aarch64_core(
     let empty_u32 = Vec.[u32].new()
     var lir_fn_labels = Vec.[u32].with_capacity(fn_count)
     Vec.extend_from_slice(inout lir_fn_labels, Vec.as_slice(em.fn_labels))
+    var lir_wa_alloc = Vec.[u32].with_capacity(wa_count)
+    var lir_wa_realloc = Vec.[u32].with_capacity(wa_count)
+    var lir_wa_free = Vec.[u32].with_capacity(wa_count)
+    Vec.extend_from_slice(inout lir_wa_alloc, Vec.as_slice(em.with_alloc_tramp_alloc))
+    Vec.extend_from_slice(inout lir_wa_realloc, Vec.as_slice(em.with_alloc_tramp_realloc))
+    Vec.extend_from_slice(inout lir_wa_free, Vec.as_slice(em.with_alloc_tramp_free))
 
     for fi in 0usize..fn_count {
         if sr.fns[fi].is_extern_c {
@@ -7922,15 +7945,15 @@ fn emit_aarch64_core(
             fn_to_rvsdg_idx: Vec.as_slice(fn_to_rvsdg_idx),
             fn_ret_abi: Vec.as_slice(empty_u8),
             const_rodata_offs: Vec.as_slice(empty_u32),
-            rodata: Vec.as_slice(em.rodata),
+            rodata: Vec.as_slice(em.cb.rodata),
             inline_candidates: Vec.as_slice(empty_u8),
             emit_debug_info: false,
             sret_in_gp0: false,
             max_gp_arg_regs: 8u32,
-            allow_vec_push: false,
-            allow_drop_and_rt_ops: false,
-            has_with_alloc: false,
-            with_alloc_tramp_count: 0usize,
+            allow_vec_push: true,
+            allow_drop_and_rt_ops: true,
+            has_with_alloc: wa_count > 0usize,
+            with_alloc_tramp_count: wa_count,
         }
         let unit_ret = is_unit_or_never(sr.types, em.cur_ret_ty)
         var emitted_by_lir = false
@@ -7940,13 +7963,19 @@ fn emit_aarch64_core(
                 lir_regalloc.allocate_registers_for_arch(inout lf, lir_regalloc.ARCH_A64)
                 lir_isel_a64.emit_lir_function(
                     inout em.cb,
+                    inout rt_state,
                     inout lf,
+                    sr.types,
                     Vec.as_slice(lir_fn_labels),
                     Vec.as_slice(empty_u32),
+                    Vec.as_slice(lir_wa_alloc),
+                    Vec.as_slice(lir_wa_realloc),
+                    Vec.as_slice(lir_wa_free),
                     is_main,
                     unit_ret,
                 )
                 em.in_kernel = false
+                em.lir_lowered_count = em.lir_lowered_count + 1u32
                 emitted_by_lir = true
             }
             .None => {}
@@ -8087,6 +8116,10 @@ fn emit_aarch64_core(
             }
         }
     }
+    lir_isel_a64.emit_a64_lir_runtime_and_drops(inout em.cb, inout rt_state, sr.types)
+    if rt_state.need_rt_alloc {
+        em.need_rt_alloc = true
+    }
     if wa_count > 0usize {
         emit_with_alloc_trampolines(inout em, sr, dce.fns)
     }
@@ -8123,10 +8156,10 @@ fn init_aarch64_emitter(
             labels: Vec.[u32].with_capacity(64usize),
             branch_fixups: stable_vec.StableVec.[lir_isel_a64.ArmBranchFixup].with_capacity(64usize),
             rodata_fixups: stable_vec.StableVec.[obj_formats.Arm64RodataFixup].with_capacity(16usize),
+            rw_fixups: stable_vec.StableVec.[obj_formats.Arm64RodataFixup].new(),
+            rodata: Vec.[u8].with_capacity(128usize),
             has_encode_error: false,
         },
-        rw_fixups: stable_vec.StableVec.[obj_formats.Arm64RodataFixup].new(),
-        rodata: Vec.[u8].with_capacity(128usize),
         embed_rodata_offs: Vec.[u32].with_capacity(Vec.len(sr.embedded_assets)),
         spirv_rodata_offs: Vec.[u32].with_capacity(Vec.len(sr.kernels)),
         spirv_word_counts: Vec.[u32].with_capacity(Vec.len(sr.kernels)),
@@ -8159,6 +8192,7 @@ fn init_aarch64_emitter(
         extern_relocs: Vec.[ArmExternReloc].new(),
         in_kernel: false,
         failed: false,
+        lir_lowered_count: 0u32,
     }
     Vec.resize(inout em.local_offs, local_count, 0u32)
     Vec.resize(inout em.local_is_ptr, local_count, 0u8)
@@ -8219,8 +8253,8 @@ pub fn emit_program_aarch64_payload_with_options(
 
     var text_copy = Vec.[u8].with_capacity(Vec.len(em.cb.bytes))
     Vec.extend_from_slice(inout text_copy, Vec.as_slice(em.cb.bytes))
-    var rodata_copy = Vec.[u8].with_capacity(Vec.len(em.rodata))
-    Vec.extend_from_slice(inout rodata_copy, Vec.as_slice(em.rodata))
+    var rodata_copy = Vec.[u8].with_capacity(Vec.len(em.cb.rodata))
+    Vec.extend_from_slice(inout rodata_copy, Vec.as_slice(em.cb.rodata))
     var rfx_copy = Vec.[obj_formats.Arm64RodataFixup].with_capacity(stable_vec.StableVec.len(em.cb.rodata_fixups))
     let rnc = stable_vec.StableVec.chunk_count(em.cb.rodata_fixups)
     for ci in 0usize..rnc {
@@ -8230,10 +8264,10 @@ pub fn emit_program_aarch64_payload_with_options(
             Vec.push(inout rfx_copy, cs[i])
         }
     }
-    var rw_copy = Vec.[obj_formats.Arm64RodataFixup].with_capacity(stable_vec.StableVec.len(em.rw_fixups))
-    let rwnc = stable_vec.StableVec.chunk_count(em.rw_fixups)
+    var rw_copy = Vec.[obj_formats.Arm64RodataFixup].with_capacity(stable_vec.StableVec.len(em.cb.rw_fixups))
+    let rwnc = stable_vec.StableVec.chunk_count(em.cb.rw_fixups)
     for ci in 0usize..rwnc {
-        let cs = stable_vec.StableVec.chunk_slice(em.rw_fixups, ci)
+        let cs = stable_vec.StableVec.chunk_slice(em.cb.rw_fixups, ci)
         let clen = Slice.len(cs)
         for i in 0usize..clen {
             Vec.push(inout rw_copy, cs[i])
@@ -8372,7 +8406,7 @@ pub fn emit_program_aarch64_object_payload(
     }
 
     let n_ro = stable_vec.StableVec.len(em.cb.rodata_fixups)
-    let n_rw = stable_vec.StableVec.len(em.rw_fixups)
+    let n_rw = stable_vec.StableVec.len(em.cb.rw_fixups)
     let n_ext = Vec.len(em.extern_relocs)
     var relocs = Vec.[obj_formats.ObjectReloc].with_capacity(((n_ro + n_rw) * 2usize) + n_ext)
 
@@ -8407,9 +8441,9 @@ pub fn emit_program_aarch64_object_payload(
     }
 
     // Emit ADRP + ADD lo12 relocation pairs targeting the .bss section symbol.
-    let rwnc = stable_vec.StableVec.chunk_count(em.rw_fixups)
+    let rwnc = stable_vec.StableVec.chunk_count(em.cb.rw_fixups)
     for ci in 0usize..rwnc {
-        let cs = stable_vec.StableVec.chunk_slice(em.rw_fixups, ci)
+        let cs = stable_vec.StableVec.chunk_slice(em.cb.rw_fixups, ci)
         let clen = Slice.len(cs)
         for i in 0usize..clen {
             let fx = cs[i]
@@ -8493,8 +8527,8 @@ pub fn emit_program_aarch64_object_payload(
 
     var text_copy = Vec.[u8].with_capacity(Vec.len(em.cb.bytes))
     Vec.extend_from_slice(inout text_copy, Vec.as_slice(em.cb.bytes))
-    var rodata_copy = Vec.[u8].with_capacity(Vec.len(em.rodata))
-    Vec.extend_from_slice(inout rodata_copy, Vec.as_slice(em.rodata))
+    var rodata_copy = Vec.[u8].with_capacity(Vec.len(em.cb.rodata))
+    Vec.extend_from_slice(inout rodata_copy, Vec.as_slice(em.cb.rodata))
 
     Option.[obj_formats.ObjectPayload].Some(obj_formats.ObjectPayload.{
         text: move text_copy,
@@ -8620,4 +8654,41 @@ test "emit_aarch64 compiles NEON and scalar program to ELF64 EM_AARCH64" {
     assert(!diag.has_errors(diags))
     assert(Vec.len(fbsd) >= 128usize)
     assert((fbsd[0usize] == 0x7Fu8) and (fbsd[1usize] == 'E') and (fbsd[7usize] == 9u8) and (fbsd[18usize] == 183u8))
+}
+
+test "emit_aarch64 lowers drop, Vec/String, defer/errdefer, with Alloc, and stack-buf via LIR" {
+    var sm = source.new()
+    var strings = intern.new()
+    var diags = diag.new()
+    var pool = ast.new()
+
+    let src = "module std/mem\nstruct AllocBlock { ptr: usize, len: usize }\nenum AllocError { Oom }\ntrait Allocator {\n    fn alloc(inout self: Self, size: usize, align: usize) -> AllocBlock fails AllocError\n    fn realloc(inout self: Self, block: AllocBlock, new_size: usize, new_align: usize) -> AllocBlock fails AllocError\n    fn free(inout self: Self, block: AllocBlock) fails AllocError\n}\nstruct DummyAlloc { calls: u64 }\nimpl Allocator for DummyAlloc {\n    fn alloc(inout self: Self, size: usize, align: usize) -> AllocBlock fails AllocError {\n        self.calls = self.calls +% 1u64\n        AllocBlock.{ ptr: 0usize, len: size }\n    }\n    fn realloc(inout self: Self, block: AllocBlock, new_size: usize, new_align: usize) -> AllocBlock fails AllocError {\n        AllocBlock.{ ptr: block.ptr, len: new_size }\n    }\n    fn free(inout self: Self, block: AllocBlock) fails AllocError {}\n}\nstruct Owned { data: Vec[u64], tag: u64 }\nenum E { Bad }\nfn take_owned(b: Owned) -> u64 { b.tag }\nfn build_vec_str(fail_it: bool) -> usize needs Alloc fails E {\n    var v = Vec.[u8].with_capacity(8usize)\n    var s = String.from_str(\"a64\")\n    var acc: usize = 0usize\n    defer { acc = acc +% Vec.len(v) }\n    errdefer { acc = acc +% String.len(s) }\n    for i in 0u64..16u64 { Vec.push(inout v, u8.trunc(i)) }\n    String.push_str(inout s, \"_ok\")\n    String.push_char(inout s, 65u32)\n    if fail_it { fail E.Bad }\n    Vec.len(v) +% String.len(s) +% acc\n}\nfn with_alloc_scope() -> u64 needs Alloc {\n    var da = DummyAlloc.{ calls: 0u64 }\n    with Alloc = da {\n        var v = Vec.[u64].with_capacity(4usize)\n        Vec.push(inout v, 1u64)\n    }\n    da.calls\n}\nfn main() -> i32 needs Alloc {\n    var v = Vec.[u64].new()\n    let a = take_owned(Owned.{ data: move v, tag: 7u64 })\n    let b = build_vec_str(false) catch |_| { 0usize }\n    let c = with_alloc_scope()\n    i32.trunc(a +% u64.from(b) +% c)\n}\n"
+    var prog = modules.program_from_single_source("arm_drop_lir.stria", src, false, inout sm, inout strings, inout pool, inout diags)
+    prog.modules[0usize].is_std = true
+    assert(!diag.has_errors(diags))
+    let sr = sema.check_program(inout pool, prog, inout strings, inout diags)
+    assert(!diag.has_errors(diags))
+
+    var em = init_aarch64_emitter(pool, sr, TARGET_OS_LINUX, false, true)
+    var syms = Vec.[obj_formats.ObjectSymbol].new()
+    var entry_off: u32 = 0u32
+    assert(emit_aarch64_core(pool, strings, sr, TARGET_OS_LINUX, false, true, inout em, inout syms, inout entry_off, inout diags))
+    assert(!diag.has_errors(diags))
+    assert(em.lir_lowered_count == u32.trunc(Vec.len(sr.fns)))
+    assert(em.need_rt_alloc)
+    assert(stable_vec.StableVec.len(em.cb.rodata_fixups) >= 2usize)
+    assert(stable_vec.StableVec.len(em.cb.rw_fixups) >= 2usize)
+
+    match emit_program_aarch64_payload_for_os(pool, strings, sr, TARGET_OS_MACOS, false, inout diags) {
+        .Some(payload) => {
+            match obj_formats.build_macho64_executable(payload) {
+                .Some(macho) => {
+                    assert(Vec.len(macho) >= 128usize)
+                    assert(bin.read_u32_le(Vec.as_slice(macho), 0usize) == 0xFEEDFACFu32)
+                }
+                .None => { assert(false) }
+            }
+        }
+        .None => { assert(false) }
+    }
 }
