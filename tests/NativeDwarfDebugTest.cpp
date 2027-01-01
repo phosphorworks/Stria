@@ -5,6 +5,7 @@
 
 #include "TestHelpers.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -117,6 +118,10 @@ struct ElfSectionSummary
     uint32_t type = 0;
     uint64_t offset = 0;
     uint64_t size = 0;
+    uint16_t index = 0;
+    uint64_t addr = 0;
+    uint32_t link = 0;
+    uint32_t info = 0;
 };
 
 std::vector<ElfSectionSummary> parseElfSections(const std::vector<uint8_t>& bytes)
@@ -151,8 +156,11 @@ std::vector<ElfSectionSummary> parseElfSections(const std::vector<uint8_t>& byte
         const size_t off = static_cast<size_t>(shoff + static_cast<uint64_t>(i) * shentsize);
         const uint32_t nameOff = readU32Le(bytes, off);
         const uint32_t shType = readU32Le(bytes, off + 4U);
+        const uint64_t secAddr = readU64Le(bytes, off + 16U);
         const uint64_t secOff = readU64Le(bytes, off + 24U);
         const uint64_t secSz = readU64Le(bytes, off + 32U);
+        const uint32_t secLink = readU32Le(bytes, off + 40U);
+        const uint32_t secInfo = readU32Le(bytes, off + 44U);
 
         std::string name;
         if (nameOff < strTabSz) {
@@ -161,7 +169,7 @@ std::vector<ElfSectionSummary> parseElfSections(const std::vector<uint8_t>& byte
                 name.push_back(static_cast<char>(bytes[p]));
             }
         }
-        out.push_back(ElfSectionSummary{std::move(name), shType, secOff, secSz});
+        out.push_back(ElfSectionSummary{std::move(name), shType, secOff, secSz, i, secAddr, secLink, secInfo});
     }
     return out;
 }
@@ -858,6 +866,286 @@ TEST(NativeDwarfDebugTest, BuildCacheSeparatesDebugInfoAndNonDebugBuilds)
         ASSERT_EQ(c3.exitCode, 0) << c3.stderrText;
         EXPECT_FALSE(hasAnyDebugSection(readBinaryFile(cOut)));
         EXPECT_EQ(runCommand({cOut.string()}).exitCode, 0);
+    }
+}
+
+TEST(NativeDwarfDebugTest, NativeSymbolsKeepsSymtabWithoutDisablingLirOptAndRegalloc)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto tmpDir = StriaTest::makeUniqueTempDir("stria_native_symbols_");
+    ASSERT_FALSE(tmpDir.empty());
+    const StriaTest::TempDirGuard guard(tmpDir);
+
+    const auto srcPath = tmpDir / "sym_probe.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath,
+                                         R"(module sym_probe
+
+fn hot_compute(n: i64) -> i64 {
+    var acc: i64 = 0i64
+    var i: i64 = 0i64
+    loop {
+        if i >= n { break }
+        acc = acc + (i * 3i64) + 1i64
+        i = i + 1i64
+    }
+    acc
+}
+
+pub fn main() -> i32 {
+    let v = hot_compute(10i64)
+    if v == 145i64 { 0i32 } else { 1i32 }
+}
+)"));
+
+    const auto dynSrcPath = tmpDir / "dyn_sym_probe.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(dynSrcPath, NativeDwarfDebugDetail::kDynDebugProbeSource));
+
+    // Build an 18-function program to exercise parallel worker emission with -j 2 --symbols.
+    const auto parSrcPath = tmpDir / "par_sym_probe.stria";
+    {
+        std::string parSrc = "module par_sym_probe\n\n";
+        for (int k = 0; k < 17; ++k) {
+            parSrc += "fn par_worker_" + std::to_string(k) + "(x: i64) -> i64 { (x * " + std::to_string(k + 2)
+                + "i64) + " + std::to_string(k + 1) + "i64 }\n";
+        }
+        parSrc += "\npub fn main() -> i32 {\n    var acc: i64 = 0i64\n";
+        for (int k = 0; k < 17; ++k) {
+            parSrc += "    acc = acc + par_worker_" + std::to_string(k) + "(1i64)\n";
+        }
+        parSrc += "    if acc > 0i64 { 0i32 } else { 1i32 }\n}\n";
+        ASSERT_TRUE(StriaTest::writeTextFile(parSrcPath, parSrc));
+    }
+
+    auto verifySymtabInvariants = [](const std::vector<uint8_t>& bytes, const std::vector<std::string>& wantSyms,
+                                     bool expectDynamic, bool expectDwarf) {
+        ASSERT_GT(bytes.size(), 64U);
+        const auto secs = NativeDwarfDebugDetail::parseElfSections(bytes);
+        ASSERT_FALSE(secs.empty());
+        const auto* textSec = NativeDwarfDebugDetail::findSection(secs, ".text");
+        const auto* symtab = NativeDwarfDebugDetail::findSection(secs, ".symtab");
+        const auto* strtab = NativeDwarfDebugDetail::findSection(secs, ".strtab");
+        ASSERT_NE(textSec, nullptr);
+        ASSERT_NE(symtab, nullptr);
+        ASSERT_NE(strtab, nullptr);
+        EXPECT_EQ(symtab->type, 2U); // SHT_SYMTAB
+        EXPECT_EQ(strtab->type, 3U); // SHT_STRTAB
+        EXPECT_EQ(symtab->link, strtab->index);
+        EXPECT_EQ(NativeDwarfDebugDetail::hasAnyDebugSection(bytes), expectDwarf);
+        if (expectDynamic) {
+            EXPECT_NE(NativeDwarfDebugDetail::findSection(secs, ".dynsym"), nullptr);
+            EXPECT_NE(NativeDwarfDebugDetail::findSection(secs, ".dynamic"), nullptr);
+        }
+
+        ASSERT_LE(symtab->offset + symtab->size, bytes.size());
+        ASSERT_LE(strtab->offset + strtab->size, bytes.size());
+        ASSERT_EQ(symtab->size % 24ULL, 0ULL);
+        const size_t nsyms = static_cast<size_t>(symtab->size / 24ULL);
+        ASSERT_GT(nsyms, 1U);
+        ASSERT_LE(symtab->info, nsyms);
+
+        std::vector<std::string> names;
+        bool sawGlobal = false;
+        size_t firstGlobal = nsyms;
+        for (size_t i = 1U; i < nsyms; ++i) {
+            const size_t off = static_cast<size_t>(symtab->offset) + (i * 24U);
+            const uint32_t nameOff = NativeDwarfDebugDetail::readU32Le(bytes, off);
+            const uint8_t stInfo = bytes[off + 4U];
+            const uint8_t bind = static_cast<uint8_t>(stInfo >> 4U);
+            const uint16_t shndx = NativeDwarfDebugDetail::readU16Le(bytes, off + 6U);
+            const uint64_t stValue = NativeDwarfDebugDetail::readU64Le(bytes, off + 8U);
+            const uint64_t stSize = NativeDwarfDebugDetail::readU64Le(bytes, off + 16U);
+
+            if (bind == 0U) {
+                EXPECT_FALSE(sawGlobal) << "STB_LOCAL symbol follows STB_GLOBAL at index " << i;
+            } else {
+                if (!sawGlobal) {
+                    firstGlobal = i;
+                    sawGlobal = true;
+                }
+                EXPECT_EQ(bind, 1U); // STB_GLOBAL
+            }
+            EXPECT_EQ(shndx, textSec->index);
+            EXPECT_GE(stValue, textSec->addr);
+            EXPECT_LT(stValue, textSec->addr + textSec->size);
+            EXPECT_GT(stSize, 0ULL);
+            EXPECT_LE(stValue + stSize, textSec->addr + textSec->size);
+
+            if (nameOff < strtab->size) {
+                std::string name;
+                for (size_t p = static_cast<size_t>(strtab->offset) + nameOff;
+                     p < static_cast<size_t>(strtab->offset + strtab->size) && bytes[p] != 0U; ++p) {
+                    name.push_back(static_cast<char>(bytes[p]));
+                }
+                if (!name.empty()) {
+                    names.push_back(std::move(name));
+                }
+            }
+        }
+        EXPECT_EQ(symtab->info, firstGlobal);
+        for (const auto& want : wantSyms) {
+            EXPECT_TRUE(std::ranges::contains(names, want)) << "missing symbol in .symtab: " << want;
+        }
+    };
+
+    const StriaTest::ScopedSetEnv stdEnv("STRIA_STD_DIR", selfHost->stdDir.string());
+    const StriaTest::ScopedSetEnv xdgEnv("XDG_CACHE_HOME", (tmpDir / "cache").string());
+    const StriaTest::ScopedUnsetEnv unsetCacheDir("STRIA_CACHE_DIR");
+    const StriaTest::ScopedSetEnv noCacheEnv("STRIA_NO_CACHE", "1");
+
+    const auto plainBin = tmpDir / "sym_plain";
+    const auto symBuildBin = tmpDir / "sym_build";
+    const auto symBnBin = tmpDir / "sym_bn";
+    const auto symBootBin = tmpDir / "sym_boot";
+    const auto symDynBin = tmpDir / "sym_dyn";
+    const auto symBootDynBin = tmpDir / "sym_boot_dyn";
+    const auto symFbsdBin = tmpDir / "sym_fbsd";
+    const auto symDbgStaticBin = tmpDir / "sym_dbg_static";
+    const auto symDbgDynBin = tmpDir / "sym_dbg_dyn";
+    const auto symBootDbgDynBin = tmpDir / "sym_boot_dbg_dyn";
+    const auto symParBin = tmpDir / "sym_par";
+
+    {
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const auto rPlain = StriaTest::runCommand({selfHost->native.string(), "build", "--backend=native", "--release",
+                                                   srcPath.string(), "-o", plainBin.string()});
+        ASSERT_EQ(rPlain.exitCode, 0) << rPlain.stderrText;
+
+        const auto rSym = StriaTest::runCommand({selfHost->native.string(), "build", "--backend=native", "--release",
+                                                 "--symbols", srcPath.string(), "-o", symBuildBin.string()});
+        ASSERT_EQ(rSym.exitCode, 0) << rSym.stderrText;
+
+        const auto rBn = StriaTest::runCommand(
+            {selfHost->native.string(), "build-native", "--symbols", srcPath.string(), "-o", symBnBin.string()});
+        ASSERT_EQ(rBn.exitCode, 0) << rBn.stderrText;
+
+        const auto rBoot = StriaTest::runCommand(
+            {STRIA_BOOTSTRAP_BIN_PATH, "build-native", "--symbols", srcPath.string(), "-o", symBootBin.string()});
+        ASSERT_EQ(rBoot.exitCode, 0) << rBoot.stderrText;
+
+        const auto rDyn = StriaTest::runCommand(
+            {selfHost->native.string(), "build-native", "--symbols", dynSrcPath.string(), "-o", symDynBin.string()});
+        ASSERT_EQ(rDyn.exitCode, 0) << rDyn.stderrText;
+
+        const auto rBootDyn = StriaTest::runCommand(
+            {STRIA_BOOTSTRAP_BIN_PATH, "build-native", "--symbols", dynSrcPath.string(), "-o", symBootDynBin.string()});
+        ASSERT_EQ(rBootDyn.exitCode, 0) << rBootDyn.stderrText;
+
+        const auto rFbsd =
+            StriaTest::runCommand({selfHost->native.string(), "build-native", "--target", "x86_64-freebsd-elf",
+                                   "--symbols", srcPath.string(), "-o", symFbsdBin.string()});
+        ASSERT_EQ(rFbsd.exitCode, 0) << rFbsd.stderrText;
+
+        // Combined -g --symbols retains .symtab on static and dynamic executables in both compilers.
+        const auto rDbgStatic = StriaTest::runCommand({selfHost->native.string(), "build-native", "-g", "--symbols",
+                                                       srcPath.string(), "-o", symDbgStaticBin.string()});
+        ASSERT_EQ(rDbgStatic.exitCode, 0) << rDbgStatic.stderrText;
+
+        const auto rDbgDyn = StriaTest::runCommand({selfHost->native.string(), "build-native", "-g", "--symbols",
+                                                    dynSrcPath.string(), "-o", symDbgDynBin.string()});
+        ASSERT_EQ(rDbgDyn.exitCode, 0) << rDbgDyn.stderrText;
+
+        const auto rBootDbgDyn = StriaTest::runCommand({STRIA_BOOTSTRAP_BIN_PATH, "build-native", "-g", "--symbols",
+                                                        dynSrcPath.string(), "-o", symBootDbgDynBin.string()});
+        ASSERT_EQ(rBootDbgDyn.exitCode, 0) << rBootDbgDyn.stderrText;
+
+        // Parallel worker path merges function symbols cleanly.
+        const auto rPar = StriaTest::runCommand({selfHost->native.string(), "build-native", "-j", "2", "--symbols",
+                                                 parSrcPath.string(), "-o", symParBin.string()});
+        ASSERT_EQ(rPar.exitCode, 0) << rPar.stderrText;
+
+        // Non-ELF64-x86-64 executable targets report E_TARGET_UNSUPPORTED for --symbols.
+        const auto badWasmSelf =
+            StriaTest::runCommand({selfHost->native.string(), "build-native", "--target", "wasm32", "--symbols",
+                                   srcPath.string(), "-o", (tmpDir / "bad.wasm").string()});
+        EXPECT_NE(badWasmSelf.exitCode, 0);
+        EXPECT_NE(badWasmSelf.stderrText.find("E_TARGET_UNSUPPORTED"), std::string::npos) << badWasmSelf.stderrText;
+
+        const auto badWasmBoot =
+            StriaTest::runCommand({STRIA_BOOTSTRAP_BIN_PATH, "build-native", "--target", "wasm32", "--symbols",
+                                   srcPath.string(), "-o", (tmpDir / "bad_boot.wasm").string()});
+        EXPECT_NE(badWasmBoot.exitCode, 0);
+        EXPECT_NE(badWasmBoot.stderrText.find("E_TARGET_UNSUPPORTED"), std::string::npos) << badWasmBoot.stderrText;
+    }
+
+    const auto plainBytes = NativeDwarfDebugDetail::readBinaryFile(plainBin);
+    const auto symBuildBytes = NativeDwarfDebugDetail::readBinaryFile(symBuildBin);
+    const auto symBnBytes = NativeDwarfDebugDetail::readBinaryFile(symBnBin);
+    const auto symBootBytes = NativeDwarfDebugDetail::readBinaryFile(symBootBin);
+    const auto symDynBytes = NativeDwarfDebugDetail::readBinaryFile(symDynBin);
+    const auto symBootDynBytes = NativeDwarfDebugDetail::readBinaryFile(symBootDynBin);
+    const auto symFbsdBytes = NativeDwarfDebugDetail::readBinaryFile(symFbsdBin);
+    const auto symDbgStaticBytes = NativeDwarfDebugDetail::readBinaryFile(symDbgStaticBin);
+    const auto symDbgDynBytes = NativeDwarfDebugDetail::readBinaryFile(symDbgDynBin);
+    const auto symBootDbgDynBytes = NativeDwarfDebugDetail::readBinaryFile(symBootDbgDynBin);
+    const auto symParBytes = NativeDwarfDebugDetail::readBinaryFile(symParBin);
+
+    ASSERT_NO_FATAL_FAILURE(verifySymtabInvariants(symBuildBytes, {"_start", "hot_compute", "main"}, false, false));
+    ASSERT_NO_FATAL_FAILURE(verifySymtabInvariants(symBnBytes, {"_start", "hot_compute", "main"}, false, false));
+    ASSERT_NO_FATAL_FAILURE(verifySymtabInvariants(symBootBytes, {"_start", "hot_compute", "main"}, false, false));
+    ASSERT_NO_FATAL_FAILURE(verifySymtabInvariants(symDynBytes, {"_start", "compute_abs", "main"}, true, false));
+    ASSERT_NO_FATAL_FAILURE(verifySymtabInvariants(symBootDynBytes, {"_start", "compute_abs", "main"}, true, false));
+    ASSERT_NO_FATAL_FAILURE(verifySymtabInvariants(symFbsdBytes, {"_start", "hot_compute", "main"}, false, false));
+    EXPECT_EQ(symFbsdBytes[7U], 9U); // ELFOSABI_FREEBSD
+    ASSERT_NO_FATAL_FAILURE(verifySymtabInvariants(symDbgStaticBytes, {"_start", "hot_compute", "main"}, false, true));
+    ASSERT_NO_FATAL_FAILURE(verifySymtabInvariants(symDbgDynBytes, {"_start", "compute_abs", "main"}, true, true));
+    ASSERT_NO_FATAL_FAILURE(verifySymtabInvariants(symBootDbgDynBytes, {"_start", "compute_abs", "main"}, true, false));
+    ASSERT_NO_FATAL_FAILURE(
+        verifySymtabInvariants(symParBytes, {"_start", "par_worker_0", "par_worker_16", "main"}, false, false));
+
+    // Verify --symbols keeps .text identical to the plain --release build (full SSA LIR optimization and regalloc).
+    const auto symSecs = NativeDwarfDebugDetail::parseElfSections(symBuildBytes);
+    const auto* textSec = NativeDwarfDebugDetail::findSection(symSecs, ".text");
+    ASSERT_NE(textSec, nullptr);
+    ASSERT_LE(textSec->offset + textSec->size, plainBytes.size());
+    ASSERT_LE(textSec->offset + textSec->size, symBuildBytes.size());
+    EXPECT_TRUE(std::equal(symBuildBytes.begin() + static_cast<ptrdiff_t>(textSec->offset),
+                           symBuildBytes.begin() + static_cast<ptrdiff_t>(textSec->offset + textSec->size),
+                           plainBytes.begin() + static_cast<ptrdiff_t>(textSec->offset)))
+        << "--symbols altered .text machine code compared to plain --release build";
+
+    EXPECT_EQ(StriaTest::runCommand({plainBin.string()}).exitCode, 0);
+    EXPECT_EQ(StriaTest::runCommand({symBuildBin.string()}).exitCode, 0);
+    EXPECT_EQ(StriaTest::runCommand({symBnBin.string()}).exitCode, 0);
+    EXPECT_EQ(StriaTest::runCommand({symBootBin.string()}).exitCode, 0);
+    EXPECT_EQ(StriaTest::runCommand({symDynBin.string()}).exitCode, 0);
+    EXPECT_EQ(StriaTest::runCommand({symBootDynBin.string()}).exitCode, 0);
+    EXPECT_EQ(StriaTest::runCommand({symDbgStaticBin.string()}).exitCode, 0);
+    EXPECT_EQ(StriaTest::runCommand({symDbgDynBin.string()}).exitCode, 0);
+    EXPECT_EQ(StriaTest::runCommand({symBootDbgDynBin.string()}).exitCode, 0);
+    EXPECT_EQ(StriaTest::runCommand({symParBin.string()}).exitCode, 0);
+
+    // Verify build cache keys distinguish plain vs --symbols builds.
+    const auto cacheDir = tmpDir / "sym_cache";
+    const auto cachedOut = tmpDir / "cached_out";
+    {
+        const StriaTest::ScopedUnsetEnv unsetNoCache("STRIA_NO_CACHE");
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const auto c1 = StriaTest::runCommand({selfHost->native.string(), "build-native", "--cache-dir",
+                                               cacheDir.string(), srcPath.string(), "-o", cachedOut.string()});
+        ASSERT_EQ(c1.exitCode, 0) << c1.stderrText;
+        EXPECT_EQ(
+            NativeDwarfDebugDetail::findSection(
+                NativeDwarfDebugDetail::parseElfSections(NativeDwarfDebugDetail::readBinaryFile(cachedOut)), ".symtab"),
+            nullptr);
+
+        const auto c2 = StriaTest::runCommand({selfHost->native.string(), "build-native", "--symbols", "--cache-dir",
+                                               cacheDir.string(), srcPath.string(), "-o", cachedOut.string()});
+        ASSERT_EQ(c2.exitCode, 0) << c2.stderrText;
+        EXPECT_NE(
+            NativeDwarfDebugDetail::findSection(
+                NativeDwarfDebugDetail::parseElfSections(NativeDwarfDebugDetail::readBinaryFile(cachedOut)), ".symtab"),
+            nullptr);
+
+        const auto c3 = StriaTest::runCommand({selfHost->native.string(), "build-native", "--cache-dir",
+                                               cacheDir.string(), srcPath.string(), "-o", cachedOut.string()});
+        ASSERT_EQ(c3.exitCode, 0) << c3.stderrText;
+        EXPECT_EQ(
+            NativeDwarfDebugDetail::findSection(
+                NativeDwarfDebugDetail::parseElfSections(NativeDwarfDebugDetail::readBinaryFile(cachedOut)), ".symtab"),
+            nullptr);
     }
 }
 

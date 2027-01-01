@@ -1655,4 +1655,259 @@ fn main() -> i32 {
     }
 }
 
+TEST(NativeElfObjectLibTest, WyhashMulWideAndInt128EmitObjStaticSharedParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto tmpDir = StriaTest::makeUniqueTempDir("stria_wyhash_obj_");
+    ASSERT_FALSE(tmpDir.empty());
+    const StriaTest::TempDirGuard guard(tmpDir);
+
+    const auto srcPath = guard.path() / "wyhash_obj.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath,
+                                         R"(module wyhash_obj
+
+import std/hash/wyhash
+
+pub fn mix_u64(v: u64, seed: u64) -> u64 {
+    wyhash.hash_u64(v, seed)
+}
+
+pub fn wide_hi_u64(a: u64, b: u64) -> u64 {
+    let p = u64.mul_wide(a, b)
+    u64.trunc(p >> 64u128)
+}
+
+pub fn wide_hi_i64(a: i64, b: i64) -> i64 {
+    let p = i64.mul_wide(a, b)
+    i64.trunc(p >> 64i128)
+}
+
+pub fn mix_u128_ops(a: u64, b: u64) -> u64 {
+    let x = (u128.from(a) << 64u128) | u128.from(b)
+    let y = (x +% 0x10000000000000001u128) ^ 0xFFu128
+    u64.trunc(y) ^ u64.trunc(y >> 64u128)
+}
+
+pub fn narrow_mul_wide_sum() -> i64 {
+    let a = i64.from(u8.mul_wide(200u8, 200u8))
+    let b = i64.from(i8.mul_wide(-100i8, 50i8))
+    let c = i64.from(u16.mul_wide(40000u16, 3u16))
+    let d = i64.from(i16.mul_wide(-30000i16, 3i16))
+    let e = i64.trunc(u32.mul_wide(100000u32, 100000u32))
+    let f = i32.mul_wide(-100000i32, 3i32)
+    a + b + c + d + e + f
+}
+
+pub fn shift_boundaries_check() -> i32 {
+    let v = (1u128 << 64u128) | 0x8000000000000001u128
+    let s0 = v >> 0u128
+    let s63 = v >> 63u128
+    let s64 = v >> 64u128
+    let s65 = v >> 65u128
+    let s127 = (1u128 << 127u128) >> 127u128
+    let neg_i = i128.from(-2i32)
+    let neg_hi = i64.trunc(neg_i >> 64i128)
+    let neg_sh127 = i64.trunc((i128.from(-1i64) << 127i128) >> 127i128)
+    let bc_u = bitcast.[u128](neg_i)
+    if (s0 == v) and (u64.trunc(s63) == 3u64) and (u64.trunc(s64) == 1u64) and (u64.trunc(s65) == 0u64) and
+        (u64.trunc(s127) == 1u64) and (neg_hi == -1i64) and (neg_sh127 == -1i64) and
+        (u64.trunc(bc_u >> 64u128) == 0xFFFFFFFFFFFFFFFFu64) {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+pub fn checked_mul128_ok() -> i32 {
+    let u = (1u128 << 64u128) * 3u128
+    let s_neg = (i128.from(-1i64) << 64i128) * i128.from(3i64)
+    let min_v = i128.from(1i64) << 127i128
+    let min_times_one = min_v * i128.from(1i64)
+    if (u64.trunc(u >> 64u128) == 3u64) and (i64.trunc(s_neg >> 64i128) == -3i64) and (min_times_one == min_v) {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+pub fn trap_u128_mul_ovf(a_hi: u64, b_hi: u64) -> u64 {
+    let a = u128.from(a_hi) << 64u128
+    let b = u128.from(b_hi) << 64u128
+    u64.trunc(a * b)
+}
+
+pub fn trap_i128_mul_pos_ovf(k: i64) -> i64 {
+    let a = i128.from(1i64) << 64i128
+    let b = i128.from(k) << 63i128
+    i64.trunc(a * b)
+}
+
+pub fn trap_i128_mul_min_neg1(k: i64) -> i64 {
+    let min_v = i128.from(1i64) << 127i128
+    i64.trunc(min_v * i128.from(k))
+}
+
+pub fn trap_i128_neg_min() -> i64 {
+    let min_v = i128.from(1i64) << 127i128
+    let neg_v = -min_v
+    i64.trunc(neg_v)
+}
+)"));
+
+    struct TargetSpec
+    {
+        const char* triple;
+        uint16_t machine;
+        uint8_t osAbi;
+    };
+    const TargetSpec targets[] = {
+        {"x86_64-linux-elf", 62U, 0U},
+        {"x86_64-freebsd-elf", 62U, 9U},
+        {"aarch64-linux-elf", 183U, 0U},
+        {"aarch64-freebsd-elf", 183U, 9U},
+    };
+
+    std::vector<std::pair<std::string, std::string>> compilers;
+    compilers.emplace_back("bootstrap", std::string(STRIA_BOOTSTRAP_BIN_PATH));
+#if defined(__linux__) && defined(__x86_64__)
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    compilers.emplace_back("selfhost", selfHost->native.string());
+#endif
+
+    const std::vector<std::string> expectedSyms = {
+        "mix_u64",
+        "wide_hi_u64",
+        "wide_hi_i64",
+        "mix_u128_ops",
+        "narrow_mul_wide_sum",
+        "shift_boundaries_check",
+        "checked_mul128_ok",
+        "trap_u128_mul_ovf",
+        "trap_i128_mul_pos_ovf",
+        "trap_i128_mul_min_neg1",
+        "trap_i128_neg_min",
+    };
+
+    for (const auto& [label, striaBin] : compilers) {
+        const StriaTest::ScopedSetEnv noCache("STRIA_NO_CACHE", "1");
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        for (const auto& spec : targets) {
+            const std::string stem = label + "_" + spec.triple;
+            const auto objPath = guard.path() / (stem + ".o");
+            const auto arPath = guard.path() / ("lib" + stem + ".a");
+            const auto soPath = guard.path() / ("lib" + stem + ".so");
+
+            const ProcResult rObj = runCommand({striaBin, "build", "--backend=native", "--target", spec.triple,
+                                                "--emit-obj", srcPath.string(), "-o", objPath.string()});
+            ASSERT_EQ(rObj.exitCode, 0) << stem << ": " << rObj.stderrText;
+            ASSERT_NO_FATAL_FAILURE(verifyElf64RelObject(objPath, spec.machine, spec.osAbi, expectedSyms, {}, {}));
+
+            const ProcResult rAr = runCommand({striaBin, "build", "--backend=native", "--target", spec.triple,
+                                               "--emit-staticlib", srcPath.string(), "-o", arPath.string()});
+            ASSERT_EQ(rAr.exitCode, 0) << stem << ": " << rAr.stderrText;
+            ASSERT_NO_FATAL_FAILURE(verifyArArchive(arPath, spec.machine, spec.osAbi, expectedSyms));
+
+            const ProcResult rSo = runCommand({striaBin, "build", "--backend=native", "--target", spec.triple,
+                                               "--emit-sharedlib", srcPath.string(), "-o", soPath.string()});
+            ASSERT_EQ(rSo.exitCode, 0) << stem << ": " << rSo.stderrText;
+            ASSERT_NO_FATAL_FAILURE(verifyElf64SharedObject(soPath, spec.machine, spec.osAbi, expectedSyms, {}, {}));
+        }
+    }
+
+#if defined(__linux__) && defined(__x86_64__)
+    const auto cCompilers = StriaTest::detectCCompilers();
+    if (!cCompilers.empty()) {
+        const auto driverPath = guard.path() / "driver.c";
+        ASSERT_TRUE(StriaTest::writeTextFile(driverPath,
+                                             R"(#include <inttypes.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+extern uint64_t mix_u64(uint64_t v, uint64_t seed);
+extern uint64_t wide_hi_u64(uint64_t a, uint64_t b);
+extern int64_t wide_hi_i64(int64_t a, int64_t b);
+extern uint64_t mix_u128_ops(uint64_t a, uint64_t b);
+extern int64_t narrow_mul_wide_sum(void);
+extern int32_t shift_boundaries_check(void);
+extern int32_t checked_mul128_ok(void);
+extern uint64_t trap_u128_mul_ovf(uint64_t a_hi, uint64_t b_hi);
+extern int64_t trap_i128_mul_pos_ovf(int64_t k);
+extern int64_t trap_i128_mul_min_neg1(int64_t k);
+extern int64_t trap_i128_neg_min(void);
+
+int main(int argc, char** argv) {
+    if (argc > 1) {
+        if (strcmp(argv[1], "trap_u128_mul") == 0) {
+            return (int)trap_u128_mul_ovf(1ULL, 1ULL);
+        }
+        if (strcmp(argv[1], "trap_i128_mul_pos") == 0) {
+            return (int)trap_i128_mul_pos_ovf(1LL);
+        }
+        if (strcmp(argv[1], "trap_i128_mul_min") == 0) {
+            return (int)trap_i128_mul_min_neg1(-1LL);
+        }
+        if (strcmp(argv[1], "trap_i128_neg_min") == 0) {
+            return (int)trap_i128_neg_min();
+        }
+        return 99;
+    }
+    uint64_t h1 = mix_u64(1ULL, 0ULL);
+    uint64_t h2 = mix_u64(2ULL, 0ULL);
+    if (h1 == h2) {
+        return 10;
+    }
+    if (wide_hi_u64(0x100000000ULL, 0x200000000ULL) != 2ULL) {
+        return 11;
+    }
+    if (wide_hi_i64(-1LL, 2LL) != -1LL) {
+        return 12;
+    }
+    uint64_t exp_lo = 10ULL + 1ULL;
+    uint64_t exp_hi = 5ULL + 1ULL;
+    if (mix_u128_ops(5ULL, 10ULL) != ((exp_lo ^ 0xFFULL) ^ exp_hi)) {
+        return 13;
+    }
+    int64_t exp_narrow = 40000LL - 5000LL + 120000LL - 90000LL + 10000000000LL - 300000LL;
+    if (narrow_mul_wide_sum() != exp_narrow) {
+        return 14;
+    }
+    if (shift_boundaries_check() != 1) {
+        return 15;
+    }
+    if (checked_mul128_ok() != 1) {
+        return 16;
+    }
+    printf("%" PRIu64 "\n", h1);
+    return 0;
+}
+)"));
+
+        std::string firstHash;
+        for (const auto& [label, striaBin] : compilers) {
+            (void)striaBin;
+            const auto objPath = guard.path() / (label + "_x86_64-linux-elf.o");
+            const auto exePath = guard.path() / ("wyhash_driver_" + label);
+            const ProcResult link = runCommand(
+                {cCompilers[0], "-std=c11", "-no-pie", driverPath.string(), objPath.string(), "-o", exePath.string()});
+            ASSERT_EQ(link.exitCode, 0) << label << ": " << link.stderrText;
+            const ProcResult run = runCommand({exePath.string()});
+            ASSERT_EQ(run.exitCode, 0) << label << ": " << run.stderrText;
+            if (firstHash.empty()) {
+                firstHash = run.stdoutText;
+                ASSERT_FALSE(firstHash.empty());
+            } else {
+                EXPECT_EQ(run.stdoutText, firstHash) << label << " wyhash digest mismatch";
+            }
+            for (const char* trapCase :
+                 {"trap_u128_mul", "trap_i128_mul_pos", "trap_i128_mul_min", "trap_i128_neg_min"}) {
+                const ProcResult trapRun = runCommand({exePath.string(), trapCase});
+                EXPECT_NE(trapRun.exitCode, 0) << label << " failed to trap on " << trapCase;
+            }
+        }
+    }
+#endif
+}
+
 } // namespace NativeElfObjectLibDetail

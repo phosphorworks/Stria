@@ -643,8 +643,8 @@ std::expected<std::vector<uint8_t>, std::string> buildElf64Executable(const Mach
     return out;
 }
 
-std::expected<std::vector<uint8_t>, std::string> buildElf64DynamicExecutable(const MachineCodePayload& payload,
-                                                                             ElfOsAbi osAbi)
+std::expected<std::vector<uint8_t>, std::string>
+buildElf64DynamicExecutable(const MachineCodePayload& payload, ElfOsAbi osAbi, const ElfDebugSections* debugSecs)
 {
     using namespace ObjectFormatsDetail;
 
@@ -988,6 +988,21 @@ std::expected<std::vector<uint8_t>, std::string> buildElf64DynamicExecutable(con
     }
 
     // Build .shstrtab and section indices.
+    constexpr uint32_t kShtSymtab = 2U;
+    constexpr uint8_t kStbLocal = 0U;
+    const bool includeSymtab = (debugSecs != nullptr);
+    const bool includeDwarf = includeSymtab
+        && (!debugSecs->debugInfo.empty() || !debugSecs->debugAbbrev.empty() || !debugSecs->debugLine.empty()
+            || !debugSecs->debugStr.empty());
+
+    std::vector<uint8_t> strtab;
+    std::vector<uint8_t> symtab;
+    uint32_t firstGlobalSym = 1U;
+    if (includeSymtab) {
+        strtab.push_back(0U);
+        symtab.resize(kSymSize, 0U);
+    }
+
     std::vector<uint8_t> shstrtab;
     shstrtab.push_back(0U);
     uint16_t secIdx = 1U;
@@ -1004,6 +1019,12 @@ std::expected<std::vector<uint8_t>, std::string> buildElf64DynamicExecutable(con
     const uint16_t secGot = hasImports ? secIdx++ : 0U;
     const uint16_t secData = hasData ? secIdx++ : 0U;
     const uint16_t secBss = hasBss ? secIdx++ : 0U;
+    const uint16_t secSymtab = includeSymtab ? secIdx++ : 0U;
+    const uint16_t secStrtab = includeSymtab ? secIdx++ : 0U;
+    const uint16_t secDbgInfo = includeDwarf ? secIdx++ : 0U;
+    const uint16_t secDbgAbbrev = includeDwarf ? secIdx++ : 0U;
+    const uint16_t secDbgLine = includeDwarf ? secIdx++ : 0U;
+    const uint16_t secDbgStr = includeDwarf ? secIdx++ : 0U;
     const uint16_t secShstrtab = secIdx++;
     const uint16_t shnum = secIdx;
     (void)secInterp;
@@ -1011,12 +1032,44 @@ std::expected<std::vector<uint8_t>, std::string> buildElf64DynamicExecutable(con
     (void)secHash;
     (void)secRelaDyn;
     (void)secRodata;
-    (void)secText;
     (void)secPlt;
     (void)secDynamic;
     (void)secGot;
     (void)secData;
     (void)secBss;
+    (void)secSymtab;
+    (void)secDbgInfo;
+    (void)secDbgAbbrev;
+    (void)secDbgLine;
+    (void)secDbgStr;
+
+    if (includeSymtab) {
+        auto appendSym = [&](const ElfFuncSymbol& sym, uint8_t binding) {
+            const uint32_t nameOff = static_cast<uint32_t>(strtab.size());
+            for (char c : sym.name) {
+                const uint8_t b = static_cast<uint8_t>(c);
+                strtab.push_back(b == 0U ? static_cast<uint8_t>('?') : b);
+            }
+            strtab.push_back(0U);
+            pushU32Le(symtab, nameOff);
+            symtab.push_back(static_cast<uint8_t>((binding << 4U) | kSttFunc));
+            symtab.push_back(0U);
+            pushU16Le(symtab, secText);
+            pushU64Le(symtab, textVaddr + sym.textOffset);
+            pushU64Le(symtab, sym.size);
+        };
+        for (const auto& sym : debugSecs->funcSymbols) {
+            if (!sym.isGlobal) {
+                appendSym(sym, kStbLocal);
+                ++firstGlobalSym;
+            }
+        }
+        for (const auto& sym : debugSecs->funcSymbols) {
+            if (sym.isGlobal) {
+                appendSym(sym, kStbGlobal);
+            }
+        }
+    }
 
     const auto shnInterp = pushElfStrtab(shstrtab, ".interp");
     const auto shnNote = isFreeBsd ? pushElfStrtab(shstrtab, ".note.tag") : std::expected<uint32_t, std::string>(0U);
@@ -1032,13 +1085,49 @@ std::expected<std::vector<uint8_t>, std::string> buildElf64DynamicExecutable(con
     const auto shnGot = hasImports ? pushElfStrtab(shstrtab, ".got") : std::expected<uint32_t, std::string>(0U);
     const auto shnData = hasData ? pushElfStrtab(shstrtab, ".data") : std::expected<uint32_t, std::string>(0U);
     const auto shnBss = hasBss ? pushElfStrtab(shstrtab, ".bss") : std::expected<uint32_t, std::string>(0U);
+    const auto shnSymtab =
+        includeSymtab ? pushElfStrtab(shstrtab, ".symtab") : std::expected<uint32_t, std::string>(0U);
+    const auto shnStrtab =
+        includeSymtab ? pushElfStrtab(shstrtab, ".strtab") : std::expected<uint32_t, std::string>(0U);
+    const auto shnDbgInfo =
+        includeDwarf ? pushElfStrtab(shstrtab, ".debug_info") : std::expected<uint32_t, std::string>(0U);
+    const auto shnDbgAbbrev =
+        includeDwarf ? pushElfStrtab(shstrtab, ".debug_abbrev") : std::expected<uint32_t, std::string>(0U);
+    const auto shnDbgLine =
+        includeDwarf ? pushElfStrtab(shstrtab, ".debug_line") : std::expected<uint32_t, std::string>(0U);
+    const auto shnDbgStr =
+        includeDwarf ? pushElfStrtab(shstrtab, ".debug_str") : std::expected<uint32_t, std::string>(0U);
     const auto shnShstrtab = pushElfStrtab(shstrtab, ".shstrtab");
     if (!shnInterp || !shnNote || !shnHash || !shnDynsym || !shnDynstr || !shnRelaDyn || !shnRodata || !shnText
-        || !shnPlt || !shnDynamic || !shnGot || !shnData || !shnBss || !shnShstrtab) {
+        || !shnPlt || !shnDynamic || !shnGot || !shnData || !shnBss || !shnSymtab || !shnStrtab || !shnDbgInfo
+        || !shnDbgAbbrev || !shnDbgLine || !shnDbgStr || !shnShstrtab) {
         return std::unexpected("ELF64 dynamic .shstrtab overflow");
     }
 
-    const uint64_t shstrOff = rwOff + rwFilesz;
+    uint64_t afterRw = rwOff + rwFilesz;
+    uint64_t symtabOff = 0ULL;
+    uint64_t strtabOff = 0ULL;
+    uint64_t dbgInfoOff = 0ULL;
+    uint64_t dbgAbbrevOff = 0ULL;
+    uint64_t dbgLineOff = 0ULL;
+    uint64_t dbgStrOff = 0ULL;
+    if (includeSymtab) {
+        auto symOffExp = checkedAlignUpU64(afterRw, 8ULL);
+        if (!symOffExp) {
+            return std::unexpected(symOffExp.error());
+        }
+        symtabOff = *symOffExp;
+        strtabOff = symtabOff + symtab.size();
+        afterRw = strtabOff + strtab.size();
+        if (includeDwarf) {
+            dbgInfoOff = afterRw;
+            dbgAbbrevOff = dbgInfoOff + debugSecs->debugInfo.size();
+            dbgLineOff = dbgAbbrevOff + debugSecs->debugAbbrev.size();
+            dbgStrOff = dbgLineOff + debugSecs->debugLine.size();
+            afterRw = dbgStrOff + debugSecs->debugStr.size();
+        }
+    }
+    const uint64_t shstrOff = afterRw;
     auto shoffExp = checkedAlignUpU64(shstrOff + shstrtab.size(), 8ULL);
     if (!shoffExp) {
         return std::unexpected(shoffExp.error());
@@ -1178,7 +1267,23 @@ std::expected<std::vector<uint8_t>, std::string> buildElf64DynamicExecutable(con
         out.insert(out.end(), payload.data.begin(), payload.data.end());
     }
 
-    // .shstrtab + section headers
+    // Optional .symtab/.strtab/.debug_*, then .shstrtab + section headers
+    if (includeSymtab) {
+        padTo(out, static_cast<size_t>(symtabOff));
+        out.insert(out.end(), symtab.begin(), symtab.end());
+        padTo(out, static_cast<size_t>(strtabOff));
+        out.insert(out.end(), strtab.begin(), strtab.end());
+        if (includeDwarf) {
+            padTo(out, static_cast<size_t>(dbgInfoOff));
+            out.insert(out.end(), debugSecs->debugInfo.begin(), debugSecs->debugInfo.end());
+            padTo(out, static_cast<size_t>(dbgAbbrevOff));
+            out.insert(out.end(), debugSecs->debugAbbrev.begin(), debugSecs->debugAbbrev.end());
+            padTo(out, static_cast<size_t>(dbgLineOff));
+            out.insert(out.end(), debugSecs->debugLine.begin(), debugSecs->debugLine.end());
+            padTo(out, static_cast<size_t>(dbgStrOff));
+            out.insert(out.end(), debugSecs->debugStr.begin(), debugSecs->debugStr.end());
+        }
+    }
     padTo(out, static_cast<size_t>(shstrOff));
     out.insert(out.end(), shstrtab.begin(), shstrtab.end());
     padTo(out, static_cast<size_t>(shoff));
@@ -1222,6 +1327,21 @@ std::expected<std::vector<uint8_t>, std::string> buildElf64DynamicExecutable(con
     if (hasBss) {
         pushElf64Shdr(out, *shnBss, kShtNobits, kShfAlloc | kShfWrite, bssVaddr, bssOff, payload.bssSize, 0U, 0U, 8ULL,
                       0ULL);
+    }
+    if (includeSymtab) {
+        pushElf64Shdr(out, *shnSymtab, kShtSymtab, 0ULL, 0ULL, symtabOff, symtab.size(), secStrtab, firstGlobalSym,
+                      8ULL, kSymSize);
+        pushElf64Shdr(out, *shnStrtab, kShtStrtab, 0ULL, 0ULL, strtabOff, strtab.size(), 0U, 0U, 1ULL, 0ULL);
+        if (includeDwarf) {
+            pushElf64Shdr(out, *shnDbgInfo, kShtProgbits, 0ULL, 0ULL, dbgInfoOff, debugSecs->debugInfo.size(), 0U, 0U,
+                          1ULL, 0ULL);
+            pushElf64Shdr(out, *shnDbgAbbrev, kShtProgbits, 0ULL, 0ULL, dbgAbbrevOff, debugSecs->debugAbbrev.size(), 0U,
+                          0U, 1ULL, 0ULL);
+            pushElf64Shdr(out, *shnDbgLine, kShtProgbits, 0ULL, 0ULL, dbgLineOff, debugSecs->debugLine.size(), 0U, 0U,
+                          1ULL, 0ULL);
+            pushElf64Shdr(out, *shnDbgStr, kShtProgbits, 0ULL, 0ULL, dbgStrOff, debugSecs->debugStr.size(), 0U, 0U,
+                          1ULL, 0ULL);
+        }
     }
     pushElf64Shdr(out, *shnShstrtab, kShtStrtab, 0ULL, 0ULL, shstrOff, shstrtab.size(), 0U, 0U, 1ULL, 0ULL);
 
@@ -1348,7 +1468,10 @@ buildElf64ExecutableWithDebug(const MachineCodePayload& payload, const ElfDebugS
         rwVaddr = kBaseVaddr + rwFileOff;
     }
 
-    // Section indices: [0]=NULL, [1]=.text, optional .rodata/.data/.bss, .symtab, .strtab, .debug_*, .shstrtab.
+    // Section indices: [0]=NULL, [1]=.text, optional .rodata/.data/.bss, .symtab, .strtab, optional .debug_*,
+    // .shstrtab.
+    const bool hasDwarf = !debugSecs.debugInfo.empty() || !debugSecs.debugAbbrev.empty() || !debugSecs.debugLine.empty()
+        || !debugSecs.debugStr.empty();
     const uint16_t textShndx = 1U;
     uint32_t nextIdx = 2U;
     if (hasRodata) {
@@ -1363,15 +1486,10 @@ buildElf64ExecutableWithDebug(const MachineCodePayload& payload, const ElfDebugS
     const uint32_t symtabIdx = nextIdx++;
     const uint32_t strtabIdx = nextIdx++;
     (void)symtabIdx;
-    const uint32_t debugInfoIdx = nextIdx++;
-    const uint32_t debugAbbrevIdx = nextIdx++;
-    const uint32_t debugLineIdx = nextIdx++;
-    const uint32_t debugStrIdx = nextIdx++;
+    if (hasDwarf) {
+        nextIdx += 4U; // .debug_info, .debug_abbrev, .debug_line, .debug_str
+    }
     const uint32_t shstrtabIdx = nextIdx++;
-    (void)debugInfoIdx;
-    (void)debugAbbrevIdx;
-    (void)debugLineIdx;
-    (void)debugStrIdx;
 
     // Build .strtab and .symtab (ELF rule: all STB_LOCAL entries precede STB_GLOBAL entries).
     std::vector<uint8_t> strtab;
@@ -1426,10 +1544,10 @@ buildElf64ExecutableWithDebug(const MachineCodePayload& payload, const ElfDebugS
     const uint32_t shnBss = hasBss ? addShName(".bss") : 0U;
     const uint32_t shnSymtab = addShName(".symtab");
     const uint32_t shnStrtab = addShName(".strtab");
-    const uint32_t shnDbgInfo = addShName(".debug_info");
-    const uint32_t shnDbgAbbrev = addShName(".debug_abbrev");
-    const uint32_t shnDbgLine = addShName(".debug_line");
-    const uint32_t shnDbgStr = addShName(".debug_str");
+    const uint32_t shnDbgInfo = hasDwarf ? addShName(".debug_info") : 0U;
+    const uint32_t shnDbgAbbrev = hasDwarf ? addShName(".debug_abbrev") : 0U;
+    const uint32_t shnDbgLine = hasDwarf ? addShName(".debug_line") : 0U;
+    const uint32_t shnDbgStr = hasDwarf ? addShName(".debug_str") : 0U;
     const uint32_t shnShstrtab = addShName(".shstrtab");
 
     auto alignOut = [&](uint64_t align) {
@@ -1449,17 +1567,23 @@ buildElf64ExecutableWithDebug(const MachineCodePayload& payload, const ElfDebugS
     const uint64_t strtabOff = out.size();
     out.insert(out.end(), strtab.begin(), strtab.end());
 
-    const uint64_t dbgInfoOff = out.size();
-    out.insert(out.end(), debugSecs.debugInfo.begin(), debugSecs.debugInfo.end());
+    uint64_t dbgInfoOff = 0ULL;
+    uint64_t dbgAbbrevOff = 0ULL;
+    uint64_t dbgLineOff = 0ULL;
+    uint64_t dbgStrOff = 0ULL;
+    if (hasDwarf) {
+        dbgInfoOff = out.size();
+        out.insert(out.end(), debugSecs.debugInfo.begin(), debugSecs.debugInfo.end());
 
-    const uint64_t dbgAbbrevOff = out.size();
-    out.insert(out.end(), debugSecs.debugAbbrev.begin(), debugSecs.debugAbbrev.end());
+        dbgAbbrevOff = out.size();
+        out.insert(out.end(), debugSecs.debugAbbrev.begin(), debugSecs.debugAbbrev.end());
 
-    const uint64_t dbgLineOff = out.size();
-    out.insert(out.end(), debugSecs.debugLine.begin(), debugSecs.debugLine.end());
+        dbgLineOff = out.size();
+        out.insert(out.end(), debugSecs.debugLine.begin(), debugSecs.debugLine.end());
 
-    const uint64_t dbgStrOff = out.size();
-    out.insert(out.end(), debugSecs.debugStr.begin(), debugSecs.debugStr.end());
+        dbgStrOff = out.size();
+        out.insert(out.end(), debugSecs.debugStr.begin(), debugSecs.debugStr.end());
+    }
 
     const uint64_t shstrtabOff = out.size();
     out.insert(out.end(), shstrtab.begin(), shstrtab.end());
@@ -1498,10 +1622,13 @@ buildElf64ExecutableWithDebug(const MachineCodePayload& payload, const ElfDebugS
     }
     pushShdr(shnSymtab, kShtSymtab, 0ULL, 0ULL, symtabOff, symtab.size(), strtabIdx, firstGlobalSym, 8ULL, kSymSize);
     pushShdr(shnStrtab, kShtStrtab, 0ULL, 0ULL, strtabOff, strtab.size(), 0U, 0U, 1ULL, 0ULL);
-    pushShdr(shnDbgInfo, kShtProgbits, 0ULL, 0ULL, dbgInfoOff, debugSecs.debugInfo.size(), 0U, 0U, 1ULL, 0ULL);
-    pushShdr(shnDbgAbbrev, kShtProgbits, 0ULL, 0ULL, dbgAbbrevOff, debugSecs.debugAbbrev.size(), 0U, 0U, 1ULL, 0ULL);
-    pushShdr(shnDbgLine, kShtProgbits, 0ULL, 0ULL, dbgLineOff, debugSecs.debugLine.size(), 0U, 0U, 1ULL, 0ULL);
-    pushShdr(shnDbgStr, kShtProgbits, 0ULL, 0ULL, dbgStrOff, debugSecs.debugStr.size(), 0U, 0U, 1ULL, 0ULL);
+    if (hasDwarf) {
+        pushShdr(shnDbgInfo, kShtProgbits, 0ULL, 0ULL, dbgInfoOff, debugSecs.debugInfo.size(), 0U, 0U, 1ULL, 0ULL);
+        pushShdr(shnDbgAbbrev, kShtProgbits, 0ULL, 0ULL, dbgAbbrevOff, debugSecs.debugAbbrev.size(), 0U, 0U, 1ULL,
+                 0ULL);
+        pushShdr(shnDbgLine, kShtProgbits, 0ULL, 0ULL, dbgLineOff, debugSecs.debugLine.size(), 0U, 0U, 1ULL, 0ULL);
+        pushShdr(shnDbgStr, kShtProgbits, 0ULL, 0ULL, dbgStrOff, debugSecs.debugStr.size(), 0U, 0U, 1ULL, 0ULL);
+    }
     pushShdr(shnShstrtab, kShtStrtab, 0ULL, 0ULL, shstrtabOff, shstrtab.size(), 0U, 0U, 1ULL, 0ULL);
 
     // Patch Elf64_Ehdr fields: e_shoff (offset 40), e_shentsize (58), e_shnum (60), e_shstrndx (62).

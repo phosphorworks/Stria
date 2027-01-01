@@ -37,6 +37,7 @@ struct NativeEmitOptions
     bool emitStaticLib = false;
     bool emitSharedLib = false;
     bool emitDebugInfo = false;
+    bool emitSymbols = false;
     std::string archiveMemberName;
     const SourceManager* sources = nullptr;
     std::vector<std::string> extraLinkLibs;

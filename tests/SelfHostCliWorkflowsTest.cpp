@@ -478,20 +478,42 @@ fn main() -> i32 {
         EXPECT_NE(badTargetCc.exitCode, 0);
         EXPECT_NE(badTargetCc.stderrText.find("cannot be combined"), std::string::npos) << badTargetCc.stderrText;
 
-        const ProcResult badTargetSym = runCommand(
-            {selfHost->native.string(), "build", projDir.string(), "--target", "x86_64-linux-elf", "--symbols"});
-        EXPECT_NE(badTargetSym.exitCode, 0);
-        EXPECT_NE(badTargetSym.stderrText.find("cannot be combined"), std::string::npos) << badTargetSym.stderrText;
+        const ProcResult badTargetKeepC = runCommand(
+            {selfHost->native.string(), "build", projDir.string(), "--target", "x86_64-linux-elf", "--keep-c"});
+        EXPECT_NE(badTargetKeepC.exitCode, 0);
+        EXPECT_NE(badTargetKeepC.stderrText.find("cannot be combined"), std::string::npos) << badTargetKeepC.stderrText;
 
         const ProcResult badTargetLib = runCommand(
             {selfHost->native.string(), "build", projDir.string(), "--target", "x86_64-linux-elf", "--emit-lib"});
         EXPECT_NE(badTargetLib.exitCode, 0);
         EXPECT_NE(badTargetLib.stderrText.find("cannot be combined"), std::string::npos) << badTargetLib.stderrText;
 
-        const ProcResult badNativeSym =
-            runCommand({selfHost->native.string(), "build", projDir.string(), "--backend=native", "--symbols"});
-        EXPECT_NE(badNativeSym.exitCode, 0);
-        EXPECT_NE(badNativeSym.stderrText.find("cannot be combined"), std::string::npos) << badNativeSym.stderrText;
+        const ProcResult badNativeKeepC =
+            runCommand({selfHost->native.string(), "build", projDir.string(), "--backend=native", "--keep-c"});
+        EXPECT_NE(badNativeKeepC.exitCode, 0);
+        EXPECT_NE(badNativeKeepC.stderrText.find("cannot be combined"), std::string::npos) << badNativeKeepC.stderrText;
+
+        // Native builds accept --symbols to retain ELF .symtab with full optimization enabled.
+#if defined(__FreeBSD__)
+        const std::string hostElfTarget = "x86_64-freebsd-elf";
+#else
+        const std::string hostElfTarget = "x86_64-linux-elf";
+#endif
+        const auto targetSymOut = guard.path() / "out" / "calc_target_sym";
+        const ProcResult okTargetSym = runCommand({selfHost->native.string(), "build", projDir.string(), "--target",
+                                                   hostElfTarget, "--symbols", "-o", targetSymOut.string()});
+        ASSERT_EQ(okTargetSym.exitCode, 0) << okTargetSym.stderrText;
+        const ProcResult execTargetSym = runCommand({targetSymOut.string()});
+        ASSERT_EQ(execTargetSym.exitCode, 0) << execTargetSym.stderrText;
+        EXPECT_EQ(execTargetSym.stdoutText, "43\n");
+
+        const auto nativeSymOut = guard.path() / "out" / "calc_native_sym";
+        const ProcResult okNativeSym = runCommand({selfHost->native.string(), "build", projDir.string(),
+                                                   "--backend=native", "--symbols", "-o", nativeSymOut.string()});
+        ASSERT_EQ(okNativeSym.exitCode, 0) << okNativeSym.stderrText;
+        const ProcResult execNativeSym = runCommand({nativeSymOut.string()});
+        ASSERT_EQ(execNativeSym.exitCode, 0) << execNativeSym.stderrText;
+        EXPECT_EQ(execNativeSym.stdoutText, "43\n");
     }
 
     // `--backend=c` compiles via the detected host C compiler when PATH is intact.

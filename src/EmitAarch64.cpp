@@ -162,6 +162,11 @@ public:
         emit32((is64 ? 0xAB000000U : 0x2B000000U) | (uint32_t(rm) << 16U) | (uint32_t(rn) << 5U) | rd);
     }
 
+    void adcsReg(uint8_t rd, uint8_t rn, uint8_t rm, bool is64 = true)
+    {
+        emit32((is64 ? 0xBA000000U : 0x3A000000U) | (uint32_t(rm) << 16U) | (uint32_t(rn) << 5U) | rd);
+    }
+
     void addImm12(uint8_t rd, uint8_t rn, uint16_t imm12, bool is64 = true)
     {
         if (imm12 > 0xFFFU) {
@@ -179,6 +184,11 @@ public:
     void subsReg(uint8_t rd, uint8_t rn, uint8_t rm, bool is64 = true)
     {
         emit32((is64 ? 0xEB000000U : 0x6B000000U) | (uint32_t(rm) << 16U) | (uint32_t(rn) << 5U) | rd);
+    }
+
+    void sbcsReg(uint8_t rd, uint8_t rn, uint8_t rm, bool is64 = true)
+    {
+        emit32((is64 ? 0xFA000000U : 0x7A000000U) | (uint32_t(rm) << 16U) | (uint32_t(rn) << 5U) | rd);
     }
 
     void subImm12(uint8_t rd, uint8_t rn, uint16_t imm12, bool is64 = true)
@@ -1817,6 +1827,12 @@ private:
         return !isUnitOrNever(ty) && !isScalarGp(ty) && !isFloat(ty) && !isSimdVec(ty);
     }
 
+    bool isInt128(TypeId ty) const
+    {
+        const TypeKind k = m_sema.types.kindOf(unwrapDistinct(ty));
+        return k == TypeKind::I128 || k == TypeKind::U128;
+    }
+
     uint32_t typeSize(TypeId ty) const
     {
         const TypeId u = unwrapDistinct(ty);
@@ -2392,6 +2408,10 @@ private:
             m_cb.uxtb(kX0, kX0);
         } else if (dk == TypeKind::U16) {
             m_cb.uxth(kX0, kX0);
+        } else if (dk == TypeKind::I32) {
+            m_cb.sxtw(kX0, kX0);
+        } else if (dk == TypeKind::U32 || dk == TypeKind::Enum) {
+            m_cb.movReg(kX0, kX0, false);
         } else if (dk == TypeKind::Bool) {
             m_cb.uxtb(kX0, kX0);
             m_cb.cmpImm12(kX0, 0U, false);
@@ -4479,6 +4499,17 @@ private:
             return true;
         }
         if (tk == TokenKind::IntLit) {
+            if (isInt128(ty)) {
+                const auto p128 = NativeUtil::parseU128Literal(raw);
+                const uint32_t slot = allocStackSlot(16U, 16U);
+                m_cb.computeFpAddr(kX16, slot);
+                m_cb.movImm64(kX9, p128.lo);
+                m_cb.movImm64(kX10, p128.hi);
+                m_cb.str64(kX9, kX16, 0U);
+                m_cb.str64(kX10, kX16, 8U);
+                m_cb.movReg(kX0, kX16, true);
+                return true;
+            }
             const uint64_t val = parseU64Literal(raw);
             m_cb.movImm64(kX0, val);
             return true;
@@ -4588,10 +4619,32 @@ private:
         if (tk == TargetKind::Const) {
             const auto& ci = m_sema.consts[target];
             if (ci.foldedValue.kind == ConstValue::Kind::Signed) {
-                m_cb.movImm64(kX0, static_cast<uint64_t>(ci.foldedValue.signedVal));
+                const uint64_t lo = static_cast<uint64_t>(ci.foldedValue.signedVal);
+                if (isInt128(ty)) {
+                    const uint32_t slot = allocStackSlot(16U, 16U);
+                    const uint64_t hi = (ci.foldedValue.signedVal < 0) ? ~0ULL : 0ULL;
+                    m_cb.computeFpAddr(kX16, slot);
+                    m_cb.movImm64(kX9, lo);
+                    m_cb.movImm64(kX10, hi);
+                    m_cb.str64(kX9, kX16, 0U);
+                    m_cb.str64(kX10, kX16, 8U);
+                    m_cb.movReg(kX0, kX16, true);
+                    return true;
+                }
+                m_cb.movImm64(kX0, lo);
                 return true;
             }
             if (ci.foldedValue.kind == ConstValue::Kind::Unsigned) {
+                if (isInt128(ty)) {
+                    const uint32_t slot = allocStackSlot(16U, 16U);
+                    m_cb.computeFpAddr(kX16, slot);
+                    m_cb.movImm64(kX9, ci.foldedValue.unsignedVal);
+                    m_cb.movz(kX10, 0U, 0U, true);
+                    m_cb.str64(kX9, kX16, 0U);
+                    m_cb.str64(kX10, kX16, 8U);
+                    m_cb.movReg(kX0, kX16, true);
+                    return true;
+                }
                 m_cb.movImm64(kX0, ci.foldedValue.unsignedVal);
                 return true;
             }
@@ -4661,12 +4714,55 @@ private:
         const NodeId inner = m_ast.a[id];
         if (op == TokenKind::Minus && inner != kInvalidNode && m_ast.kinds[inner] == NodeKind::LiteralExpr
             && static_cast<TokenKind>(m_ast.c[inner]) == TokenKind::IntLit && isSigned(ty)) {
+            if (isInt128(ty)) {
+                const auto p128 = NativeUtil::parseU128Literal(m_strings.view(m_ast.names[inner]));
+                const uint64_t nlo = 0ULL - p128.lo;
+                const uint64_t borrow = (p128.lo != 0ULL) ? 1ULL : 0ULL;
+                const uint64_t nhi = (0ULL - p128.hi) - borrow;
+                const uint32_t slot = allocStackSlot(16U, 16U);
+                m_cb.computeFpAddr(kX16, slot);
+                m_cb.movImm64(kX9, nlo);
+                m_cb.movImm64(kX10, nhi);
+                m_cb.str64(kX9, kX16, 0U);
+                m_cb.str64(kX10, kX16, 8U);
+                m_cb.movReg(kX0, kX16, true);
+                return true;
+            }
             const uint64_t mag = parseU64Literal(m_strings.view(m_ast.names[inner]));
             m_cb.movImm64(kX0, 0ULL - mag);
             return true;
         }
         if (!emitExpr(inner, true)) {
             return false;
+        }
+        if (isInt128(ty)) {
+            const uint32_t outSlot = allocStackSlot(16U, 16U);
+            m_cb.ldr64(kX9, kX0, 0U);
+            m_cb.ldr64(kX10, kX0, 8U);
+            if (op == TokenKind::Tilde) {
+                m_cb.mvnReg(kX9, kX9, true);
+                m_cb.mvnReg(kX10, kX10, true);
+            } else if (op == TokenKind::Minus) {
+                if (isSigned(ty)) {
+                    const uint32_t okLbl = m_cb.newLabel();
+                    m_cb.movz(kX11, 0U, 0U, true);
+                    m_cb.cmpReg(kX9, kX11, true);
+                    m_cb.bCondLabel(kCondNe, okLbl);
+                    m_cb.movImm64(kX12, 0x8000000000000000ULL);
+                    m_cb.cmpReg(kX10, kX12, true);
+                    m_cb.bCondLabel(kCondNe, okLbl);
+                    m_cb.brk0();
+                    m_cb.bindLabel(okLbl);
+                }
+                m_cb.movz(kX11, 0U, 0U, true);
+                m_cb.subsReg(kX9, kX11, kX9, true);
+                m_cb.sbcsReg(kX10, kX11, kX10, true);
+            }
+            m_cb.computeFpAddr(kX16, outSlot);
+            m_cb.str64(kX9, kX16, 0U);
+            m_cb.str64(kX10, kX16, 8U);
+            m_cb.movReg(kX0, kX16, true);
+            return true;
         }
         const TypeId rawTy = unwrapDistinct(ty);
         if (m_sema.types.isMatrix(rawTy) && op == TokenKind::Minus) {
@@ -4781,6 +4877,259 @@ private:
         const TypeId rt = unwrapDistinct(m_sema.nodeTypes[rhs]);
         const TypeId resTy = unwrapDistinct(ty);
 
+        if (isInt128(lt)) {
+            const bool sgn = isSigned(lt);
+            const uint32_t aSlot = allocStackSlot(16U, 16U);
+            const uint32_t bSlot = allocStackSlot(16U, 16U);
+            if (!emitExpr(lhs, true)) {
+                return false;
+            }
+            m_cb.ldr64(kX9, kX0, 0U);
+            m_cb.ldr64(kX10, kX0, 8U);
+            m_cb.computeFpAddr(kX16, aSlot);
+            m_cb.str64(kX9, kX16, 0U);
+            m_cb.str64(kX10, kX16, 8U);
+            if (!emitExpr(rhs, true)) {
+                return false;
+            }
+            m_cb.computeFpAddr(kX16, bSlot);
+            if (isInt128(rt)) {
+                m_cb.ldr64(kX9, kX0, 0U);
+                m_cb.ldr64(kX10, kX0, 8U);
+                m_cb.str64(kX9, kX16, 0U);
+                m_cb.str64(kX10, kX16, 8U);
+            } else {
+                m_cb.str64(kX0, kX16, 0U);
+                m_cb.movz(kX10, 0U, 0U, true);
+                m_cb.str64(kX10, kX16, 8U);
+            }
+            m_cb.computeFpAddr(kX16, aSlot);
+            m_cb.ldr64(kX9, kX16, 0U); // a_lo
+            m_cb.ldr64(kX10, kX16, 8U); // a_hi
+            m_cb.computeFpAddr(kX17, bSlot);
+            m_cb.ldr64(kX11, kX17, 0U); // b_lo
+            m_cb.ldr64(kX12, kX17, 8U); // b_hi
+
+            if (op == TokenKind::EqEq || op == TokenKind::BangEq) {
+                m_cb.eorReg(kX9, kX9, kX11, true);
+                m_cb.eorReg(kX10, kX10, kX12, true);
+                m_cb.orrReg(kX9, kX9, kX10, true);
+                m_cb.movz(kX13, 0U, 0U, true);
+                m_cb.cmpReg(kX9, kX13, true);
+                m_cb.cset(kX0, op == TokenKind::EqEq ? kCondEq : kCondNe, false);
+                return true;
+            }
+            if (op == TokenKind::Lt || op == TokenKind::LtEq || op == TokenKind::Gt || op == TokenKind::GtEq) {
+                const uint32_t hiEq = m_cb.newLabel();
+                const uint32_t doneLbl = m_cb.newLabel();
+                m_cb.cmpReg(kX10, kX12, true);
+                m_cb.bCondLabel(kCondEq, hiEq);
+                const uint8_t ccHi = sgn ? ((op == TokenKind::Lt || op == TokenKind::LtEq) ? kCondLt : kCondGt)
+                                         : ((op == TokenKind::Lt || op == TokenKind::LtEq) ? kCondCc : kCondHi);
+                m_cb.cset(kX0, ccHi, false);
+                m_cb.bLabel(doneLbl);
+                m_cb.bindLabel(hiEq);
+                m_cb.cmpReg(kX9, kX11, true);
+                const uint8_t ccLo = (op == TokenKind::Lt)
+                    ? kCondCc
+                    : ((op == TokenKind::LtEq) ? kCondLs : ((op == TokenKind::Gt) ? kCondHi : kCondCs));
+                m_cb.cset(kX0, ccLo, false);
+                m_cb.bindLabel(doneLbl);
+                return true;
+            }
+
+            const uint32_t outSlot = allocStackSlot(16U, 16U);
+            if (op == TokenKind::Plus || op == TokenKind::PlusPercent) {
+                m_cb.addsReg(kX13, kX9, kX11, true);
+                m_cb.adcsReg(kX14, kX10, kX12, true);
+                if (op == TokenKind::Plus) {
+                    const uint32_t okLbl = m_cb.newLabel();
+                    m_cb.bCondLabel(sgn ? kCondVc : kCondCc, okLbl);
+                    m_cb.brk0();
+                    m_cb.bindLabel(okLbl);
+                }
+                m_cb.computeFpAddr(kX16, outSlot);
+                m_cb.str64(kX13, kX16, 0U);
+                m_cb.str64(kX14, kX16, 8U);
+                m_cb.movReg(kX0, kX16, true);
+                return true;
+            }
+            if (op == TokenKind::Minus || op == TokenKind::MinusPercent) {
+                m_cb.subsReg(kX13, kX9, kX11, true);
+                m_cb.sbcsReg(kX14, kX10, kX12, true);
+                if (op == TokenKind::Minus) {
+                    const uint32_t okLbl = m_cb.newLabel();
+                    m_cb.bCondLabel(sgn ? kCondVc : kCondCs, okLbl);
+                    m_cb.brk0();
+                    m_cb.bindLabel(okLbl);
+                }
+                m_cb.computeFpAddr(kX16, outSlot);
+                m_cb.str64(kX13, kX16, 0U);
+                m_cb.str64(kX14, kX16, 8U);
+                m_cb.movReg(kX0, kX16, true);
+                return true;
+            }
+            if (op == TokenKind::StarPercent) {
+                m_cb.mulReg(kX13, kX9, kX11, true);
+                m_cb.umulh(kX14, kX9, kX11);
+                m_cb.mulReg(kX15, kX9, kX12, true);
+                m_cb.addReg(kX14, kX14, kX15, true);
+                m_cb.mulReg(kX15, kX10, kX11, true);
+                m_cb.addReg(kX14, kX14, kX15, true);
+                m_cb.computeFpAddr(kX16, outSlot);
+                m_cb.str64(kX13, kX16, 0U);
+                m_cb.str64(kX14, kX16, 8U);
+                m_cb.movReg(kX0, kX16, true);
+                return true;
+            }
+            if (op == TokenKind::Star) {
+                const uint32_t ovfLbl = m_cb.newLabel();
+                const uint32_t okLbl = m_cb.newLabel();
+                const uint32_t negSlot = allocStackSlot(8U, 8U);
+                if (sgn) {
+                    // Record the result sign and convert both operands to unsigned magnitudes.
+                    m_cb.eorReg(kX13, kX10, kX12, true);
+                    m_cb.computeFpAddr(kX16, negSlot);
+                    m_cb.str64(kX13, kX16, 0U);
+                    m_cb.movz(kX15, 0U, 0U, true);
+                    const uint32_t aPos = m_cb.newLabel();
+                    m_cb.cmpReg(kX10, kX15, true);
+                    m_cb.bCondLabel(kCondGe, aPos);
+                    m_cb.subsReg(kX9, kX15, kX9, true);
+                    m_cb.sbcsReg(kX10, kX15, kX10, true);
+                    m_cb.bindLabel(aPos);
+                    const uint32_t bPos = m_cb.newLabel();
+                    m_cb.cmpReg(kX12, kX15, true);
+                    m_cb.bCondLabel(kCondGe, bPos);
+                    m_cb.subsReg(kX11, kX15, kX11, true);
+                    m_cb.sbcsReg(kX12, kX15, kX12, true);
+                    m_cb.bindLabel(bPos);
+                }
+                // Trap if both high halves are nonzero, a cross product exceeds 64 bits, or the high sum carries.
+                m_cb.movz(kX15, 0U, 0U, true);
+                const uint32_t noBothHi = m_cb.newLabel();
+                m_cb.cmpReg(kX10, kX15, true);
+                m_cb.bCondLabel(kCondEq, noBothHi);
+                m_cb.cmpReg(kX12, kX15, true);
+                m_cb.bCondLabel(kCondNe, ovfLbl);
+                m_cb.bindLabel(noBothHi);
+                m_cb.mulReg(kX13, kX9, kX11, true);
+                m_cb.umulh(kX14, kX9, kX11);
+                m_cb.umulh(kX16, kX9, kX12);
+                m_cb.cmpReg(kX16, kX15, true);
+                m_cb.bCondLabel(kCondNe, ovfLbl);
+                m_cb.mulReg(kX16, kX9, kX12, true);
+                m_cb.addsReg(kX14, kX14, kX16, true);
+                m_cb.bCondLabel(kCondCs, ovfLbl);
+                m_cb.umulh(kX16, kX10, kX11);
+                m_cb.cmpReg(kX16, kX15, true);
+                m_cb.bCondLabel(kCondNe, ovfLbl);
+                m_cb.mulReg(kX16, kX10, kX11, true);
+                m_cb.addsReg(kX14, kX14, kX16, true);
+                m_cb.bCondLabel(kCondCs, ovfLbl);
+                if (sgn) {
+                    // Verify the magnitude fits signed 128-bit range and apply the sign.
+                    const uint32_t negRes = m_cb.newLabel();
+                    m_cb.computeFpAddr(kX16, negSlot);
+                    m_cb.ldr64(kX16, kX16, 0U);
+                    m_cb.cmpReg(kX16, kX15, true);
+                    m_cb.bCondLabel(kCondLt, negRes);
+                    m_cb.cmpReg(kX14, kX15, true);
+                    m_cb.bCondLabel(kCondLt, ovfLbl);
+                    m_cb.bLabel(okLbl);
+                    m_cb.bindLabel(negRes);
+                    const uint32_t negApply = m_cb.newLabel();
+                    m_cb.cmpReg(kX14, kX15, true);
+                    m_cb.bCondLabel(kCondGe, negApply);
+                    m_cb.cmpReg(kX13, kX15, true);
+                    m_cb.bCondLabel(kCondNe, ovfLbl);
+                    m_cb.movImm64(kX16, 0x8000000000000000ULL);
+                    m_cb.cmpReg(kX14, kX16, true);
+                    m_cb.bCondLabel(kCondNe, ovfLbl);
+                    m_cb.bindLabel(negApply);
+                    m_cb.subsReg(kX13, kX15, kX13, true);
+                    m_cb.sbcsReg(kX14, kX15, kX14, true);
+                }
+                m_cb.bLabel(okLbl);
+                m_cb.bindLabel(ovfLbl);
+                m_cb.brk0();
+                m_cb.bindLabel(okLbl);
+                m_cb.computeFpAddr(kX16, outSlot);
+                m_cb.str64(kX13, kX16, 0U);
+                m_cb.str64(kX14, kX16, 8U);
+                m_cb.movReg(kX0, kX16, true);
+                return true;
+            }
+            if (op == TokenKind::Amp || op == TokenKind::Pipe || op == TokenKind::Caret) {
+                if (op == TokenKind::Amp) {
+                    m_cb.andReg(kX13, kX9, kX11, true);
+                    m_cb.andReg(kX14, kX10, kX12, true);
+                } else if (op == TokenKind::Pipe) {
+                    m_cb.orrReg(kX13, kX9, kX11, true);
+                    m_cb.orrReg(kX14, kX10, kX12, true);
+                } else {
+                    m_cb.eorReg(kX13, kX9, kX11, true);
+                    m_cb.eorReg(kX14, kX10, kX12, true);
+                }
+                m_cb.computeFpAddr(kX16, outSlot);
+                m_cb.str64(kX13, kX16, 0U);
+                m_cb.str64(kX14, kX16, 8U);
+                m_cb.movReg(kX0, kX16, true);
+                return true;
+            }
+            if (op == TokenKind::Shl || op == TokenKind::Shr) {
+                m_cb.movImm64(kX13, 127ULL);
+                m_cb.andReg(kX11, kX11, kX13, true); // sh = b_lo & 127
+                const uint32_t doneLbl = m_cb.newLabel();
+                const uint32_t ge64Lbl = m_cb.newLabel();
+                m_cb.movz(kX13, 0U, 0U, true);
+                m_cb.cmpReg(kX11, kX13, true);
+                m_cb.bCondLabel(kCondEq, doneLbl);
+                m_cb.movImm64(kX13, 64ULL);
+                m_cb.cmpReg(kX11, kX13, true);
+                m_cb.bCondLabel(kCondCs, ge64Lbl);
+                // 0 < sh < 64: rev = 64 - sh
+                m_cb.subReg(kX12, kX13, kX11, true);
+                if (op == TokenKind::Shl) {
+                    m_cb.lslReg(kX10, kX10, kX11, true);
+                    m_cb.lsrReg(kX14, kX9, kX12, true);
+                    m_cb.orrReg(kX10, kX10, kX14, true);
+                    m_cb.lslReg(kX9, kX9, kX11, true);
+                } else {
+                    m_cb.lsrReg(kX9, kX9, kX11, true);
+                    m_cb.lslReg(kX14, kX10, kX12, true);
+                    m_cb.orrReg(kX9, kX9, kX14, true);
+                    if (sgn) {
+                        m_cb.asrReg(kX10, kX10, kX11, true);
+                    } else {
+                        m_cb.lsrReg(kX10, kX10, kX11, true);
+                    }
+                }
+                m_cb.bLabel(doneLbl);
+                m_cb.bindLabel(ge64Lbl);
+                m_cb.subReg(kX11, kX11, kX13, true); // sh - 64
+                if (op == TokenKind::Shl) {
+                    m_cb.lslReg(kX10, kX9, kX11, true);
+                    m_cb.movz(kX9, 0U, 0U, true);
+                } else {
+                    if (sgn) {
+                        m_cb.asrReg(kX9, kX10, kX11, true);
+                        m_cb.asrImm63(kX10, kX10);
+                    } else {
+                        m_cb.lsrReg(kX9, kX10, kX11, true);
+                        m_cb.movz(kX10, 0U, 0U, true);
+                    }
+                }
+                m_cb.bindLabel(doneLbl);
+                m_cb.computeFpAddr(kX16, outSlot);
+                m_cb.str64(kX9, kX16, 0U);
+                m_cb.str64(kX10, kX16, 8U);
+                m_cb.movReg(kX0, kX16, true);
+                return true;
+            }
+            fail(m_ast.spans[id], "unsupported 128-bit binary operator in AArch64 lowering");
+            return false;
+        }
         if (m_sema.types.isMatrix(lt) || m_sema.types.isMatrix(rt)) {
             return emitMatrixBinary(id, op, lt, rt, resTy, lhs, rhs);
         }
@@ -8412,6 +8761,57 @@ private:
             return false;
         }
 
+        if (tk == TargetKind::IntMulWide) {
+            if (argCount != 2U) {
+                fail(m_ast.spans[id], "mul_wide expects 2 arguments");
+                return false;
+            }
+            const TypeId srcTy = unwrapDistinct(target);
+            const bool src64 = isInt64(srcTy);
+            const bool sgn = isSigned(srcTy);
+            const uint32_t aSlot = allocStackSlot(8U, 8U);
+            const uint32_t bSlot = allocStackSlot(8U, 8U);
+            const NodeId aExpr = m_ast.a[m_ast.listPool[argStart]];
+            const NodeId bExpr = m_ast.a[m_ast.listPool[argStart + 1U]];
+            if (!emitExpr(aExpr, true)) {
+                return false;
+            }
+            if (!src64) {
+                emitNarrowScalar(srcTy);
+            }
+            m_cb.computeFpAddr(kX16, aSlot);
+            m_cb.str64(kX0, kX16, 0U);
+            if (!emitExpr(bExpr, true)) {
+                return false;
+            }
+            if (!src64) {
+                emitNarrowScalar(srcTy);
+            }
+            m_cb.computeFpAddr(kX16, bSlot);
+            m_cb.str64(kX0, kX16, 0U);
+            m_cb.computeFpAddr(kX16, aSlot);
+            m_cb.ldr64(kX9, kX16, 0U);
+            m_cb.computeFpAddr(kX16, bSlot);
+            m_cb.ldr64(kX10, kX16, 0U);
+            if (src64) {
+                const uint32_t outSlot = allocStackSlot(16U, 16U);
+                m_cb.mulReg(kX11, kX9, kX10, true);
+                if (sgn) {
+                    m_cb.smulh(kX12, kX9, kX10);
+                } else {
+                    m_cb.umulh(kX12, kX9, kX10);
+                }
+                m_cb.computeFpAddr(kX16, outSlot);
+                m_cb.str64(kX11, kX16, 0U);
+                m_cb.str64(kX12, kX16, 8U);
+                m_cb.movReg(kX0, kX16, true);
+                return true;
+            }
+            m_cb.mulReg(kX0, kX9, kX10, true);
+            emitNarrowScalar(ty);
+            return true;
+        }
+
         if (tk == TargetKind::BuiltinCastFrom || tk == TargetKind::BuiltinCastTrunc || tk == TargetKind::BuiltinCastSat
             || tk == TargetKind::BuiltinBitcast) {
             if (argCount != 1U) {
@@ -8425,6 +8825,70 @@ private:
             }
             const bool srcFp = isFloat(srcTy);
             const bool dstFp = isFloat(ty);
+            const bool src128 = isInt128(srcTy);
+            const bool dst128 = isInt128(ty);
+            if (src128 || dst128) {
+                if (tk == TargetKind::BuiltinBitcast) {
+                    const bool srcSimd = isSimdVec(srcTy);
+                    const bool dstSimd = isSimdVec(ty);
+                    if (src128 && dstSimd && typeSize(ty) == 16U) {
+                        m_cb.ldrQ(kV0, kX0, 0U);
+                        return true;
+                    }
+                    if (srcSimd && dst128 && typeSize(srcTy) == 16U) {
+                        const uint32_t outSlot = allocStackSlot(16U, 16U);
+                        m_cb.computeFpAddr(kX16, outSlot);
+                        m_cb.strQ(kV0, kX16, 0U);
+                        m_cb.movReg(kX0, kX16, true);
+                        return true;
+                    }
+                    if (isAggregate(srcTy) && isAggregate(ty) && typeSize(srcTy) == 16U && typeSize(ty) == 16U) {
+                        const uint32_t outSlot = allocStackSlot(16U, 16U);
+                        m_cb.ldr64(kX9, kX0, 0U);
+                        m_cb.ldr64(kX10, kX0, 8U);
+                        m_cb.computeFpAddr(kX16, outSlot);
+                        m_cb.str64(kX9, kX16, 0U);
+                        m_cb.str64(kX10, kX16, 8U);
+                        m_cb.movReg(kX0, kX16, true);
+                        return true;
+                    }
+                    fail(m_ast.spans[id], "unsupported 128-bit bitcast in AArch64 lowering");
+                    return false;
+                }
+                if ((tk != TargetKind::BuiltinCastFrom && tk != TargetKind::BuiltinCastTrunc) || srcFp || dstFp) {
+                    fail(m_ast.spans[id], "unsupported 128-bit cast in AArch64 lowering");
+                    return false;
+                }
+                if (src128 && dst128) {
+                    const uint32_t outSlot = allocStackSlot(16U, 16U);
+                    m_cb.ldr64(kX9, kX0, 0U);
+                    m_cb.ldr64(kX10, kX0, 8U);
+                    m_cb.computeFpAddr(kX16, outSlot);
+                    m_cb.str64(kX9, kX16, 0U);
+                    m_cb.str64(kX10, kX16, 8U);
+                    m_cb.movReg(kX0, kX16, true);
+                    return true;
+                }
+                if (src128) {
+                    m_cb.ldr64(kX0, kX0, 0U);
+                    emitNarrowScalar(ty);
+                    return true;
+                }
+                const uint32_t outSlot = allocStackSlot(16U, 16U);
+                if (!isInt64(srcTy)) {
+                    emitNarrowScalar(srcTy);
+                }
+                if (isSigned(srcTy)) {
+                    m_cb.asrImm63(kX10, kX0);
+                } else {
+                    m_cb.movz(kX10, 0U, 0U, true);
+                }
+                m_cb.computeFpAddr(kX16, outSlot);
+                m_cb.str64(kX0, kX16, 0U);
+                m_cb.str64(kX10, kX16, 8U);
+                m_cb.movReg(kX0, kX16, true);
+                return true;
+            }
             const bool srcFp64 = (m_sema.types.kindOf(srcTy) == TypeKind::F64);
             const bool dstFp64 = (m_sema.types.kindOf(ty) == TypeKind::F64);
             const TypeKind dk = m_sema.types.kindOf(ty);

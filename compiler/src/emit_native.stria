@@ -242,6 +242,7 @@ pub struct NativeLinkOptions {
     dynamic_linker: String,
     force_dynamic: bool,
     emit_debug_info: bool,
+    emit_symbols: bool,
 }
 
 pub fn default_native_link_options() -> NativeLinkOptions needs Alloc {
@@ -251,6 +252,7 @@ pub fn default_native_link_options() -> NativeLinkOptions needs Alloc {
         dynamic_linker: String.new(),
         force_dynamic: false,
         emit_debug_info: false,
+        emit_symbols: false,
     }
 }
 
@@ -24942,6 +24944,23 @@ fn emit_function_ast_body(
                 lines: move lines_copy,
             },
         )
+    } else if em.emit_symbols and (fidx < Vec.len(sr.fns)) {
+        let fn_code_end = u32.trunc(Vec.len(em.cb.bytes))
+        let fn_name = intern.get(strings, sr.fns[fidx].name)
+        Vec.push(
+            inout em.dbg_funcs,
+            dwarf5.DwarfFuncInfo.{
+                name: String.from_str(fn_name),
+                decl_span: source.span_invalid(),
+                code_start: fn_code_start,
+                code_end: fn_code_end,
+                return_type: types.TY_UNIT,
+                has_return_type: false,
+                is_global: sr.fns[fidx].is_pub or (fidx == usize.from(sr.entry_main_fn_idx)),
+                vars: Vec.[dwarf5.DwarfVarInfo].new(),
+                lines: Vec.[dwarf5.DwarfLineEntry].new(),
+            },
+        )
     }
     true
 }
@@ -25419,6 +25438,7 @@ fn init_native_elf64_emitter(
 ) -> emit_native_model.NativeEmitter needs Alloc {
     var em = emit_native_model.new_native_emitter_for_os(sr, inline_info, target_os)
     em.emit_debug_info = link_opts.emit_debug_info
+    em.emit_symbols = link_opts.emit_symbols
     let fn_count = Vec.len(sr.fns)
     for fi in 0usize..fn_count {
         let is_at = (fi < Vec.len(dce.addr_taken)) and (dce.addr_taken[fi] != 0u8)
@@ -25755,6 +25775,12 @@ fn finalize_native_elf64_image(
                 }
                 .None => Option.[Vec[u8]].None,
             }
+        } else if em.emit_symbols {
+            let start_off = em.cb.labels[usize.from(em.rt.start_lbl)]
+            let write_off = em.cb.labels[usize.from(em.rt.write_all)]
+            let stub_end = if write_off > start_off { write_off } else { start_off }
+            let sym_secs = dwarf5.encode_symtab_only(start_off, stub_end, em.dbg_funcs)
+            obj_formats.build_elf64_dynamic_executable_with_debug(payload, dyn_info, sym_secs)
         } else {
             obj_formats.build_elf64_dynamic_executable(payload, dyn_info)
         }
@@ -25780,6 +25806,17 @@ fn finalize_native_elf64_image(
             }
             .None => Option.[Vec[u8]].None,
         }
+    } else if em.emit_symbols {
+        let os_abi = if target_os == emit_native_model.TARGET_OS_FREEBSD {
+            obj_formats.ELF_OSABI_FREEBSD
+        } else {
+            obj_formats.ELF_OSABI_SYSV
+        }
+        let start_off = em.cb.labels[usize.from(em.rt.start_lbl)]
+        let write_off = em.cb.labels[usize.from(em.rt.write_all)]
+        let stub_end = if write_off > start_off { write_off } else { start_off }
+        let sym_secs = dwarf5.encode_symtab_only(start_off, stub_end, em.dbg_funcs)
+        obj_formats.build_elf64_executable_for_os_with_debug(payload, os_abi, sym_secs)
     } else if target_os == emit_native_model.TARGET_OS_FREEBSD {
         obj_formats.build_elf64_freebsd_executable(payload)
     } else {

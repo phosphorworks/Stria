@@ -855,7 +855,8 @@ void printUsage()
            "[--offline] [--override <name>=<path>] [-j <N> | --jobs <N>]\n"
         << "  stria build-native <file.stria | dir | stria.toml> -o <output> [--target <target>] "
            "[--emit-obj | --emit-staticlib | --emit-sharedlib] "
-           "[-g | --debug-info] [--link <lib>] [--rpath <dir>] [--dynamic-linker <path>] [--depfile <out.d>] "
+           "[--symbols] [-g | --debug-info] [--link <lib>] [--rpath <dir>] [--dynamic-linker <path>] "
+           "[--depfile <out.d>] "
            "[--cache-dir <dir>] [--incremental] [--cache-stats] [--no-cache] [--offline] [--override <name>=<path>] "
            "[-j <N> | --jobs <N>]\n"
         << "  stria run <file.stria | dir | stria.toml> [--cc <compiler>] [--cache-dir <dir>] [--no-cache] "
@@ -1595,7 +1596,8 @@ int runNativeEmitBuild(std::string_view cmdLabel, const std::string& inputPath, 
                        const Stria::LoadOptions& loadOpts, const std::filesystem::path& cacheDir, bool noCache,
                        const std::string& depfilePath = {}, const std::vector<std::string>& extraLinkLibs = {},
                        const std::vector<std::string>& rpaths = {}, const std::string& dynamicLinker = {},
-                       bool incremental = false, bool cacheStats = false, bool debugInfo = false)
+                       bool incremental = false, bool cacheStats = false, bool debugInfo = false,
+                       bool emitSymbols = false)
 {
     const int modeCount = (emitObj ? 1 : 0) + (emitStaticLib ? 1 : 0) + (emitSharedLib ? 1 : 0);
     if (modeCount > 1) {
@@ -1658,6 +1660,7 @@ int runNativeEmitBuild(std::string_view cmdLabel, const std::string& inputPath, 
     cacheReq.targetTriple = std::string(Stria::nativeTargetName(target));
     cacheReq.emitKind = emitSharedLib ? "sharedlib" : (emitStaticLib ? "staticlib" : (emitObj ? "obj" : "exe"));
     cacheReq.emitObj = emitObj;
+    cacheReq.debugSymbols = emitSymbols;
     cacheReq.debugInfo = debugInfo;
     cacheReq.offline = loadOpts.offline;
     cacheReq.depOverrides = loadOpts.depOverrides;
@@ -1673,8 +1676,8 @@ int runNativeEmitBuild(std::string_view cmdLabel, const std::string& inputPath, 
     std::vector<bool> modIrHit;
     size_t cachedMods = 0;
     if (wantInc) {
-        const std::string modeTag =
-            "native:" + cacheReq.targetTriple + ":" + cacheReq.emitKind + (debugInfo ? ":g" : ":nog");
+        const std::string modeTag = "native:" + cacheReq.targetTriple + ":" + cacheReq.emitKind
+            + (debugInfo ? ":g" : ":nog") + (emitSymbols ? ":sym" : ":nosym");
         modFps = Stria::computeProgramModuleFingerprints(program, ast, sources, strings, modeTag, effNoCache, cacheDir);
         if (modFps) {
             modIrHit.assign(modFps->size(), false);
@@ -1740,6 +1743,7 @@ int runNativeEmitBuild(std::string_view cmdLabel, const std::string& inputPath, 
     opts.emitStaticLib = emitStaticLib;
     opts.emitSharedLib = emitSharedLib;
     opts.emitDebugInfo = debugInfo;
+    opts.emitSymbols = emitSymbols;
     if (emitStaticLib) {
         opts.archiveMemberName = deriveArchiveMemberName(program, inputPath);
     }
@@ -2660,6 +2664,7 @@ int main(int argc, char** argv)
         bool emitObj = false;
         bool emitStaticLib = false;
         bool emitSharedLib = false;
+        bool symbols = false;
         bool debugInfo = false;
         bool noCache = false;
         bool incremental = false;
@@ -2693,6 +2698,8 @@ int main(int argc, char** argv)
                 emitStaticLib = true;
             } else if (arg == "--emit-sharedlib") {
                 emitSharedLib = true;
+            } else if (arg == "--symbols") {
+                symbols = true;
             } else if (arg == "-g" || arg == "--debug-info") {
                 debugInfo = true;
             } else if (arg == "--link") {
@@ -2839,7 +2846,7 @@ int main(int argc, char** argv)
         const Stria::ScopedCacheDirOverride cacheScope(cacheDir);
         return runNativeEmitBuild("build-native", inputPath, outputPath, *parsedTarget, emitObj, emitStaticLib,
                                   emitSharedLib, loadOpts, cacheDir, noCache, depfilePath, extraLinkLibs, rpaths,
-                                  dynamicLinker, incremental, cacheStats, debugInfo);
+                                  dynamicLinker, incremental, cacheStats, debugInfo, symbols);
     }
 
     if (cmd == "build" || cmd == "run") {
@@ -3093,10 +3100,10 @@ int main(int argc, char** argv)
                              "'--emit-sharedlib'\n";
                 return 1;
             }
-            if (emitKind != EmitKind::Exe || emitHeaderFlag || emitCppHeaderFlag || ccFlag || keepC || symbols) {
+            if (emitKind != EmitKind::Exe || emitHeaderFlag || emitCppHeaderFlag || ccFlag || keepC) {
                 std::cerr << "stria " << cmd
                           << ": C-backend flags (--emit staticlib/cdylib, --emit-header, --emit-cpp-header, --cc, "
-                             "--keep-c, --symbols) cannot be combined with --target, --emit-obj, --emit-staticlib, "
+                             "--keep-c) cannot be combined with --target, --emit-obj, --emit-staticlib, "
                              "--emit-sharedlib, or --backend=native\n";
                 return 1;
             }
@@ -3108,7 +3115,7 @@ int main(int argc, char** argv)
             }
             return runNativeEmitBuild(cmd, inputPath, outputPath, *parsedTarget, emitObj, emitStaticLib, emitSharedLib,
                                       loadOpts, cacheDir, noCache, depfilePath, {}, {}, {}, incremental, cacheStats,
-                                      debugInfo);
+                                      debugInfo, symbols);
         }
 
         const bool libraryMode = (emitKind != EmitKind::Exe);

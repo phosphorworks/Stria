@@ -50,6 +50,7 @@ constexpr uint8_t kCcNe = 0x5;
 constexpr uint8_t kCcBe = 0x6;
 constexpr uint8_t kCcA = 0x7;
 constexpr uint8_t kCcS = 0x8;
+constexpr uint8_t kCcNs = 0x9;
 constexpr uint8_t kCcP = 0xA;
 constexpr uint8_t kCcNp = 0xB;
 constexpr uint8_t kCcL = 0xC;
@@ -436,6 +437,52 @@ public:
         rex(is64, 0U, dst);
         u8(0xD3U);
         modrm(3U, 7U, dst);
+    }
+
+    void shldCl(uint8_t dst, uint8_t src, bool is64 = true)
+    {
+        rex(is64, src, dst);
+        u8(0x0FU);
+        u8(0xA5U);
+        modrm(3U, src, dst);
+    }
+
+    void shrdCl(uint8_t dst, uint8_t src, bool is64 = true)
+    {
+        rex(is64, src, dst);
+        u8(0x0FU);
+        u8(0xADU);
+        modrm(3U, src, dst);
+    }
+
+    void adcRR(uint8_t dst, uint8_t src, bool is64 = true)
+    {
+        rex(is64, src, dst);
+        u8(0x11U);
+        modrm(3U, src, dst);
+    }
+
+    void sbbRR(uint8_t dst, uint8_t src, bool is64 = true)
+    {
+        rex(is64, src, dst);
+        u8(0x19U);
+        modrm(3U, src, dst);
+    }
+
+    void adcRI8(uint8_t dst, int8_t imm, bool is64 = true)
+    {
+        rex(is64, 0U, dst);
+        u8(0x83U);
+        modrm(3U, 2U, dst);
+        u8(static_cast<uint8_t>(imm));
+    }
+
+    void cmpRI8(uint8_t r, int8_t imm, bool is64 = false)
+    {
+        rex(is64, 0U, r);
+        u8(0x83U);
+        modrm(3U, 7U, r);
+        u8(static_cast<uint8_t>(imm));
     }
 
     void cmpRR(uint8_t a, uint8_t b, bool is64 = true)
@@ -865,6 +912,13 @@ public:
         modrm(3U, 4U, r);
     }
 
+    void imulR(uint8_t r, bool is64)
+    {
+        rex(is64, 0U, r);
+        u8(0xF7U);
+        modrm(3U, 5U, r);
+    }
+
     void cmovcc(uint8_t cc, uint8_t dst, uint8_t src, bool is64)
     {
         rex(is64, dst, src);
@@ -969,7 +1023,7 @@ public:
     X64Emitter(const AstPool& ast, const StringPool& strings, const SemaResult& sema, DiagSink& diags, X64Abi abi,
                bool emitObj, bool emitDebugInfo = false, bool allowExternCalls = false,
                std::vector<std::string> extraLinkLibs = {}, std::vector<std::string> rpaths = {},
-               std::string dynamicLinker = {})
+               std::string dynamicLinker = {}, bool emitSymbols = false)
         : m_ast(ast)
         , m_strings(strings)
         , m_sema(sema)
@@ -977,6 +1031,7 @@ public:
         , m_abi(abi)
         , m_emitObj(emitObj)
         , m_emitDebugInfo(emitDebugInfo)
+        , m_emitSymbols(emitSymbols)
         , m_allowExternCalls(allowExternCalls)
         , m_extraLinkLibs(std::move(extraLinkLibs))
         , m_rpaths(std::move(rpaths))
@@ -1253,10 +1308,10 @@ private:
             m_cb.popReg(kRbp);
             m_cb.ret();
         }
-        if (m_emitDebugInfo) {
+        if (m_emitDebugInfo || m_emitSymbols) {
             m_dwarfInfo.entryStubStart = 0U;
             m_dwarfInfo.entryStubEnd = m_cb.pos();
-            if (m_sema.entryMainFnIdx < m_sema.fns.size()) {
+            if (m_emitDebugInfo && m_sema.entryMainFnIdx < m_sema.fns.size()) {
                 const NodeId mainDecl = m_sema.fns[m_sema.entryMainFnIdx].declNode;
                 if (mainDecl != kInvalidNode && mainDecl < m_ast.spans.size()) {
                     m_dwarfInfo.primaryFile = m_ast.spans[mainDecl].file;
@@ -1522,6 +1577,7 @@ private:
     X64Abi m_abi;
     bool m_emitObj = false;
     bool m_emitDebugInfo = false;
+    bool m_emitSymbols = false;
     bool m_allowExternCalls = false;
     std::vector<std::string> m_extraLinkLibs;
     std::vector<std::string> m_rpaths;
@@ -1680,6 +1736,12 @@ private:
     bool isAggregate(TypeId ty) const
     {
         return !isUnitOrNever(ty) && !isScalarGp(ty) && !isFloat(ty) && !isSimdVec(ty);
+    }
+
+    bool isInt128(TypeId ty) const
+    {
+        const TypeKind k = m_sema.types.kindOf(unwrapDistinct(ty));
+        return k == TypeKind::I128 || k == TypeKind::U128;
     }
 
     bool isInt64(TypeId ty) const
@@ -2996,6 +3058,13 @@ private:
             m_dwarfInfo.funcs.push_back(std::move(dfi));
             m_curDbgFunc = &m_dwarfInfo.funcs.back();
             m_pendingPrologueEnd = false;
+        } else if (m_emitSymbols) {
+            DwarfFuncInfo dfi;
+            dfi.name = fnName;
+            dfi.codeStart = fnStart;
+            dfi.isGlobal = fn.isPub || (fi == m_sema.entryMainFnIdx);
+            m_dwarfInfo.funcs.push_back(std::move(dfi));
+            m_curDbgFunc = &m_dwarfInfo.funcs.back();
         }
 
         m_cb.pushedBytes = 0U;
@@ -3128,6 +3197,9 @@ private:
             }
             m_curDbgFunc = nullptr;
             m_pendingPrologueEnd = false;
+        } else if (m_emitSymbols && m_curDbgFunc != nullptr) {
+            m_curDbgFunc->codeEnd = m_cb.pos();
+            m_curDbgFunc = nullptr;
         }
         return !m_failed;
     }
@@ -4733,6 +4805,16 @@ private:
             return true;
         }
         if (tk == TokenKind::IntLit) {
+            if (isInt128(ty)) {
+                const auto p128 = NativeUtil::parseU128Literal(raw);
+                const int32_t slot = allocSlot(16U, 16U);
+                m_cb.movRI64(kRax, p128.lo);
+                m_cb.movRI64(kRdx, p128.hi);
+                m_cb.movMR64(kRbp, slot, kRax);
+                m_cb.movMR64(kRbp, slot + 8, kRdx);
+                m_cb.leaRM(kRax, kRbp, slot);
+                return true;
+            }
             m_cb.movRI64(kRax, parseU64Literal(raw));
             return true;
         }
@@ -4839,10 +4921,30 @@ private:
         if (tk == TargetKind::Const) {
             const auto& ci = m_sema.consts[target];
             if (ci.foldedValue.kind == ConstValue::Kind::Signed) {
-                m_cb.movRI64(kRax, static_cast<uint64_t>(ci.foldedValue.signedVal));
+                const uint64_t lo = static_cast<uint64_t>(ci.foldedValue.signedVal);
+                if (isInt128(ty)) {
+                    const int32_t slot = allocSlot(16U, 16U);
+                    const uint64_t hi = (ci.foldedValue.signedVal < 0) ? ~0ULL : 0ULL;
+                    m_cb.movRI64(kRax, lo);
+                    m_cb.movRI64(kRdx, hi);
+                    m_cb.movMR64(kRbp, slot, kRax);
+                    m_cb.movMR64(kRbp, slot + 8, kRdx);
+                    m_cb.leaRM(kRax, kRbp, slot);
+                    return true;
+                }
+                m_cb.movRI64(kRax, lo);
                 return true;
             }
             if (ci.foldedValue.kind == ConstValue::Kind::Unsigned) {
+                if (isInt128(ty)) {
+                    const int32_t slot = allocSlot(16U, 16U);
+                    m_cb.movRI64(kRax, ci.foldedValue.unsignedVal);
+                    m_cb.xorRR(kRdx, kRdx, false);
+                    m_cb.movMR64(kRbp, slot, kRax);
+                    m_cb.movMR64(kRbp, slot + 8, kRdx);
+                    m_cb.leaRM(kRax, kRbp, slot);
+                    return true;
+                }
                 m_cb.movRI64(kRax, ci.foldedValue.unsignedVal);
                 return true;
             }
@@ -4925,12 +5027,53 @@ private:
         }
         if (op == TokenKind::Minus && inner != kInvalidNode && m_ast.kinds[inner] == NodeKind::LiteralExpr
             && static_cast<TokenKind>(m_ast.c[inner]) == TokenKind::IntLit && isSigned(ty)) {
+            if (isInt128(ty)) {
+                const auto p128 = NativeUtil::parseU128Literal(m_strings.view(m_ast.names[inner]));
+                const uint64_t nlo = 0ULL - p128.lo;
+                const uint64_t borrow = (p128.lo != 0ULL) ? 1ULL : 0ULL;
+                const uint64_t nhi = (0ULL - p128.hi) - borrow;
+                const int32_t slot = allocSlot(16U, 16U);
+                m_cb.movRI64(kRax, nlo);
+                m_cb.movRI64(kRdx, nhi);
+                m_cb.movMR64(kRbp, slot, kRax);
+                m_cb.movMR64(kRbp, slot + 8, kRdx);
+                m_cb.leaRM(kRax, kRbp, slot);
+                return true;
+            }
             const uint64_t mag = parseU64Literal(m_strings.view(m_ast.names[inner]));
             m_cb.movRI64(kRax, 0ULL - mag);
             return true;
         }
         if (!emitExpr(inner, true)) {
             return false;
+        }
+        if (isInt128(ty)) {
+            const int32_t outSlot = allocSlot(16U, 16U);
+            m_cb.movRM64(kRdx, kRax, 8);
+            m_cb.movRM64(kRax, kRax, 0);
+            if (op == TokenKind::Tilde) {
+                m_cb.notR(kRax, true);
+                m_cb.notR(kRdx, true);
+            } else if (op == TokenKind::Minus) {
+                if (isSigned(ty)) {
+                    const uint32_t okLbl = m_cb.newLabel();
+                    m_cb.testRR(kRax, kRax, true);
+                    m_cb.jccLabel(kCcNe, okLbl);
+                    m_cb.movRI64(kRcx, 0x8000000000000000ULL);
+                    m_cb.cmpRR(kRdx, kRcx, true);
+                    m_cb.jccLabel(kCcNe, okLbl);
+                    m_cb.ud2();
+                    m_cb.bindLabel(okLbl);
+                }
+                m_cb.notR(kRax, true);
+                m_cb.notR(kRdx, true);
+                m_cb.addRI32(kRax, 1);
+                m_cb.adcRI8(kRdx, 0, true);
+            }
+            m_cb.movMR64(kRbp, outSlot, kRax);
+            m_cb.movMR64(kRbp, outSlot + 8, kRdx);
+            m_cb.leaRM(kRax, kRbp, outSlot);
+            return true;
         }
         if (isSimdVec(ty)) {
             const auto& sv = m_sema.types.simdVecInfo(ty);
@@ -5058,6 +5201,278 @@ private:
         const TypeId lt = unwrapDistinct(m_sema.nodeTypes[lhs]);
         const TypeId rt = unwrapDistinct(m_sema.nodeTypes[rhs]);
         const TypeId resTy = unwrapDistinct(ty);
+        if (isInt128(lt)) {
+            const bool sgn = isSigned(lt);
+            const int32_t aSlot = allocSlot(16U, 16U);
+            const int32_t bSlot = allocSlot(16U, 16U);
+            if (!emitExpr(lhs, true)) {
+                return false;
+            }
+            m_cb.movRM64(kR10, kRax, 0);
+            m_cb.movRM64(kR11, kRax, 8);
+            m_cb.movMR64(kRbp, aSlot, kR10);
+            m_cb.movMR64(kRbp, aSlot + 8, kR11);
+            if (!emitExpr(rhs, true)) {
+                return false;
+            }
+            if (isInt128(rt)) {
+                m_cb.movRM64(kR10, kRax, 0);
+                m_cb.movRM64(kR11, kRax, 8);
+                m_cb.movMR64(kRbp, bSlot, kR10);
+                m_cb.movMR64(kRbp, bSlot + 8, kR11);
+            } else {
+                m_cb.movMR64(kRbp, bSlot, kRax);
+                m_cb.xorRR(kR11, kR11, false);
+                m_cb.movMR64(kRbp, bSlot + 8, kR11);
+            }
+            if (op == TokenKind::EqEq || op == TokenKind::BangEq) {
+                m_cb.movRM64(kRcx, kRbp, aSlot);
+                m_cb.movRM64(kRdx, kRbp, aSlot + 8);
+                m_cb.movRM64(kR8, kRbp, bSlot);
+                m_cb.movRM64(kR9, kRbp, bSlot + 8);
+                m_cb.xorRR(kRcx, kR8, true);
+                m_cb.xorRR(kRdx, kR9, true);
+                m_cb.orRR(kRcx, kRdx, true);
+                m_cb.setcc(op == TokenKind::EqEq ? kCcE : kCcNe, kRax);
+                m_cb.movzxR64R8(kRax, kRax);
+                return true;
+            }
+            if (op == TokenKind::Lt || op == TokenKind::LtEq || op == TokenKind::Gt || op == TokenKind::GtEq) {
+                m_cb.movRM64(kRax, kRbp, aSlot);
+                m_cb.movRM64(kRdx, kRbp, aSlot + 8);
+                m_cb.movRM64(kRcx, kRbp, bSlot);
+                m_cb.movRM64(kR8, kRbp, bSlot + 8);
+                const uint32_t hiEq = m_cb.newLabel();
+                const uint32_t doneLbl = m_cb.newLabel();
+                m_cb.cmpRR(kRdx, kR8, true);
+                m_cb.jccLabel(kCcE, hiEq);
+                const uint8_t ccHi = sgn ? ((op == TokenKind::Lt || op == TokenKind::LtEq) ? kCcL : kCcG)
+                                         : ((op == TokenKind::Lt || op == TokenKind::LtEq) ? kCcB : kCcA);
+                m_cb.setcc(ccHi, kRax);
+                m_cb.movzxR64R8(kRax, kRax);
+                m_cb.jmpLabel(doneLbl);
+                m_cb.bindLabel(hiEq);
+                m_cb.cmpRR(kRax, kRcx, true);
+                const uint8_t ccLo = (op == TokenKind::Lt)
+                    ? kCcB
+                    : ((op == TokenKind::LtEq) ? kCcBe : ((op == TokenKind::Gt) ? kCcA : kCcAe));
+                m_cb.setcc(ccLo, kRax);
+                m_cb.movzxR64R8(kRax, kRax);
+                m_cb.bindLabel(doneLbl);
+                return true;
+            }
+            const int32_t outSlot = allocSlot(16U, 16U);
+            if (op == TokenKind::Plus || op == TokenKind::PlusPercent) {
+                m_cb.movRM64(kRax, kRbp, aSlot);
+                m_cb.movRM64(kRdx, kRbp, aSlot + 8);
+                m_cb.movRM64(kRcx, kRbp, bSlot);
+                m_cb.movRM64(kR8, kRbp, bSlot + 8);
+                m_cb.addRR(kRax, kRcx, true);
+                m_cb.adcRR(kRdx, kR8, true);
+                if (op == TokenKind::Plus) {
+                    const uint32_t okLbl = m_cb.newLabel();
+                    m_cb.jccLabel(sgn ? kCcNo : kCcAe, okLbl);
+                    m_cb.ud2();
+                    m_cb.bindLabel(okLbl);
+                }
+                m_cb.movMR64(kRbp, outSlot, kRax);
+                m_cb.movMR64(kRbp, outSlot + 8, kRdx);
+                m_cb.leaRM(kRax, kRbp, outSlot);
+                return true;
+            }
+            if (op == TokenKind::Minus || op == TokenKind::MinusPercent) {
+                m_cb.movRM64(kRax, kRbp, aSlot);
+                m_cb.movRM64(kRdx, kRbp, aSlot + 8);
+                m_cb.movRM64(kRcx, kRbp, bSlot);
+                m_cb.movRM64(kR8, kRbp, bSlot + 8);
+                m_cb.subRR(kRax, kRcx, true);
+                m_cb.sbbRR(kRdx, kR8, true);
+                if (op == TokenKind::Minus) {
+                    const uint32_t okLbl = m_cb.newLabel();
+                    m_cb.jccLabel(sgn ? kCcNo : kCcAe, okLbl);
+                    m_cb.ud2();
+                    m_cb.bindLabel(okLbl);
+                }
+                m_cb.movMR64(kRbp, outSlot, kRax);
+                m_cb.movMR64(kRbp, outSlot + 8, kRdx);
+                m_cb.leaRM(kRax, kRbp, outSlot);
+                return true;
+            }
+            if (op == TokenKind::StarPercent) {
+                m_cb.movRM64(kRax, kRbp, aSlot);
+                m_cb.movRM64(kRcx, kRbp, bSlot);
+                m_cb.mulR(kRcx, true);
+                m_cb.movRM64(kR8, kRbp, aSlot);
+                m_cb.movRM64(kR9, kRbp, bSlot + 8);
+                m_cb.imulRR(kR8, kR9, true);
+                m_cb.addRR(kRdx, kR8, true);
+                m_cb.movRM64(kR8, kRbp, aSlot + 8);
+                m_cb.imulRR(kR8, kRcx, true);
+                m_cb.addRR(kRdx, kR8, true);
+                m_cb.movMR64(kRbp, outSlot, kRax);
+                m_cb.movMR64(kRbp, outSlot + 8, kRdx);
+                m_cb.leaRM(kRax, kRbp, outSlot);
+                return true;
+            }
+            if (op == TokenKind::Star) {
+                const uint32_t ovfLbl = m_cb.newLabel();
+                const uint32_t okLbl = m_cb.newLabel();
+                const int32_t negSlot = allocSlot(8U, 8U);
+                if (sgn) {
+                    // Record the result sign and convert both operands to unsigned magnitudes.
+                    m_cb.movRM64(kR8, kRbp, aSlot + 8);
+                    m_cb.movRM64(kR9, kRbp, bSlot + 8);
+                    m_cb.movRR(kR10, kR8, true);
+                    m_cb.xorRR(kR10, kR9, true);
+                    m_cb.movMR64(kRbp, negSlot, kR10);
+                    const uint32_t aPos = m_cb.newLabel();
+                    m_cb.testRR(kR8, kR8, true);
+                    m_cb.jccLabel(kCcNs, aPos);
+                    m_cb.movRM64(kRax, kRbp, aSlot);
+                    m_cb.notR(kRax, true);
+                    m_cb.notR(kR8, true);
+                    m_cb.addRI32(kRax, 1);
+                    m_cb.adcRI8(kR8, 0, true);
+                    m_cb.movMR64(kRbp, aSlot, kRax);
+                    m_cb.movMR64(kRbp, aSlot + 8, kR8);
+                    m_cb.bindLabel(aPos);
+                    const uint32_t bPos = m_cb.newLabel();
+                    m_cb.testRR(kR9, kR9, true);
+                    m_cb.jccLabel(kCcNs, bPos);
+                    m_cb.movRM64(kRax, kRbp, bSlot);
+                    m_cb.notR(kRax, true);
+                    m_cb.notR(kR9, true);
+                    m_cb.addRI32(kRax, 1);
+                    m_cb.adcRI8(kR9, 0, true);
+                    m_cb.movMR64(kRbp, bSlot, kRax);
+                    m_cb.movMR64(kRbp, bSlot + 8, kR9);
+                    m_cb.bindLabel(bPos);
+                }
+                // Trap if both high halves are nonzero, a cross product exceeds 64 bits, or the high sum carries.
+                m_cb.movRM64(kR8, kRbp, aSlot + 8);
+                m_cb.movRM64(kR9, kRbp, bSlot + 8);
+                const uint32_t noBothHi = m_cb.newLabel();
+                m_cb.testRR(kR8, kR8, true);
+                m_cb.jccLabel(kCcE, noBothHi);
+                m_cb.testRR(kR9, kR9, true);
+                m_cb.jccLabel(kCcNe, ovfLbl);
+                m_cb.bindLabel(noBothHi);
+                m_cb.movRM64(kRax, kRbp, aSlot);
+                m_cb.movRM64(kRcx, kRbp, bSlot);
+                m_cb.mulR(kRcx, true);
+                m_cb.movRR(kR10, kRax, true);
+                m_cb.movRR(kR11, kRdx, true);
+                m_cb.movRM64(kRax, kRbp, aSlot);
+                m_cb.mulR(kR9, true);
+                m_cb.testRR(kRdx, kRdx, true);
+                m_cb.jccLabel(kCcNe, ovfLbl);
+                m_cb.addRR(kR11, kRax, true);
+                m_cb.jccLabel(kCcB, ovfLbl);
+                m_cb.movRM64(kRax, kRbp, bSlot);
+                m_cb.mulR(kR8, true);
+                m_cb.testRR(kRdx, kRdx, true);
+                m_cb.jccLabel(kCcNe, ovfLbl);
+                m_cb.addRR(kR11, kRax, true);
+                m_cb.jccLabel(kCcB, ovfLbl);
+                if (sgn) {
+                    // Verify the magnitude fits signed 128-bit range and apply the sign.
+                    const uint32_t negRes = m_cb.newLabel();
+                    m_cb.movRM64(kRcx, kRbp, negSlot);
+                    m_cb.testRR(kRcx, kRcx, true);
+                    m_cb.jccLabel(kCcS, negRes);
+                    m_cb.testRR(kR11, kR11, true);
+                    m_cb.jccLabel(kCcS, ovfLbl);
+                    m_cb.jmpLabel(okLbl);
+                    m_cb.bindLabel(negRes);
+                    const uint32_t negApply = m_cb.newLabel();
+                    m_cb.testRR(kR11, kR11, true);
+                    m_cb.jccLabel(kCcNs, negApply);
+                    m_cb.testRR(kR10, kR10, true);
+                    m_cb.jccLabel(kCcNe, ovfLbl);
+                    m_cb.movRI64(kRcx, 0x8000000000000000ULL);
+                    m_cb.cmpRR(kR11, kRcx, true);
+                    m_cb.jccLabel(kCcNe, ovfLbl);
+                    m_cb.bindLabel(negApply);
+                    m_cb.notR(kR10, true);
+                    m_cb.notR(kR11, true);
+                    m_cb.addRI32(kR10, 1);
+                    m_cb.adcRI8(kR11, 0, true);
+                }
+                m_cb.jmpLabel(okLbl);
+                m_cb.bindLabel(ovfLbl);
+                m_cb.ud2();
+                m_cb.bindLabel(okLbl);
+                m_cb.movMR64(kRbp, outSlot, kR10);
+                m_cb.movMR64(kRbp, outSlot + 8, kR11);
+                m_cb.leaRM(kRax, kRbp, outSlot);
+                return true;
+            }
+            if (op == TokenKind::Amp || op == TokenKind::Pipe || op == TokenKind::Caret) {
+                m_cb.movRM64(kRax, kRbp, aSlot);
+                m_cb.movRM64(kRdx, kRbp, aSlot + 8);
+                m_cb.movRM64(kRcx, kRbp, bSlot);
+                m_cb.movRM64(kR8, kRbp, bSlot + 8);
+                if (op == TokenKind::Amp) {
+                    m_cb.andRR(kRax, kRcx, true);
+                    m_cb.andRR(kRdx, kR8, true);
+                } else if (op == TokenKind::Pipe) {
+                    m_cb.orRR(kRax, kRcx, true);
+                    m_cb.orRR(kRdx, kR8, true);
+                } else {
+                    m_cb.xorRR(kRax, kRcx, true);
+                    m_cb.xorRR(kRdx, kR8, true);
+                }
+                m_cb.movMR64(kRbp, outSlot, kRax);
+                m_cb.movMR64(kRbp, outSlot + 8, kRdx);
+                m_cb.leaRM(kRax, kRbp, outSlot);
+                return true;
+            }
+            if (op == TokenKind::Shl || op == TokenKind::Shr) {
+                m_cb.movRM64(kRax, kRbp, aSlot);
+                m_cb.movRM64(kRdx, kRbp, aSlot + 8);
+                m_cb.movRM64(kRcx, kRbp, bSlot);
+                m_cb.andRI8(kRcx, 127U, false);
+                const uint32_t ge64 = m_cb.newLabel();
+                const uint32_t doneLbl = m_cb.newLabel();
+                m_cb.cmpRI8(kRcx, 64, false);
+                m_cb.jccLabel(kCcAe, ge64);
+                if (op == TokenKind::Shl) {
+                    m_cb.shldCl(kRdx, kRax, true);
+                    m_cb.shlCl(kRax, true);
+                } else {
+                    m_cb.shrdCl(kRax, kRdx, true);
+                    if (sgn) {
+                        m_cb.sarCl(kRdx, true);
+                    } else {
+                        m_cb.shrCl(kRdx, true);
+                    }
+                }
+                m_cb.jmpLabel(doneLbl);
+                m_cb.bindLabel(ge64);
+                m_cb.subRI32(kRcx, 64);
+                if (op == TokenKind::Shl) {
+                    m_cb.movRR(kRdx, kRax, true);
+                    m_cb.shlCl(kRdx, true);
+                    m_cb.xorRR(kRax, kRax, false);
+                } else {
+                    m_cb.movRR(kRax, kRdx, true);
+                    if (sgn) {
+                        m_cb.sarCl(kRax, true);
+                        m_cb.sarRI8(kRdx, 63U, true);
+                    } else {
+                        m_cb.shrCl(kRax, true);
+                        m_cb.xorRR(kRdx, kRdx, false);
+                    }
+                }
+                m_cb.bindLabel(doneLbl);
+                m_cb.movMR64(kRbp, outSlot, kRax);
+                m_cb.movMR64(kRbp, outSlot + 8, kRdx);
+                m_cb.leaRM(kRax, kRbp, outSlot);
+                return true;
+            }
+            fail(m_ast.spans[id], "unsupported 128-bit binary operator in x86-64 lowering");
+            return false;
+        }
         if (m_sema.types.isMatrix(lt) || m_sema.types.isMatrix(rt)) {
             return emitMatrixBinary(id, op, lt, rt, resTy, lhs, rhs);
         }
@@ -8952,6 +9367,51 @@ private:
             return false;
         }
 
+        if (tk == TargetKind::IntMulWide) {
+            if (argCount != 2U) {
+                fail(m_ast.spans[id], "mul_wide expects 2 arguments");
+                return false;
+            }
+            const TypeId srcTy = unwrapDistinct(target);
+            const bool src64 = isInt64(srcTy);
+            const bool sgn = isSigned(srcTy);
+            const int32_t aSlot = allocSlot(8U, 8U);
+            const int32_t bSlot = allocSlot(8U, 8U);
+            const NodeId aExpr = m_ast.a[m_ast.listPool[argStart]];
+            const NodeId bExpr = m_ast.a[m_ast.listPool[argStart + 1U]];
+            if (!emitExpr(aExpr, true)) {
+                return false;
+            }
+            if (!src64) {
+                emitNarrowScalar(srcTy);
+            }
+            m_cb.movMR64(kRbp, aSlot, kRax);
+            if (!emitExpr(bExpr, true)) {
+                return false;
+            }
+            if (!src64) {
+                emitNarrowScalar(srcTy);
+            }
+            m_cb.movMR64(kRbp, bSlot, kRax);
+            m_cb.movRM64(kRax, kRbp, aSlot);
+            m_cb.movRM64(kRcx, kRbp, bSlot);
+            if (src64) {
+                const int32_t outSlot = allocSlot(16U, 16U);
+                if (sgn) {
+                    m_cb.imulR(kRcx, true);
+                } else {
+                    m_cb.mulR(kRcx, true);
+                }
+                m_cb.movMR64(kRbp, outSlot, kRax);
+                m_cb.movMR64(kRbp, outSlot + 8, kRdx);
+                m_cb.leaRM(kRax, kRbp, outSlot);
+                return true;
+            }
+            m_cb.imulRR(kRax, kRcx, true);
+            emitNarrowScalar(ty);
+            return true;
+        }
+
         if (tk == TargetKind::BuiltinCastFrom || tk == TargetKind::BuiltinCastTrunc || tk == TargetKind::BuiltinCastSat
             || tk == TargetKind::BuiltinBitcast) {
             if (argCount != 1U) {
@@ -8965,6 +9425,66 @@ private:
             }
             const bool srcFp = isFloat(srcTy);
             const bool dstFp = isFloat(ty);
+            const bool src128 = isInt128(srcTy);
+            const bool dst128 = isInt128(ty);
+            if (src128 || dst128) {
+                if (tk == TargetKind::BuiltinBitcast) {
+                    const bool srcSimd = isSimdVec(srcTy);
+                    const bool dstSimd = isSimdVec(ty);
+                    if (src128 && dstSimd && typeSize(ty) == 16U) {
+                        m_cb.movupsLoad(0U, kRax, 0);
+                        return true;
+                    }
+                    if (srcSimd && dst128 && typeSize(srcTy) == 16U) {
+                        const int32_t outSlot = allocSlot(16U, 16U);
+                        m_cb.movupsStore(kRbp, outSlot, 0U);
+                        m_cb.leaRM(kRax, kRbp, outSlot);
+                        return true;
+                    }
+                    if (isAggregate(srcTy) && isAggregate(ty) && typeSize(srcTy) == 16U && typeSize(ty) == 16U) {
+                        const int32_t outSlot = allocSlot(16U, 16U);
+                        m_cb.movRM64(kR10, kRax, 0);
+                        m_cb.movRM64(kR11, kRax, 8);
+                        m_cb.movMR64(kRbp, outSlot, kR10);
+                        m_cb.movMR64(kRbp, outSlot + 8, kR11);
+                        m_cb.leaRM(kRax, kRbp, outSlot);
+                        return true;
+                    }
+                    fail(m_ast.spans[id], "unsupported 128-bit bitcast in x86-64 lowering");
+                    return false;
+                }
+                if ((tk != TargetKind::BuiltinCastFrom && tk != TargetKind::BuiltinCastTrunc) || srcFp || dstFp) {
+                    fail(m_ast.spans[id], "unsupported 128-bit cast in x86-64 lowering");
+                    return false;
+                }
+                if (src128 && dst128) {
+                    const int32_t outSlot = allocSlot(16U, 16U);
+                    m_cb.movRM64(kR10, kRax, 0);
+                    m_cb.movRM64(kR11, kRax, 8);
+                    m_cb.movMR64(kRbp, outSlot, kR10);
+                    m_cb.movMR64(kRbp, outSlot + 8, kR11);
+                    m_cb.leaRM(kRax, kRbp, outSlot);
+                    return true;
+                }
+                if (src128) {
+                    m_cb.movRM64(kRax, kRax, 0);
+                    emitNarrowScalar(ty);
+                    return true;
+                }
+                const int32_t outSlot = allocSlot(16U, 16U);
+                if (!isInt64(srcTy)) {
+                    emitNarrowScalar(srcTy);
+                }
+                if (isSigned(srcTy)) {
+                    m_cb.cqo(true);
+                } else {
+                    m_cb.xorRR(kRdx, kRdx, false);
+                }
+                m_cb.movMR64(kRbp, outSlot, kRax);
+                m_cb.movMR64(kRbp, outSlot + 8, kRdx);
+                m_cb.leaRM(kRax, kRbp, outSlot);
+                return true;
+            }
             const bool srcFp64 = (m_sema.types.kindOf(srcTy) == TypeKind::F64);
             const bool dstFp64 = (m_sema.types.kindOf(ty) == TypeKind::F64);
             const TypeKind dk = m_sema.types.kindOf(ty);
@@ -10505,6 +11025,14 @@ std::expected<std::vector<uint8_t>, std::string> emitProgramNative(const AstPool
         diags.error("E_TARGET_UNSUPPORTED", Span{}, msg);
         return std::unexpected(msg);
     }
+    if (opts.emitSymbols && !opts.emitObj && !opts.emitStaticLib && !opts.emitSharedLib
+        && opts.target != NativeTarget::X86_64LinuxElf && opts.target != NativeTarget::X86_64FreeBsdElf) {
+        const std::string msg =
+            "'--symbols' is only supported for 'x86_64-linux-elf' and 'x86_64-freebsd-elf' native executables or "
+            "object/library outputs";
+        diags.error("E_TARGET_UNSUPPORTED", Span{}, msg);
+        return std::unexpected(msg);
+    }
 
     using EmitNativeDetail::X64Abi;
     using EmitNativeDetail::X64Emitter;
@@ -10541,20 +11069,40 @@ std::expected<std::vector<uint8_t>, std::string> emitProgramNative(const AstPool
         return objBytes;
     };
 
+    auto buildSymtabOnlySecs = [](const DwarfProgramInfo& info) -> ElfDebugSections {
+        ElfDebugSections secs;
+        if (info.entryStubEnd > info.entryStubStart) {
+            secs.funcSymbols.push_back(
+                ElfFuncSymbol{"_start", info.entryStubStart, info.entryStubEnd - info.entryStubStart, true});
+        }
+        for (const auto& fn : info.funcs) {
+            if (fn.codeEnd > fn.codeStart && !fn.name.empty()) {
+                secs.funcSymbols.push_back(
+                    ElfFuncSymbol{fn.name, fn.codeStart, fn.codeEnd - fn.codeStart, fn.isGlobal});
+            }
+        }
+        return secs;
+    };
+
     switch (opts.target) {
     case NativeTarget::X86_64LinuxElf: {
         if (opts.emitObj || opts.emitStaticLib || opts.emitSharedLib) {
             return emitElfArtifact(ObjArch::X86_64, ElfOsAbi::SysV);
         }
         const bool wantDebug = opts.emitDebugInfo && (opts.sources != nullptr);
+        const bool wantSymbols = opts.emitSymbols && !wantDebug;
         X64Emitter emitter(ast, strings, sema, diags, X64Abi::SysVLinux, false, wantDebug, /*allowExternCalls=*/true,
-                           opts.extraLinkLibs, opts.rpaths, opts.dynamicLinker);
+                           opts.extraLinkLibs, opts.rpaths, opts.dynamicLinker, wantSymbols);
         auto payload = emitter.run();
         if (!payload) {
             return std::unexpected(payload.error());
         }
         if (!payload->externImportSyms.empty() || !payload->linkLibs.empty() || !payload->rpaths.empty()
             || !payload->dynamicLinker.empty()) {
+            if (wantDebug || wantSymbols) {
+                const ElfDebugSections symSecs = buildSymtabOnlySecs(emitter.dwarfInfo());
+                return buildElf64DynamicExecutable(*payload, ElfOsAbi::SysV, &symSecs);
+            }
             return buildElf64DynamicExecutable(*payload, ElfOsAbi::SysV);
         }
         if (wantDebug) {
@@ -10568,6 +11116,10 @@ std::expected<std::vector<uint8_t>, std::string> emitProgramNative(const AstPool
                 return std::unexpected(dbgSecs.error());
             }
             return buildElf64ExecutableWithDebug(*payload, *dbgSecs, ElfOsAbi::SysV);
+        }
+        if (wantSymbols) {
+            const ElfDebugSections symSecs = buildSymtabOnlySecs(emitter.dwarfInfo());
+            return buildElf64ExecutableWithDebug(*payload, symSecs, ElfOsAbi::SysV);
         }
         return buildElf64Executable(*payload);
     }
@@ -10586,14 +11138,19 @@ std::expected<std::vector<uint8_t>, std::string> emitProgramNative(const AstPool
             return emitElfArtifact(ObjArch::X86_64, ElfOsAbi::FreeBsd);
         }
         const bool wantDebug = opts.emitDebugInfo && (opts.sources != nullptr);
+        const bool wantSymbols = opts.emitSymbols && !wantDebug;
         X64Emitter emitter(ast, strings, sema, diags, X64Abi::SysVFreeBsd, false, wantDebug, /*allowExternCalls=*/true,
-                           opts.extraLinkLibs, opts.rpaths, opts.dynamicLinker);
+                           opts.extraLinkLibs, opts.rpaths, opts.dynamicLinker, wantSymbols);
         auto payload = emitter.run();
         if (!payload) {
             return std::unexpected(payload.error());
         }
         if (!payload->externImportSyms.empty() || !payload->linkLibs.empty() || !payload->rpaths.empty()
             || !payload->dynamicLinker.empty()) {
+            if (wantDebug || wantSymbols) {
+                const ElfDebugSections symSecs = buildSymtabOnlySecs(emitter.dwarfInfo());
+                return buildElf64DynamicExecutable(*payload, ElfOsAbi::FreeBsd, &symSecs);
+            }
             return buildElf64DynamicExecutable(*payload, ElfOsAbi::FreeBsd);
         }
         if (wantDebug) {
@@ -10607,6 +11164,10 @@ std::expected<std::vector<uint8_t>, std::string> emitProgramNative(const AstPool
                 return std::unexpected(dbgSecs.error());
             }
             return buildElf64ExecutableWithDebug(*payload, *dbgSecs, ElfOsAbi::FreeBsd);
+        }
+        if (wantSymbols) {
+            const ElfDebugSections symSecs = buildSymtabOnlySecs(emitter.dwarfInfo());
+            return buildElf64ExecutableWithDebug(*payload, symSecs, ElfOsAbi::FreeBsd);
         }
         return buildElf64FreeBsdExecutable(*payload);
     }
