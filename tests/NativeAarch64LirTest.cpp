@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 
 #if defined(__linux__) && defined(__x86_64__)
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -3238,6 +3239,108 @@ pub fn main() -> i32 needs Alloc, Tasks, Threads {
 }
 )";
 
+constexpr std::string_view kWideZeroRawCopyAggPushAarch64Program = R"(module main
+import std/io as io
+
+struct BigScratch {
+    buf: [u8; 4096],
+}
+
+struct Zero32 {
+    buf: [u8; 32],
+}
+
+struct Zero96 {
+    buf: [u8; 96],
+}
+
+@flat
+struct Rec24 {
+    x: u64,
+    y: u64,
+    z: u64,
+}
+
+pub fn wide_zero_early_return(fast: bool, seed: u8) -> u64 {
+    if fast {
+        return u64.from(seed) +% 5u64
+    }
+    var med = Zero96.{ ..zeroed }
+    var big = BigScratch.{ ..zeroed }
+    med.buf[0usize] = seed
+    big.buf[0usize] = seed
+    big.buf[4095usize] = seed +% 1u8
+    var acc: u64 = u64.from(med.buf[0usize]) +% u64.from(med.buf[95usize])
+    acc +% u64.from(big.buf[0usize]) +% u64.from(big.buf[4095usize])
+}
+
+pub fn inline_raw_copy_widths(seed: u8) -> u64 {
+    var src = Zero32.{ ..zeroed }
+    var dst = Zero32.{ ..zeroed }
+    for i in 0usize..32usize {
+        src.buf[i] = seed +% u8.trunc(i)
+    }
+    let sp = u64.trunc(Sys.slice_ptr(Slice.as_view(src.buf)))
+    let dp = u64.trunc(Sys.mut_slice_ptr(Slice.as_mut(inout dst.buf)))
+    var dst_sl = Slice.as_mut(inout dst.buf)
+    let n0 = Sys.raw_copy_from(inout dst_sl, sp, 0usize)
+    let n1 = Sys.raw_copy_from(inout dst_sl, sp, 1usize)
+    let n2 = Sys.raw_copy_from(inout dst_sl, sp +% 1u64, 2usize)
+    let n4 = Sys.raw_copy_from(inout dst_sl, sp +% 3u64, 4usize)
+    let n8 = Sys.raw_copy_from(inout dst_sl, sp +% 5u64, 8usize)
+    let n16 = Sys.raw_copy_from(inout dst_sl, sp +% 3u64, 16usize)
+    let nt = Sys.raw_copy_to(dp +% 16u64, Slice.as_view(src.buf), 8usize)
+    let bad = Sys.raw_copy_from(inout dst_sl, 0u64, 8usize)
+    let wrap = Sys.raw_copy_from(inout dst_sl, 0xFFFF_FFFF_FFFF_FFF8u64, 16usize)
+    u64.from(n0 +% n1 +% n2 +% n4 +% n8 +% n16 +% nt +% bad +% wrap) +% u64.from(dst.buf[0usize]) +% u64.from(dst.buf[16usize])
+}
+
+pub fn dyn_raw_copy_overlap(n: usize) -> u64 needs Alloc {
+    var buf = Vec.[u8].with_capacity(n +% 64usize)
+    for i in 0usize..(n +% 64usize) {
+        Vec.push(inout buf, u8.trunc((i *% 13usize +% 7usize) & 0xFFusize))
+    }
+    let bp = u64.trunc(Sys.mut_slice_ptr(Vec.as_mut_slice(inout buf)))
+    let nb = Sys.raw_copy_to(bp +% 7u64, Vec.as_slice(buf), n)
+    var bmsl = Vec.as_mut_slice(inout buf)
+    let nf = Sys.raw_copy_from(inout bmsl, bp +% 3u64, n)
+    u64.from(nb +% nf) +% u64.from(buf[0usize]) +% u64.from(buf[n - 1usize])
+}
+
+pub fn push_vec_and_temp_agg(n: usize, seed: u64) -> u64 needs Alloc, Scratch {
+    var v = Vec.[Rec24].new()
+    var tv = TempVec.[Rec24].new()
+    let k0 = seed +% 1u64
+    let k1 = seed +% 2u64
+    for i in 0usize..n {
+        let u = u64.from(i) +% seed
+        let rec = Rec24.{ x: u, y: u *% 3u64, z: u ^ k0 }
+        Vec.push(inout v, rec)
+        TempVec.push(inout tv, rec)
+    }
+    let tsl = TempVec.as_slice(tv)
+    var acc: u64 = k0 +% k1
+    for i in 0usize..n {
+        acc = acc +% v[i].x +% v[i].z +% tsl[i].y
+    }
+    acc
+}
+
+pub fn main() -> i32 needs Alloc {
+    var arena = BumpArena.new(65536usize)
+    var psum: u64 = 0u64
+    with Scratch = inout arena {
+        psum = push_vec_and_temp_agg(64usize, 11u64)
+    }
+    io.println(wide_zero_early_return(true, 7u8))
+    io.println(wide_zero_early_return(false, 7u8))
+    io.println(inline_raw_copy_widths(5u8))
+    io.println(dyn_raw_copy_overlap(257usize))
+    io.println(psum)
+    0
+}
+)";
+
 } // namespace NativeAarch64LirDetail
 
 TEST(NativeAarch64LirTest, ConcurrencyMatricesAutoVecShaderDispatchAndSretStrEqAcrossAarch64Targets)
@@ -3334,6 +3437,90 @@ TEST(NativeAarch64LirTest, ConcurrencyMatricesAutoVecShaderDispatchAndSretStrEqA
 
     ASSERT_NO_FATAL_FAILURE(
         NativeAarch64LirDetail::verifyGuardedQemuParity(srcPath, linuxBin, guard.path(), "a64_lir_final_ops"));
+}
+
+TEST(NativeAarch64LirTest, WideMemzeroInlineRawCopyAndAggPushAcrossAarch64Targets)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_a64_lir_perf_pr_a");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+    const auto projDir = guard.path() / "proj";
+    std::filesystem::create_directories(projDir / "src");
+    ASSERT_TRUE(StriaTest::writeTextFile(projDir / "stria.toml", R"([package]
+name = "a64_lir_perf_pr_a"
+version = "0.1.0"
+edition = "2026"
+entry = "src/main.stria"
+ffi_modules = ["main"]
+)"));
+    const auto srcPath = projDir / "src" / "main.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, NativeAarch64LirDetail::kWideZeroRawCopyAggPushAarch64Program));
+
+    std::string linuxObjDisasm;
+    for (const std::string_view target : {"aarch64-linux-elf", "aarch64-freebsd-elf", "aarch64-macos-macho"}) {
+        const auto objPath = guard.path() / ("a64_lir_perf_pr_a_" + std::string(target) + ".o");
+        ASSERT_NO_FATAL_FAILURE(
+            NativeAarch64LirDetail::compileAarch64(selfHost->native, projDir, target, objPath, true));
+        std::string objBytes;
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyAarch64Container(objPath, target, true, objBytes));
+        std::string objDis;
+        ASSERT_NO_FATAL_FAILURE(
+            NativeAarch64LirDetail::verifyDisasmClean(objPath, std::string(target) + " obj", objDis));
+        if (target == "aarch64-linux-elf") {
+            linuxObjDisasm = objDis;
+        }
+    }
+
+    if (!linuxObjDisasm.empty()) {
+        // Verify wide STP XZR, XZR zeroing executes after the early-return guard.
+        const std::string_view zWin =
+            NativeAarch64LirDetail::extractFunctionDisasm(linuxObjDisasm, "wide_zero_early_return");
+        ASSERT_FALSE(zWin.empty()) << linuxObjDisasm;
+        const std::size_t fastAddPos = zWin.find("#0x5");
+        const std::size_t stpZeroPos = zWin.find("stp\txzr, xzr");
+        ASSERT_NE(fastAddPos, std::string_view::npos) << zWin;
+        ASSERT_NE(stpZeroPos, std::string_view::npos) << zWin;
+        EXPECT_LT(fastAddPos, stpZeroPos) << zWin;
+
+        // Verify constant 0/1/2/4/8/16-byte raw copies inline with zero bl calls.
+        const std::string_view rWin =
+            NativeAarch64LirDetail::extractFunctionDisasm(linuxObjDisasm, "inline_raw_copy_widths");
+        ASSERT_FALSE(rWin.empty()) << linuxObjDisasm;
+        EXPECT_EQ(rWin.find("bl\t"), std::string_view::npos) << rWin;
+
+        // Verify aggregate Vec.push and TempVec.push inline len < cap before register-preserving cold grow.
+        const std::string_view pWin =
+            NativeAarch64LirDetail::extractFunctionDisasm(linuxObjDisasm, "push_vec_and_temp_agg");
+        ASSERT_FALSE(pWin.empty()) << linuxObjDisasm;
+        EXPECT_NE(pWin.find("b.hs\t"), std::string_view::npos) << pWin;
+        EXPECT_NE(pWin.find("stp\tx0, x1, [sp, #-0x10]!"), std::string_view::npos) << pWin;
+    }
+
+    std::filesystem::path linuxBin;
+    for (const std::string_view target : {"aarch64-linux-elf", "aarch64-freebsd-elf", "aarch64-macos-macho"}) {
+        const auto bin1 = guard.path() / ("a64_lir_perf_pr_a_" + std::string(target));
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::compileAarch64(selfHost->native, projDir, target, bin1, false));
+        std::string bytes1;
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyAarch64Container(bin1, target, false, bytes1));
+        std::string binDis;
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyDisasmClean(bin1, target, binDis));
+
+        const auto bin2 = guard.path() / ("a64_lir_perf_pr_a_" + std::string(target) + "_2");
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::compileAarch64(selfHost->native, projDir, target, bin2, false));
+        std::string bytes2;
+        ASSERT_TRUE(NativeAarch64LirDetail::readBinaryFile(bin2, bytes2));
+        EXPECT_EQ(bytes1, bytes2) << target;
+        if (target == "aarch64-linux-elf") {
+            linuxBin = bin1;
+        }
+    }
+
+    ASSERT_NO_FATAL_FAILURE(
+        NativeAarch64LirDetail::verifyGuardedQemuParity(projDir, linuxBin, guard.path(), "a64_lir_perf_pr_a"));
 }
 
 #endif // defined(__linux__) && defined(__x86_64__)

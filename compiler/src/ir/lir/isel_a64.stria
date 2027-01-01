@@ -953,6 +953,33 @@ fn emit_ldp_post_gp(inout cb: A64CodeBuf, rt1: u8, rt2: u8, rn: u8, byte_off: i3
     emit32(inout cb, 0xA8C00000u32 | (imm7 << 15u32) | (u32.from(rt2) << 10u32) | (u32.from(rn) << 5u32) | u32.from(rt1))
 }
 
+fn emit_stp_off_gp(inout cb: A64CodeBuf, rt1: u8, rt2: u8, rn: u8, byte_off: i32) needs Alloc {
+    if ((byte_off & 7) != 0) or (byte_off < -512) or (byte_off > 504) {
+        cb.has_encode_error = true
+        return
+    }
+    let imm7 = u32.trunc((byte_off / 8) & 0x7F)
+    emit32(inout cb, 0xA9000000u32 | (imm7 << 15u32) | (u32.from(rt2) << 10u32) | (u32.from(rn) << 5u32) | u32.from(rt1))
+}
+
+fn emit_stp_post_gp(inout cb: A64CodeBuf, rt1: u8, rt2: u8, rn: u8, byte_off: i32) needs Alloc {
+    if ((byte_off & 7) != 0) or (byte_off < -512) or (byte_off > 504) {
+        cb.has_encode_error = true
+        return
+    }
+    let imm7 = u32.trunc((byte_off / 8) & 0x7F)
+    emit32(inout cb, 0xA8800000u32 | (imm7 << 15u32) | (u32.from(rt2) << 10u32) | (u32.from(rn) << 5u32) | u32.from(rt1))
+}
+
+fn emit_ldp_pre_gp(inout cb: A64CodeBuf, rt1: u8, rt2: u8, rn: u8, byte_off: i32) needs Alloc {
+    if ((byte_off & 7) != 0) or (byte_off < -512) or (byte_off > 504) {
+        cb.has_encode_error = true
+        return
+    }
+    let imm7 = u32.trunc((byte_off / 8) & 0x7F)
+    emit32(inout cb, 0xA9C00000u32 | (imm7 << 15u32) | (u32.from(rt2) << 10u32) | (u32.from(rn) << 5u32) | u32.from(rt1))
+}
+
 fn emit_str_pre16_gp(inout cb: A64CodeBuf, rt: u8, rn: u8) needs Alloc {
     emit32(inout cb, 0xF8000C00u32 | (0x1F0u32 << 12u32) | (u32.from(rn) << 5u32) | u32.from(rt))
 }
@@ -2231,11 +2258,16 @@ fn emit_copy_const_bytes(inout cb: A64CodeBuf, dr_p: u8, sr_p: u8, nbytes: u64) 
 
 fn emit_zero_const_bytes(inout cb: A64CodeBuf, dr_p: u8, nbytes: u64) needs Alloc {
     if nbytes == 0u64 { return }
-    if nbytes <= 64u64 {
+    if nbytes <= 128u64 {
         var off: i32 = 0
         var rem = nbytes
         loop {
-            if rem < 8u64 { break }
+            if rem < 16u64 { break }
+            emit_stp_off_gp(inout cb, XZR, XZR, dr_p, off)
+            off = off + 16
+            rem = rem - 16u64
+        }
+        if rem >= 8u64 {
             emit_store_gp_off(inout cb, XZR, dr_p, off, 8u32)
             off = off + 8
             rem = rem - 8u64
@@ -2256,19 +2288,23 @@ fn emit_zero_const_bytes(inout cb: A64CodeBuf, dr_p: u8, nbytes: u64) needs Allo
         return
     }
     if dr_p != SCR0 { emit_mov_reg(inout cb, SCR0, dr_p, true) }
-    let qwords = nbytes >> 3u64
-    let tail = nbytes & 7u64
-    if qwords > 0u64 {
-        emit_mov_imm64(inout cb, SCR2, qwords)
+    let pairs = nbytes >> 4u64
+    let tail = nbytes & 15u64
+    if pairs > 0u64 {
+        emit_mov_imm64(inout cb, SCR2, pairs)
         let lp = new_label(inout cb)
         bind_label(inout cb, lp)
-        emit_store_gp_off(inout cb, XZR, SCR0, 0, 8u32)
-        emit_add_imm12(inout cb, SCR0, SCR0, 8u16, true)
+        emit_stp_post_gp(inout cb, XZR, XZR, SCR0, 16)
         emit_sub_imm12(inout cb, SCR2, SCR2, 1u16, true)
         emit_cbnz(inout cb, SCR2, lp, true)
     }
     var toff: i32 = 0
     var rem_t = tail
+    if rem_t >= 8u64 {
+        emit_store_gp_off(inout cb, XZR, SCR0, toff, 8u32)
+        toff = toff + 8
+        rem_t = rem_t - 8u64
+    }
     if rem_t >= 4u64 {
         emit_store_gp_off(inout cb, XZR, SCR0, toff, 4u32)
         toff = toff + 4
@@ -4902,6 +4938,7 @@ fn emit_a64_sys_op(
     inout rt_state: A64LirRuntime,
     in f: lir.LirFunc,
     dst: u32,
+    imm: u64,
     aux: u32,
     saved_bytes: i32,
 ) needs Alloc {
@@ -4910,6 +4947,61 @@ fn emit_a64_sys_op(
     let as_ = usize.from(f.call_arg_start[cdi])
     let ac = usize.from(f.call_arg_count[cdi])
     if (sub == lir.SYSOP_RAW_COPY_FROM) or (sub == lir.SYSOP_RAW_COPY_TO) {
+        if imm != 0u64 {
+            let k = imm - 1u64
+            if k == 0u64 {
+                if dst != lir.INVALID_VREG {
+                    let dr = f.vreg_phys[usize.from(dst)]
+                    let out_r = if dr != lir.PHYS_NONE { dr } else { SCR0 }
+                    emit_movz(inout cb, out_r, 0u16, 0u8, true)
+                    store_gp_dst(inout cb, f, dst, out_r, saved_bytes)
+                }
+                return
+            }
+            let dst_v = f.call_arg_vreg_pool[as_]
+            let src_v = f.call_arg_vreg_pool[as_ + 1usize]
+            let bound_v = f.call_arg_vreg_pool[as_ + 3usize]
+            let k12 = u16.trunc(k)
+            let fail_lbl = new_label(inout cb)
+            let done_lbl = new_label(inout cb)
+
+            // Validate bound >= k, then non-null and non-wrapping dst and src before touching memory.
+            let br = load_gp_operand_with(inout cb, f, bound_v, SCR0, SCR1, saved_bytes)
+            emit_cmp_imm12(inout cb, br, k12, true)
+            emit_bcond(inout cb, COND_CC, fail_lbl)
+
+            let dp = load_gp_operand_with(inout cb, f, dst_v, SCR0, SCR1, saved_bytes)
+            emit_add_imm12(inout cb, SCR1, dp, k12, true)
+            emit_cmp_imm12(inout cb, SCR1, k12, true)
+            emit_bcond(inout cb, COND_LS, fail_lbl)
+
+            let sp = load_gp_operand_with(inout cb, f, src_v, SCR1, SCR2, saved_bytes)
+            emit_add_imm12(inout cb, SCR2, sp, k12, true)
+            emit_cmp_imm12(inout cb, SCR2, k12, true)
+            emit_bcond(inout cb, COND_LS, fail_lbl)
+
+            // Load from src before storing to dst so overlapping ranges stay exact.
+            if k <= 8u64 {
+                emit_load_gp_off(inout cb, SCR2, sp, 0, u32.trunc(k), false)
+                emit_store_gp_off(inout cb, SCR2, dp, 0, u32.trunc(k))
+            } else {
+                emit_load_fp_w_off(inout cb, VSCR0, sp, 0, 128u8)
+                emit_store_fp_w_off(inout cb, VSCR0, dp, 0, 128u8)
+            }
+            if dst != lir.INVALID_VREG {
+                let dr = f.vreg_phys[usize.from(dst)]
+                let out_r = if dr != lir.PHYS_NONE { dr } else { SCR0 }
+                emit_movz(inout cb, out_r, k12, 0u8, true)
+                emit_b(inout cb, done_lbl)
+                bind_label(inout cb, fail_lbl)
+                emit_movz(inout cb, out_r, 0u16, 0u8, true)
+                bind_label(inout cb, done_lbl)
+                store_gp_dst(inout cb, f, dst, out_r, saved_bytes)
+            } else {
+                bind_label(inout cb, fail_lbl)
+            }
+            return
+        }
         emit_sp_adjust(inout cb, 32u32, true)
         for ai in 0usize..ac {
             let ar = load_gp_operand(inout cb, f, f.call_arg_vreg_pool[as_ + ai], SCR0, saved_bytes)
@@ -9449,6 +9541,101 @@ fn emit_a64_epilogue_restore(
 // Instruction Selection for Individual LIR Instructions
 // ============================================================================
 
+// Emits an inline len < cap push fast path with a register-preserving cold grow call for Vec and TempVec.
+fn emit_a64_vec_or_temp_push(
+    inout cb: A64CodeBuf,
+    inout rt_state: A64LirRuntime,
+    in f: lir.LirFunc,
+    is_temp: bool,
+    has_sbuf: bool,
+    by_ptr: bool,
+    esz: u64,
+    is_fp: bool,
+    s0: u32,
+    s1: u32,
+    sbuf_aid: u32,
+    q_callee_mask: u32,
+    q_call_save_base_slot: i32,
+    saved_bytes: i32,
+) needs Alloc {
+    let grow_lbl = new_label(inout cb)
+    let store_lbl = new_label(inout cb)
+    let vp = load_gp_operand_with(inout cb, f, s0, SCR0, SCR1, saved_bytes)
+    if vp != SCR0 {
+        emit_mov_reg(inout cb, SCR0, vp, true)
+    }
+    // Check len < cap before mutating len so SCR0 stays intact for cold growth.
+    emit_load_gp_off_with(inout cb, SCR1, SCR0, 8, 8u32, false, SCR2)
+    emit_load_gp_off_with(inout cb, SCR2, SCR0, 16, 8u32, false, SCR2)
+    emit_cmp_reg(inout cb, SCR1, SCR2, true)
+    emit_bcond(inout cb, COND_CS, grow_lbl)
+    // Increment len and compute destination element pointer in SCR2.
+    emit_add_imm12(inout cb, SCR2, SCR1, 1u16, true)
+    emit_store_gp_off_with(inout cb, SCR2, SCR0, 8, 8u32, SCR2)
+    emit_load_gp_off_with(inout cb, SCR2, SCR0, 0, 8u32, false, SCR2)
+    if esz == 1u64 {
+        emit_add_reg(inout cb, SCR2, SCR2, SCR1, true)
+    } else if (esz > 1u64) and ((esz & (esz - 1u64)) == 0u64) {
+        var sh: u8 = 0u8
+        var tmp_sz = esz
+        loop {
+            if tmp_sz <= 1u64 { break }
+            tmp_sz = tmp_sz >> 1u64
+            sh = sh + 1u8
+        }
+        emit_add_reg_lsl(inout cb, SCR2, SCR2, SCR1, sh)
+    } else if esz > 0u64 {
+        emit_mov_imm64(inout cb, SCR0, esz)
+        emit_mul_reg(inout cb, SCR1, SCR1, SCR0, true)
+        emit_add_reg(inout cb, SCR2, SCR2, SCR1, true)
+    }
+    emit_b(inout cb, store_lbl)
+
+    // Preserve all live caller-saved registers across cold growth.
+    bind_label(inout cb, grow_lbl)
+    emit_save_caller_regs_for_push(inout cb)
+    emit_mov_reg(inout cb, X0, SCR0, true)
+    emit_save_q_callee_regs(inout cb, q_callee_mask, q_call_save_base_slot)
+    emit_mov_imm64(inout cb, X1, esz)
+    if is_temp {
+        emit_mov_reg(inout cb, X2, X28, true)
+        rt_state.need_rt_temp_vec_push_slot = true
+        emit_bl(inout cb, rt_state.rt.temp_vec_push_slot)
+    } else if has_sbuf {
+        let boff = f.stack_alloc_offsets[usize.from(sbuf_aid)] - saved_bytes
+        emit_add_signed_off(inout cb, X2, FP, boff)
+        rt_state.need_rt_vec_push_slot_stack = true
+        emit_bl(inout cb, rt_state.rt.vec_push_slot_stack)
+    } else {
+        rt_state.need_rt_vec_push_slot = true
+        emit_bl(inout cb, rt_state.rt.vec_push_slot)
+    }
+    emit_mov_reg(inout cb, SCR2, X0, true)
+    emit_restore_q_callee_regs(inout cb, q_callee_mask, q_call_save_base_slot, lir.PHYS_NONE)
+    emit_restore_caller_regs_for_push(inout cb)
+
+    // Store the pushed scalar or aggregate into SCR2 without clobbering allocatable registers.
+    bind_label(inout cb, store_lbl)
+    if by_ptr {
+        if esz > 0u64 {
+            let sr_p = load_gp_operand_with(inout cb, f, s1, SCR1, SCR0, saved_bytes)
+            if sr_p != SCR1 {
+                emit_mov_reg(inout cb, SCR1, sr_p, true)
+            }
+            emit_mov_reg(inout cb, SCR0, SCR2, true)
+            emit_copy_const_bytes(inout cb, SCR0, SCR1, esz)
+        }
+    } else if is_fp {
+        let esz32 = u32.trunc(esz)
+        let fw: u8 = if esz32 == 16u32 { 128u8 } else if esz32 == 4u32 { 32u8 } else { 64u8 }
+        let vx = load_fp_operand_w(inout cb, f, s1, fw, VSCR0, saved_bytes)
+        emit_store_fp_w_off_with(inout cb, vx, SCR2, 0, fw, SCR0)
+    } else {
+        let vr = load_gp_operand_with(inout cb, f, s1, SCR0, SCR1, saved_bytes)
+        emit_store_gp_off_with(inout cb, vr, SCR2, 0, u32.trunc(esz), SCR1)
+    }
+}
+
 fn emit_lir_inst(
     inout cb: A64CodeBuf,
     inout rt_state: A64LirRuntime,
@@ -10485,89 +10672,28 @@ fn emit_lir_inst(
         return
     }
 
-    // Inline Vec.push fast path with register-preserving cold grow call, or by-pointer push for aggregates.
+    // Inline Vec.push fast path with register-preserving cold grow call for scalars and aggregates.
     if op == lir.LI_VEC_PUSH {
         let has_sbuf = (flags & lir.IFLAG_STACK_BUF) != 0u8
-        if (flags & lir.IFLAG_PUSH_BY_PTR) != 0u8 {
-            emit_load_gp_pair(inout cb, f, s0, X0, s1, X9, saved_bytes)
-            emit_str_pre16_gp(inout cb, X9, SP)
-            emit_mov_imm64(inout cb, X1, u64.from(aux))
-            if has_sbuf {
-                let boff = f.stack_alloc_offsets[usize.from(u32.trunc(imm))] - saved_bytes
-                emit_add_signed_off(inout cb, X2, FP, boff)
-                rt_state.need_rt_vec_push_slot_stack = true
-                emit_bl(inout cb, rt_state.rt.vec_push_slot_stack)
-            } else {
-                rt_state.need_rt_vec_push_slot = true
-                emit_bl(inout cb, rt_state.rt.vec_push_slot)
-            }
-            emit_ldr_post16_gp(inout cb, X1, SP)
-            emit_copy_const_bytes(inout cb, X0, X1, u64.from(aux))
-            return
-        }
-        let esz = aux & 0xFFFFu32
-        let is_fp = (aux >> 16u32) != 0u32
-        let grow_lbl = new_label(inout cb)
-        let store_lbl = new_label(inout cb)
-        let vp = load_gp_operand_with(inout cb, f, s0, SCR0, SCR1, saved_bytes)
-        if vp != SCR0 {
-            emit_mov_reg(inout cb, SCR0, vp, true)
-        }
-        // Check len < cap before mutating len, keeping SCR0 = vec_ptr intact for cold growth.
-        emit_load_gp_off_with(inout cb, SCR1, SCR0, 8, 8u32, false, SCR2)
-        emit_load_gp_off_with(inout cb, SCR2, SCR0, 16, 8u32, false, SCR2)
-        emit_cmp_reg(inout cb, SCR1, SCR2, true)
-        emit_bcond(inout cb, COND_CS, grow_lbl)
-        // Hot path: increment len and compute destination element pointer in SCR2.
-        emit_add_imm12(inout cb, SCR2, SCR1, 1u16, true)
-        emit_store_gp_off_with(inout cb, SCR2, SCR0, 8, 8u32, SCR2)
-        emit_load_gp_off_with(inout cb, SCR2, SCR0, 0, 8u32, false, SCR2)
-        if esz == 1u32 {
-            emit_add_reg(inout cb, SCR2, SCR2, SCR1, true)
-        } else if esz == 2u32 {
-            emit_add_reg_lsl(inout cb, SCR2, SCR2, SCR1, 1u8)
-        } else if esz == 4u32 {
-            emit_add_reg_lsl(inout cb, SCR2, SCR2, SCR1, 2u8)
-        } else if esz == 8u32 {
-            emit_add_reg_lsl(inout cb, SCR2, SCR2, SCR1, 3u8)
-        } else if esz == 16u32 {
-            emit_add_reg_lsl(inout cb, SCR2, SCR2, SCR1, 4u8)
-        } else {
-            emit_mov_imm64(inout cb, SCR0, u64.from(esz))
-            emit_mul_reg(inout cb, SCR1, SCR1, SCR0, true)
-            emit_add_reg(inout cb, SCR2, SCR2, SCR1, true)
-        }
-        emit_b(inout cb, store_lbl)
-
-        // Cold path: preserve all live caller-saved registers across rt_vec_push_slot[_stack].
-        bind_label(inout cb, grow_lbl)
-        emit_save_caller_regs_for_push(inout cb)
-        emit_mov_reg(inout cb, X0, SCR0, true)
-        emit_save_q_callee_regs(inout cb, q_callee_mask, q_call_save_base_slot)
-        emit_mov_imm64(inout cb, X1, u64.from(esz))
-        if has_sbuf {
-            let boff = f.stack_alloc_offsets[usize.from(u32.trunc(imm))] - saved_bytes
-            emit_add_signed_off(inout cb, X2, FP, boff)
-            rt_state.need_rt_vec_push_slot_stack = true
-            emit_bl(inout cb, rt_state.rt.vec_push_slot_stack)
-        } else {
-            rt_state.need_rt_vec_push_slot = true
-            emit_bl(inout cb, rt_state.rt.vec_push_slot)
-        }
-        emit_mov_reg(inout cb, SCR2, X0, true)
-        emit_restore_q_callee_regs(inout cb, q_callee_mask, q_call_save_base_slot, lir.PHYS_NONE)
-        emit_restore_caller_regs_for_push(inout cb)
-
-        // Shared store path with SCR2 holding the element slot pointer and s1 using SCR0/SCR1 only.
-        bind_label(inout cb, store_lbl)
-        if is_fp {
-            let fw: u8 = if esz == 16u32 { 128u8 } else if esz == 4u32 { 32u8 } else { 64u8 }
-            let vx = load_fp_operand_w(inout cb, f, s1, fw, VSCR0, saved_bytes)
-            emit_store_fp_w_off_with(inout cb, vx, SCR2, 0, fw, SCR0)
-        } else {
-            let vr = load_gp_operand_with(inout cb, f, s1, SCR0, SCR1, saved_bytes)
-            emit_store_gp_off_with(inout cb, vr, SCR2, 0, esz, SCR1)
-        }
+        let by_ptr = (flags & lir.IFLAG_PUSH_BY_PTR) != 0u8
+        let esz = if by_ptr { u64.from(aux) } else { u64.from(aux & 0xFFFFu32) }
+        let is_fp = (!by_ptr) and ((aux >> 16u32) != 0u32)
+        emit_a64_vec_or_temp_push(
+            inout cb,
+            inout rt_state,
+            f,
+            false,
+            has_sbuf,
+            by_ptr,
+            esz,
+            is_fp,
+            s0,
+            s1,
+            u32.trunc(imm),
+            q_callee_mask,
+            q_call_save_base_slot,
+            saved_bytes,
+        )
         return
     }
 
@@ -10806,34 +10932,25 @@ fn emit_lir_inst(
         return
     }
     if op == lir.LI_TEMP_VEC_PUSH {
-        let esz = imm
-        let val_sz = align_up_u32(if esz < 8u64 { 8u32 } else { u32.trunc(esz) }, 16u32)
-        let sub_sz = 16u32 + val_sz
-        emit_sp_adjust(inout cb, sub_sz, true)
-        let vr = load_gp_operand(inout cb, f, s0, SCR0, saved_bytes)
-        emit_store_gp_off(inout cb, vr, SP, 0, 8u32)
-        if (flags & lir.IFLAG_PUSH_BY_PTR) != 0u8 {
-            let pr = load_gp_operand(inout cb, f, s1, SCR1, saved_bytes)
-            if pr != SCR1 { emit_mov_reg(inout cb, SCR1, pr, true) }
-            emit_add_signed_off(inout cb, SCR0, SP, 16)
-            emit_copy_const_bytes(inout cb, SCR0, SCR1, esz)
-        } else if (aux >> 16u32) != 0u32 {
-            let esz_x = aux & 0xFFFFu32
-            let fw: u8 = if esz_x == 16u32 { 128u8 } else if esz_x == 4u32 { 32u8 } else { 64u8 }
-            let vx = load_fp_operand_w(inout cb, f, s1, fw, VSCR0, saved_bytes)
-            emit_store_fp_w_off(inout cb, vx, SP, 16, fw)
-        } else {
-            let sv = load_gp_operand(inout cb, f, s1, SCR0, saved_bytes)
-            emit_store_gp_off(inout cb, sv, SP, 16, 8u32)
-        }
-        emit_load_gp_off(inout cb, X0, SP, 0, 8u32, false)
-        emit_mov_imm64(inout cb, X1, esz)
-        emit_mov_reg(inout cb, X2, X28, true)
-        rt_state.need_rt_temp_vec_push_slot = true
-        emit_bl(inout cb, rt_state.rt.temp_vec_push_slot)
-        emit_add_signed_off(inout cb, SCR1, SP, 16)
-        emit_copy_const_bytes(inout cb, X0, SCR1, esz)
-        emit_sp_adjust(inout cb, sub_sz, false)
+        let by_ptr = (flags & lir.IFLAG_PUSH_BY_PTR) != 0u8
+        let esz = if by_ptr { imm } else { u64.from(aux & 0xFFFFu32) }
+        let is_fp = (!by_ptr) and ((aux >> 16u32) != 0u32)
+        emit_a64_vec_or_temp_push(
+            inout cb,
+            inout rt_state,
+            f,
+            true,
+            false,
+            by_ptr,
+            esz,
+            is_fp,
+            s0,
+            s1,
+            0u32,
+            q_callee_mask,
+            q_call_save_base_slot,
+            saved_bytes,
+        )
         return
     }
     if op == lir.LI_TEMP_APPEND {
@@ -11000,7 +11117,7 @@ fn emit_lir_inst(
         return
     }
     if op == lir.LI_SYS_OP {
-        emit_a64_sys_op(inout cb, inout rt_state, f, dst, aux, saved_bytes)
+        emit_a64_sys_op(inout cb, inout rt_state, f, dst, imm, aux, saved_bytes)
         return
     }
     if op == lir.LI_TAILCALL {
@@ -11546,6 +11663,8 @@ pub fn emit_lir_function(
             if (op == lir.LI_CALL_DIRECT) or (op == lir.LI_CALL_INDIRECT) or (op == lir.LI_CABI_CALL) or
                 (op == lir.LI_CAP_OP) or (op == lir.LI_DROP_SLOT) or (op == lir.LI_WITH_ALLOC_ENTER) or
                 (op == lir.LI_WITH_ALLOC_EXIT) or (op == lir.LI_VEC_PUSH) or (op == lir.LI_VEC_RESERVE) or
+                (op == lir.LI_TEMP_VEC_PUSH) or (op == lir.LI_TEMP_VEC_RESERVE) or
+                (op == lir.LI_TEMP_APPEND) or (op == lir.LI_TEMP_PUSH_CHAR) or
                 (op == lir.LI_STRING_APPEND) or (op == lir.LI_STRING_PUSH_CHAR) or
                 (op == lir.LI_VEC_CONTAINER_OP) or (op == lir.LI_TABLE_OP) or (op == lir.LI_CONT_EXT_OP) or
                 (op == lir.LI_FMT_VAL) or (op == lir.LI_BUMP_ARENA_NEW) or
@@ -11786,13 +11905,13 @@ pub fn emit_lir_function(
                 ((iop == lir.LI_CALL_DIRECT) or (iop == lir.LI_CALL_INDIRECT) or (iop == lir.LI_CABI_CALL) or
                     (iop == lir.LI_CAP_OP) or (iop == lir.LI_DROP_SLOT) or (iop == lir.LI_WITH_ALLOC_ENTER) or
                     (iop == lir.LI_WITH_ALLOC_EXIT) or (iop == lir.LI_VEC_RESERVE) or
+                    (iop == lir.LI_TEMP_VEC_RESERVE) or (iop == lir.LI_TEMP_APPEND) or (iop == lir.LI_TEMP_PUSH_CHAR) or
                     (iop == lir.LI_STRING_APPEND) or (iop == lir.LI_STRING_PUSH_CHAR) or
                     (iop == lir.LI_VEC_CONTAINER_OP) or (iop == lir.LI_TABLE_OP) or
                     (iop == lir.LI_CONT_EXT_OP) or (iop == lir.LI_FMT_VAL) or (iop == lir.LI_BUMP_ARENA_NEW) or
                     (iop == lir.LI_ARC_OP) or (iop == lir.LI_WEAK_LOCK_OP) or
                     (iop == lir.LI_VEC_FOR_CORE) or (iop == lir.LI_CONC_OP) or (iop == lir.LI_CONC_CALL) or
-                    (iop == lir.LI_MAT_OP) or (iop == lir.LI_MAT_CTOR) or (iop == lir.LI_KERNEL_DISPATCH_CPU) or
-                    ((iop == lir.LI_VEC_PUSH) and ((f.inst_flags[ci] & lir.IFLAG_PUSH_BY_PTR) != 0u8)))
+                    (iop == lir.LI_MAT_OP) or (iop == lir.LI_MAT_CTOR) or (iop == lir.LI_KERNEL_DISPATCH_CPU))
             if wrap_q_call {
                 emit_save_q_callee_regs(inout cb, active_q_call_mask, q_call_save_base_slot)
             }
@@ -12931,19 +13050,35 @@ pub fn emit_a64_lir_runtime_and_drops(
     if rt_state.need_rt_memmove {
         bind_label(inout cb, rt.memmove)
         let mm_done = new_label(inout cb)
+        let mm_fwd = new_label(inout cb)
         let mm_bwd = new_label(inout cb)
+        let mm_fq8 = new_label(inout cb)
         let mm_ftail = new_label(inout cb)
+        let mm_bq8 = new_label(inout cb)
         let mm_btail = new_label(inout cb)
         emit_cbz(inout cb, X2, mm_done, true)
         emit_cmp_reg(inout cb, X0, X1, true)
         emit_bcond(inout cb, COND_EQ, mm_done)
-        emit_bcond(inout cb, COND_HI, mm_bwd)
-        // Forward copy (dst < src).
+        emit_bcond(inout cb, COND_CC, mm_fwd)
+        // Use forward copy whenever dst - src >= len because the ranges do not overlap.
+        emit_sub_reg(inout cb, X9, X0, X1, true)
+        emit_cmp_reg(inout cb, X9, X2, true)
+        emit_bcond(inout cb, COND_CS, mm_fwd)
+        emit_b(inout cb, mm_bwd)
+        // Forward copy using 16-byte LDP/STP pairs with 8-byte and byte tails.
+        bind_label(inout cb, mm_fwd)
         emit_mov_reg(inout cb, X9, X0, true)
         emit_mov_reg(inout cb, X10, X1, true)
         emit_mov_reg(inout cb, X11, X2, true)
-        let mm_fq = new_label(inout cb)
-        bind_label(inout cb, mm_fq)
+        let mm_fp = new_label(inout cb)
+        bind_label(inout cb, mm_fp)
+        emit_cmp_imm12(inout cb, X11, 16u16, true)
+        emit_bcond(inout cb, COND_CC, mm_fq8)
+        emit_ldp_post_gp(inout cb, X12, X13, X10, 16)
+        emit_stp_post_gp(inout cb, X12, X13, X9, 16)
+        emit_sub_imm12(inout cb, X11, X11, 16u16, true)
+        emit_b(inout cb, mm_fp)
+        bind_label(inout cb, mm_fq8)
         emit_cmp_imm12(inout cb, X11, 8u16, true)
         emit_bcond(inout cb, COND_CC, mm_ftail)
         emit_load_gp_off(inout cb, X12, X10, 0, 8u32, false)
@@ -12951,7 +13086,6 @@ pub fn emit_a64_lir_runtime_and_drops(
         emit_add_imm12(inout cb, X10, X10, 8u16, true)
         emit_add_imm12(inout cb, X9, X9, 8u16, true)
         emit_sub_imm12(inout cb, X11, X11, 8u16, true)
-        emit_b(inout cb, mm_fq)
         bind_label(inout cb, mm_ftail)
         emit_cbz(inout cb, X11, mm_done, true)
         let mm_fb = new_label(inout cb)
@@ -12963,13 +13097,20 @@ pub fn emit_a64_lir_runtime_and_drops(
         emit_sub_imm12(inout cb, X11, X11, 1u16, true)
         emit_cbnz(inout cb, X11, mm_fb, true)
         emit_ret(inout cb)
-        // Backward copy (dst > src).
+        // Backward copy for true overlapping dst > src using 16-byte load-before-store pairs.
         bind_label(inout cb, mm_bwd)
         emit_add_reg(inout cb, X9, X0, X2, true)
         emit_add_reg(inout cb, X10, X1, X2, true)
         emit_mov_reg(inout cb, X11, X2, true)
-        let mm_bq = new_label(inout cb)
-        bind_label(inout cb, mm_bq)
+        let mm_bp = new_label(inout cb)
+        bind_label(inout cb, mm_bp)
+        emit_cmp_imm12(inout cb, X11, 16u16, true)
+        emit_bcond(inout cb, COND_CC, mm_bq8)
+        emit_ldp_pre_gp(inout cb, X12, X13, X10, -16)
+        emit_stp_pre_gp(inout cb, X12, X13, X9, -16)
+        emit_sub_imm12(inout cb, X11, X11, 16u16, true)
+        emit_b(inout cb, mm_bp)
+        bind_label(inout cb, mm_bq8)
         emit_cmp_imm12(inout cb, X11, 8u16, true)
         emit_bcond(inout cb, COND_CC, mm_btail)
         emit_sub_imm12(inout cb, X10, X10, 8u16, true)
@@ -12977,7 +13118,6 @@ pub fn emit_a64_lir_runtime_and_drops(
         emit_load_gp_off(inout cb, X12, X10, 0, 8u32, false)
         emit_store_gp_off(inout cb, X12, X9, 0, 8u32)
         emit_sub_imm12(inout cb, X11, X11, 8u16, true)
-        emit_b(inout cb, mm_bq)
         bind_label(inout cb, mm_btail)
         emit_cbz(inout cb, X11, mm_done, true)
         let mm_bb = new_label(inout cb)
@@ -14289,6 +14429,10 @@ pub fn emit_a64_lir_runtime_and_drops(
         let rc_zero = new_label(inout cb)
         let rc_fwd = new_label(inout cb)
         let rc_bwd = new_label(inout cb)
+        let rc_bq8 = new_label(inout cb)
+        let rc_btail = new_label(inout cb)
+        let rc_fq8 = new_label(inout cb)
+        let rc_ftail = new_label(inout cb)
         let rc_done = new_label(inout cb)
         emit_cbz(inout cb, X2, rc_zero, true)
         emit_cbz(inout cb, X0, rc_zero, true)
@@ -14307,19 +14451,57 @@ pub fn emit_a64_lir_runtime_and_drops(
         emit_bcond(inout cb, COND_CC, rc_fwd)
         emit_cmp_reg(inout cb, X11, X10, true) // dst >= src + len
         emit_bcond(inout cb, COND_CS, rc_fwd)
-        // Backward byte copy for overlapping dst > src.
+        // Backward 16-byte copy for overlapping dst > src.
+        emit_add_reg(inout cb, X11, X11, X2, true)
+        emit_add_reg(inout cb, X12, X12, X2, true)
         emit_mov_reg(inout cb, X13, X2, true)
         bind_label(inout cb, rc_bwd)
+        emit_cmp_imm12(inout cb, X13, 16u16, true)
+        emit_bcond(inout cb, COND_CC, rc_bq8)
+        emit_ldp_pre_gp(inout cb, X9, X14, X12, -16)
+        emit_stp_pre_gp(inout cb, X9, X14, X11, -16)
+        emit_sub_imm12(inout cb, X13, X13, 16u16, true)
+        emit_b(inout cb, rc_bwd)
+        bind_label(inout cb, rc_bq8)
+        emit_cmp_imm12(inout cb, X13, 8u16, true)
+        emit_bcond(inout cb, COND_CC, rc_btail)
+        emit_sub_imm12(inout cb, X12, X12, 8u16, true)
+        emit_sub_imm12(inout cb, X11, X11, 8u16, true)
+        emit_load_gp_off(inout cb, X9, X12, 0, 8u32, false)
+        emit_store_gp_off(inout cb, X9, X11, 0, 8u32)
+        emit_sub_imm12(inout cb, X13, X13, 8u16, true)
+        bind_label(inout cb, rc_btail)
+        emit_cbz(inout cb, X13, rc_done, true)
+        let rc_bb = new_label(inout cb)
+        bind_label(inout cb, rc_bb)
+        emit_sub_imm12(inout cb, X12, X12, 1u16, true)
+        emit_sub_imm12(inout cb, X11, X11, 1u16, true)
+        emit_load_gp_off(inout cb, X9, X12, 0, 1u32, false)
+        emit_store_gp_off(inout cb, X9, X11, 0, 1u32)
         emit_sub_imm12(inout cb, X13, X13, 1u16, true)
-        emit_add_reg(inout cb, X14, X12, X13, true)
-        emit_load_gp_off(inout cb, X9, X14, 0, 1u32, false)
-        emit_add_reg(inout cb, X14, X11, X13, true)
-        emit_store_gp_off(inout cb, X9, X14, 0, 1u32)
-        emit_cbnz(inout cb, X13, rc_bwd, true)
+        emit_cbnz(inout cb, X13, rc_bb, true)
         emit_ret(inout cb)
-        // Forward byte copy.
+        // Forward 16-byte copy for dst < src or non-overlapping dst > src.
         bind_label(inout cb, rc_fwd)
         emit_mov_reg(inout cb, X13, X2, true)
+        let rc_fp = new_label(inout cb)
+        bind_label(inout cb, rc_fp)
+        emit_cmp_imm12(inout cb, X13, 16u16, true)
+        emit_bcond(inout cb, COND_CC, rc_fq8)
+        emit_ldp_post_gp(inout cb, X9, X14, X12, 16)
+        emit_stp_post_gp(inout cb, X9, X14, X11, 16)
+        emit_sub_imm12(inout cb, X13, X13, 16u16, true)
+        emit_b(inout cb, rc_fp)
+        bind_label(inout cb, rc_fq8)
+        emit_cmp_imm12(inout cb, X13, 8u16, true)
+        emit_bcond(inout cb, COND_CC, rc_ftail)
+        emit_load_gp_off(inout cb, X9, X12, 0, 8u32, false)
+        emit_store_gp_off(inout cb, X9, X11, 0, 8u32)
+        emit_add_imm12(inout cb, X12, X12, 8u16, true)
+        emit_add_imm12(inout cb, X11, X11, 8u16, true)
+        emit_sub_imm12(inout cb, X13, X13, 8u16, true)
+        bind_label(inout cb, rc_ftail)
+        emit_cbz(inout cb, X13, rc_done, true)
         let rc_flp = new_label(inout cb)
         bind_label(inout cb, rc_flp)
         emit_load_gp_off(inout cb, X9, X12, 0, 1u32, false)

@@ -9152,6 +9152,649 @@ fn main() -> i32 needs Alloc {
     EXPECT_EQ(qSelf.stdoutText.find("\"OpaqueStmt\""), std::string::npos);
 }
 
+TEST(NativeLirBackendTest, LirSunkZeroInitWideMemzeroAndRawCopyInlineParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const std::string stdDir = selfHost->stdDir.string();
+
+    const auto tmpDir = StriaTest::makeUniqueTempDir("stria_lir_zero_rawcopy_");
+    ASSERT_FALSE(tmpDir.empty());
+    const StriaTest::TempDirGuard guard(tmpDir);
+    const std::filesystem::path projDir = tmpDir / "proj";
+    std::filesystem::create_directories(projDir / "src");
+    ASSERT_TRUE(StriaTest::writeTextFile(projDir / "stria.toml", R"([package]
+name = "zero_rawcopy"
+version = "0.1.0"
+edition = "2026"
+entry = "src/main.stria"
+ffi_modules = ["main"]
+)"));
+    const std::filesystem::path srcPath = projDir / "src" / "main.stria";
+    const std::filesystem::path cBin = tmpDir / "zero_rawcopy_c";
+    const std::filesystem::path natBin = tmpDir / "zero_rawcopy_nat";
+
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, R"stria(module main
+
+import std/core as core
+import std/io as io
+import std/mem as mem
+
+struct CountingAlloc {
+    inner: mem.FixedBufferAllocator,
+    alloc_calls: usize,
+    free_calls: usize,
+    cur_live: usize,
+}
+
+impl CountingAlloc {
+    pub fn new(byte_cap: usize) -> CountingAlloc needs Alloc {
+        CountingAlloc.{
+            inner: mem.FixedBufferAllocator.new(byte_cap),
+            alloc_calls: 0usize,
+            free_calls: 0usize,
+            cur_live: 0usize,
+        }
+    }
+}
+
+impl mem.Allocator for CountingAlloc {
+    pub fn alloc(inout self: Self, size: usize, align: usize) -> mem.AllocBlock fails mem.AllocError {
+        self.alloc_calls = self.alloc_calls + 1usize
+        self.cur_live = self.cur_live + 1usize
+        mem.FixedBufferAllocator.alloc(inout self.inner, size, align)?
+    }
+
+    pub fn realloc(
+        inout self: Self,
+        block: mem.AllocBlock,
+        new_size: usize,
+        new_align: usize,
+    ) -> mem.AllocBlock fails mem.AllocError {
+        mem.FixedBufferAllocator.realloc(inout self.inner, block, new_size, new_align)?
+    }
+
+    pub fn free(inout self: Self, block: mem.AllocBlock) fails mem.AllocError {
+        self.free_calls = self.free_calls + 1usize
+        self.cur_live = self.cur_live - 1usize
+        mem.FixedBufferAllocator.free(inout self.inner, block)?
+    }
+
+    pub fn read_bytes(in self: Self, block: mem.AllocBlock, offset: usize, inout dst: view mut [u8]) fails mem.AllocError {
+        mem.FixedBufferAllocator.read_bytes(in self.inner, block, offset, inout dst)?
+    }
+
+    pub fn write_bytes(inout self: Self, block: mem.AllocBlock, offset: usize, src: view [u8]) fails mem.AllocError {
+        mem.FixedBufferAllocator.write_bytes(inout self.inner, block, offset, src)?
+    }
+}
+
+struct BigScratch {
+    buf: [u8; 40960],
+}
+
+struct BigDropScratch {
+    tag: String,
+    buf: [u8; 40960],
+}
+
+struct Zero12 {
+    buf: [u8; 12],
+}
+
+struct Zero24 {
+    buf: [u8; 24],
+}
+
+struct Zero32 {
+    buf: [u8; 32],
+}
+
+struct Zero80 {
+    buf: [u8; 80],
+}
+
+struct Zero205 {
+    buf: [u8; 205],
+}
+
+struct Zero519 {
+    buf: [u8; 519],
+}
+
+struct CanaryZero {
+    head: u64,
+    small12: Zero12,
+    med80: Zero80,
+    med205: Zero205,
+    large519: Zero519,
+    tail: u64,
+}
+
+fn early_return_big_zero(fast: bool, seed: u8, mode: u64) -> u64 {
+    if mode == 0x7171_7171u64 { return 0u64 }
+    if fast {
+        return u64.from(seed) +% 7u64
+    }
+    var p: u32 = 0x1020_3040u32
+    let q: u32 = p ^ 0x0102_0304u32
+    var s = BigScratch.{ ..zeroed }
+    s.buf[0usize] = seed
+    s.buf[12345usize] = seed +% 3u8
+    s.buf[40959usize] = seed +% 5u8
+    var acc: u64 = u64.from(q)
+    for i in 0usize..40960usize {
+        acc = acc +% u64.from(s.buf[i])
+    }
+    if mode == 0x7272_7272u64 { return 1u64 }
+    acc
+}
+
+fn early_return_big_drop(fast: bool, seed: u8) -> u64 needs Alloc {
+    if fast {
+        return u64.from(seed) +% 11u64
+    }
+    var tag = String.with_capacity(512usize)
+    String.push_str(inout tag, "drop_ok")
+    var s = BigDropScratch.{
+        tag: move tag,
+        buf: BigScratch.{ ..zeroed }.buf,
+    }
+    s.buf[7usize] = seed
+    s.buf[40958usize] = seed +% 2u8
+    var acc: u64 = u64.from(String.len(s.tag))
+    for i in 0usize..40960usize {
+        acc = acc +% u64.from(s.buf[i])
+    }
+    acc
+}
+
+fn check_memzero_tiers(mode: u64) -> u64 {
+    if mode == 0x7373_7373u64 { return 0u64 }
+    var p: u32 = 0x1020_3040u32
+    let q: u32 = p ^ 0x0102_0304u32
+    var c = CanaryZero.{
+        head: 0xDEAD_BEEF_CAFE_BABEu64,
+        small12: Zero12.{ ..zeroed },
+        med80: Zero80.{ ..zeroed },
+        med205: Zero205.{ ..zeroed },
+        large519: Zero519.{ ..zeroed },
+        tail: 0x1234_5678_9ABC_DEF0u64,
+    }
+    assert(c.head == 0xDEAD_BEEF_CAFE_BABEu64)
+    assert(c.tail == 0x1234_5678_9ABC_DEF0u64)
+    var sum: u64 = u64.from(q)
+    for i in 0usize..12usize { sum = sum +% u64.from(c.small12.buf[i]) }
+    for i in 0usize..80usize { sum = sum +% u64.from(c.med80.buf[i]) }
+    for i in 0usize..205usize { sum = sum +% u64.from(c.med205.buf[i]) }
+    for i in 0usize..519usize { sum = sum +% u64.from(c.large519.buf[i]) }
+    if mode == 0x7474_7474u64 { return 1u64 }
+    sum
+}
+
+fn inline_const_raw_copies(mode: u64) -> u64 {
+    if mode == 0x7575_7575u64 { return 0u64 }
+    var p: u32 = 0x1020_3040u32
+    let q: u32 = p ^ 0x0102_0304u32
+    var src = Zero32.{ ..zeroed }
+    var dst = Zero32.{ ..zeroed }
+    for i in 0usize..32usize {
+        src.buf[i] = u8.trunc((i *% 7usize +% 3usize) & 0xFFusize)
+    }
+    let sp = u64.trunc(Sys.slice_ptr(Slice.as_view(src.buf)))
+    let dp = u64.trunc(Sys.mut_slice_ptr(Slice.as_mut(inout dst.buf)))
+    var dst_sl = Slice.as_mut(inout dst.buf)
+    let n0 = Sys.raw_copy_from(inout dst_sl, sp, 0usize)
+    let n1 = Sys.raw_copy_from(inout dst_sl, sp +% 1u64, 1usize)
+    let n2 = Sys.raw_copy_from(inout dst_sl, sp +% 3u64, 2usize)
+    let n4 = Sys.raw_copy_from(inout dst_sl, sp +% 5u64, 4usize)
+    let n8 = Sys.raw_copy_from(inout dst_sl, sp +% 7u64, 8usize)
+    let n16 = Sys.raw_copy_from(inout dst_sl, sp +% 3u64, 16usize)
+    // Exercise overlapping backward copy in place for 16 bytes.
+    var ov = Zero24.{ ..zeroed }
+    for i in 0usize..24usize { ov.buf[i] = u8.trunc(i +% 10usize) }
+    let ov_p = u64.trunc(Sys.mut_slice_ptr(Slice.as_mut(inout ov.buf)))
+    let n_ov = Sys.raw_copy_to(ov_p +% 1u64, Slice.as_view(ov.buf), 16usize)
+    // Exercise null, short bound, and u64 wraparound rejection without faulting.
+    var tiny: [u8; 2] = [0u8, 0u8]
+    var tiny_sl = Slice.as_mut(inout tiny)
+    let f_null = Sys.raw_copy_from(inout dst_sl, 0u64, 8usize)
+    let f_null_to = Sys.raw_copy_to(0u64, Slice.as_view(src.buf), 4usize)
+    let f_short = Sys.raw_copy_from(inout tiny_sl, sp, 4usize)
+    let f_wrap1 = Sys.raw_copy_from(inout dst_sl, 0xFFFF_FFFF_FFFF_FFFFu64, 1usize)
+    let f_wrap16 = Sys.raw_copy_from(inout dst_sl, 0xFFFF_FFFF_FFFF_FFF8u64, 16usize)
+    let f_wrap_to = Sys.raw_copy_to(0xFFFF_FFFF_FFFF_FFFEu64, Slice.as_view(src.buf), 2usize)
+    let n_to8 = Sys.raw_copy_to(dp +% 16u64, Slice.as_view(src.buf), 8usize)
+    var acc: u64 = u64.from(q) +% u64.from(n0 +% n1 +% n2 +% n4 +% n8 +% n16 +% n_ov +% n_to8)
+    acc = acc +% u64.from(f_null +% f_null_to +% f_short +% f_wrap1 +% f_wrap16 +% f_wrap_to)
+    for i in 0usize..24usize {
+        acc = (acc *% 131u64) +% u64.from(dst.buf[i]) +% u64.from(ov.buf[i])
+    }
+    if mode == 0x7676_7676u64 { return 1u64 }
+    acc
+}
+
+fn check_bulk_raw_copy_and_memmove() -> u64 needs Alloc {
+    let max_sz: usize = 65536usize
+    var src = Vec.[u8].with_capacity(max_sz +% 128usize)
+    var dst = Vec.[u8].with_capacity(max_sz +% 128usize)
+    var work = Vec.[u8].with_capacity(max_sz +% 128usize)
+    var ref_buf = Vec.[u8].with_capacity(max_sz +% 128usize)
+    for i in 0usize..(max_sz +% 128usize) {
+        let b = u8.trunc((((i *% 37usize) ^ (i >> 3usize)) +% 11usize) & 0xFFusize)
+        Vec.push(inout src, b)
+        Vec.push(inout dst, 0u8)
+        Vec.push(inout work, b)
+        Vec.push(inout ref_buf, b)
+    }
+    let sizes: [usize; 14] = [0usize, 1usize, 7usize, 8usize, 15usize, 16usize, 31usize, 32usize, 33usize, 64usize, 129usize, 1025usize, 4097usize, 65536usize]
+    var h: u64 = 14695981039346656037u64
+    let sp = u64.trunc(Sys.slice_ptr(Vec.as_slice(src)))
+    for si in 0usize..14usize {
+        let sz = sizes[si]
+        var dsl = Vec.as_mut_slice(inout dst)
+        let copied = Sys.raw_copy_from(inout dsl, sp +% 3u64, sz)
+        assert(copied == sz)
+        for k in 0usize..sz {
+            assert(dst[k] == src[k +% 3usize])
+        }
+        if sz > 0usize {
+            h = (h ^ u64.from(dst[0usize]) ^ u64.from(dst[sz - 1usize])) *% 1099511628211u64
+        }
+    }
+    // Verify forward and backward overlapping raw_copy across offsets 1, 3, 7, 8, 15, 16, 31, 32, and 64.
+    let offs: [usize; 9] = [1usize, 3usize, 7usize, 8usize, 15usize, 16usize, 31usize, 32usize, 64usize]
+    let ov_sizes: [usize; 6] = [17usize, 33usize, 65usize, 131usize, 513usize, 2048usize]
+    for oi in 0usize..9usize {
+        let off = offs[oi]
+        for si in 0usize..6usize {
+            let sz = ov_sizes[si]
+            for k in 0usize..(sz +% off +% 8usize) {
+                let b = u8.trunc(((k *% 19usize) +% oi +% si) & 0xFFusize)
+                work[k] = b
+                ref_buf[k] = b
+            }
+            let wp = u64.trunc(Sys.mut_slice_ptr(Vec.as_mut_slice(inout work)))
+            // Backward overlap where dst = work + off and src = work.
+            let wsl = Vec.as_slice(work)
+            let nb = Sys.raw_copy_to(wp +% u64.from(off), wsl, sz)
+            assert(nb == sz)
+            var bi: usize = sz
+            loop {
+                if bi == 0usize { break }
+                bi = bi - 1usize
+                ref_buf[bi +% off] = ref_buf[bi]
+            }
+            for k in 0usize..(sz +% off +% 8usize) {
+                assert(work[k] == ref_buf[k])
+            }
+            // Forward overlap where dst = work and src = work + off.
+            var wmsl = Vec.as_mut_slice(inout work)
+            let nf = Sys.raw_copy_from(inout wmsl, wp +% u64.from(off), sz)
+            assert(nf == sz)
+            for k in 0usize..sz {
+                ref_buf[k] = ref_buf[k +% off]
+            }
+            for k in 0usize..(sz +% off +% 8usize) {
+                assert(work[k] == ref_buf[k])
+            }
+            h = (h ^ u64.from(work[0usize]) ^ u64.from(work[sz - 1usize])) *% 1099511628211u64
+        }
+    }
+    h
+}
+
+pub fn main() -> i32 needs Alloc {
+    let f1 = early_return_big_zero(true, 9u8, 0u64)
+    let f2 = early_return_big_zero(false, 9u8, 0u64)
+    var ca_fast = CountingAlloc.new(65536usize)
+    var d_fast: u64 = 0u64
+    with Alloc = ca_fast {
+        d_fast = early_return_big_drop(true, 5u8)
+    }
+    assert((ca_fast.alloc_calls == 0usize) and (ca_fast.cur_live == 0usize))
+    var ca_slow = CountingAlloc.new(65536usize)
+    var d_slow: u64 = 0u64
+    with Alloc = ca_slow {
+        d_slow = early_return_big_drop(false, 5u8)
+    }
+    assert((ca_slow.alloc_calls > 0usize) and (ca_slow.cur_live == 0usize))
+    let tz = check_memzero_tiers(0u64)
+    let ic = inline_const_raw_copies(0u64)
+    let bk = check_bulk_raw_copy_and_memmove()
+    io.println(f1)
+    io.println(f2)
+    io.println(d_fast)
+    io.println(d_slow)
+    io.println(tz)
+    io.println(ic)
+    io.println(bk)
+    0
+}
+)stria"));
+
+    const ProcResult bC = runCommandWithEnv({STRIA_BIN_PATH, "build", projDir.string(), "-o", cBin.string()},
+                                            {{"STRIA_STD_DIR", stdDir}});
+    ASSERT_EQ(bC.exitCode, 0) << bC.stderrText;
+    const ProcResult bNat = runCommandWithEnv(
+        {selfHost->native.string(), "build-native", "--no-cache", projDir.string(), "-o", natBin.string()},
+        {{"STRIA_STD_DIR", stdDir}, {"PATH", std::string("")}});
+    ASSERT_EQ(bNat.exitCode, 0) << bNat.stderrText;
+    EXPECT_TRUE(bNat.stderrText.empty()) << bNat.stderrText;
+
+    const ProcResult rC = runCommand({cBin.string()});
+    const ProcResult rNat = runCommand({natBin.string()});
+    ASSERT_EQ(rC.exitCode, 0) << rC.stderrText;
+    ASSERT_EQ(rNat.exitCode, 0) << rNat.stderrText;
+    EXPECT_TRUE(rC.stderrText.empty()) << rC.stderrText;
+    EXPECT_TRUE(rNat.stderrText.empty()) << rNat.stderrText;
+    EXPECT_FALSE(rC.stdoutText.empty());
+    EXPECT_EQ(rNat.stdoutText, rC.stdoutText);
+
+    if (StriaTest::hasGnuObjdump()) {
+        const std::string dis = disassembleNativeBinary(natBin);
+        ASSERT_FALSE(dis.empty());
+
+        const std::string_view bigWin = extractWindowBetweenSentinels(dis, "0x71717171", "0x72727272");
+        expectLirMem2RegConstFold(bigWin, "early_return_big_zero");
+        // Verify early-return path jumps to epilogue before any rep stos zeroing and uses direct-in-place stosq.
+        const std::size_t stosPos = bigWin.find("rep stos QWORD");
+        const std::size_t fastAddPos = bigWin.find(",0x7");
+        ASSERT_NE(stosPos, std::string_view::npos) << bigWin;
+        ASSERT_NE(fastAddPos, std::string_view::npos) << bigWin;
+        EXPECT_LT(fastAddPos, stosPos) << bigWin;
+        EXPECT_EQ(bigWin.find("rep stos BYTE"), std::string_view::npos) << bigWin;
+        EXPECT_EQ(bigWin.find("rep movs"), std::string_view::npos) << bigWin;
+
+        const std::string_view tierWin = extractWindowBetweenSentinels(dis, "0x73737373", "0x74747474");
+        expectLirMem2RegConstFold(tierWin, "check_memzero_tiers");
+        EXPECT_TRUE(tierWin.find("movdqu") != std::string_view::npos
+                    || tierWin.find("vmovdqu") != std::string_view::npos)
+            << tierWin;
+        EXPECT_NE(tierWin.find("rep stos QWORD"), std::string_view::npos) << tierWin;
+        EXPECT_EQ(tierWin.find("rep stos BYTE"), std::string_view::npos) << tierWin;
+
+        const std::string_view rawWin = extractWindowBetweenSentinels(dis, "0x75757575", "0x76767676");
+        expectLirMem2RegConstFold(rawWin, "inline_const_raw_copies");
+        EXPECT_EQ(rawWin.find("\tcall "), std::string_view::npos) << rawWin;
+    }
+}
+
+TEST(NativeLirBackendTest, LirVecPushAggregateAndTempVecPushFastPathParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const std::string stdDir = selfHost->stdDir.string();
+
+    const auto tmpDir = StriaTest::makeUniqueTempDir("stria_lir_vec_temp_push_");
+    ASSERT_FALSE(tmpDir.empty());
+    const StriaTest::TempDirGuard guard(tmpDir);
+    const std::filesystem::path srcPath = tmpDir / "vec_temp_push.stria";
+    const std::filesystem::path cBin = tmpDir / "vec_temp_push_c";
+    const std::filesystem::path natBin = tmpDir / "vec_temp_push_nat";
+
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, R"stria(module main
+
+import std/core as core
+import std/io as io
+import std/mem as mem
+
+struct CountingAlloc {
+    inner: mem.FixedBufferAllocator,
+    alloc_calls: usize,
+    free_calls: usize,
+    cur_live: usize,
+}
+
+impl CountingAlloc {
+    pub fn new(byte_cap: usize) -> CountingAlloc needs Alloc {
+        CountingAlloc.{
+            inner: mem.FixedBufferAllocator.new(byte_cap),
+            alloc_calls: 0usize,
+            free_calls: 0usize,
+            cur_live: 0usize,
+        }
+    }
+}
+
+impl mem.Allocator for CountingAlloc {
+    pub fn alloc(inout self: Self, size: usize, align: usize) -> mem.AllocBlock fails mem.AllocError {
+        self.alloc_calls = self.alloc_calls + 1usize
+        self.cur_live = self.cur_live + 1usize
+        mem.FixedBufferAllocator.alloc(inout self.inner, size, align)?
+    }
+
+    pub fn realloc(
+        inout self: Self,
+        block: mem.AllocBlock,
+        new_size: usize,
+        new_align: usize,
+    ) -> mem.AllocBlock fails mem.AllocError {
+        mem.FixedBufferAllocator.realloc(inout self.inner, block, new_size, new_align)?
+    }
+
+    pub fn free(inout self: Self, block: mem.AllocBlock) fails mem.AllocError {
+        self.free_calls = self.free_calls + 1usize
+        self.cur_live = self.cur_live - 1usize
+        mem.FixedBufferAllocator.free(inout self.inner, block)?
+    }
+
+    pub fn read_bytes(in self: Self, block: mem.AllocBlock, offset: usize, inout dst: view mut [u8]) fails mem.AllocError {
+        mem.FixedBufferAllocator.read_bytes(in self.inner, block, offset, inout dst)?
+    }
+
+    pub fn write_bytes(inout self: Self, block: mem.AllocBlock, offset: usize, src: view [u8]) fails mem.AllocError {
+        mem.FixedBufferAllocator.write_bytes(inout self.inner, block, offset, src)?
+    }
+}
+
+@flat
+struct Rec12 {
+    a: u32,
+    b: u32,
+    c: u32,
+}
+
+@flat
+struct Rec24 {
+    x: u64,
+    y: u64,
+    z: u64,
+}
+
+@flat
+struct Rec40 {
+    v0: u64,
+    v1: u64,
+    v2: u64,
+    v3: u64,
+    v4: u64,
+}
+
+struct Rec71 {
+    bytes: [u8; 71],
+}
+
+struct NamedEntry {
+    label: String,
+    score: u64,
+}
+
+fn push_vec_agg_hot(n: usize, seed: u64, mode: u64) -> u64 needs Alloc {
+    if mode == 0x7777_7777u64 { return 0u64 }
+    var p: u32 = 0x1020_3040u32
+    let q: u32 = p ^ 0x0102_0304u32
+    var v24 = Vec.[Rec24].new()
+    // Keep live GP and FP values across growth from cap 0 to verify register preservation.
+    let g0: u64 = seed +% 1u64
+    let g1: u64 = seed +% 2u64
+    let g2: u64 = seed +% 3u64
+    let g3: u64 = seed +% 4u64
+    let g4: u64 = seed +% 5u64
+    let g5: u64 = seed +% 6u64
+    let f0: f64 = f64.from(i64.trunc(seed)) + 1.25
+    let f1: f64 = f0 * 2.0
+    let f2: f64 = f1 + 3.5
+    let f3: f64 = f2 * 0.5
+    for i in 0usize..n {
+        let u = u64.from(i) +% seed
+        Vec.push(inout v24, Rec24.{ x: u, y: u *% 3u64, z: u ^ 0x55AAu64 })
+    }
+    var acc: u64 = u64.from(q) +% g0 +% g1 +% g2 +% g3 +% g4 +% g5 +% u64.trunc(i64.trunc(f0 + f1 + f2 + f3))
+    for i in 0usize..Vec.len(v24) {
+        acc = acc +% v24[i].x +% v24[i].y +% v24[i].z
+    }
+    if mode == 0x7878_7878u64 { return 1u64 }
+    acc
+}
+
+fn push_temp_vec_agg_hot(n: usize, seed: u64, mode: u64) -> u64 needs Scratch {
+    if mode == 0x7979_7979u64 { return 0u64 }
+    var p: u32 = 0x1020_3040u32
+    let q: u32 = p ^ 0x0102_0304u32
+    var tv24 = TempVec.[Rec24].new()
+    var tv_f = TempVec.[f64].new()
+    var tv_u = TempVec.[u32].new()
+    let live_a: u64 = seed ^ 0x1122_3344u64
+    let live_b: u64 = seed +% 0x5566_7788u64
+    let live_f: f64 = 12.75
+    for i in 0usize..n {
+        let u = u64.from(i) +% seed
+        TempVec.push(inout tv24, Rec24.{ x: u +% 1u64, y: u *% 5u64, z: u ^ live_a })
+        TempVec.push(inout tv_f, f64.from(i64.trunc(i)) + live_f)
+        TempVec.push(inout tv_u, u32.trunc(u))
+    }
+    let sl24 = TempVec.as_slice(tv24)
+    let slf = TempVec.as_slice(tv_f)
+    let slu = TempVec.as_slice(tv_u)
+    var acc: u64 = u64.from(q) +% live_a +% live_b
+    for i in 0usize..n {
+        acc = acc +% sl24[i].x +% sl24[i].y +% sl24[i].z +% u64.from(slu[i]) +% u64.trunc(i64.trunc(slf[i]))
+    }
+    if mode == 0x7a7a_7a7au64 { return 1u64 }
+    acc
+}
+
+fn push_all_sizes_and_drops(seed: u64) -> u64 needs Alloc {
+    var v12 = Vec.[Rec12].new()
+    var v40 = Vec.[Rec40].with_capacity(8usize)
+    var v71 = Vec.[Rec71].new()
+    var vn = Vec.[NamedEntry].new()
+    for i in 0usize..40usize {
+        let u = u64.from(i) +% seed
+        Vec.push(inout v12, Rec12.{ a: u32.trunc(u), b: u32.trunc(u *% 3u64), c: u32.trunc(u ^ 9u64) })
+        Vec.push(inout v40, Rec40.{ v0: u, v1: u +% 1u64, v2: u +% 2u64, v3: u +% 3u64, v4: u +% 4u64 })
+        var r71 = Rec71.{ ..zeroed }
+        r71.bytes[0usize] = u8.trunc(u & 0xFFu64)
+        r71.bytes[70usize] = u8.trunc((u +% 17u64) & 0xFFu64)
+        Vec.push(inout v71, r71)
+        Vec.push(inout vn, NamedEntry.{ label: String.from_str("item"), score: u })
+    }
+    var acc: u64 = 0u64
+    for i in 0usize..40usize {
+        acc = acc +% u64.from(v12[i].a) +% u64.from(v12[i].b) +% u64.from(v12[i].c)
+        acc = acc +% v40[i].v0 +% v40[i].v4
+        acc = acc +% u64.from(v71[i].bytes[0usize]) +% u64.from(v71[i].bytes[70usize])
+        acc = acc +% u64.from(String.len(vn[i].label)) +% vn[i].score
+    }
+    acc
+}
+
+pub fn main() -> i32 needs Alloc {
+    let r1 = push_vec_agg_hot(160usize, 13u64, 0u64)
+    var arena = BumpArena.new(65536usize)
+    var r2: u64 = 0u64
+    with Scratch = inout arena {
+        r2 = push_temp_vec_agg_hot(160usize, 19u64, 0u64)
+    }
+    var ca = CountingAlloc.new(262144usize)
+    var r3: u64 = 0u64
+    with Alloc = ca {
+        r3 = push_all_sizes_and_drops(29u64)
+    }
+    assert((ca.alloc_calls > 0usize) and (ca.cur_live == 0usize))
+    io.println(r1)
+    io.println(r2)
+    io.println(r3)
+    0
+}
+)stria"));
+
+    const ProcResult bC = runCommandWithEnv({STRIA_BIN_PATH, "build", srcPath.string(), "-o", cBin.string()},
+                                            {{"STRIA_STD_DIR", stdDir}});
+    ASSERT_EQ(bC.exitCode, 0) << bC.stderrText;
+    const ProcResult bNat = runCommandWithEnv(
+        {selfHost->native.string(), "build-native", "--no-cache", srcPath.string(), "-o", natBin.string()},
+        {{"STRIA_STD_DIR", stdDir}, {"PATH", std::string("")}});
+    ASSERT_EQ(bNat.exitCode, 0) << bNat.stderrText;
+    EXPECT_TRUE(bNat.stderrText.empty()) << bNat.stderrText;
+
+    const ProcResult rC = runCommand({cBin.string()});
+    const ProcResult rNat = runCommand({natBin.string()});
+    ASSERT_EQ(rC.exitCode, 0) << rC.stderrText;
+    ASSERT_EQ(rNat.exitCode, 0) << rNat.stderrText;
+    EXPECT_TRUE(rC.stderrText.empty()) << rC.stderrText;
+    EXPECT_TRUE(rNat.stderrText.empty()) << rNat.stderrText;
+    EXPECT_FALSE(rC.stdoutText.empty());
+    EXPECT_EQ(rNat.stdoutText, rC.stdoutText);
+
+    if (StriaTest::hasGnuObjdump()) {
+        const std::string dis = disassembleNativeBinary(natBin);
+        ASSERT_FALSE(dis.empty());
+        const std::string_view vWin = extractWindowBetweenSentinels(dis, "0x77777777", "0x78787878");
+        expectLirMem2RegConstFold(vWin, "push_vec_agg_hot");
+        // Verify inline len < cap compare and 24-byte index multiply precede the cold grow call.
+        const std::size_t vCmp = vWin.find("cmp    r11,QWORD PTR [");
+        const std::size_t vCall = vWin.find("\tcall ");
+        ASSERT_NE(vCmp, std::string_view::npos) << vWin;
+        ASSERT_NE(vCall, std::string_view::npos) << vWin;
+        EXPECT_LT(vCmp, vCall) << vWin;
+        EXPECT_NE(vWin.find(",0x18"), std::string_view::npos) << vWin;
+
+        const std::string_view tWin = extractWindowBetweenSentinels(dis, "0x79797979", "0x7a7a7a7a");
+        expectLirMem2RegConstFold(tWin, "push_temp_vec_agg_hot");
+        const std::size_t tCmp = tWin.find("cmp    r11,QWORD PTR [");
+        const std::size_t tCall = tWin.find("\tcall ");
+        ASSERT_NE(tCmp, std::string_view::npos) << tWin;
+        ASSERT_NE(tCall, std::string_view::npos) << tWin;
+        EXPECT_LT(tCmp, tCall) << tWin;
+    }
+
+    // Verify Vec.push OOM traps cleanly when the active allocator runs out of space.
+    const std::filesystem::path oomPath = tmpDir / "vec_push_oom.stria";
+    const std::filesystem::path oomNat = tmpDir / "vec_push_oom_nat";
+    ASSERT_TRUE(StriaTest::writeTextFile(oomPath, R"stria(module main
+import std/mem as mem
+
+@flat
+struct Rec24 {
+    x: u64,
+    y: u64,
+    z: u64,
+}
+
+pub fn main() -> i32 needs Alloc {
+    var fba = mem.FixedBufferAllocator.new(64usize)
+    with Alloc = fba {
+        var v = Vec.[Rec24].new()
+        for i in 0usize..32usize {
+            Vec.push(inout v, Rec24.{ x: u64.from(i), y: 1u64, z: 2u64 })
+        }
+    }
+    0
+}
+)stria"));
+    const ProcResult bOom = runCommandWithEnv(
+        {selfHost->native.string(), "build-native", "--no-cache", oomPath.string(), "-o", oomNat.string()},
+        {{"STRIA_STD_DIR", stdDir}, {"PATH", std::string("")}});
+    ASSERT_EQ(bOom.exitCode, 0) << bOom.stderrText;
+    const ProcResult rOom = runCommand({oomNat.string()});
+    EXPECT_NE(rOom.exitCode, 0);
+    EXPECT_NE(rOom.stderrText.find("allocation failed"), std::string::npos) << rOom.stderrText;
+}
+
 #endif // defined(__linux__) && defined(__x86_64__)
 
 } // namespace NativeLirBackendDetail

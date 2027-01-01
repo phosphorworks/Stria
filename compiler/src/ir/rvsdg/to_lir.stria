@@ -7399,6 +7399,33 @@ fn emit_mem_eq(
 }
 
 // Returns true when RVSDG node target is used as the mutable base operand of an OP_INDEX_STORE in reg.
+fn collect_flag_init_lids(in g: rvsdg.RvsdgGraph, reg: u32, inout init_lids: Vec[u32]) needs Alloc {
+    var cur = g.region_first_node[usize.from(reg)]
+    loop {
+        if cur == rvsdg.INVALID_NODE { break }
+        let ci = usize.from(cur)
+        let op = g.node_ops[ci]
+        if (op == rvsdg.OP_LOCAL_STORE) and (g.node_aux2[ci] == 0u32) and ((g.node_flags[ci] & rvsdg.FLAG_INIT) != 0u8) {
+            vec_add_unique_u32(inout init_lids, g.node_aux[ci])
+        } else if (op == rvsdg.OP_GAMMA) or (op == rvsdg.OP_SWITCH) or (op == rvsdg.OP_WEAK_LOCK) {
+            let greg = g.node_aux[ci]
+            let ss = usize.from(g.region_sub_start[usize.from(greg)])
+            let sc = usize.from(g.region_sub_count[usize.from(greg)])
+            for k in 0usize..sc {
+                collect_flag_init_lids(g, g.subregion_pool[ss + k], inout init_lids)
+            }
+        } else if (op == rvsdg.OP_THETA) or (op == rvsdg.OP_CATCH) or (op == rvsdg.OP_SCOPE) or
+            (op == rvsdg.OP_DEFER) or (op == rvsdg.OP_ERRDEFER) or (op == rvsdg.OP_WITH_ALLOC) or
+            (op == rvsdg.OP_WITH_SCRATCH) or (op == rvsdg.OP_WITH_CAP) or (op == rvsdg.OP_ARC_WITH) or
+            (op == rvsdg.OP_PAR_SCOPE) or (op == rvsdg.OP_TABLE_EACH) {
+            if g.node_aux[ci] != rvsdg.INVALID_REGION {
+                collect_flag_init_lids(g, g.node_aux[ci], inout init_lids)
+            }
+        }
+        cur = g.node_next_in_region[ci]
+    }
+}
+
 fn region_tree_uses_node(in g: rvsdg.RvsdgGraph, reg: u32, target: u32) -> bool {
     var cur = g.region_first_node[usize.from(reg)]
     loop {
@@ -7863,7 +7890,7 @@ fn can_direct_init_into_next_store(
         // Only skip pure non-writing nodes that do not consume cur.
         if (nop != rvsdg.OP_CONST_INT) and (nop != rvsdg.OP_CONST_FLOAT) and (nop != rvsdg.OP_CONST_BOOL) and
             (nop != rvsdg.OP_CONST_ADDR) and (nop != rvsdg.OP_CONST_ZERO) and (nop != rvsdg.OP_LOCAL_LOAD) and
-            (nop != rvsdg.OP_STATE_TOKEN) {
+            (nop != rvsdg.OP_STATE_TOKEN) and (nop != rvsdg.OP_LOCAL_ALLOC) {
             return false
         }
         let nis0 = usize.from(g.node_input_start[ni])
@@ -8665,7 +8692,7 @@ fn lower_region(
                 let z0 = emit_const_zero_vreg(inout f, lo.cur_blk, sr.types, types.TY_U64)
                 let z1 = emit_const_zero_vreg(inout f, lo.cur_blk, sr.types, types.TY_USIZE)
                 set_node_val(inout lo, cur, VAL_PAIR, z0, z1)
-            } else if (!types.needs_drop(sr.types, u_ty)) and is_only_used_by_direct_mem_store(g, reg, cur) {
+            } else if is_only_used_by_direct_mem_store(g, reg, cur) {
                 set_node_val(inout lo, cur, VAL_ZERO, lir.INVALID_VREG, lir.INVALID_VREG)
             } else {
                 let sz = u32.trunc(emit_native_model.type_size(sr.types, u_ty))
@@ -11894,10 +11921,18 @@ fn lower_region(
             } else {
                 var sargs = Vec.[u32].with_capacity(4usize)
                 var skinds = Vec.[u8].with_capacity(4usize)
+                var sys_imm: u64 = 0u64
                 if sop == lir.SYSOP_RAW_COPY_FROM {
                     let (dp, dl) = extract_slice_ptr_len(inout f, lo, sr.types, g, g.input_pool[is_ + 1usize])
                     let (_, src_a, _) = get_node_val(lo, g.input_pool[is_ + 2usize])
-                    let (_, n_v, _) = get_node_val(lo, g.input_pool[is_ + 3usize])
+                    let n_node = g.input_pool[is_ + 3usize]
+                    let (_, n_v, _) = get_node_val(lo, n_node)
+                    if g.node_ops[usize.from(n_node)] == rvsdg.OP_CONST_INT {
+                        let kv = g.node_imm_u64[usize.from(n_node)]
+                        if (kv == 0u64) or (kv == 1u64) or (kv == 2u64) or (kv == 4u64) or (kv == 8u64) or (kv == 16u64) {
+                            sys_imm = kv + 1u64
+                        }
+                    }
                     Vec.push(inout sargs, dp)
                     Vec.push(inout skinds, lir.CARG_GP)
                     Vec.push(inout sargs, src_a)
@@ -11909,7 +11944,14 @@ fn lower_region(
                 } else if sop == lir.SYSOP_RAW_COPY_TO {
                     let (_, dst_a, _) = get_node_val(lo, g.input_pool[is_ + 1usize])
                     let (sp, sl) = extract_slice_ptr_len(inout f, lo, sr.types, g, g.input_pool[is_ + 2usize])
-                    let (_, n_v, _) = get_node_val(lo, g.input_pool[is_ + 3usize])
+                    let n_node = g.input_pool[is_ + 3usize]
+                    let (_, n_v, _) = get_node_val(lo, n_node)
+                    if g.node_ops[usize.from(n_node)] == rvsdg.OP_CONST_INT {
+                        let kv = g.node_imm_u64[usize.from(n_node)]
+                        if (kv == 0u64) or (kv == 1u64) or (kv == 2u64) or (kv == 4u64) or (kv == 8u64) or (kv == 16u64) {
+                            sys_imm = kv + 1u64
+                        }
+                    }
                     Vec.push(inout sargs, dst_a)
                     Vec.push(inout skinds, lir.CARG_GP)
                     Vec.push(inout sargs, sp)
@@ -11933,12 +11975,12 @@ fn lower_region(
                 let cdi = lir.add_call_desc(inout f, sop, lir.LIR_RET_DEFAULT, Vec.as_slice(sargs), Vec.as_slice(skinds))
                 let u_ty = emit_native_model.unwrap_distinct(sr.types, ty)
                 if emit_native_model.is_unit_or_never(sr.types, u_ty) {
-                    let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_SYS_OP, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, cdi, 0u8)
+                    let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_SYS_OP, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, sys_imm, cdi, 0u8)
                     set_node_val(inout lo, cur, VAL_NONE, lir.INVALID_VREG, lir.INVALID_VREG)
                 } else {
                     let (vc, w, sgn) = scalar_type_meta(sr.types, u_ty)
                     let dst = lir.new_vreg(inout f, vc, w, sgn)
-                    let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_SYS_OP, dst, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, cdi, 0u8)
+                    let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_SYS_OP, dst, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, sys_imm, cdi, 0u8)
                     set_node_val(inout lo, cur, VAL_SCALAR, dst, lir.INVALID_VREG)
                 }
             }
@@ -17708,6 +17750,8 @@ fn lower_rvsdg_to_lir_with_gate(
     } else {
         escape.empty_result()
     }
+    var flag_init_lids = Vec.[u32].new()
+    collect_flag_init_lids(g, root, inout flag_init_lids)
     var cur_a = g.region_first_node[usize.from(root)]
     loop {
         if cur_a == rvsdg.INVALID_NODE { break }
@@ -17716,6 +17760,7 @@ fn lower_rvsdg_to_lir_with_gate(
             let lid = g.node_aux[ai]
             let lty = g.node_types[ai]
             let u_lty = emit_native_model.unwrap_distinct(sr.types, lty)
+            let def_init = (lid < 0x8000_0000u32) and (vec_find_u32(flag_init_lids, lid) < Vec.len(flag_init_lids))
             if find_slot(lo, lid) == Vec.len(lo.slot_lids) {
                 let is_borrowed_ptr = vec_find_u32(gc.inout_ptr_lids, lid) < Vec.len(gc.inout_ptr_lids)
                 let is_addr_taken = vec_find_u32(gc.addr_taken_lids, lid) < Vec.len(gc.addr_taken_lids)
@@ -17747,7 +17792,7 @@ fn lower_rvsdg_to_lir_with_gate(
                     let aid = lir.add_stack_alloc(inout f, sz, al)
                     let ptr_v = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
                     let _ = lir.append_inst(inout f, entry, lir.LI_STACK_ADDR, ptr_v, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, aid, 0u8)
-                    if types.needs_drop(sr.types, u_lty) and (sz > 0u32) {
+                    if (!def_init) and types.needs_drop(sr.types, u_lty) and (sz > 0u32) {
                         let _ = lir.append_inst(inout f, entry, lir.LI_MEMZERO, lir.INVALID_VREG, ptr_v, lir.INVALID_VREG, lir.INVALID_VREG, u64.from(sz), 0u32, 0u8)
                     }
                     Vec.push(inout lo.slot_lids, lid)
@@ -17777,7 +17822,7 @@ fn lower_rvsdg_to_lir_with_gate(
                             .None => {},
                         }
                     }
-                    if types.needs_drop(sr.types, u_lty) and (sz > 0u32) {
+                    if (!def_init) and types.needs_drop(sr.types, u_lty) and (sz > 0u32) {
                         let _ = lir.append_inst(inout f, entry, lir.LI_MEMZERO, lir.INVALID_VREG, ptr_v, lir.INVALID_VREG, lir.INVALID_VREG, u64.from(sz), 0u32, 0u8)
                     }
                     Vec.push(inout lo.slot_lids, lid)
@@ -19207,6 +19252,8 @@ pub fn build_optimized_lir_for_lambda(
     }
 
     // 3. Register remaining OP_LOCAL_ALLOC slots in root_region.
+    var flag_init_lids = Vec.[u32].new()
+    collect_flag_init_lids(g, root, inout flag_init_lids)
     var cur_a = g.region_first_node[usize.from(root)]
     loop {
         if cur_a == rvsdg.INVALID_NODE { break }
@@ -19215,6 +19262,7 @@ pub fn build_optimized_lir_for_lambda(
             let lid = g.node_aux[ai]
             let lty = g.node_types[ai]
             let u_lty = emit_native_model.unwrap_distinct(sr.types, lty)
+            let def_init = (lid < 0x8000_0000u32) and (vec_find_u32(flag_init_lids, lid) < Vec.len(flag_init_lids))
             if find_slot(lo, lid) == Vec.len(lo.slot_lids) {
                 let is_borrowed_ptr = vec_find_u32(gc.inout_ptr_lids, lid) < Vec.len(gc.inout_ptr_lids)
                 let is_addr_taken = vec_find_u32(gc.addr_taken_lids, lid) < Vec.len(gc.addr_taken_lids)
@@ -19246,7 +19294,7 @@ pub fn build_optimized_lir_for_lambda(
                     let aid = lir.add_stack_alloc(inout f, sz, al)
                     let ptr_v = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
                     let _ = lir.append_inst(inout f, entry, lir.LI_STACK_ADDR, ptr_v, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, aid, 0u8)
-                    if types.needs_drop(sr.types, u_lty) and (sz > 0u32) {
+                    if (!def_init) and types.needs_drop(sr.types, u_lty) and (sz > 0u32) {
                         let _ = lir.append_inst(inout f, entry, lir.LI_MEMZERO, lir.INVALID_VREG, ptr_v, lir.INVALID_VREG, lir.INVALID_VREG, u64.from(sz), 0u32, 0u8)
                     }
                     Vec.push(inout lo.slot_lids, lid)
@@ -19263,7 +19311,7 @@ pub fn build_optimized_lir_for_lambda(
                     let aid = lir.add_stack_alloc(inout f, if sz == 0u32 { 8u32 } else { sz }, if al == 0u32 { 8u32 } else { al })
                     let ptr_v = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
                     let _ = lir.append_inst(inout f, entry, lir.LI_STACK_ADDR, ptr_v, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, aid, 0u8)
-                    if types.needs_drop(sr.types, u_lty) and (sz > 0u32) {
+                    if (!def_init) and types.needs_drop(sr.types, u_lty) and (sz > 0u32) {
                         let _ = lir.append_inst(inout f, entry, lir.LI_MEMZERO, lir.INVALID_VREG, ptr_v, lir.INVALID_VREG, lir.INVALID_VREG, u64.from(sz), 0u32, 0u8)
                     }
                     Vec.push(inout lo.slot_lids, lid)
@@ -19564,6 +19612,8 @@ pub fn build_optimized_lir_for_par_thunk(
     }
 
     // 3. Register all remaining OP_LOCAL_ALLOC slots (loop params and body locals).
+    var flag_init_lids = Vec.[u32].new()
+    collect_flag_init_lids(g, root, inout flag_init_lids)
     var cur_a = g.region_first_node[usize.from(root)]
     loop {
         if cur_a == rvsdg.INVALID_NODE { break }
@@ -19572,6 +19622,7 @@ pub fn build_optimized_lir_for_par_thunk(
             let lid = g.node_aux[ai]
             let lty = g.node_types[ai]
             let u_lty = emit_native_model.unwrap_distinct(sr.types, lty)
+            let def_init = (lid < 0x8000_0000u32) and (vec_find_u32(flag_init_lids, lid) < Vec.len(flag_init_lids))
             if find_slot(lo, lid) == Vec.len(lo.slot_lids) {
                 let is_borrowed_ptr = vec_find_u32(gc.inout_ptr_lids, lid) < Vec.len(gc.inout_ptr_lids)
                 let is_addr_taken = vec_find_u32(gc.addr_taken_lids, lid) < Vec.len(gc.addr_taken_lids)
@@ -19603,7 +19654,7 @@ pub fn build_optimized_lir_for_par_thunk(
                     let aid = lir.add_stack_alloc(inout f, sz, al)
                     let ptr_v = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
                     let _ = lir.append_inst(inout f, entry, lir.LI_STACK_ADDR, ptr_v, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, aid, 0u8)
-                    if types.needs_drop(sr.types, u_lty) and (sz > 0u32) {
+                    if types.needs_drop(sr.types, u_lty) and (sz > 0u32) and (!def_init) {
                         let _ = lir.append_inst(inout f, entry, lir.LI_MEMZERO, lir.INVALID_VREG, ptr_v, lir.INVALID_VREG, lir.INVALID_VREG, u64.from(sz), 0u32, 0u8)
                     }
                     Vec.push(inout lo.slot_lids, lid)
@@ -19620,7 +19671,7 @@ pub fn build_optimized_lir_for_par_thunk(
                     let aid = lir.add_stack_alloc(inout f, if sz == 0u32 { 8u32 } else { sz }, if al == 0u32 { 8u32 } else { al })
                     let ptr_v = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
                     let _ = lir.append_inst(inout f, entry, lir.LI_STACK_ADDR, ptr_v, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, aid, 0u8)
-                    if types.needs_drop(sr.types, u_lty) and (sz > 0u32) {
+                    if types.needs_drop(sr.types, u_lty) and (sz > 0u32) and (!def_init) {
                         let _ = lir.append_inst(inout f, entry, lir.LI_MEMZERO, lir.INVALID_VREG, ptr_v, lir.INVALID_VREG, lir.INVALID_VREG, u64.from(sz), 0u32, 0u8)
                     }
                     Vec.push(inout lo.slot_lids, lid)
