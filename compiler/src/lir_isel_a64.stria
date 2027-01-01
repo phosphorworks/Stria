@@ -726,6 +726,39 @@ fn emit_ldr_post16_d(inout cb: A64CodeBuf, vt: u8, rn: u8) needs Alloc {
     emit32(inout cb, 0xFC400400u32 | (0x010u32 << 12u32) | (u32.from(rn) << 5u32) | u32.from(vt))
 }
 
+fn emit_stp_pre32_q(inout cb: A64CodeBuf, vt1: u8, vt2: u8, rn: u8) needs Alloc {
+    emit32(inout cb, 0xAD800000u32 | (0x7Eu32 << 15u32) | (u32.from(vt2) << 10u32) | (u32.from(rn) << 5u32) | u32.from(vt1))
+}
+
+fn emit_ldp_post32_q(inout cb: A64CodeBuf, vt1: u8, vt2: u8, rn: u8) needs Alloc {
+    emit32(inout cb, 0xACC00000u32 | (0x02u32 << 15u32) | (u32.from(vt2) << 10u32) | (u32.from(rn) << 5u32) | u32.from(vt1))
+}
+
+fn emit_str_pre16_q(inout cb: A64CodeBuf, vt: u8, rn: u8) needs Alloc {
+    emit32(inout cb, 0x3C800C00u32 | (0x1F0u32 << 12u32) | (u32.from(rn) << 5u32) | u32.from(vt))
+}
+
+fn emit_ldr_post16_q(inout cb: A64CodeBuf, vt: u8, rn: u8) needs Alloc {
+    emit32(inout cb, 0x3CC00400u32 | (0x010u32 << 12u32) | (u32.from(rn) << 5u32) | u32.from(vt))
+}
+
+fn emit_csetm(inout cb: A64CodeBuf, rd: u8, cond: u8) needs Alloc {
+    let inv = cond ^ 1u8
+    emit32(inout cb, 0xDA9F03E0u32 | (u32.from(inv) << 12u32) | u32.from(rd))
+}
+
+fn emit_orr_reg_lsl(inout cb: A64CodeBuf, rd: u8, rn: u8, rm: u8, shift: u8) needs Alloc {
+    if shift >= 64u8 {
+        cb.has_encode_error = true
+        return
+    }
+    emit32(inout cb, 0xAA000000u32 | (u32.from(rm) << 16u32) | (u32.from(shift) << 10u32) | (u32.from(rn) << 5u32) | u32.from(rd))
+}
+
+fn emit_lsr_imm63(inout cb: A64CodeBuf, rd: u8, rn: u8) needs Alloc {
+    emit32(inout cb, 0xD37FFC00u32 | (u32.from(rn) << 5u32) | u32.from(rd))
+}
+
 // Floating-point encoders (ARMv8.0-A scalar single/double precision).
 fn emit_fp_bin(inout cb: A64CodeBuf, base: u32, vd: u8, vn: u8, vm: u8, is64: bool) needs Alloc {
     let ftype: u32 = if is64 { 1u32 << 22u32 } else { 0u32 }
@@ -834,6 +867,222 @@ fn emit_fcvtzu(inout cb: A64CodeBuf, rd: u8, vn: u8, gp64: bool, fp64: bool) nee
     let sf: u32 = if gp64 { 1u32 << 31u32 } else { 0u32 }
     let ftype: u32 = if fp64 { 1u32 << 22u32 } else { 0u32 }
     emit32(inout cb, 0x1E390000u32 | sf | ftype | (u32.from(vn) << 5u32) | u32.from(rd))
+}
+
+// ============================================================================
+// ARMv8.0-A Advanced SIMD (NEON) 128-Bit Vector Encoders
+// ============================================================================
+
+fn simd_ec_size_bits(ec: u32) -> u32 {
+    if (ec == lir.SELEM_I8) or (ec == lir.SELEM_U8) { return 0u32 }
+    if (ec == lir.SELEM_I16) or (ec == lir.SELEM_U16) { return 1u32 }
+    if (ec == lir.SELEM_F32) or (ec == lir.SELEM_I32) or (ec == lir.SELEM_U32) { return 2u32 }
+    3u32
+}
+
+fn simd_ec_elem_bytes(ec: u32) -> u32 {
+    if (ec == lir.SELEM_I8) or (ec == lir.SELEM_U8) { return 1u32 }
+    if (ec == lir.SELEM_I16) or (ec == lir.SELEM_U16) { return 2u32 }
+    if (ec == lir.SELEM_F32) or (ec == lir.SELEM_I32) or (ec == lir.SELEM_U32) { return 4u32 }
+    8u32
+}
+
+fn simd_ec_elem_shift(ec: u32) -> u8 {
+    if (ec == lir.SELEM_I8) or (ec == lir.SELEM_U8) { return 0u8 }
+    if (ec == lir.SELEM_I16) or (ec == lir.SELEM_U16) { return 1u8 }
+    if (ec == lir.SELEM_F32) or (ec == lir.SELEM_I32) or (ec == lir.SELEM_U32) { return 2u8 }
+    3u8
+}
+
+fn simd_ec_is_signed_int(ec: u32) -> bool {
+    (ec == lir.SELEM_I8) or (ec == lir.SELEM_I16) or (ec == lir.SELEM_I32) or (ec == lir.SELEM_I64)
+}
+
+fn simd_lane_imm5(inout cb: A64CodeBuf, elem_bytes: u32, lane: u32) -> u32 {
+    if elem_bytes == 1u32 {
+        if lane >= 16u32 {
+            cb.has_encode_error = true
+            return 1u32
+        }
+        return (lane << 1u32) | 1u32
+    }
+    if elem_bytes == 2u32 {
+        if lane >= 8u32 {
+            cb.has_encode_error = true
+            return 2u32
+        }
+        return (lane << 2u32) | 2u32
+    }
+    if elem_bytes == 4u32 {
+        if lane >= 4u32 {
+            cb.has_encode_error = true
+            return 4u32
+        }
+        return (lane << 3u32) | 4u32
+    }
+    if lane >= 2u32 {
+        cb.has_encode_error = true
+        return 8u32
+    }
+    (lane << 4u32) | 8u32
+}
+
+fn emit_neon_mov_q(inout cb: A64CodeBuf, vd: u8, vn: u8) needs Alloc {
+    if vd == vn { return }
+    emit32(inout cb, 0x4EA01C00u32 | (u32.from(vn) << 16u32) | (u32.from(vn) << 5u32) | u32.from(vd))
+}
+
+fn emit_neon_movi_zero(inout cb: A64CodeBuf, vd: u8) needs Alloc {
+    emit32(inout cb, 0x4F00E400u32 | u32.from(vd))
+}
+
+fn emit_neon_dup_gp(inout cb: A64CodeBuf, vd: u8, rn: u8, elem_bytes: u32) needs Alloc {
+    let imm5 = simd_lane_imm5(inout cb, elem_bytes, 0u32)
+    emit32(inout cb, 0x4E000C00u32 | (imm5 << 16u32) | (u32.from(rn) << 5u32) | u32.from(vd))
+}
+
+fn emit_neon_dup_elem(inout cb: A64CodeBuf, vd: u8, vn: u8, lane: u32, elem_bytes: u32) needs Alloc {
+    let imm5 = simd_lane_imm5(inout cb, elem_bytes, lane)
+    emit32(inout cb, 0x4E000400u32 | (imm5 << 16u32) | (u32.from(vn) << 5u32) | u32.from(vd))
+}
+
+fn emit_neon_dup_scalar(inout cb: A64CodeBuf, vd: u8, vn: u8, lane: u32, elem_bytes: u32) needs Alloc {
+    let imm5 = simd_lane_imm5(inout cb, elem_bytes, lane)
+    emit32(inout cb, 0x5E000400u32 | (imm5 << 16u32) | (u32.from(vn) << 5u32) | u32.from(vd))
+}
+
+fn emit_neon_ins_gp(inout cb: A64CodeBuf, vd: u8, rn: u8, lane: u32, elem_bytes: u32) needs Alloc {
+    let imm5 = simd_lane_imm5(inout cb, elem_bytes, lane)
+    emit32(inout cb, 0x4E001C00u32 | (imm5 << 16u32) | (u32.from(rn) << 5u32) | u32.from(vd))
+}
+
+fn emit_neon_ins_elem(inout cb: A64CodeBuf, vd: u8, vn: u8, dst_lane: u32, src_lane: u32, elem_bytes: u32) needs Alloc {
+    let imm5 = simd_lane_imm5(inout cb, elem_bytes, dst_lane)
+    let imm4: u32 = if elem_bytes == 1u32 {
+        if src_lane >= 16u32 {
+            cb.has_encode_error = true
+            0u32
+        } else {
+            src_lane
+        }
+    } else if elem_bytes == 2u32 {
+        if src_lane >= 8u32 {
+            cb.has_encode_error = true
+            0u32
+        } else {
+            src_lane << 1u32
+        }
+    } else if elem_bytes == 4u32 {
+        if src_lane >= 4u32 {
+            cb.has_encode_error = true
+            0u32
+        } else {
+            src_lane << 2u32
+        }
+    } else if src_lane >= 2u32 {
+        cb.has_encode_error = true
+        0u32
+    } else {
+        src_lane << 3u32
+    }
+    emit32(inout cb, 0x6E000400u32 | (imm5 << 16u32) | ((imm4 & 0xFu32) << 11u32) | (u32.from(vn) << 5u32) | u32.from(vd))
+}
+
+fn emit_neon_umov(inout cb: A64CodeBuf, rd: u8, vn: u8, lane: u32, elem_bytes: u32) needs Alloc {
+    let imm5 = simd_lane_imm5(inout cb, elem_bytes, lane)
+    let qbit: u32 = if elem_bytes == 8u32 { 0x40000000u32 } else { 0u32 }
+    emit32(inout cb, 0x0E003C00u32 | qbit | (imm5 << 16u32) | (u32.from(vn) << 5u32) | u32.from(rd))
+}
+
+fn emit_neon_smov(inout cb: A64CodeBuf, rd: u8, vn: u8, lane: u32, elem_bytes: u32) needs Alloc {
+    if elem_bytes == 8u32 {
+        emit_neon_umov(inout cb, rd, vn, lane, 8u32)
+        return
+    }
+    let imm5 = simd_lane_imm5(inout cb, elem_bytes, lane)
+    emit32(inout cb, 0x4E002C00u32 | (imm5 << 16u32) | (u32.from(vn) << 5u32) | u32.from(rd))
+}
+
+fn emit_neon_tbl1(inout cb: A64CodeBuf, vd: u8, vn: u8, vm: u8) needs Alloc {
+    emit32(inout cb, 0x4E000000u32 | (u32.from(vm) << 16u32) | (u32.from(vn) << 5u32) | u32.from(vd))
+}
+
+fn emit_neon_ext(inout cb: A64CodeBuf, vd: u8, vn: u8, vm: u8, byte_idx: u8) needs Alloc {
+    if byte_idx >= 16u8 {
+        cb.has_encode_error = true
+        return
+    }
+    emit32(inout cb, 0x6E000000u32 | (u32.from(vm) << 16u32) | (u32.from(byte_idx) << 11u32) | (u32.from(vn) << 5u32) | u32.from(vd))
+}
+
+fn emit_neon_fp_bin(inout cb: A64CodeBuf, base: u32, vd: u8, vn: u8, vm: u8, is_f64: bool) needs Alloc {
+    let sz: u32 = if is_f64 { 1u32 << 22u32 } else { 0u32 }
+    emit32(inout cb, base | sz | (u32.from(vm) << 16u32) | (u32.from(vn) << 5u32) | u32.from(vd))
+}
+
+fn emit_neon_fp_un(inout cb: A64CodeBuf, base: u32, vd: u8, vn: u8, is_f64: bool) needs Alloc {
+    let sz: u32 = if is_f64 { 1u32 << 22u32 } else { 0u32 }
+    emit32(inout cb, base | sz | (u32.from(vn) << 5u32) | u32.from(vd))
+}
+
+fn emit_neon_int_bin(inout cb: A64CodeBuf, base: u32, vd: u8, vn: u8, vm: u8, size_bits: u32) needs Alloc {
+    if size_bits > 3u32 {
+        cb.has_encode_error = true
+        return
+    }
+    emit32(inout cb, base | (size_bits << 22u32) | (u32.from(vm) << 16u32) | (u32.from(vn) << 5u32) | u32.from(vd))
+}
+
+fn emit_neon_int_un(inout cb: A64CodeBuf, base: u32, vd: u8, vn: u8, size_bits: u32) needs Alloc {
+    if size_bits > 3u32 {
+        cb.has_encode_error = true
+        return
+    }
+    emit32(inout cb, base | (size_bits << 22u32) | (u32.from(vn) << 5u32) | u32.from(vd))
+}
+
+fn emit_neon_bit_bin(inout cb: A64CodeBuf, base: u32, vd: u8, vn: u8, vm: u8) needs Alloc {
+    emit32(inout cb, base | (u32.from(vm) << 16u32) | (u32.from(vn) << 5u32) | u32.from(vd))
+}
+
+fn emit_neon_not(inout cb: A64CodeBuf, vd: u8, vn: u8) needs Alloc {
+    emit32(inout cb, 0x6E205800u32 | (u32.from(vn) << 5u32) | u32.from(vd))
+}
+
+fn emit_neon_bsl(inout cb: A64CodeBuf, vd: u8, vn: u8, vm: u8) needs Alloc {
+    emit32(inout cb, 0x6E601C00u32 | (u32.from(vm) << 16u32) | (u32.from(vn) << 5u32) | u32.from(vd))
+}
+
+fn emit_neon_addv(inout cb: A64CodeBuf, vd: u8, vn: u8, size_bits: u32, full_q: bool) needs Alloc {
+    if size_bits > 2u32 {
+        cb.has_encode_error = true
+        return
+    }
+    let qbit: u32 = if full_q { 0x40000000u32 } else { 0u32 }
+    emit32(inout cb, 0x0E31B800u32 | qbit | (size_bits << 22u32) | (u32.from(vn) << 5u32) | u32.from(vd))
+}
+
+fn emit_neon_addp_2d(inout cb: A64CodeBuf, vd: u8, vn: u8) needs Alloc {
+    emit32(inout cb, 0x5EF1B800u32 | (u32.from(vn) << 5u32) | u32.from(vd))
+}
+
+fn emit_neon_across_minmax(inout cb: A64CodeBuf, base: u32, vd: u8, vn: u8, size_bits: u32) needs Alloc {
+    if size_bits > 2u32 {
+        cb.has_encode_error = true
+        return
+    }
+    emit32(inout cb, base | (size_bits << 22u32) | (u32.from(vn) << 5u32) | u32.from(vd))
+}
+
+fn emit_neon_fp_minmax_reduce(inout cb: A64CodeBuf, vd: u8, vn: u8, is_f64: bool, is_min: bool) needs Alloc {
+    let base: u32 = if is_f64 {
+        if is_min { 0x7EF0C800u32 } else { 0x7E70C800u32 }
+    } else if is_min {
+        0x6EB0C800u32
+    } else {
+        0x6E30C800u32
+    }
+    emit32(inout cb, base | (u32.from(vn) << 5u32) | u32.from(vd))
 }
 
 // ============================================================================
@@ -1000,22 +1249,43 @@ fn emit_store_gp_off(inout cb: A64CodeBuf, rt: u8, rn: u8, off: i32, bytes: u32)
     emit_store_gp_off_with(inout cb, rt, rn, off, bytes, addr_r)
 }
 
-fn emit_load_fp_off_with(inout cb: A64CodeBuf, vt: u8, rn: u8, off: i32, is_f32: bool, addr_r: u8) needs Alloc {
+fn emit_load_fp_w_off_with(inout cb: A64CodeBuf, vt: u8, rn: u8, off: i32, fp_width: u8, addr_r: u8) needs Alloc {
     if (off >= -256) and (off <= 255) {
         let imm9 = (bitcast.[u32](off) & 0x1FFu32) << 12u32
-        let base: u32 = if is_f32 { 0xBC400000u32 } else { 0xFC400000u32 }
+        let base: u32 = if fp_width == 128u8 {
+            0x3CC00000u32
+        } else if fp_width == 32u8 {
+            0xBC400000u32
+        } else {
+            0xFC400000u32
+        }
         emit32(inout cb, base | imm9 | (u32.from(rn) << 5u32) | u32.from(vt))
         return
     }
-    let scale: u32 = if is_f32 { 4u32 } else { 8u32 }
+    let scale: u32 = if fp_width == 128u8 { 16u32 } else if fp_width == 32u8 { 4u32 } else { 8u32 }
     if (off >= 0) and ((u32.trunc(off) % scale) == 0u32) and ((u32.trunc(off) / scale) <= 4095u32) {
         let imm12 = (u32.trunc(off) / scale) << 10u32
-        let base: u32 = if is_f32 { 0xBD400000u32 } else { 0xFD400000u32 }
+        let base: u32 = if fp_width == 128u8 {
+            0x3DC00000u32
+        } else if fp_width == 32u8 {
+            0xBD400000u32
+        } else {
+            0xFD400000u32
+        }
         emit32(inout cb, base | imm12 | (u32.from(rn) << 5u32) | u32.from(vt))
         return
     }
     emit_add_signed_off(inout cb, addr_r, rn, off)
-    emit_load_fp_off_with(inout cb, vt, addr_r, 0, is_f32, addr_r)
+    emit_load_fp_w_off_with(inout cb, vt, addr_r, 0, fp_width, addr_r)
+}
+
+fn emit_load_fp_w_off(inout cb: A64CodeBuf, vt: u8, rn: u8, off: i32, fp_width: u8) needs Alloc {
+    let addr_r = pick_addr_scratch(rn, SP)
+    emit_load_fp_w_off_with(inout cb, vt, rn, off, fp_width, addr_r)
+}
+
+fn emit_load_fp_off_with(inout cb: A64CodeBuf, vt: u8, rn: u8, off: i32, is_f32: bool, addr_r: u8) needs Alloc {
+    emit_load_fp_w_off_with(inout cb, vt, rn, off, if is_f32 { 32u8 } else { 64u8 }, addr_r)
 }
 
 fn emit_load_fp_off(inout cb: A64CodeBuf, vt: u8, rn: u8, off: i32, is_f32: bool) needs Alloc {
@@ -1023,22 +1293,43 @@ fn emit_load_fp_off(inout cb: A64CodeBuf, vt: u8, rn: u8, off: i32, is_f32: bool
     emit_load_fp_off_with(inout cb, vt, rn, off, is_f32, addr_r)
 }
 
-fn emit_store_fp_off_with(inout cb: A64CodeBuf, vt: u8, rn: u8, off: i32, is_f32: bool, addr_r: u8) needs Alloc {
+fn emit_store_fp_w_off_with(inout cb: A64CodeBuf, vt: u8, rn: u8, off: i32, fp_width: u8, addr_r: u8) needs Alloc {
     if (off >= -256) and (off <= 255) {
         let imm9 = (bitcast.[u32](off) & 0x1FFu32) << 12u32
-        let base: u32 = if is_f32 { 0xBC000000u32 } else { 0xFC000000u32 }
+        let base: u32 = if fp_width == 128u8 {
+            0x3C800000u32
+        } else if fp_width == 32u8 {
+            0xBC000000u32
+        } else {
+            0xFC000000u32
+        }
         emit32(inout cb, base | imm9 | (u32.from(rn) << 5u32) | u32.from(vt))
         return
     }
-    let scale: u32 = if is_f32 { 4u32 } else { 8u32 }
+    let scale: u32 = if fp_width == 128u8 { 16u32 } else if fp_width == 32u8 { 4u32 } else { 8u32 }
     if (off >= 0) and ((u32.trunc(off) % scale) == 0u32) and ((u32.trunc(off) / scale) <= 4095u32) {
         let imm12 = (u32.trunc(off) / scale) << 10u32
-        let base: u32 = if is_f32 { 0xBD000000u32 } else { 0xFD000000u32 }
+        let base: u32 = if fp_width == 128u8 {
+            0x3D800000u32
+        } else if fp_width == 32u8 {
+            0xBD000000u32
+        } else {
+            0xFD000000u32
+        }
         emit32(inout cb, base | imm12 | (u32.from(rn) << 5u32) | u32.from(vt))
         return
     }
     emit_add_signed_off(inout cb, addr_r, rn, off)
-    emit_store_fp_off_with(inout cb, vt, addr_r, 0, is_f32, addr_r)
+    emit_store_fp_w_off_with(inout cb, vt, addr_r, 0, fp_width, addr_r)
+}
+
+fn emit_store_fp_w_off(inout cb: A64CodeBuf, vt: u8, rn: u8, off: i32, fp_width: u8) needs Alloc {
+    let addr_r = pick_addr_scratch(rn, SP)
+    emit_store_fp_w_off_with(inout cb, vt, rn, off, fp_width, addr_r)
+}
+
+fn emit_store_fp_off_with(inout cb: A64CodeBuf, vt: u8, rn: u8, off: i32, is_f32: bool, addr_r: u8) needs Alloc {
+    emit_store_fp_w_off_with(inout cb, vt, rn, off, if is_f32 { 32u8 } else { 64u8 }, addr_r)
 }
 
 fn emit_store_fp_off(inout cb: A64CodeBuf, vt: u8, rn: u8, off: i32, is_f32: bool) needs Alloc {
@@ -1078,7 +1369,7 @@ const LOC_CONST_F64: u8 = 4u8
 @flat
 struct GenMove {
     is_fp: bool,
-    is_f32: bool,
+    fp_width: u8,
     dst_kind: u8,
     dst_reg: u8,
     dst_slot: i32,
@@ -1124,19 +1415,23 @@ fn emit_one_gen_move(inout cb: A64CodeBuf, mv: GenMove) needs Alloc {
     let target_v = if mv.dst_kind == LOC_REG { mv.dst_reg } else { VSCR1 }
     if mv.src_kind == LOC_REG {
         if mv.dst_kind == LOC_REG {
-            emit_fmov_reg(inout cb, mv.dst_reg, mv.src_reg, !mv.is_f32)
+            if mv.fp_width == 128u8 {
+                emit_neon_mov_q(inout cb, mv.dst_reg, mv.src_reg)
+            } else {
+                emit_fmov_reg(inout cb, mv.dst_reg, mv.src_reg, mv.fp_width != 32u8)
+            }
         } else {
-            emit_store_fp_off_with(inout cb, mv.src_reg, FP, mv.dst_slot, mv.is_f32, SCR0)
+            emit_store_fp_w_off_with(inout cb, mv.src_reg, FP, mv.dst_slot, mv.fp_width, SCR0)
         }
         return
     }
     if mv.src_kind == LOC_SLOT {
-        emit_load_fp_off_with(inout cb, target_v, FP, mv.src_slot, mv.is_f32, SCR0)
+        emit_load_fp_w_off_with(inout cb, target_v, FP, mv.src_slot, mv.fp_width, SCR0)
     } else {
         emit_load_const_fp(inout cb, mv.src_kind == LOC_CONST_F32, mv.src_imm, target_v, SCR0)
     }
     if mv.dst_kind == LOC_SLOT {
-        emit_store_fp_off_with(inout cb, target_v, FP, mv.dst_slot, mv.is_f32, SCR0)
+        emit_store_fp_w_off_with(inout cb, target_v, FP, mv.dst_slot, mv.fp_width, SCR0)
     }
 }
 
@@ -1183,7 +1478,7 @@ fn emit_gen_parallel_moves(inout cb: A64CodeBuf, in moves: Vec[GenMove]) needs A
             inout cb,
             GenMove.{
                 is_fp: head.is_fp,
-                is_f32: head.is_f32,
+                fp_width: head.fp_width,
                 dst_kind: LOC_REG,
                 dst_reg: scr_reg,
                 dst_slot: 0,
@@ -1253,7 +1548,7 @@ fn store_gp_dst(inout cb: A64CodeBuf, in f: lir.LirFunc, v: u32, reg: u8, saved_
     }
 }
 
-fn load_fp_operand(inout cb: A64CodeBuf, in f: lir.LirFunc, v: u32, is_f32: bool, scratch: u8, saved_bytes: i32) -> u8 needs Alloc {
+fn load_fp_operand_w(inout cb: A64CodeBuf, in f: lir.LirFunc, v: u32, fp_width: u8, scratch: u8, saved_bytes: i32) -> u8 needs Alloc {
     let vi = usize.from(v)
     let r = f.vreg_phys[vi]
     if r != lir.PHYS_NONE {
@@ -1261,26 +1556,43 @@ fn load_fp_operand(inout cb: A64CodeBuf, in f: lir.LirFunc, v: u32, is_f32: bool
     }
     // Use SCR1 so callers holding a live base pointer or condition in SCR0 stay intact.
     if f.vreg_is_remat[vi] != 0u8 {
-        emit_load_const_fp(inout cb, is_f32, f.vreg_remat_imm[vi], scratch, SCR1)
+        emit_load_const_fp(inout cb, fp_width == 32u8, f.vreg_remat_imm[vi], scratch, SCR1)
         return scratch
     }
-    emit_load_fp_off_with(inout cb, scratch, FP, vreg_slot(f, v, saved_bytes), is_f32, SCR1)
+    emit_load_fp_w_off_with(inout cb, scratch, FP, vreg_slot(f, v, saved_bytes), fp_width, SCR1)
     scratch
 }
 
-fn store_fp_dst(inout cb: A64CodeBuf, in f: lir.LirFunc, v: u32, is_f32: bool, reg: u8, saved_bytes: i32) needs Alloc {
+fn load_fp_operand(inout cb: A64CodeBuf, in f: lir.LirFunc, v: u32, is_f32: bool, scratch: u8, saved_bytes: i32) -> u8 needs Alloc {
+    let vi = usize.from(v)
+    let w: u8 = if f.vreg_width[vi] == 128u8 { 128u8 } else if is_f32 { 32u8 } else { 64u8 }
+    load_fp_operand_w(inout cb, f, v, w, scratch, saved_bytes)
+}
+
+fn store_fp_dst_w(inout cb: A64CodeBuf, in f: lir.LirFunc, v: u32, fp_width: u8, reg: u8, saved_bytes: i32) needs Alloc {
     if v == lir.INVALID_VREG { return }
     let vi = usize.from(v)
     let r = f.vreg_phys[vi]
     if r != lir.PHYS_NONE {
         if r != reg {
-            emit_fmov_reg(inout cb, r, reg, !is_f32)
+            if fp_width == 128u8 {
+                emit_neon_mov_q(inout cb, r, reg)
+            } else {
+                emit_fmov_reg(inout cb, r, reg, fp_width != 32u8)
+            }
         }
         return
     }
     if f.vreg_spill_slot[vi] != 0 {
-        emit_store_fp_off(inout cb, reg, FP, vreg_slot(f, v, saved_bytes), is_f32)
+        emit_store_fp_w_off(inout cb, reg, FP, vreg_slot(f, v, saved_bytes), fp_width)
     }
+}
+
+fn store_fp_dst(inout cb: A64CodeBuf, in f: lir.LirFunc, v: u32, is_f32: bool, reg: u8, saved_bytes: i32) needs Alloc {
+    if v == lir.INVALID_VREG { return }
+    let vi = usize.from(v)
+    let w: u8 = if f.vreg_width[vi] == 128u8 { 128u8 } else if is_f32 { 32u8 } else { 64u8 }
+    store_fp_dst_w(inout cb, f, v, w, reg, saved_bytes)
 }
 
 fn normalize_gp_reg(inout cb: A64CodeBuf, r: u8, w: u8, signed_v: bool) needs Alloc {
@@ -1406,12 +1718,12 @@ fn emit_edge_moves(inout cb: A64CodeBuf, in f: lir.LirFunc, edge_id: u32, saved_
         if (pr == lir.PHYS_NONE) and (psl == 0) { continue }
         let (sk, sr_r, ss, simm) = vreg_to_src_loc(f, av, saved_bytes)
         let is_fp = f.vreg_class[pvi] == lir.VCLASS_XMM
-        let is_f32 = is_fp and (f.vreg_width[pvi] == 32u8)
+        let fp_w: u8 = if is_fp { f.vreg_width[pvi] } else { 0u8 }
         Vec.push(
             inout moves,
             GenMove.{
                 is_fp: is_fp,
-                is_f32: is_f32,
+                fp_width: fp_w,
                 dst_kind: if pr != lir.PHYS_NONE { LOC_REG } else { LOC_SLOT },
                 dst_reg: pr,
                 dst_slot: if pr != lir.PHYS_NONE { 0 } else { vreg_slot(f, pv, saved_bytes) },
@@ -1475,7 +1787,7 @@ fn emit_load_gp_pair(
         inout moves,
         GenMove.{
             is_fp: false,
-            is_f32: false,
+            fp_width: 0u8,
             dst_kind: LOC_REG,
             dst_reg: r0,
             dst_slot: 0,
@@ -1489,7 +1801,7 @@ fn emit_load_gp_pair(
         inout moves,
         GenMove.{
             is_fp: false,
-            is_f32: false,
+            fp_width: 0u8,
             dst_kind: LOC_REG,
             dst_reg: r1,
             dst_slot: 0,
@@ -1521,7 +1833,7 @@ fn emit_load_gp_triple(
         inout moves,
         GenMove.{
             is_fp: false,
-            is_f32: false,
+            fp_width: 0u8,
             dst_kind: LOC_REG,
             dst_reg: r0,
             dst_slot: 0,
@@ -1535,7 +1847,7 @@ fn emit_load_gp_triple(
         inout moves,
         GenMove.{
             is_fp: false,
-            is_f32: false,
+            fp_width: 0u8,
             dst_kind: LOC_REG,
             dst_reg: r1,
             dst_slot: 0,
@@ -1549,7 +1861,7 @@ fn emit_load_gp_triple(
         inout moves,
         GenMove.{
             is_fp: false,
-            is_f32: false,
+            fp_width: 0u8,
             dst_kind: LOC_REG,
             dst_reg: r2,
             dst_slot: 0,
@@ -1700,8 +2012,8 @@ fn emit_mul_u64_imm(inout cb: A64CodeBuf, dst_r: u8, src_r: u8, factor: u64, tmp
     emit_mul_reg(inout cb, dst_r, src_r, tmp_r, true)
 }
 
-// Saves all AArch64 caller-saved GP (X0..X15) and FP (D0..D7, D16..D28) registers on a 16-byte aligned stack.
-// Keeps SP aligned by 16 bytes (128 + 176 = 304 bytes) and never touches X18 or SCR2.
+// Saves all AArch64 caller-saved GP (X0..X15) and full 128-bit FP (Q0..Q7, Q16..Q28) registers on a 16-byte aligned stack.
+// Keeps SP aligned by 16 bytes (128 + 336 = 464 bytes) and never touches X18 or SCR2.
 fn emit_save_caller_regs_for_push(inout cb: A64CodeBuf) needs Alloc {
     emit_stp_pre_gp(inout cb, 0u8, 1u8, SP, -16)
     emit_stp_pre_gp(inout cb, 2u8, 3u8, SP, -16)
@@ -1711,32 +2023,32 @@ fn emit_save_caller_regs_for_push(inout cb: A64CodeBuf) needs Alloc {
     emit_stp_pre_gp(inout cb, 10u8, 11u8, SP, -16)
     emit_stp_pre_gp(inout cb, 12u8, 13u8, SP, -16)
     emit_stp_pre_gp(inout cb, 14u8, SCR0, SP, -16)
-    emit_stp_pre16_d(inout cb, 0u8, 1u8, SP)
-    emit_stp_pre16_d(inout cb, 2u8, 3u8, SP)
-    emit_stp_pre16_d(inout cb, 4u8, 5u8, SP)
-    emit_stp_pre16_d(inout cb, 6u8, 7u8, SP)
-    emit_stp_pre16_d(inout cb, 16u8, 17u8, SP)
-    emit_stp_pre16_d(inout cb, 18u8, 19u8, SP)
-    emit_stp_pre16_d(inout cb, 20u8, 21u8, SP)
-    emit_stp_pre16_d(inout cb, 22u8, 23u8, SP)
-    emit_stp_pre16_d(inout cb, 24u8, 25u8, SP)
-    emit_stp_pre16_d(inout cb, 26u8, 27u8, SP)
-    emit_str_pre16_d(inout cb, 28u8, SP)
+    emit_stp_pre32_q(inout cb, 0u8, 1u8, SP)
+    emit_stp_pre32_q(inout cb, 2u8, 3u8, SP)
+    emit_stp_pre32_q(inout cb, 4u8, 5u8, SP)
+    emit_stp_pre32_q(inout cb, 6u8, 7u8, SP)
+    emit_stp_pre32_q(inout cb, 16u8, 17u8, SP)
+    emit_stp_pre32_q(inout cb, 18u8, 19u8, SP)
+    emit_stp_pre32_q(inout cb, 20u8, 21u8, SP)
+    emit_stp_pre32_q(inout cb, 22u8, 23u8, SP)
+    emit_stp_pre32_q(inout cb, 24u8, 25u8, SP)
+    emit_stp_pre32_q(inout cb, 26u8, 27u8, SP)
+    emit_str_pre16_q(inout cb, 28u8, SP)
 }
 
 // Restores all caller-saved registers saved by emit_save_caller_regs_for_push without touching SCR2.
 fn emit_restore_caller_regs_for_push(inout cb: A64CodeBuf) needs Alloc {
-    emit_ldr_post16_d(inout cb, 28u8, SP)
-    emit_ldp_post16_d(inout cb, 26u8, 27u8, SP)
-    emit_ldp_post16_d(inout cb, 24u8, 25u8, SP)
-    emit_ldp_post16_d(inout cb, 22u8, 23u8, SP)
-    emit_ldp_post16_d(inout cb, 20u8, 21u8, SP)
-    emit_ldp_post16_d(inout cb, 18u8, 19u8, SP)
-    emit_ldp_post16_d(inout cb, 16u8, 17u8, SP)
-    emit_ldp_post16_d(inout cb, 6u8, 7u8, SP)
-    emit_ldp_post16_d(inout cb, 4u8, 5u8, SP)
-    emit_ldp_post16_d(inout cb, 2u8, 3u8, SP)
-    emit_ldp_post16_d(inout cb, 0u8, 1u8, SP)
+    emit_ldr_post16_q(inout cb, 28u8, SP)
+    emit_ldp_post32_q(inout cb, 26u8, 27u8, SP)
+    emit_ldp_post32_q(inout cb, 24u8, 25u8, SP)
+    emit_ldp_post32_q(inout cb, 22u8, 23u8, SP)
+    emit_ldp_post32_q(inout cb, 20u8, 21u8, SP)
+    emit_ldp_post32_q(inout cb, 18u8, 19u8, SP)
+    emit_ldp_post32_q(inout cb, 16u8, 17u8, SP)
+    emit_ldp_post32_q(inout cb, 6u8, 7u8, SP)
+    emit_ldp_post32_q(inout cb, 4u8, 5u8, SP)
+    emit_ldp_post32_q(inout cb, 2u8, 3u8, SP)
+    emit_ldp_post32_q(inout cb, 0u8, 1u8, SP)
     emit_ldp_post_gp(inout cb, 14u8, SCR0, SP, 16)
     emit_ldp_post_gp(inout cb, 12u8, 13u8, SP, 16)
     emit_ldp_post_gp(inout cb, 10u8, 11u8, SP, 16)
@@ -1745,6 +2057,33 @@ fn emit_restore_caller_regs_for_push(inout cb: A64CodeBuf) needs Alloc {
     emit_ldp_post_gp(inout cb, 4u8, 5u8, SP, 16)
     emit_ldp_post_gp(inout cb, 2u8, 3u8, SP, 16)
     emit_ldp_post_gp(inout cb, 0u8, 1u8, SP, 16)
+}
+
+// Saves full 128-bit Q8..Q15 registers active in q_callee_mask before calls because AAPCS64 preserves only D8..D15.
+// Uses SCR1 exclusively for frame address math so X0, V0, SCR0, and SCR2 remain intact.
+fn emit_save_q_callee_regs(inout cb: A64CodeBuf, q_callee_mask: u32, base_slot: i32) needs Alloc {
+    if q_callee_mask == 0u32 { return }
+    var off = base_slot
+    for r in 8u8..16u8 {
+        if (q_callee_mask & (1u32 << u32.from(r))) != 0u32 {
+            emit_store_fp_w_off_with(inout cb, r, FP, off, 128u8, SCR1)
+            off = off + 16
+        }
+    }
+}
+
+// Restores full 128-bit Q8..Q15 registers after calls, skipping exclude_reg when the call defines that register.
+fn emit_restore_q_callee_regs(inout cb: A64CodeBuf, q_callee_mask: u32, base_slot: i32, exclude_reg: u8) needs Alloc {
+    if q_callee_mask == 0u32 { return }
+    var off = base_slot
+    for r in 8u8..16u8 {
+        if (q_callee_mask & (1u32 << u32.from(r))) != 0u32 {
+            if r != exclude_reg {
+                emit_load_fp_w_off_with(inout cb, r, FP, off, 128u8, SCR1)
+            }
+            off = off + 16
+        }
+    }
 }
 
 fn a64_stack_buf_elem_size(in tpool: types.TypePool, ty: u32) -> u64 needs Alloc {
@@ -1940,9 +2279,9 @@ fn emit_a64_vec_container_op(
             emit_add_signed_off(inout cb, SCR0, SP, 32)
             emit_copy_const_bytes(inout cb, SCR0, SCR1, esz)
         } else if f.vreg_class[usize.from(s2)] == lir.VCLASS_XMM {
-            let is_f32 = f.vreg_width[usize.from(s2)] == 32u8
-            let vx = load_fp_operand(inout cb, f, s2, is_f32, VSCR0, saved_bytes)
-            emit_store_fp_off(inout cb, vx, SP, 32, is_f32)
+            let w = f.vreg_width[usize.from(s2)]
+            let vx = load_fp_operand_w(inout cb, f, s2, w, VSCR0, saved_bytes)
+            emit_store_fp_w_off(inout cb, vx, SP, 32, w)
         } else {
             let fr = load_gp_operand(inout cb, f, s2, SCR0, saved_bytes)
             emit_store_gp_off(inout cb, fr, SP, 32, 8u32)
@@ -2038,9 +2377,9 @@ fn emit_a64_vec_container_op(
             emit_add_signed_off(inout cb, SCR0, SP, 16)
             emit_copy_const_bytes(inout cb, SCR0, SCR1, esz)
         } else if f.vreg_class[usize.from(s2)] == lir.VCLASS_XMM {
-            let is_f32 = f.vreg_width[usize.from(s2)] == 32u8
-            let vx = load_fp_operand(inout cb, f, s2, is_f32, VSCR0, saved_bytes)
-            emit_store_fp_off(inout cb, vx, SP, 16, is_f32)
+            let w = f.vreg_width[usize.from(s2)]
+            let vx = load_fp_operand_w(inout cb, f, s2, w, VSCR0, saved_bytes)
+            emit_store_fp_w_off(inout cb, vx, SP, 16, w)
         } else {
             let fr = load_gp_operand(inout cb, f, s2, SCR0, saved_bytes)
             emit_store_gp_off(inout cb, fr, SP, 16, 8u32)
@@ -2163,10 +2502,10 @@ fn emit_a64_vec_container_op(
         emit_sp_adjust(inout cb, sub_sz, false)
     } else if dst != lir.INVALID_VREG {
         if f.vreg_class[usize.from(dst)] == lir.VCLASS_XMM {
-            let is_f32 = f.vreg_width[usize.from(dst)] == 32u8
-            emit_load_fp_off(inout cb, V0, SP, 32, is_f32)
+            let w = f.vreg_width[usize.from(dst)]
+            emit_load_fp_w_off(inout cb, V0, SP, 32, w)
             emit_sp_adjust(inout cb, sub_sz, false)
-            store_fp_dst(inout cb, f, dst, is_f32, V0, saved_bytes)
+            store_fp_dst_w(inout cb, f, dst, w, V0, saved_bytes)
         } else {
             let dw = f.vreg_width[usize.from(dst)]
             let dsgn = f.vreg_signed[usize.from(dst)] != 0u8
@@ -4351,12 +4690,568 @@ fn emit_a64_sys_op(
     }
 }
 
+fn simd_swizzle_lane_bytes4(lane: u32) -> u64 {
+    let b = u64.from(lane * 4u32)
+    b | ((b + 1u64) << 8u64) | ((b + 2u64) << 16u64) | ((b + 3u64) << 24u64)
+}
+
+// Emits register-resident ARMv8.0-A NEON instructions for all 13 128-bit LI_SIMD_* opcodes.
+fn emit_lir_a64_simd_inst(
+    inout cb: A64CodeBuf,
+    in f: lir.LirFunc,
+    ci: usize,
+    trap_lbl: u32,
+    inout used_trap: bool,
+    saved_bytes: i32,
+    simd_tmp_slot: i32,
+) needs Alloc {
+    let op = f.inst_op[ci]
+    let dst = f.inst_dst[ci]
+    let s0 = f.inst_src0[ci]
+    let s1 = f.inst_src1[ci]
+    let s2 = f.inst_src2[ci]
+    let imm = f.inst_imm[ci]
+    let aux = f.inst_aux[ci]
+
+    if op == lir.LI_SIMD_SPLAT {
+        let dr = f.vreg_phys[usize.from(dst)]
+        let out_v = if dr != lir.PHYS_NONE { dr } else { VSCR2 }
+        if s0 == lir.INVALID_VREG {
+            emit_neon_movi_zero(inout cb, out_v)
+            store_fp_dst_w(inout cb, f, dst, 128u8, out_v, saved_bytes)
+            return
+        }
+        let ec = aux
+        if ec == lir.SELEM_F32 {
+            let sx = load_fp_operand_w(inout cb, f, s0, 32u8, VSCR0, saved_bytes)
+            emit_neon_dup_elem(inout cb, out_v, sx, 0u32, 4u32)
+        } else if ec == lir.SELEM_F64 {
+            let sx = load_fp_operand_w(inout cb, f, s0, 64u8, VSCR0, saved_bytes)
+            emit_neon_dup_elem(inout cb, out_v, sx, 0u32, 8u32)
+        } else {
+            let sr_r = load_gp_operand(inout cb, f, s0, SCR0, saved_bytes)
+            emit_neon_dup_gp(inout cb, out_v, sr_r, simd_ec_elem_bytes(ec))
+        }
+        store_fp_dst_w(inout cb, f, dst, 128u8, out_v, saved_bytes)
+        return
+    }
+
+    if op == lir.LI_SIMD_CONSTRUCT {
+        let cdi = usize.from(aux)
+        let ec = f.call_callee_fi[cdi]
+        let as_ = usize.from(f.call_arg_start[cdi])
+        let lanes = lir.simd_elem_lanes(ec)
+        if ec == lir.SELEM_F32 {
+            for li in 0u32..4u32 {
+                let lx = load_fp_operand_w(inout cb, f, f.call_arg_vreg_pool[as_ + usize.from(li)], 32u8, VSCR0, saved_bytes)
+                emit_neon_ins_elem(inout cb, VSCR2, lx, li, 0u32, 4u32)
+            }
+        } else if ec == lir.SELEM_F64 {
+            for li in 0u32..2u32 {
+                let lx = load_fp_operand_w(inout cb, f, f.call_arg_vreg_pool[as_ + usize.from(li)], 64u8, VSCR0, saved_bytes)
+                emit_neon_ins_elem(inout cb, VSCR2, lx, li, 0u32, 8u32)
+            }
+        } else {
+            let eb = simd_ec_elem_bytes(ec)
+            for li in 0u32..lanes {
+                let lr = load_gp_operand(inout cb, f, f.call_arg_vreg_pool[as_ + usize.from(li)], SCR0, saved_bytes)
+                emit_neon_ins_gp(inout cb, VSCR2, lr, li, eb)
+            }
+        }
+        store_fp_dst_w(inout cb, f, dst, 128u8, VSCR2, saved_bytes)
+        return
+    }
+
+    if op == lir.LI_SIMD_LANE {
+        let ec = aux
+        let lanes = lir.simd_elem_lanes(ec)
+        if imm >= u64.from(lanes) {
+            cb.has_encode_error = true
+            return
+        }
+        let lane = u32.trunc(imm)
+        let vx = load_fp_operand_w(inout cb, f, s0, 128u8, VSCR0, saved_bytes)
+        let dr = f.vreg_phys[usize.from(dst)]
+        if ec == lir.SELEM_F32 {
+            let out_v = if dr != lir.PHYS_NONE { dr } else { VSCR2 }
+            emit_neon_dup_scalar(inout cb, out_v, vx, lane, 4u32)
+            store_fp_dst_w(inout cb, f, dst, 32u8, out_v, saved_bytes)
+            return
+        }
+        if ec == lir.SELEM_F64 {
+            let out_v = if dr != lir.PHYS_NONE { dr } else { VSCR2 }
+            emit_neon_dup_scalar(inout cb, out_v, vx, lane, 8u32)
+            store_fp_dst_w(inout cb, f, dst, 64u8, out_v, saved_bytes)
+            return
+        }
+        let out_r = if dr != lir.PHYS_NONE { dr } else { SCR2 }
+        let eb = simd_ec_elem_bytes(ec)
+        if simd_ec_is_signed_int(ec) and (eb < 8u32) {
+            emit_neon_smov(inout cb, out_r, vx, lane, eb)
+        } else {
+            emit_neon_umov(inout cb, out_r, vx, lane, eb)
+        }
+        store_gp_dst(inout cb, f, dst, out_r, saved_bytes)
+        return
+    }
+
+    if op == lir.LI_SIMD_EXTRACT_DYN {
+        let ec = aux
+        let lanes = lir.simd_elem_lanes(ec)
+        let vx = load_fp_operand_w(inout cb, f, s0, 128u8, VSCR0, saved_bytes)
+        emit_store_fp_w_off_with(inout cb, vx, FP, simd_tmp_slot, 128u8, SCR1)
+        let ir = load_gp_operand_with(inout cb, f, s1, SCR0, SCR2, saved_bytes)
+        emit_cmp_imm12(inout cb, ir, u16.trunc(lanes), true)
+        emit_bcond(inout cb, COND_CS, trap_lbl)
+        used_trap = true
+        emit_add_signed_off(inout cb, SCR1, FP, simd_tmp_slot)
+        emit_add_reg_lsl(inout cb, SCR1, SCR1, ir, simd_ec_elem_shift(ec))
+        let dr = f.vreg_phys[usize.from(dst)]
+        if (ec == lir.SELEM_F32) or (ec == lir.SELEM_F64) {
+            let fw: u8 = if ec == lir.SELEM_F32 { 32u8 } else { 64u8 }
+            let out_v = if dr != lir.PHYS_NONE { dr } else { VSCR2 }
+            emit_load_fp_w_off_with(inout cb, out_v, SCR1, 0, fw, SCR2)
+            store_fp_dst_w(inout cb, f, dst, fw, out_v, saved_bytes)
+            return
+        }
+        let out_r = if dr != lir.PHYS_NONE { dr } else { SCR2 }
+        emit_load_gp_off_with(inout cb, out_r, SCR1, 0, simd_ec_elem_bytes(ec), simd_ec_is_signed_int(ec), SCR2)
+        store_gp_dst(inout cb, f, dst, out_r, saved_bytes)
+        return
+    }
+
+    if op == lir.LI_SIMD_INSERT {
+        let ec = aux
+        let lanes = lir.simd_elem_lanes(ec)
+        let eb = simd_ec_elem_bytes(ec)
+        let vx = load_fp_operand_w(inout cb, f, s0, 128u8, VSCR0, saved_bytes)
+        if s2 == lir.INVALID_VREG {
+            if imm >= u64.from(lanes) {
+                cb.has_encode_error = true
+                return
+            }
+            let lane = u32.trunc(imm)
+            emit_neon_mov_q(inout cb, VSCR2, vx)
+            if (ec == lir.SELEM_F32) or (ec == lir.SELEM_F64) {
+                let fw: u8 = if ec == lir.SELEM_F32 { 32u8 } else { 64u8 }
+                let sx = load_fp_operand_w(inout cb, f, s1, fw, VSCR1, saved_bytes)
+                emit_neon_ins_elem(inout cb, VSCR2, sx, lane, 0u32, eb)
+            } else {
+                let vr = load_gp_operand(inout cb, f, s1, SCR0, saved_bytes)
+                emit_neon_ins_gp(inout cb, VSCR2, vr, lane, eb)
+            }
+            store_fp_dst_w(inout cb, f, dst, 128u8, VSCR2, saved_bytes)
+            return
+        }
+        emit_store_fp_w_off_with(inout cb, vx, FP, simd_tmp_slot, 128u8, SCR1)
+        let ir = load_gp_operand_with(inout cb, f, s2, SCR0, SCR2, saved_bytes)
+        emit_cmp_imm12(inout cb, ir, u16.trunc(lanes), true)
+        emit_bcond(inout cb, COND_CS, trap_lbl)
+        used_trap = true
+        emit_add_signed_off(inout cb, SCR1, FP, simd_tmp_slot)
+        emit_add_reg_lsl(inout cb, SCR2, SCR1, ir, simd_ec_elem_shift(ec))
+        if (ec == lir.SELEM_F32) or (ec == lir.SELEM_F64) {
+            let fw: u8 = if ec == lir.SELEM_F32 { 32u8 } else { 64u8 }
+            let sx = load_fp_operand_w(inout cb, f, s1, fw, VSCR1, saved_bytes)
+            emit_store_fp_w_off_with(inout cb, sx, SCR2, 0, fw, SCR0)
+        } else {
+            let vr = load_gp_operand_with(inout cb, f, s1, SCR0, SCR1, saved_bytes)
+            emit_store_gp_off_with(inout cb, vr, SCR2, 0, eb, SCR1)
+        }
+        let dr = f.vreg_phys[usize.from(dst)]
+        let out_v = if dr != lir.PHYS_NONE { dr } else { VSCR2 }
+        emit_load_fp_w_off_with(inout cb, out_v, FP, simd_tmp_slot, 128u8, SCR0)
+        store_fp_dst_w(inout cb, f, dst, 128u8, out_v, saved_bytes)
+        return
+    }
+
+    if op == lir.LI_SIMD_SWIZZLE {
+        let ec = aux
+        let mask = u32.trunc(imm)
+        let vx = load_fp_operand_w(inout cb, f, s0, 128u8, VSCR0, saved_bytes)
+        let dr = f.vreg_phys[usize.from(dst)]
+        let out_v = if dr != lir.PHYS_NONE { dr } else { VSCR2 }
+        if (ec == lir.SELEM_F32) or (ec == lir.SELEM_I32) or (ec == lir.SELEM_U32) {
+            let l0 = mask & 3u32
+            let l1 = (mask >> 2u32) & 3u32
+            let l2 = (mask >> 4u32) & 3u32
+            let l3 = (mask >> 6u32) & 3u32
+            if (l0 == 0u32) and (l1 == 1u32) and (l2 == 2u32) and (l3 == 3u32) {
+                emit_neon_mov_q(inout cb, out_v, vx)
+            } else if (l0 == l1) and (l1 == l2) and (l2 == l3) {
+                emit_neon_dup_elem(inout cb, out_v, vx, l0, 4u32)
+            } else {
+                let lo64 = simd_swizzle_lane_bytes4(l0) | (simd_swizzle_lane_bytes4(l1) << 32u64)
+                let hi64 = simd_swizzle_lane_bytes4(l2) | (simd_swizzle_lane_bytes4(l3) << 32u64)
+                emit_mov_imm64(inout cb, SCR0, lo64)
+                emit_neon_ins_gp(inout cb, VSCR1, SCR0, 0u32, 8u32)
+                emit_mov_imm64(inout cb, SCR0, hi64)
+                emit_neon_ins_gp(inout cb, VSCR1, SCR0, 1u32, 8u32)
+                emit_neon_tbl1(inout cb, out_v, vx, VSCR1)
+            }
+        } else {
+            let l0 = mask & 3u32
+            let l1 = (mask >> 2u32) & 3u32
+            if (l0 >= 2u32) or (l1 >= 2u32) {
+                cb.has_encode_error = true
+                return
+            }
+            if (l0 == 0u32) and (l1 == 1u32) {
+                emit_neon_mov_q(inout cb, out_v, vx)
+            } else if (l0 == 0u32) and (l1 == 0u32) {
+                emit_neon_dup_elem(inout cb, out_v, vx, 0u32, 8u32)
+            } else if (l0 == 1u32) and (l1 == 1u32) {
+                emit_neon_dup_elem(inout cb, out_v, vx, 1u32, 8u32)
+            } else {
+                emit_neon_ext(inout cb, out_v, vx, vx, 8u8)
+            }
+        }
+        store_fp_dst_w(inout cb, f, dst, 128u8, out_v, saved_bytes)
+        return
+    }
+
+    if op == lir.LI_SIMD_BINOP {
+        let sub = aux
+        let ec = u32.trunc(imm)
+        let lx = load_fp_operand_w(inout cb, f, s0, 128u8, VSCR0, saved_bytes)
+        let rx = load_fp_operand_w(inout cb, f, s1, 128u8, VSCR1, saved_bytes)
+        let dr = f.vreg_phys[usize.from(dst)]
+        let out_v = if dr != lir.PHYS_NONE { dr } else { VSCR2 }
+        let is_flt = lir.simd_elem_is_float(ec)
+        let is_f64 = ec == lir.SELEM_F64
+        let sb = simd_ec_size_bits(ec)
+        let is_sgn = simd_ec_is_signed_int(ec)
+
+        if sub == lir.SBOP_ADD {
+            if is_flt { emit_neon_fp_bin(inout cb, 0x4E20D400u32, out_v, lx, rx, is_f64) }
+            else { emit_neon_int_bin(inout cb, 0x4E208400u32, out_v, lx, rx, sb) }
+        } else if sub == lir.SBOP_SUB {
+            if is_flt { emit_neon_fp_bin(inout cb, 0x4EA0D400u32, out_v, lx, rx, is_f64) }
+            else { emit_neon_int_bin(inout cb, 0x6E208400u32, out_v, lx, rx, sb) }
+        } else if sub == lir.SBOP_MUL {
+            if is_flt {
+                emit_neon_fp_bin(inout cb, 0x6E20DC00u32, out_v, lx, rx, is_f64)
+            } else if sb <= 2u32 {
+                emit_neon_int_bin(inout cb, 0x4E209C00u32, out_v, lx, rx, sb)
+            } else {
+                emit_neon_umov(inout cb, SCR0, lx, 0u32, 8u32)
+                emit_neon_umov(inout cb, SCR1, rx, 0u32, 8u32)
+                emit_mul_reg(inout cb, SCR0, SCR0, SCR1, true)
+                emit_neon_ins_gp(inout cb, VSCR2, SCR0, 0u32, 8u32)
+                emit_neon_umov(inout cb, SCR0, lx, 1u32, 8u32)
+                emit_neon_umov(inout cb, SCR1, rx, 1u32, 8u32)
+                emit_mul_reg(inout cb, SCR0, SCR0, SCR1, true)
+                emit_neon_ins_gp(inout cb, VSCR2, SCR0, 1u32, 8u32)
+                store_fp_dst_w(inout cb, f, dst, 128u8, VSCR2, saved_bytes)
+                return
+            }
+        } else if sub == lir.SBOP_DIV {
+            emit_neon_fp_bin(inout cb, 0x6E20FC00u32, out_v, lx, rx, is_f64)
+        } else if sub == lir.SBOP_SAT_ADD {
+            emit_neon_int_bin(inout cb, if is_sgn { 0x4E200C00u32 } else { 0x6E200C00u32 }, out_v, lx, rx, sb)
+        } else if sub == lir.SBOP_SAT_SUB {
+            emit_neon_int_bin(inout cb, if is_sgn { 0x4E202C00u32 } else { 0x6E202C00u32 }, out_v, lx, rx, sb)
+        } else if sub == lir.SBOP_AND {
+            emit_neon_bit_bin(inout cb, 0x4E201C00u32, out_v, lx, rx)
+        } else if sub == lir.SBOP_OR {
+            emit_neon_bit_bin(inout cb, 0x4EA01C00u32, out_v, lx, rx)
+        } else if sub == lir.SBOP_XOR {
+            emit_neon_bit_bin(inout cb, 0x6E201C00u32, out_v, lx, rx)
+        } else if (sub == lir.SBOP_MIN) or (sub == lir.SBOP_MAX) {
+            let is_min = sub == lir.SBOP_MIN
+            if is_flt {
+                emit_neon_fp_bin(inout cb, if is_min { 0x4EA0C400u32 } else { 0x4E20C400u32 }, out_v, lx, rx, is_f64)
+            } else if sb <= 2u32 {
+                let base: u32 = if is_sgn {
+                    if is_min { 0x4E206C00u32 } else { 0x4E206400u32 }
+                } else if is_min {
+                    0x6E206C00u32
+                } else {
+                    0x6E206400u32
+                }
+                emit_neon_int_bin(inout cb, base, out_v, lx, rx, sb)
+            } else {
+                // 64-bit integer min/max via CMGT/CMHI + BSL without stack spills.
+                let cmp_base: u32 = if is_sgn { 0x4E203400u32 } else { 0x6E203400u32 }
+                if is_min {
+                    emit_neon_int_bin(inout cb, cmp_base, VSCR2, rx, lx, 3u32)
+                } else {
+                    emit_neon_int_bin(inout cb, cmp_base, VSCR2, lx, rx, 3u32)
+                }
+                emit_neon_bsl(inout cb, VSCR2, lx, rx)
+                store_fp_dst_w(inout cb, f, dst, 128u8, VSCR2, saved_bytes)
+                return
+            }
+        } else {
+            cb.has_encode_error = true
+            return
+        }
+        store_fp_dst_w(inout cb, f, dst, 128u8, out_v, saved_bytes)
+        return
+    }
+
+    if op == lir.LI_SIMD_UNOP {
+        let sub = aux
+        let ec = u32.trunc(imm)
+        let vx = load_fp_operand_w(inout cb, f, s0, 128u8, VSCR0, saved_bytes)
+        let dr = f.vreg_phys[usize.from(dst)]
+        let out_v = if dr != lir.PHYS_NONE { dr } else { VSCR2 }
+        let is_flt = lir.simd_elem_is_float(ec)
+        let is_f64 = ec == lir.SELEM_F64
+        let sb = simd_ec_size_bits(ec)
+        if sub == lir.SUOP_NEG {
+            if is_flt { emit_neon_fp_un(inout cb, 0x6EA0F800u32, out_v, vx, is_f64) }
+            else { emit_neon_int_un(inout cb, 0x6E20B800u32, out_v, vx, sb) }
+        } else if sub == lir.SUOP_ABS {
+            if is_flt { emit_neon_fp_un(inout cb, 0x4EA0F800u32, out_v, vx, is_f64) }
+            else { emit_neon_int_un(inout cb, 0x4E207800u32, out_v, vx, sb) }
+        } else if sub == lir.SUOP_SQRT {
+            emit_neon_fp_un(inout cb, 0x6EA1F800u32, out_v, vx, is_f64)
+        } else if sub == lir.SUOP_BIT_NOT {
+            emit_neon_not(inout cb, out_v, vx)
+        } else {
+            cb.has_encode_error = true
+            return
+        }
+        store_fp_dst_w(inout cb, f, dst, 128u8, out_v, saved_bytes)
+        return
+    }
+
+    if op == lir.LI_SIMD_CMP_EQ {
+        let ec = u32.trunc(imm)
+        let lx = load_fp_operand_w(inout cb, f, s0, 128u8, VSCR0, saved_bytes)
+        let rx = load_fp_operand_w(inout cb, f, s1, 128u8, VSCR1, saved_bytes)
+        if lir.simd_elem_is_float(ec) {
+            emit_neon_fp_bin(inout cb, 0x4E20E400u32, VSCR2, lx, rx, ec == lir.SELEM_F64)
+        } else {
+            emit_neon_int_bin(inout cb, 0x6E208C00u32, VSCR2, lx, rx, 0u32)
+        }
+        emit_neon_across_minmax(inout cb, 0x6E31A800u32, VSCR2, VSCR2, 0u32)
+        emit_neon_umov(inout cb, SCR0, VSCR2, 0u32, 1u32)
+        emit_cmp_imm12(inout cb, SCR0, 0u16, false)
+        let dr = f.vreg_phys[usize.from(dst)]
+        let out_r = if dr != lir.PHYS_NONE { dr } else { SCR2 }
+        emit_cset(inout cb, out_r, if u8.trunc(aux) == lir.CMP_EQ { COND_NE } else { COND_EQ })
+        store_gp_dst(inout cb, f, dst, out_r, saved_bytes)
+        return
+    }
+
+    if op == lir.LI_SIMD_REDUCE {
+        let sub = aux
+        let ec = u32.trunc(imm)
+        let lx = load_fp_operand_w(inout cb, f, s0, 128u8, VSCR0, saved_bytes)
+        let dr = f.vreg_phys[usize.from(dst)]
+        let sb = simd_ec_size_bits(ec)
+        let eb = simd_ec_elem_bytes(ec)
+        let is_sgn = simd_ec_is_signed_int(ec)
+
+        if (sub == lir.SRED_SUM) or (sub == lir.SRED_DOT) {
+            var src_v = lx
+            if sub == lir.SRED_DOT {
+                let rx = load_fp_operand_w(inout cb, f, s1, 128u8, VSCR1, saved_bytes)
+                emit_neon_fp_bin(inout cb, 0x6E20DC00u32, VSCR0, lx, rx, ec == lir.SELEM_F64)
+                src_v = VSCR0
+            }
+            if ec == lir.SELEM_F32 {
+                // Accumulate left-to-right from +0.0f so rounding matches C11 and x86-64.
+                emit_fmov_to_s(inout cb, VSCR2, XZR)
+                for li in 0u32..4u32 {
+                    emit_neon_dup_scalar(inout cb, VSCR1, src_v, li, 4u32)
+                    emit_fp_bin(inout cb, 0x1E202800u32, VSCR2, VSCR2, VSCR1, false)
+                }
+                store_fp_dst_w(inout cb, f, dst, 32u8, VSCR2, saved_bytes)
+                return
+            }
+            if ec == lir.SELEM_F64 {
+                emit_fmov_to_d(inout cb, VSCR2, XZR)
+                for li in 0u32..2u32 {
+                    emit_neon_dup_scalar(inout cb, VSCR1, src_v, li, 8u32)
+                    emit_fp_bin(inout cb, 0x1E202800u32, VSCR2, VSCR2, VSCR1, true)
+                }
+                store_fp_dst_w(inout cb, f, dst, 64u8, VSCR2, saved_bytes)
+                return
+            }
+            let out_r = if dr != lir.PHYS_NONE { dr } else { SCR2 }
+            if sb <= 2u32 {
+                emit_neon_addv(inout cb, VSCR2, src_v, sb, true)
+                if is_sgn {
+                    emit_neon_smov(inout cb, out_r, VSCR2, 0u32, eb)
+                } else {
+                    emit_neon_umov(inout cb, out_r, VSCR2, 0u32, eb)
+                }
+            } else {
+                emit_neon_addp_2d(inout cb, VSCR2, src_v)
+                emit_neon_umov(inout cb, out_r, VSCR2, 0u32, 8u32)
+            }
+            store_gp_dst(inout cb, f, dst, out_r, saved_bytes)
+            return
+        }
+
+        if (sub == lir.SRED_MIN) or (sub == lir.SRED_MAX) {
+            let is_min = sub == lir.SRED_MIN
+            if (ec == lir.SELEM_F32) or (ec == lir.SELEM_F64) {
+                let is_f64 = ec == lir.SELEM_F64
+                let fw: u8 = if is_f64 { 64u8 } else { 32u8 }
+                let out_v = if dr != lir.PHYS_NONE { dr } else { VSCR2 }
+                emit_neon_fp_minmax_reduce(inout cb, out_v, lx, is_f64, is_min)
+                store_fp_dst_w(inout cb, f, dst, fw, out_v, saved_bytes)
+                return
+            }
+            let out_r = if dr != lir.PHYS_NONE { dr } else { SCR2 }
+            if sb <= 2u32 {
+                let base: u32 = if is_sgn {
+                    if is_min { 0x4E31A800u32 } else { 0x4E30A800u32 }
+                } else if is_min {
+                    0x6E31A800u32
+                } else {
+                    0x6E30A800u32
+                }
+                emit_neon_across_minmax(inout cb, base, VSCR2, lx, sb)
+                if is_sgn {
+                    emit_neon_smov(inout cb, out_r, VSCR2, 0u32, eb)
+                } else {
+                    emit_neon_umov(inout cb, out_r, VSCR2, 0u32, eb)
+                }
+            } else {
+                emit_neon_umov(inout cb, SCR0, lx, 0u32, 8u32)
+                emit_neon_umov(inout cb, SCR1, lx, 1u32, 8u32)
+                emit_cmp_reg(inout cb, SCR0, SCR1, true)
+                let cond: u8 = if is_sgn {
+                    if is_min { COND_LT } else { COND_GT }
+                } else if is_min {
+                    COND_CC
+                } else {
+                    COND_HI
+                }
+                emit_csel(inout cb, out_r, SCR0, SCR1, cond, true)
+            }
+            store_gp_dst(inout cb, f, dst, out_r, saved_bytes)
+            return
+        }
+
+        if sub == lir.SRED_BITMASK {
+            let out_r = if dr != lir.PHYS_NONE { dr } else { SCR2 }
+            if sb == 3u32 {
+                emit_neon_umov(inout cb, SCR0, lx, 0u32, 8u32)
+                emit_neon_umov(inout cb, SCR1, lx, 1u32, 8u32)
+                emit_lsr_imm63(inout cb, SCR0, SCR0)
+                emit_lsr_imm63(inout cb, SCR1, SCR1)
+                emit_orr_reg_lsl(inout cb, out_r, SCR0, SCR1, 1u8)
+            } else if sb == 2u32 {
+                emit_neon_int_un(inout cb, 0x4E20A800u32, VSCR2, lx, 2u32)
+                emit_mov_imm64(inout cb, SCR0, 0x00000002_00000001u64)
+                emit_neon_ins_gp(inout cb, VSCR1, SCR0, 0u32, 8u32)
+                emit_mov_imm64(inout cb, SCR0, 0x00000008_00000004u64)
+                emit_neon_ins_gp(inout cb, VSCR1, SCR0, 1u32, 8u32)
+                emit_neon_bit_bin(inout cb, 0x4E201C00u32, VSCR2, VSCR2, VSCR1)
+                emit_neon_addv(inout cb, VSCR2, VSCR2, 2u32, true)
+                emit_neon_umov(inout cb, out_r, VSCR2, 0u32, 4u32)
+            } else if sb == 1u32 {
+                emit_neon_int_un(inout cb, 0x4E20A800u32, VSCR2, lx, 1u32)
+                emit_mov_imm64(inout cb, SCR0, 0x0008_0004_0002_0001u64)
+                emit_neon_ins_gp(inout cb, VSCR1, SCR0, 0u32, 8u32)
+                emit_mov_imm64(inout cb, SCR0, 0x0080_0040_0020_0010u64)
+                emit_neon_ins_gp(inout cb, VSCR1, SCR0, 1u32, 8u32)
+                emit_neon_bit_bin(inout cb, 0x4E201C00u32, VSCR2, VSCR2, VSCR1)
+                emit_neon_addv(inout cb, VSCR2, VSCR2, 1u32, true)
+                emit_neon_umov(inout cb, out_r, VSCR2, 0u32, 2u32)
+            } else {
+                emit_neon_int_un(inout cb, 0x4E20A800u32, VSCR2, lx, 0u32)
+                emit_mov_imm64(inout cb, SCR0, 0x8040_2010_0804_0201u64)
+                emit_neon_dup_gp(inout cb, VSCR1, SCR0, 8u32)
+                emit_neon_bit_bin(inout cb, 0x4E201C00u32, VSCR2, VSCR2, VSCR1)
+                emit_neon_addv(inout cb, VSCR1, VSCR2, 0u32, false)
+                emit_neon_ext(inout cb, VSCR2, VSCR2, VSCR2, 8u8)
+                emit_neon_addv(inout cb, VSCR2, VSCR2, 0u32, false)
+                emit_neon_umov(inout cb, SCR0, VSCR1, 0u32, 1u32)
+                emit_neon_umov(inout cb, SCR1, VSCR2, 0u32, 1u32)
+                emit_orr_reg_lsl(inout cb, out_r, SCR0, SCR1, 8u8)
+            }
+            store_gp_dst(inout cb, f, dst, out_r, saved_bytes)
+            return
+        }
+
+        if sub == lir.SRED_ANY {
+            let out_r = if dr != lir.PHYS_NONE { dr } else { SCR2 }
+            emit_neon_across_minmax(inout cb, 0x6E30A800u32, VSCR2, lx, 0u32)
+            emit_neon_umov(inout cb, SCR0, VSCR2, 0u32, 1u32)
+            emit_cmp_imm12(inout cb, SCR0, 0u16, false)
+            emit_cset(inout cb, out_r, COND_NE)
+            store_gp_dst(inout cb, f, dst, out_r, saved_bytes)
+            return
+        }
+
+        if sub == lir.SRED_ALL {
+            let out_r = if dr != lir.PHYS_NONE { dr } else { SCR2 }
+            emit_neon_int_bin(inout cb, 0x4E208C00u32, VSCR2, lx, lx, sb)
+            emit_neon_across_minmax(inout cb, 0x6E31A800u32, VSCR2, VSCR2, 0u32)
+            emit_neon_umov(inout cb, SCR0, VSCR2, 0u32, 1u32)
+            emit_cmp_imm12(inout cb, SCR0, 0u16, false)
+            emit_cset(inout cb, out_r, COND_NE)
+            store_gp_dst(inout cb, f, dst, out_r, saved_bytes)
+            return
+        }
+
+        cb.has_encode_error = true
+        return
+    }
+
+    if op == lir.LI_SIMD_SELECT {
+        let mec = u32.trunc(imm)
+        let sb = simd_ec_size_bits(mec)
+        let mv = load_fp_operand_w(inout cb, f, s0, 128u8, VSCR2, saved_bytes)
+        emit_neon_int_bin(inout cb, 0x4E208C00u32, VSCR2, mv, mv, sb)
+        let av = load_fp_operand_w(inout cb, f, s1, 128u8, VSCR0, saved_bytes)
+        let bv = load_fp_operand_w(inout cb, f, s2, 128u8, VSCR1, saved_bytes)
+        emit_neon_bsl(inout cb, VSCR2, av, bv)
+        store_fp_dst_w(inout cb, f, dst, 128u8, VSCR2, saved_bytes)
+        return
+    }
+
+    if op == lir.LI_SIMD_FMA {
+        let is_f64 = u32.trunc(imm) == lir.SELEM_F64
+        let ax = load_fp_operand_w(inout cb, f, s0, 128u8, VSCR0, saved_bytes)
+        let bx = load_fp_operand_w(inout cb, f, s1, 128u8, VSCR1, saved_bytes)
+        let cx = load_fp_operand_w(inout cb, f, s2, 128u8, VSCR2, saved_bytes)
+        let dr = f.vreg_phys[usize.from(dst)]
+        let out_v = if (dr != lir.PHYS_NONE) and (dr != ax) and (dr != bx) { dr } else { VSCR2 }
+        if out_v != cx {
+            emit_neon_mov_q(inout cb, out_v, cx)
+        }
+        emit_neon_fp_bin(inout cb, 0x4E20CC00u32, out_v, ax, bx, is_f64)
+        store_fp_dst_w(inout cb, f, dst, 128u8, out_v, saved_bytes)
+        return
+    }
+
+    if op == lir.LI_SIMD_ROUND {
+        let is_f64 = u32.trunc(imm) == lir.SELEM_F64
+        let vx = load_fp_operand_w(inout cb, f, s0, 128u8, VSCR0, saved_bytes)
+        let dr = f.vreg_phys[usize.from(dst)]
+        let out_v = if dr != lir.PHYS_NONE { dr } else { VSCR2 }
+        let base: u32 = if aux == lir.FRND_TRUNC {
+            0x4EA19800u32
+        } else if aux == lir.FRND_FLOOR {
+            0x4E219800u32
+        } else if aux == lir.FRND_CEIL {
+            0x4EA18800u32
+        } else {
+            0x6E218800u32
+        }
+        emit_neon_fp_un(inout cb, base, out_v, vx, is_f64)
+        store_fp_dst_w(inout cb, f, dst, 128u8, out_v, saved_bytes)
+        return
+    }
+
+    cb.has_encode_error = true
+}
+
 // Restores callee-saved FP/GP registers, FP, LR, and SP without touching argument/return registers X0..X8 or V0..V7.
 fn emit_a64_epilogue_restore(
     inout cb: A64CodeBuf,
     in saved_gp: Vec[u8],
     in saved_fp: Vec[u8],
     saved_bytes_u32: u32,
+    save_fp_as_q: bool,
 ) needs Alloc {
     let n_sgp = Vec.len(saved_gp)
     let n_sfp = Vec.len(saved_fp)
@@ -4369,12 +5264,20 @@ fn emit_a64_epilogue_restore(
         var rfi = n_sfp
         if (rfi & 1usize) != 0usize {
             rfi = rfi - 1usize
-            emit_ldr_post16_d(inout cb, saved_fp[rfi], SP)
+            if save_fp_as_q {
+                emit_ldr_post16_q(inout cb, saved_fp[rfi], SP)
+            } else {
+                emit_ldr_post16_d(inout cb, saved_fp[rfi], SP)
+            }
         }
         loop {
             if rfi == 0usize { break }
             rfi = rfi - 2usize
-            emit_ldp_post16_d(inout cb, saved_fp[rfi], saved_fp[rfi + 1usize], SP)
+            if save_fp_as_q {
+                emit_ldp_post32_q(inout cb, saved_fp[rfi], saved_fp[rfi + 1usize], SP)
+            } else {
+                emit_ldp_post16_d(inout cb, saved_fp[rfi], saved_fp[rfi + 1usize], SP)
+            }
         }
     }
     if n_sgp > 0usize {
@@ -4411,6 +5314,10 @@ fn emit_lir_inst(
     in saved_gp: Vec[u8],
     in saved_fp: Vec[u8],
     saved_bytes_u32: u32,
+    save_fp_as_q: bool,
+    q_callee_mask: u32,
+    q_call_save_base_slot: i32,
+    simd_tmp_slot: i32,
     ci: usize,
     next_blk: u32,
     in blk_labels: Vec[u32],
@@ -4434,6 +5341,10 @@ fn emit_lir_inst(
 
     // Function entry and call sites handle parameters and secondary call outputs.
     if (op == lir.LI_PARAM_GP) or (op == lir.LI_PARAM_XMM) or (op == lir.LI_CALL_RET2) or (op == lir.LI_CALL_RET3) {
+        return
+    }
+    if (op >= lir.LI_SIMD_SPLAT) and (op <= lir.LI_SIMD_ROUND) {
+        emit_lir_a64_simd_inst(inout cb, f, ci, trap_lbl, inout used_trap, saved_bytes, simd_tmp_slot)
         return
     }
 
@@ -4469,9 +5380,9 @@ fn emit_lir_inst(
     if op == lir.LI_COPY {
         if dst == lir.INVALID_VREG { return }
         if f.vreg_class[usize.from(dst)] == lir.VCLASS_XMM {
-            let is_f32 = f.vreg_width[usize.from(dst)] == 32u8
-            let sx = load_fp_operand(inout cb, f, s0, is_f32, VSCR0, saved_bytes)
-            store_fp_dst(inout cb, f, dst, is_f32, sx, saved_bytes)
+            let w = f.vreg_width[usize.from(dst)]
+            let sx = load_fp_operand_w(inout cb, f, s0, w, VSCR0, saved_bytes)
+            store_fp_dst_w(inout cb, f, dst, w, sx, saved_bytes)
         } else {
             let sr_r = load_gp_operand(inout cb, f, s0, SCR0, saved_bytes)
             store_gp_dst(inout cb, f, dst, sr_r, saved_bytes)
@@ -5076,18 +5987,28 @@ fn emit_lir_inst(
         return
     }
 
-    // Conditional select (GP or FP). Set NZCV before loading arms because operand loads preserve flags.
+    // Conditional select (GP, scalar FP, or 128-bit SIMD). Set NZCV before loading arms because operand loads preserve flags.
     if op == lir.LI_SELECT {
         let cr = load_gp_operand(inout cb, f, s0, SCR0, saved_bytes)
         emit_cmp_imm12(inout cb, cr, 0u16, false)
         if f.vreg_class[usize.from(dst)] == lir.VCLASS_XMM {
-            let is_f32 = f.vreg_width[usize.from(dst)] == 32u8
-            let tx = load_fp_operand(inout cb, f, s1, is_f32, VSCR0, saved_bytes)
-            let fx = load_fp_operand(inout cb, f, s2, is_f32, VSCR1, saved_bytes)
-            let dr = f.vreg_phys[usize.from(dst)]
-            let out_v = if dr != lir.PHYS_NONE { dr } else { VSCR2 }
-            emit_fcsel(inout cb, out_v, tx, fx, COND_NE, !is_f32)
-            store_fp_dst(inout cb, f, dst, is_f32, out_v, saved_bytes)
+            let w = f.vreg_width[usize.from(dst)]
+            if w == 128u8 {
+                emit_csetm(inout cb, SCR0, COND_NE)
+                emit_neon_dup_gp(inout cb, VSCR2, SCR0, 8u32)
+                let tx = load_fp_operand_w(inout cb, f, s1, 128u8, VSCR0, saved_bytes)
+                let fx = load_fp_operand_w(inout cb, f, s2, 128u8, VSCR1, saved_bytes)
+                emit_neon_bsl(inout cb, VSCR2, tx, fx)
+                store_fp_dst_w(inout cb, f, dst, 128u8, VSCR2, saved_bytes)
+            } else {
+                let is_f32 = w == 32u8
+                let tx = load_fp_operand(inout cb, f, s1, is_f32, VSCR0, saved_bytes)
+                let fx = load_fp_operand(inout cb, f, s2, is_f32, VSCR1, saved_bytes)
+                let dr = f.vreg_phys[usize.from(dst)]
+                let out_v = if dr != lir.PHYS_NONE { dr } else { VSCR2 }
+                emit_fcsel(inout cb, out_v, tx, fx, COND_NE, !is_f32)
+                store_fp_dst(inout cb, f, dst, is_f32, out_v, saved_bytes)
+            }
         } else {
             let tr = load_gp_operand_with(inout cb, f, s1, SCR0, SCR2, saved_bytes)
             let fr = load_gp_operand_with(inout cb, f, s2, SCR1, SCR2, saved_bytes)
@@ -5242,11 +6163,11 @@ fn emit_lir_inst(
         let off = bitcast.[i32](u32.trunc(imm))
         let ew = aux & 0xFFu32
         if f.vreg_class[usize.from(dst)] == lir.VCLASS_XMM {
-            let is_f32 = ew == 4u32
+            let fw: u8 = if ew == 16u32 { 128u8 } else if ew == 4u32 { 32u8 } else { 64u8 }
             let dr = f.vreg_phys[usize.from(dst)]
             let out_v = if dr != lir.PHYS_NONE { dr } else { VSCR0 }
-            emit_load_fp_off(inout cb, out_v, base_r, off, is_f32)
-            store_fp_dst(inout cb, f, dst, is_f32, out_v, saved_bytes)
+            emit_load_fp_w_off(inout cb, out_v, base_r, off, fw)
+            store_fp_dst_w(inout cb, f, dst, fw, out_v, saved_bytes)
         } else {
             let sgn = (flags & lir.IFLAG_SIGNED) != 0u8
             let dr = f.vreg_phys[usize.from(dst)]
@@ -5261,9 +6182,9 @@ fn emit_lir_inst(
         let off = bitcast.[i32](u32.trunc(imm))
         let ew = aux & 0xFFu32
         if f.vreg_class[usize.from(s1)] == lir.VCLASS_XMM {
-            let is_f32 = ew == 4u32
-            let vx = load_fp_operand(inout cb, f, s1, is_f32, VSCR0, saved_bytes)
-            emit_store_fp_off(inout cb, vx, base_r, off, is_f32)
+            let fw: u8 = if ew == 16u32 { 128u8 } else if ew == 4u32 { 32u8 } else { 64u8 }
+            let vx = load_fp_operand_w(inout cb, f, s1, fw, VSCR0, saved_bytes)
+            emit_store_fp_w_off(inout cb, vx, base_r, off, fw)
         } else {
             let vr = load_gp_operand(inout cb, f, s1, SCR1, saved_bytes)
             emit_store_gp_off(inout cb, vr, base_r, off, ew)
@@ -5273,19 +6194,19 @@ fn emit_lir_inst(
     if (op == lir.LI_LOAD_SIB) or (op == lir.LI_STORE_SIB) or (op == lir.LI_LEA_SIB) {
         let scale = aux & 0xFFu32
         let elem_bytes = (aux >> 8u32) & 0xFFu32
-        let sh: u8 = if scale == 8u32 { 3u8 } else if scale == 4u32 { 2u8 } else if scale == 2u32 { 1u8 } else { 0u8 }
+        let sh: u8 = if scale == 16u32 { 4u8 } else if scale == 8u32 { 3u8 } else if scale == 4u32 { 2u8 } else if scale == 2u32 { 1u8 } else { 0u8 }
         let disp = bitcast.[i32](u32.trunc(imm))
         // For FP LI_STORE_SIB, load the stored value first so base/idx and SCR2 address math cannot collide with it.
         if (op == lir.LI_STORE_SIB) and (f.vreg_class[usize.from(s2)] == lir.VCLASS_XMM) {
-            let is_f32 = elem_bytes == 4u32
-            let vx = load_fp_operand(inout cb, f, s2, is_f32, VSCR0, saved_bytes)
+            let fw: u8 = if elem_bytes == 16u32 { 128u8 } else if elem_bytes == 4u32 { 32u8 } else { 64u8 }
+            let vx = load_fp_operand_w(inout cb, f, s2, fw, VSCR0, saved_bytes)
             let base_r = load_gp_operand(inout cb, f, s0, SCR0, saved_bytes)
             let idx_r = load_gp_operand(inout cb, f, s1, SCR1, saved_bytes)
             emit_add_reg_lsl(inout cb, SCR2, base_r, idx_r, sh)
             if disp != 0 {
                 emit_add_signed_off(inout cb, SCR2, SCR2, disp)
             }
-            emit_store_fp_off_with(inout cb, vx, SCR2, 0, is_f32, SCR0)
+            emit_store_fp_w_off_with(inout cb, vx, SCR2, 0, fw, SCR0)
             return
         }
         let base_r = load_gp_operand(inout cb, f, s0, SCR0, saved_bytes)
@@ -5303,11 +6224,11 @@ fn emit_lir_inst(
         emit_add_reg_lsl(inout cb, SCR2, base_r, idx_r, sh)
         if op == lir.LI_LOAD_SIB {
             if f.vreg_class[usize.from(dst)] == lir.VCLASS_XMM {
-                let is_f32 = elem_bytes == 4u32
+                let fw: u8 = if elem_bytes == 16u32 { 128u8 } else if elem_bytes == 4u32 { 32u8 } else { 64u8 }
                 let dr = f.vreg_phys[usize.from(dst)]
                 let out_v = if dr != lir.PHYS_NONE { dr } else { VSCR0 }
-                emit_load_fp_off(inout cb, out_v, SCR2, disp, is_f32)
-                store_fp_dst(inout cb, f, dst, is_f32, out_v, saved_bytes)
+                emit_load_fp_w_off(inout cb, out_v, SCR2, disp, fw)
+                store_fp_dst_w(inout cb, f, dst, fw, out_v, saved_bytes)
             } else {
                 let sgn = (flags & lir.IFLAG_SIGNED) != 0u8
                 let dr = f.vreg_phys[usize.from(dst)]
@@ -5326,6 +6247,25 @@ fn emit_lir_inst(
         return
     }
     if op == lir.LI_BOUNDS_CHECK {
+        if imm != 0u64 {
+            // Check len >= win and idx <= len - win without mutating len to prevent wraparound.
+            let idx_r = load_gp_operand_with(inout cb, f, s0, SCR0, SCR2, saved_bytes)
+            let len_r = load_gp_operand_with(inout cb, f, s1, SCR1, SCR2, saved_bytes)
+            if imm <= 4095u64 {
+                emit_cmp_imm12(inout cb, len_r, u16.trunc(imm), true)
+                emit_bcond(inout cb, COND_CC, trap_lbl)
+                emit_sub_imm12(inout cb, SCR2, len_r, u16.trunc(imm), true)
+            } else {
+                emit_mov_imm64(inout cb, SCR2, imm)
+                emit_cmp_reg(inout cb, len_r, SCR2, true)
+                emit_bcond(inout cb, COND_CC, trap_lbl)
+                emit_sub_reg(inout cb, SCR2, len_r, SCR2, true)
+            }
+            emit_cmp_reg(inout cb, idx_r, SCR2, true)
+            emit_bcond(inout cb, COND_HI, trap_lbl)
+            used_trap = true
+            return
+        }
         let idx_r = load_gp_operand(inout cb, f, s0, SCR0, saved_bytes)
         let (len_is_c, len_cval) = try_const_i_vreg(f, s1)
         if len_is_c and (len_cval <= 4095u64) {
@@ -5412,6 +6352,8 @@ fn emit_lir_inst(
             emit_add_reg_lsl(inout cb, SCR2, SCR2, SCR1, 2u8)
         } else if esz == 8u32 {
             emit_add_reg_lsl(inout cb, SCR2, SCR2, SCR1, 3u8)
+        } else if esz == 16u32 {
+            emit_add_reg_lsl(inout cb, SCR2, SCR2, SCR1, 4u8)
         } else {
             emit_mov_imm64(inout cb, SCR0, u64.from(esz))
             emit_mul_reg(inout cb, SCR1, SCR1, SCR0, true)
@@ -5423,6 +6365,7 @@ fn emit_lir_inst(
         bind_label(inout cb, grow_lbl)
         emit_save_caller_regs_for_push(inout cb)
         emit_mov_reg(inout cb, X0, SCR0, true)
+        emit_save_q_callee_regs(inout cb, q_callee_mask, q_call_save_base_slot)
         emit_mov_imm64(inout cb, X1, u64.from(esz))
         if has_sbuf {
             let boff = f.stack_alloc_offsets[usize.from(u32.trunc(imm))] - saved_bytes
@@ -5434,14 +6377,15 @@ fn emit_lir_inst(
             emit_bl(inout cb, rt_state.rt.vec_push_slot)
         }
         emit_mov_reg(inout cb, SCR2, X0, true)
+        emit_restore_q_callee_regs(inout cb, q_callee_mask, q_call_save_base_slot, lir.PHYS_NONE)
         emit_restore_caller_regs_for_push(inout cb)
 
         // Shared store path with SCR2 holding the element slot pointer and s1 using SCR0/SCR1 only.
         bind_label(inout cb, store_lbl)
         if is_fp {
-            let is_f32 = esz == 4u32
-            let vx = load_fp_operand(inout cb, f, s1, is_f32, VSCR0, saved_bytes)
-            emit_store_fp_off_with(inout cb, vx, SCR2, 0, is_f32, SCR0)
+            let fw: u8 = if esz == 16u32 { 128u8 } else if esz == 4u32 { 32u8 } else { 64u8 }
+            let vx = load_fp_operand_w(inout cb, f, s1, fw, VSCR0, saved_bytes)
+            emit_store_fp_w_off_with(inout cb, vx, SCR2, 0, fw, SCR0)
         } else {
             let vr = load_gp_operand_with(inout cb, f, s1, SCR0, SCR1, saved_bytes)
             emit_store_gp_off_with(inout cb, vr, SCR2, 0, esz, SCR1)
@@ -5696,9 +6640,10 @@ fn emit_lir_inst(
             emit_add_signed_off(inout cb, SCR0, SP, 16)
             emit_copy_const_bytes(inout cb, SCR0, SCR1, esz)
         } else if (aux >> 16u32) != 0u32 {
-            let is_f32 = (aux & 0xFFFFu32) == 4u32
-            let vx = load_fp_operand(inout cb, f, s1, is_f32, VSCR0, saved_bytes)
-            emit_store_fp_off(inout cb, vx, SP, 16, is_f32)
+            let esz_x = aux & 0xFFFFu32
+            let fw: u8 = if esz_x == 16u32 { 128u8 } else if esz_x == 4u32 { 32u8 } else { 64u8 }
+            let vx = load_fp_operand_w(inout cb, f, s1, fw, VSCR0, saved_bytes)
+            emit_store_fp_w_off(inout cb, vx, SP, 16, fw)
         } else {
             let sv = load_gp_operand(inout cb, f, s1, SCR0, saved_bytes)
             emit_store_gp_off(inout cb, sv, SP, 16, 8u32)
@@ -5896,16 +6841,17 @@ fn emit_lir_inst(
             let kind = f.call_arg_kind_pool[as_ + ai]
             let av = f.call_arg_vreg_pool[as_ + ai]
             let (sk, sr_r, ss, simm) = vreg_to_src_loc(f, av, saved_bytes)
-            if (kind == lir.CARG_F32) or (kind == lir.CARG_F64) {
+            if (kind == lir.CARG_F32) or (kind == lir.CARG_F64) or (kind == lir.CARG_SIMD128) {
                 if fp_idx >= 8usize {
                     cb.has_encode_error = true
                     return
                 }
+                let fw: u8 = if kind == lir.CARG_SIMD128 { 128u8 } else if kind == lir.CARG_F32 { 32u8 } else { 64u8 }
                 Vec.push(
                     inout reg_moves,
                     GenMove.{
                         is_fp: true,
-                        is_f32: kind == lir.CARG_F32,
+                        fp_width: fw,
                         dst_kind: LOC_REG,
                         dst_reg: u8.trunc(fp_idx),
                         dst_slot: 0,
@@ -5925,7 +6871,7 @@ fn emit_lir_inst(
                     inout reg_moves,
                     GenMove.{
                         is_fp: false,
-                        is_f32: false,
+                        fp_width: 0u8,
                         dst_kind: LOC_REG,
                         dst_reg: u8.trunc(gp_idx),
                         dst_slot: 0,
@@ -5947,10 +6893,10 @@ fn emit_lir_inst(
         if is_entry_main and is_unit_ret and (callee_fi != usize.from(f.fn_idx)) {
             emit_bl(inout cb, fn_labels[callee_fi])
             emit_movz(inout cb, X0, 0u16, 0u8, true)
-            emit_a64_epilogue_restore(inout cb, saved_gp, saved_fp, saved_bytes_u32)
+            emit_a64_epilogue_restore(inout cb, saved_gp, saved_fp, saved_bytes_u32, save_fp_as_q)
             emit_ret(inout cb)
         } else {
-            emit_a64_epilogue_restore(inout cb, saved_gp, saved_fp, saved_bytes_u32)
+            emit_a64_epilogue_restore(inout cb, saved_gp, saved_fp, saved_bytes_u32, save_fp_as_q)
             emit_b(inout cb, fn_labels[callee_fi])
         }
         return
@@ -5986,7 +6932,7 @@ fn emit_lir_inst(
                     inout reg_moves,
                     GenMove.{
                         is_fp: false,
-                        is_f32: false,
+                        fp_width: 0u8,
                         dst_kind: LOC_REG,
                         dst_reg: X8,
                         dst_slot: 0,
@@ -6020,15 +6966,15 @@ fn emit_lir_inst(
                 ai = ai + 2usize
                 continue
             }
-            if (kind == lir.CARG_F32) or (kind == lir.CARG_F64) {
-                let is_f32 = kind == lir.CARG_F32
+            if (kind == lir.CARG_F32) or (kind == lir.CARG_F64) or (kind == lir.CARG_SIMD128) {
+                let fw: u8 = if kind == lir.CARG_SIMD128 { 128u8 } else if kind == lir.CARG_F32 { 32u8 } else { 64u8 }
                 if fp_idx < 8usize {
                     let (sk, sr_r, ss, simm) = vreg_to_src_loc(f, av, saved_bytes)
                     Vec.push(
                         inout reg_moves,
                         GenMove.{
                             is_fp: true,
-                            is_f32: is_f32,
+                            fp_width: fw,
                             dst_kind: LOC_REG,
                             dst_reg: u8.trunc(fp_idx),
                             dst_slot: 0,
@@ -6051,7 +6997,7 @@ fn emit_lir_inst(
                         inout reg_moves,
                         GenMove.{
                             is_fp: false,
-                            is_f32: false,
+                            fp_width: 0u8,
                             dst_kind: LOC_REG,
                             dst_reg: u8.trunc(gp_idx),
                             dst_slot: 0,
@@ -6071,17 +7017,31 @@ fn emit_lir_inst(
             ai = ai + 1usize
         }
 
-        var stk_count: u32 = 0u32
+        var stk_bytes: u32 = 0u32
         for si in 0usize..Vec.len(stk_kinds) {
-            if stk_kinds[si] != 99u8 { stk_count = stk_count + 1u32 }
+            let sk = stk_kinds[si]
+            if sk == 99u8 { continue }
+            if sk == lir.CARG_SIMD128 {
+                stk_bytes = align_up_u32(stk_bytes, 16u32) + 16u32
+            } else {
+                stk_bytes = stk_bytes + 8u32
+            }
         }
-        let aligned_stk = align_up_u32(stk_count * 8u32, 16u32)
+        let aligned_stk = align_up_u32(stk_bytes, 16u32)
         if aligned_stk > 0u32 {
             emit_sp_adjust(inout cb, aligned_stk, true)
-            var cur_off: i32 = 0
+            var cur_off_u: u32 = 0u32
             for si in 0usize..Vec.len(stk_kinds) {
                 let sk = stk_kinds[si]
                 if sk == 99u8 { continue }
+                if sk == lir.CARG_SIMD128 {
+                    cur_off_u = align_up_u32(cur_off_u, 16u32)
+                    let vx = load_fp_operand_w(inout cb, f, stk_vregs[si], 128u8, VSCR0, saved_bytes)
+                    emit_store_fp_w_off(inout cb, vx, SP, i32.trunc(cur_off_u), 128u8)
+                    cur_off_u = cur_off_u + 16u32
+                    continue
+                }
+                let cur_off = i32.trunc(cur_off_u)
                 if sk == lir.CARG_SLICE_PTR {
                     emit_add_signed_off(inout cb, SCR0, FP, stk_slice_slots[si])
                     emit_store_gp_off(inout cb, SCR0, SP, cur_off, 8u32)
@@ -6095,7 +7055,7 @@ fn emit_lir_inst(
                     let gv = load_gp_operand(inout cb, f, stk_vregs[si], SCR0, saved_bytes)
                     emit_store_gp_off(inout cb, gv, SP, cur_off, 8u32)
                 }
-                cur_off = cur_off + 8
+                cur_off_u = cur_off_u + 8u32
             }
         }
 
@@ -6115,7 +7075,7 @@ fn emit_lir_inst(
 
         if dst != lir.INVALID_VREG {
             if f.vreg_class[usize.from(dst)] == lir.VCLASS_XMM {
-                store_fp_dst(inout cb, f, dst, f.vreg_width[usize.from(dst)] == 32u8, V0, saved_bytes)
+                store_fp_dst_w(inout cb, f, dst, f.vreg_width[usize.from(dst)], V0, saved_bytes)
             } else {
                 store_gp_dst(inout cb, f, dst, X0, saved_bytes)
             }
@@ -6264,9 +7224,15 @@ fn emit_lir_inst(
         }
         if s0 != lir.INVALID_VREG {
             if f.vreg_class[usize.from(s0)] == lir.VCLASS_XMM {
-                let is_f32 = f.vreg_width[usize.from(s0)] == 32u8
-                let sx = load_fp_operand(inout cb, f, s0, is_f32, V0, saved_bytes)
-                if sx != V0 { emit_fmov_reg(inout cb, V0, sx, !is_f32) }
+                let w = f.vreg_width[usize.from(s0)]
+                let sx = load_fp_operand_w(inout cb, f, s0, w, V0, saved_bytes)
+                if sx != V0 {
+                    if w == 128u8 {
+                        emit_neon_mov_q(inout cb, V0, sx)
+                    } else {
+                        emit_fmov_reg(inout cb, V0, sx, w != 32u8)
+                    }
+                }
             } else {
                 let sr_r = load_gp_operand(inout cb, f, s0, X0, saved_bytes)
                 if sr_r != X0 { emit_mov_reg(inout cb, X0, sr_r, true) }
@@ -6310,7 +7276,7 @@ pub fn emit_lir_function(
     let rpo_len = Vec.len(f.rpo_order)
     let nb = lir.block_count(f)
 
-    // 1. Collect used AAPCS64 callee-saved GP (X19..X28) and FP (D8..D15) registers.
+    // 1. Collect used AAPCS64 callee-saved GP (X19..X28) and FP (D8..D15 or Q8..Q15) registers.
     var saved_gp = Vec.[u8].with_capacity(10usize)
     for r in 19u8..29u8 {
         if (f.used_callee_gp_mask & (1u32 << u32.from(r))) != 0u32 {
@@ -6323,18 +7289,35 @@ pub fn emit_lir_function(
             Vec.push(inout saved_fp, r)
         }
     }
+    // Track any 128-bit SIMD vregs allocated to V8..V15 so their upper 64 bits survive AAPCS64 calls.
+    var q_callee_mask: u32 = 0u32
+    for vi in 0usize..Vec.len(f.vreg_phys) {
+        if (f.vreg_class[vi] == lir.VCLASS_XMM) and (f.vreg_width[vi] == 128u8) {
+            let pr = f.vreg_phys[vi]
+            if (pr >= 8u8) and (pr <= 15u8) {
+                q_callee_mask = q_callee_mask | (1u32 << u32.from(pr))
+            }
+        }
+    }
+    let save_fp_as_q = q_callee_mask != 0u32
     let n_sgp = Vec.len(saved_gp)
     let n_sfp = Vec.len(saved_fp)
     let gp_save_bytes = u32.trunc(((n_sgp + 1usize) >> 1usize) * 16usize)
-    let fp_save_bytes = u32.trunc(((n_sfp + 1usize) >> 1usize) * 16usize)
+    let fp_save_bytes = if save_fp_as_q {
+        u32.trunc(n_sfp * 16usize)
+    } else {
+        u32.trunc(((n_sfp + 1usize) >> 1usize) * 16usize)
+    }
     let saved_bytes_u32 = gp_save_bytes + fp_save_bytes
     let saved_bytes = i32.trunc(saved_bytes_u32)
 
-    // 2. Scan live instructions for used stack slots, stack-promoted buffers, UTF-8 scratch, and call slices.
+    // 2. Scan live instructions for used stack slots, stack-promoted buffers, UTF-8 scratch, SIMD tmp, and call slices.
     let n_allocs = Vec.len(f.stack_alloc_sizes)
     var stack_alloc_used = Vec.[u8].with_capacity(n_allocs)
     Vec.resize(inout stack_alloc_used, n_allocs, 0u8)
     var has_utf8_push = false
+    var has_simd_tmp = false
+    var has_q_save_call = false
     var max_call_slices: u32 = 0u32
     for ri in 0usize..rpo_len {
         let b = f.rpo_order[ri]
@@ -6363,6 +7346,16 @@ pub fn emit_lir_function(
                 }
             }
             if (op == lir.LI_STRING_PUSH_CHAR) or (op == lir.LI_TEMP_PUSH_CHAR) { has_utf8_push = true }
+            if (op == lir.LI_SIMD_EXTRACT_DYN) or ((op == lir.LI_SIMD_INSERT) and (f.inst_src2[ci] != lir.INVALID_VREG)) {
+                has_simd_tmp = true
+            }
+            if (op == lir.LI_CALL_DIRECT) or (op == lir.LI_DROP_SLOT) or (op == lir.LI_WITH_ALLOC_ENTER) or
+                (op == lir.LI_WITH_ALLOC_EXIT) or (op == lir.LI_VEC_PUSH) or (op == lir.LI_VEC_RESERVE) or
+                (op == lir.LI_STRING_APPEND) or (op == lir.LI_STRING_PUSH_CHAR) or
+                (op == lir.LI_VEC_CONTAINER_OP) or (op == lir.LI_TABLE_OP) or (op == lir.LI_CONT_EXT_OP) or
+                (op == lir.LI_FMT_VAL) or (op == lir.LI_BUMP_ARENA_NEW) {
+                has_q_save_call = true
+            }
             if op == lir.LI_CALL_DIRECT {
                 let cdi = usize.from(f.inst_aux[ci])
                 let as_ = usize.from(f.call_arg_start[cdi])
@@ -6396,6 +7389,23 @@ pub fn emit_lir_function(
         cur_frame = align_up_u32(cur_frame + 8u32, 8u32)
         utf8_buf_slot = 0 - i32.trunc(cur_frame) - saved_bytes
     }
+    var simd_tmp_slot: i32 = 0
+    if has_simd_tmp {
+        cur_frame = align_up_u32(cur_frame, 16u32) + 16u32
+        simd_tmp_slot = 0 - i32.trunc(cur_frame) - saved_bytes
+    }
+    var q_call_save_base_slot: i32 = 0
+    let active_q_call_mask: u32 = if has_q_save_call { q_callee_mask } else { 0u32 }
+    if active_q_call_mask != 0u32 {
+        var q_cnt: u32 = 0u32
+        for r in 8u8..16u8 {
+            if (active_q_call_mask & (1u32 << u32.from(r))) != 0u32 {
+                q_cnt = q_cnt + 1u32
+            }
+        }
+        cur_frame = align_up_u32(cur_frame, 16u32) + (q_cnt * 16u32)
+        q_call_save_base_slot = 0 - i32.trunc(cur_frame) - saved_bytes
+    }
     var call_slice_base_slot: i32 = 0
     if max_call_slices > 0u32 {
         cur_frame = align_up_u32(cur_frame, 16u32) + 16u32
@@ -6424,10 +7434,18 @@ pub fn emit_lir_function(
     loop {
         if fi >= n_sfp { break }
         if (fi + 1usize) < n_sfp {
-            emit_stp_pre16_d(inout cb, saved_fp[fi], saved_fp[fi + 1usize], SP)
+            if save_fp_as_q {
+                emit_stp_pre32_q(inout cb, saved_fp[fi], saved_fp[fi + 1usize], SP)
+            } else {
+                emit_stp_pre16_d(inout cb, saved_fp[fi], saved_fp[fi + 1usize], SP)
+            }
             fi = fi + 2usize
         } else {
-            emit_str_pre16_d(inout cb, saved_fp[fi], SP)
+            if save_fp_as_q {
+                emit_str_pre16_q(inout cb, saved_fp[fi], SP)
+            } else {
+                emit_str_pre16_d(inout cb, saved_fp[fi], SP)
+            }
             fi = fi + 1usize
         }
     }
@@ -6452,7 +7470,7 @@ pub fn emit_lir_function(
                     let dsl = f.vreg_spill_slot[di]
                     if (dr != lir.PHYS_NONE) or (dsl != 0) {
                         let is_fp = op == lir.LI_PARAM_XMM
-                        let is_f32 = is_fp and (f.vreg_width[di] == 32u8)
+                        let fp_w: u8 = if is_fp { f.vreg_width[di] } else { 0u8 }
                         let pidx = f.inst_aux[ci]
                         var sk: u8 = LOC_REG
                         var sr_r: u8 = 0u8
@@ -6471,7 +7489,7 @@ pub fn emit_lir_function(
                             inout pmoves,
                             GenMove.{
                                 is_fp: is_fp,
-                                is_f32: is_f32,
+                                fp_width: fp_w,
                                 dst_kind: if dr != lir.PHYS_NONE { LOC_REG } else { LOC_SLOT },
                                 dst_reg: dr,
                                 dst_slot: if dr != lir.PHYS_NONE { 0 } else { vreg_slot(f, dst, saved_bytes) },
@@ -6529,6 +7547,17 @@ pub fn emit_lir_function(
         loop {
             if cur == lir.INVALID_INST { break }
             let ci = usize.from(cur)
+            let iop = f.inst_op[ci]
+            let wrap_q_call = (active_q_call_mask != 0u32) and
+                ((iop == lir.LI_CALL_DIRECT) or (iop == lir.LI_DROP_SLOT) or (iop == lir.LI_WITH_ALLOC_ENTER) or
+                    (iop == lir.LI_WITH_ALLOC_EXIT) or (iop == lir.LI_VEC_RESERVE) or
+                    (iop == lir.LI_STRING_APPEND) or (iop == lir.LI_STRING_PUSH_CHAR) or
+                    (iop == lir.LI_VEC_CONTAINER_OP) or (iop == lir.LI_TABLE_OP) or
+                    (iop == lir.LI_CONT_EXT_OP) or (iop == lir.LI_FMT_VAL) or (iop == lir.LI_BUMP_ARENA_NEW) or
+                    ((iop == lir.LI_VEC_PUSH) and ((f.inst_flags[ci] & lir.IFLAG_PUSH_BY_PTR) != 0u8)))
+            if wrap_q_call {
+                emit_save_q_callee_regs(inout cb, active_q_call_mask, q_call_save_base_slot)
+            }
             emit_lir_inst(
                 inout cb,
                 inout rt_state,
@@ -6544,6 +7573,10 @@ pub fn emit_lir_function(
                 saved_gp,
                 saved_fp,
                 saved_bytes_u32,
+                save_fp_as_q,
+                active_q_call_mask,
+                q_call_save_base_slot,
+                simd_tmp_slot,
                 ci,
                 next_blk,
                 blk_labels,
@@ -6556,13 +7589,22 @@ pub fn emit_lir_function(
                 is_entry_main,
                 is_unit_ret,
             )
+            if wrap_q_call {
+                let idst = f.inst_dst[ci]
+                let excl: u8 = if (idst != lir.INVALID_VREG) and (f.vreg_class[usize.from(idst)] == lir.VCLASS_XMM) {
+                    f.vreg_phys[usize.from(idst)]
+                } else {
+                    lir.PHYS_NONE
+                }
+                emit_restore_q_callee_regs(inout cb, active_q_call_mask, q_call_save_base_slot, excl)
+            }
             cur = f.inst_next[ci]
         }
     }
 
     // 7. Emit AAPCS64 epilogue restoring callee-saved FP/GP registers in exact reverse order.
     bind_label(inout cb, epilogue_lbl)
-    emit_a64_epilogue_restore(inout cb, saved_gp, saved_fp, saved_bytes_u32)
+    emit_a64_epilogue_restore(inout cb, saved_gp, saved_fp, saved_bytes_u32, save_fp_as_q)
     emit_ret(inout cb)
 
     // 8. Emit single cold trap stub when referenced by any overflow, div0, or bounds check.
@@ -9397,7 +10439,7 @@ test "lir_isel_a64 scratch preservation large offsets parallel cycles and narrow
         inout cyc,
         GenMove.{
             is_fp: false,
-            is_f32: false,
+            fp_width: 0u8,
             dst_kind: LOC_SLOT,
             dst_reg: 0u8,
             dst_slot: -304,
@@ -9411,7 +10453,7 @@ test "lir_isel_a64 scratch preservation large offsets parallel cycles and narrow
         inout cyc,
         GenMove.{
             is_fp: false,
-            is_f32: false,
+            fp_width: 0u8,
             dst_kind: LOC_SLOT,
             dst_reg: 0u8,
             dst_slot: -4200,
@@ -10126,4 +11168,228 @@ test "lir_isel_a64 emits numeric, bitop, slice, cont-ext, mem, io, syscall, sys,
     assert((tup_out[8usize] == 0x88u8) and (tup_out[15usize] == 0x11u8))
     assert((tup_out[24usize] == 3u8) and (tup_out[25usize] == 0u8))
     assert((Vec.len(tup_relocs) == 1usize) and (tup_relocs[0usize].patch_offset == 16u32))
+}
+
+test "lir_isel_a64 emits NEON 128-bit SIMD ops, Q8..Q15 call saves, spills, and window bounds checks" {
+    let sr = sema_model.make_sema_result(0usize, 0u32)
+    let rm = test_empty_rm()
+    let strings = intern.new()
+    let empty_u32 = Vec.[u32].new()
+    let empty_u8 = Vec.[u8].new()
+
+    // Verify register-resident hot f32x4 FMA/SWIZZLE/LANE emits FMLA and TBL with zero Q stack spills.
+    var f_hot = lir.new_func(0u32, lir.LIR_RET_DEFAULT)
+    let hb = lir.new_block(inout f_hot, 0u32)
+    let v_a = lir.new_vreg(inout f_hot, lir.VCLASS_XMM, 128u8, false)
+    let v_b = lir.new_vreg(inout f_hot, lir.VCLASS_XMM, 128u8, false)
+    let v_c = lir.new_vreg(inout f_hot, lir.VCLASS_XMM, 128u8, false)
+    let v_sw = lir.new_vreg(inout f_hot, lir.VCLASS_XMM, 128u8, false)
+    let v_fma = lir.new_vreg(inout f_hot, lir.VCLASS_XMM, 128u8, false)
+    let v_ln = lir.new_vreg(inout f_hot, lir.VCLASS_XMM, 32u8, false)
+    f_hot.vreg_phys[usize.from(v_a)] = V0
+    f_hot.vreg_phys[usize.from(v_b)] = V1
+    f_hot.vreg_phys[usize.from(v_c)] = V2
+    f_hot.vreg_phys[usize.from(v_sw)] = 3u8
+    f_hot.vreg_phys[usize.from(v_fma)] = V2
+    f_hot.vreg_phys[usize.from(v_ln)] = 4u8
+    let _ = lir.append_inst(inout f_hot, hb, lir.LI_SIMD_SWIZZLE, v_sw, v_a, lir.INVALID_VREG, lir.INVALID_VREG, 0x1Bu64, lir.SELEM_F32, 0u8)
+    let _ = lir.append_inst(inout f_hot, hb, lir.LI_SIMD_FMA, v_fma, v_sw, v_b, v_c, u64.from(lir.SELEM_F32), 0u32, 0u8)
+    let _ = lir.append_inst(inout f_hot, hb, lir.LI_SIMD_LANE, v_ln, v_fma, lir.INVALID_VREG, lir.INVALID_VREG, 2u64, lir.SELEM_F32, 0u8)
+    let _ = lir.append_inst(inout f_hot, hb, lir.LI_RET, lir.INVALID_VREG, v_fma, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    Vec.push(inout f_hot.rpo_order, hb)
+    var cb_hot = test_new_cb()
+    var rt_hot = test_new_rt(inout cb_hot)
+    emit_lir_function(
+        inout cb_hot,
+        inout rt_hot,
+        inout f_hot,
+        sr,
+        rm,
+        strings,
+        Vec.as_slice(empty_u32),
+        Vec.as_slice(empty_u32),
+        Vec.as_slice(empty_u32),
+        Vec.as_slice(empty_u32),
+        Vec.as_slice(empty_u32),
+        false,
+        false,
+    )
+    assert(!cb_hot.has_encode_error)
+    // FMLA V2.4S, V3.4S, V1.4S = 0x4E21CC62.
+    assert(test_find_insn(cb_hot, 0x4E21CC62u32) < (Vec.len(cb_hot.bytes) / 4usize))
+    // TBL V3.16B, {V0.16B}, V30.16B = 0x4E1E0003.
+    assert(test_find_insn(cb_hot, 0x4E1E0003u32) < (Vec.len(cb_hot.bytes) / 4usize))
+    // Confirm zero Q-register stack spills (no LDR/STR/LDUR/STUR Q).
+    let hot_n = Vec.len(cb_hot.bytes) / 4usize
+    for hi in 0usize..hot_n {
+        let w = test_read_insn(cb_hot, hi)
+        let top10 = w >> 22u32
+        assert((top10 != 0x0F7u32) and (top10 != 0x0F6u32) and (top10 != 0x0F3u32) and (top10 != 0x0F2u32))
+    }
+
+    // Verify 128-bit Q8 callee-saved register emits Q-width save/restore around LI_CALL_DIRECT.
+    var f_qc = lir.new_func(0u32, lir.LIR_RET_DEFAULT)
+    let qb = lir.new_block(inout f_qc, 0u32)
+    let q_live = lir.new_vreg(inout f_qc, lir.VCLASS_XMM, 128u8, false)
+    let q_ret = lir.new_vreg(inout f_qc, lir.VCLASS_XMM, 128u8, false)
+    f_qc.vreg_phys[usize.from(q_live)] = 8u8
+    f_qc.vreg_phys[usize.from(q_ret)] = V0
+    f_qc.used_callee_fp_mask = 1u32 << 8u32
+    let qc_cd = lir.add_call_desc(inout f_qc, 0u32, lir.LIR_RET_DEFAULT, Vec.as_slice(empty_u32), Vec.as_slice(empty_u8))
+    let _ = lir.append_inst(inout f_qc, qb, lir.LI_SIMD_SPLAT, q_live, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, lir.SELEM_F32, 0u8)
+    let _ = lir.append_inst(inout f_qc, qb, lir.LI_CALL_DIRECT, q_ret, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, qc_cd, 0u8)
+    let _ = lir.append_inst(inout f_qc, qb, lir.LI_SIMD_BINOP, q_ret, q_live, q_ret, lir.INVALID_VREG, u64.from(lir.SELEM_F32), lir.SBOP_ADD, 0u8)
+    let _ = lir.append_inst(inout f_qc, qb, lir.LI_RET, lir.INVALID_VREG, q_ret, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    Vec.push(inout f_qc.rpo_order, qb)
+    var cb_qc = test_new_cb()
+    var rt_qc = test_new_rt(inout cb_qc)
+    var qc_fn_lbls = Vec.[u32].new()
+    Vec.push(inout qc_fn_lbls, new_label(inout cb_qc))
+    emit_lir_function(
+        inout cb_qc,
+        inout rt_qc,
+        inout f_qc,
+        sr,
+        rm,
+        strings,
+        Vec.as_slice(qc_fn_lbls),
+        Vec.as_slice(empty_u32),
+        Vec.as_slice(empty_u32),
+        Vec.as_slice(empty_u32),
+        Vec.as_slice(empty_u32),
+        false,
+        false,
+    )
+    assert(!cb_qc.has_encode_error)
+    let qc_n = Vec.len(cb_qc.bytes) / 4usize
+    // STR Q8, [SP, #-16]! = 0x3C9F0FE8 and LDR Q8, [SP], #16 = 0x3CC107E8.
+    assert(test_find_insn(cb_qc, 0x3C9F0FE8u32) < qc_n)
+    assert(test_find_insn(cb_qc, 0x3CC107E8u32) < qc_n)
+    // Verify per-call STUR Q8, [FP, #-32] precedes BR_BL26 and LDUR Q8, [FP, #-32] follows it.
+    let qc_stur_idx = test_find_insn(cb_qc, 0x3C9E03A8u32)
+    let qc_ldur_idx = test_find_insn(cb_qc, 0x3CDE03A8u32)
+    var qc_bl_idx = qc_n
+    for ci in 0usize..stable_vec.StableVec.chunk_count(cb_qc.branch_fixups) {
+        let cs = stable_vec.StableVec.chunk_slice(cb_qc.branch_fixups, ci)
+        for i in 0usize..Slice.len(cs) {
+            if (cs[i].kind == BR_BL26) and (cs[i].label_id == qc_fn_lbls[0usize]) {
+                qc_bl_idx = usize.from(cs[i].insn_offset) / 4usize
+            }
+        }
+    }
+    assert((qc_stur_idx < qc_bl_idx) and (qc_bl_idx < qc_ldur_idx) and (qc_ldur_idx < qc_n))
+
+    // Verify per-call STUR Q8 and LDUR Q8 bracket LI_BUMP_ARENA_NEW around its rt_alloc call.
+    var f_ba = lir.new_func(0u32, lir.LIR_RET_DEFAULT)
+    let bab = lir.new_block(inout f_ba, 0u32)
+    let ba_arena_aid = lir.add_stack_alloc(inout f_ba, 24u32, 8u32)
+    let ba_cap = lir.new_vreg(inout f_ba, lir.VCLASS_GP, 64u8, false)
+    let ba_ptr = lir.new_vreg(inout f_ba, lir.VCLASS_GP, 64u8, false)
+    let ba_q = lir.new_vreg(inout f_ba, lir.VCLASS_XMM, 128u8, false)
+    f_ba.vreg_phys[usize.from(ba_cap)] = X0
+    f_ba.vreg_phys[usize.from(ba_ptr)] = X1
+    f_ba.vreg_phys[usize.from(ba_q)] = 8u8
+    f_ba.used_callee_fp_mask = 1u32 << 8u32
+    let _ = lir.append_inst(inout f_ba, bab, lir.LI_SIMD_SPLAT, ba_q, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, lir.SELEM_F32, 0u8)
+    let _ = lir.append_inst(inout f_ba, bab, lir.LI_STACK_ADDR, ba_ptr, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, ba_arena_aid, 0u8)
+    let _ = lir.append_inst(inout f_ba, bab, lir.LI_BUMP_ARENA_NEW, lir.INVALID_VREG, ba_cap, ba_ptr, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f_ba, bab, lir.LI_RET, lir.INVALID_VREG, ba_q, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    Vec.push(inout f_ba.rpo_order, bab)
+    var cb_ba = test_new_cb()
+    var rt_ba = test_new_rt(inout cb_ba)
+    emit_lir_function(
+        inout cb_ba,
+        inout rt_ba,
+        inout f_ba,
+        sr,
+        rm,
+        strings,
+        Vec.as_slice(empty_u32),
+        Vec.as_slice(empty_u32),
+        Vec.as_slice(empty_u32),
+        Vec.as_slice(empty_u32),
+        Vec.as_slice(empty_u32),
+        false,
+        false,
+    )
+    assert(!cb_ba.has_encode_error)
+    let ba_n = Vec.len(cb_ba.bytes) / 4usize
+    // STUR Q8, [FP, #-64] = 0x3C9C03A8 and LDUR Q8, [FP, #-64] = 0x3CDC03A8.
+    let ba_stur_idx = test_find_insn(cb_ba, 0x3C9C03A8u32)
+    let ba_ldur_idx = test_find_insn(cb_ba, 0x3CDC03A8u32)
+    var ba_bl_idx = ba_n
+    for ci in 0usize..stable_vec.StableVec.chunk_count(cb_ba.branch_fixups) {
+        let cs = stable_vec.StableVec.chunk_slice(cb_ba.branch_fixups, ci)
+        for i in 0usize..Slice.len(cs) {
+            if (cs[i].kind == BR_BL26) and (cs[i].label_id == rt_ba.rt.alloc) {
+                ba_bl_idx = usize.from(cs[i].insn_offset) / 4usize
+            }
+        }
+    }
+    assert((ba_stur_idx < ba_bl_idx) and (ba_bl_idx < ba_ldur_idx) and (ba_ldur_idx < ba_n))
+
+    // Verify large < -256 128-bit spill slots, 128-bit LI_SELECT, and LI_BOUNDS_CHECK window check encode cleanly.
+    var f_sp = lir.new_func(0u32, lir.LIR_RET_DEFAULT)
+    let sb = lir.new_block(inout f_sp, 0u32)
+    f_sp.spill_frame_bytes = 512u32
+    let sp_c = lir.new_vreg(inout f_sp, lir.VCLASS_GP, 8u8, false)
+    let sp_idx = lir.new_vreg(inout f_sp, lir.VCLASS_GP, 64u8, false)
+    let sp_len = lir.new_vreg(inout f_sp, lir.VCLASS_GP, 64u8, false)
+    let sp_t = lir.new_vreg(inout f_sp, lir.VCLASS_XMM, 128u8, false)
+    let sp_f = lir.new_vreg(inout f_sp, lir.VCLASS_XMM, 128u8, false)
+    let sp_r = lir.new_vreg(inout f_sp, lir.VCLASS_XMM, 128u8, false)
+    f_sp.vreg_phys[usize.from(sp_c)] = X0
+    f_sp.vreg_phys[usize.from(sp_idx)] = X1
+    f_sp.vreg_phys[usize.from(sp_len)] = X2
+    f_sp.vreg_spill_slot[usize.from(sp_t)] = -320
+    f_sp.vreg_spill_slot[usize.from(sp_f)] = -336
+    f_sp.vreg_spill_slot[usize.from(sp_r)] = -352
+    let _ = lir.append_inst(inout f_sp, sb, lir.LI_BOUNDS_CHECK, lir.INVALID_VREG, sp_idx, sp_len, lir.INVALID_VREG, 4u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f_sp, sb, lir.LI_SELECT, sp_r, sp_c, sp_t, sp_f, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f_sp, sb, lir.LI_RET, lir.INVALID_VREG, sp_r, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    Vec.push(inout f_sp.rpo_order, sb)
+    var cb_sp = test_new_cb()
+    var rt_sp = test_new_rt(inout cb_sp)
+    emit_lir_function(
+        inout cb_sp,
+        inout rt_sp,
+        inout f_sp,
+        sr,
+        rm,
+        strings,
+        Vec.as_slice(empty_u32),
+        Vec.as_slice(empty_u32),
+        Vec.as_slice(empty_u32),
+        Vec.as_slice(empty_u32),
+        Vec.as_slice(empty_u32),
+        false,
+        false,
+    )
+    assert(!cb_sp.has_encode_error)
+    let sp_n = Vec.len(cb_sp.bytes) / 4usize
+    var sp_b_lo = sp_n
+    var sp_b_hi = sp_n
+    var saw_sub_fp_spill = false
+    var saw_ldr_q_spill = false
+    var saw_str_q_spill = false
+    for si in 0usize..sp_n {
+        let w = test_read_insn(cb_sp, si)
+        if ((w & 0xFF00001Fu32) == 0x54000003u32) and (sp_b_lo == sp_n) {
+            sp_b_lo = si
+        }
+        if ((w & 0xFF00001Fu32) == 0x54000008u32) and (sp_b_hi == sp_n) {
+            sp_b_hi = si
+        }
+        if ((w >> 22u32) == 0x344u32) and (((w >> 5u32) & 0x1Fu32) == u32.from(FP)) {
+            saw_sub_fp_spill = true
+        }
+        if ((w >> 22u32) == 0x0F3u32) and (((w >> 5u32) & 0x1Fu32) != u32.from(FP)) {
+            saw_ldr_q_spill = true
+        }
+        if ((w >> 22u32) == 0x0F2u32) and (((w >> 5u32) & 0x1Fu32) != u32.from(FP)) {
+            saw_str_q_spill = true
+        }
+    }
+    assert((sp_b_lo < sp_b_hi) and (sp_b_hi < sp_n))
+    assert(saw_sub_fp_spill and saw_ldr_q_spill and saw_str_q_spill)
 }
