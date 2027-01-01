@@ -1855,7 +1855,31 @@ private:
                   << "#endif\n"
                   << "}\n\n";
         }
-        m_out << "STRIA_MAYBE_UNUSED static inline void stria_assert(bool cond) {\n"
+        m_out << "STRIA_MAYBE_UNUSED static inline float stria_fminf(float a, float b) {\n"
+              << "    if (isnan(a)) return b;\n"
+              << "    if (isnan(b)) return a;\n"
+              << "    if (a == 0.0f && b == 0.0f) return signbit(a) ? a : b;\n"
+              << "    return a < b ? a : b;\n"
+              << "}\n\n"
+              << "STRIA_MAYBE_UNUSED static inline float stria_fmaxf(float a, float b) {\n"
+              << "    if (isnan(a)) return b;\n"
+              << "    if (isnan(b)) return a;\n"
+              << "    if (a == 0.0f && b == 0.0f) return signbit(a) ? b : a;\n"
+              << "    return a > b ? a : b;\n"
+              << "}\n\n"
+              << "STRIA_MAYBE_UNUSED static inline double stria_fmin(double a, double b) {\n"
+              << "    if (isnan(a)) return b;\n"
+              << "    if (isnan(b)) return a;\n"
+              << "    if (a == 0.0 && b == 0.0) return signbit(a) ? a : b;\n"
+              << "    return a < b ? a : b;\n"
+              << "}\n\n"
+              << "STRIA_MAYBE_UNUSED static inline double stria_fmax(double a, double b) {\n"
+              << "    if (isnan(a)) return b;\n"
+              << "    if (isnan(b)) return a;\n"
+              << "    if (a == 0.0 && b == 0.0) return signbit(a) ? b : a;\n"
+              << "    return a > b ? a : b;\n"
+              << "}\n\n"
+              << "STRIA_MAYBE_UNUSED static inline void stria_assert(bool cond) {\n"
               << "    if (STRIA_UNLIKELY(!cond)) { stria_trap(\"assertion failed\"); }\n"
               << "}\n\n"
               << "STRIA_MAYBE_UNUSED static inline size_t stria_bounds_check(size_t idx, size_t len) {\n"
@@ -3631,8 +3655,8 @@ private:
             return;
         }
         if (isFlt) {
-            const char* fminFn = isF32 ? "fminf" : "fmin";
-            const char* fmaxFn = isF32 ? "fmaxf" : "fmax";
+            const char* fminFn = isF32 ? "stria_fminf" : "stria_fmin";
+            const char* fmaxFn = isF32 ? "stria_fmaxf" : "stria_fmax";
             const char* fabsFn = isF32 ? "fabsf" : "fabs";
             const char* fmaFn = isF32 ? "fmaf" : "fma";
             m_out << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_add(" << vt << " a, " << vt << " b) { "
@@ -16007,7 +16031,8 @@ private:
                 return {};
             }
             const bool isF32 = (static_cast<TypeId>(target) == kF32Type);
-            const char* fn = (tk == TargetKind::FloatMin) ? (isF32 ? "fminf(" : "fmin(") : (isF32 ? "fmaxf(" : "fmax(");
+            const char* fn = (tk == TargetKind::FloatMin) ? (isF32 ? "stria_fminf(" : "stria_fmin(")
+                                                          : (isF32 ? "stria_fmaxf(" : "stria_fmax(");
             return std::string(fn) + av + ", " + bv + ")";
         }
         if (tk == TargetKind::FloatSqrt) {
