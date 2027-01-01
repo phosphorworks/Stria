@@ -212,6 +212,13 @@ pub const OP_CONT_EXT_OP: u16 = 174u16
 pub const OP_MEM_OP: u16 = 175u16
 pub const OP_SYS_SYSCALL: u16 = 176u16
 pub const OP_SYS_OP: u16 = 177u16
+pub const OP_SIMD_LOAD: u16 = 178u16
+pub const OP_SIMD_STORE: u16 = 179u16
+pub const OP_SIMD_SELECT: u16 = 180u16
+pub const OP_SIMD_BITMASK: u16 = 181u16
+pub const OP_SIMD_ANY_ALL: u16 = 182u16
+pub const OP_SIMD_REDUCE_MINMAX: u16 = 183u16
+pub const OP_SIMD_ROUND: u16 = 184u16
 
 // Node flags.
 pub const FLAG_PURE: u8 = 1u8
@@ -684,6 +691,13 @@ pub fn op_name(op: u16) -> Str {
     if op == OP_MEM_OP { return "MemOp" }
     if op == OP_SYS_SYSCALL { return "SysSyscall" }
     if op == OP_SYS_OP { return "SysOp" }
+    if op == OP_SIMD_LOAD { return "SimdLoad" }
+    if op == OP_SIMD_STORE { return "SimdStore" }
+    if op == OP_SIMD_SELECT { return "SimdSelect" }
+    if op == OP_SIMD_BITMASK { return "SimdBitmask" }
+    if op == OP_SIMD_ANY_ALL { return "SimdAnyAll" }
+    if op == OP_SIMD_REDUCE_MINMAX { return "SimdReduceMinMax" }
+    if op == OP_SIMD_ROUND { return "SimdRound" }
     "Invalid"
 }
 
@@ -5046,11 +5060,28 @@ fn lower_call_expr(
         return cn
     }
 
+    let is_simd_store_call = (tk == sema.TGT_SIMD_OP) and (callee_method_name(pool, strings, id) == "store")
     let lower_arg_count = if (tk == sema.TGT_SAMPLER_GATHER) and (c > 0u32) { c - 1u32 } else { c }
     var arg_vals = Vec.[u32].with_capacity(usize.from(lower_arg_count))
     for i in 0u32..lower_arg_count {
         let arg = list_item(pool, s, i)
-        let v = lower_expr(inout b, inout g, pool, strings, sr, region, pool.a[usize.from(arg)])
+        let arg_expr = pool.a[usize.from(arg)]
+        var v = INVALID_NODE
+        if is_simd_store_call and (i == 0u32) and (arg_expr != ast.INVALID_NODE) and (usize.from(arg_expr) < Vec.len(sr.node_types)) {
+            let u0 = types.unwrap_distinct(sr.types, sr.node_types[usize.from(arg_expr)])
+            let k0 = types.kind_of(sr.types, u0)
+            if (k0 == types.TK_ARRAY) or (k0 == types.TK_VEC) or (k0 == types.TK_TEMP_VEC) {
+                v = try_lower_place_ref(inout b, inout g, pool, strings, sr, region, arg_expr)
+                if v == INVALID_NODE {
+                    let on = add_node_1(inout g, region, OP_OPAQUE_EXPR, ty, sp, id, b.state, 0u64, 0u32, 0u32, 0u8)
+                    b.state = on
+                    return on
+                }
+            }
+        }
+        if v == INVALID_NODE {
+            v = lower_expr(inout b, inout g, pool, strings, sr, region, arg_expr)
+        }
         if v == INVALID_NODE { return INVALID_NODE }
         Vec.push(inout arg_vals, v)
     }
@@ -5126,6 +5157,31 @@ fn lower_call_expr(
         }
         if mn == "ceil" {
             return add_node(inout g, region, OP_SIMD_CEIL, ty, sp, id, Vec.as_slice(arg_vals), 0u64, 0u32, 0u32, FLAG_PURE)
+        }
+        if (mn == "load") and (Vec.len(arg_vals) == 2usize) {
+            let n = add_node_3(inout g, region, OP_SIMD_LOAD, ty, sp, id, b.state, arg_vals[0usize], arg_vals[1usize], 0u64, 0u32, 0u32, 0u8)
+            b.state = n
+            return n
+        }
+        if (mn == "store") and (Vec.len(arg_vals) == 3usize) {
+            let n = add_node_4(inout g, region, OP_SIMD_STORE, ty, sp, id, b.state, arg_vals[0usize], arg_vals[1usize], arg_vals[2usize], 0u64, 0u32, 0u32, 0u8)
+            b.state = n
+            return n
+        }
+        if (mn == "select") and (Vec.len(arg_vals) == 3usize) {
+            return add_node(inout g, region, OP_SIMD_SELECT, ty, sp, id, Vec.as_slice(arg_vals), 0u64, 0u32, 0u32, FLAG_PURE)
+        }
+        if (mn == "bitmask") and (Vec.len(arg_vals) == 1usize) {
+            return add_node(inout g, region, OP_SIMD_BITMASK, ty, sp, id, Vec.as_slice(arg_vals), 0u64, 0u32, 0u32, FLAG_PURE)
+        }
+        if ((mn == "any") or (mn == "all")) and (Vec.len(arg_vals) == 1usize) {
+            return add_node(inout g, region, OP_SIMD_ANY_ALL, ty, sp, id, Vec.as_slice(arg_vals), 0u64, if mn == "all" { 1u32 } else { 0u32 }, 0u32, FLAG_PURE)
+        }
+        if ((mn == "reduce_min") or (mn == "reduce_max")) and (Vec.len(arg_vals) == 1usize) {
+            return add_node(inout g, region, OP_SIMD_REDUCE_MINMAX, ty, sp, id, Vec.as_slice(arg_vals), 0u64, if mn == "reduce_max" { 1u32 } else { 0u32 }, 0u32, FLAG_PURE)
+        }
+        if ((mn == "trunc") or (mn == "round")) and (Vec.len(arg_vals) == 1usize) {
+            return add_node(inout g, region, OP_SIMD_ROUND, ty, sp, id, Vec.as_slice(arg_vals), 0u64, if mn == "round" { 3u32 } else { 0u32 }, 0u32, FLAG_PURE)
         }
     }
     if tk == sema.TGT_GPU_MATH {

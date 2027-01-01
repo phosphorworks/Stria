@@ -1091,6 +1091,50 @@ pub fn const_fold_and_simplify_tracked(inout f: lir.LirFunc) -> bool needs Alloc
                 }
             }
 
+            // Fold dynamic SIMD lane extract/insert with constant in-range lane index and lane-of-splat.
+            if (op == lir.LI_SIMD_EXTRACT_DYN) and (s1 != lir.INVALID_VREG) and (is_ci[usize.from(s1)] != 0u8) {
+                let ec = f.inst_aux[ci]
+                let lanes = u64.from(lir.simd_elem_lanes(ec))
+                let lidx = ci_val[usize.from(s1)]
+                if lidx < lanes {
+                    f.inst_op[ci] = lir.LI_SIMD_LANE
+                    f.inst_src1[ci] = lir.INVALID_VREG
+                    f.inst_imm[ci] = lidx
+                    cur = next
+                    continue
+                }
+            }
+            if op == lir.LI_SIMD_INSERT {
+                let s2 = f.inst_src2[ci]
+                if (s2 != lir.INVALID_VREG) and (is_ci[usize.from(s2)] != 0u8) {
+                    let ec = f.inst_aux[ci]
+                    let lanes = u64.from(lir.simd_elem_lanes(ec))
+                    let lidx = ci_val[usize.from(s2)]
+                    if lidx < lanes {
+                        f.inst_src2[ci] = lir.INVALID_VREG
+                        f.inst_imm[ci] = lidx
+                        cur = next
+                        continue
+                    }
+                }
+            }
+            if (op == lir.LI_SIMD_LANE) and (s0 != lir.INVALID_VREG) {
+                let sdi = f.vreg_def_inst[usize.from(s0)]
+                if (sdi != lir.INVALID_INST) and (f.inst_dead[usize.from(sdi)] == 0u8) and
+                    (f.inst_op[usize.from(sdi)] == lir.LI_SIMD_SPLAT) and
+                    (f.inst_aux[usize.from(sdi)] == f.inst_aux[ci]) {
+                    let sv = f.inst_src0[usize.from(sdi)]
+                    if (sv != lir.INVALID_VREG) and (dst != lir.INVALID_VREG) and
+                        (f.vreg_class[usize.from(sv)] == f.vreg_class[usize.from(dst)]) and
+                        (f.vreg_width[usize.from(sv)] == f.vreg_width[usize.from(dst)]) and
+                        (f.vreg_signed[usize.from(sv)] == f.vreg_signed[usize.from(dst)]) {
+                        turn_into_copy(inout f, ci, sv)
+                        cur = next
+                        continue
+                    }
+                }
+            }
+
             cur = next
         }
     }
@@ -1144,7 +1188,13 @@ fn is_gvn_eligible_inst(in f: lir.LirFunc, ci: usize) -> bool {
         (op == lir.LI_FMIN) or (op == lir.LI_FMAX) or (op == lir.LI_FFMA) or (op == lir.LI_FCMP) or
         (op == lir.LI_INT_TO_FLOAT) or (op == lir.LI_FLOAT_TO_INT) or (op == lir.LI_FLOAT_TO_FLOAT) or
         (op == lir.LI_BITCAST_GP_TO_XMM) or (op == lir.LI_BITCAST_XMM_TO_GP) or (op == lir.LI_LEA_SIB) or
-        (op == lir.LI_RODATA_ADDR) or (op == lir.LI_INT_MUL_WIDE) or (op == lir.LI_FLOAT_CLASSIFY) {
+        (op == lir.LI_RODATA_ADDR) or (op == lir.LI_INT_MUL_WIDE) or (op == lir.LI_FLOAT_CLASSIFY) or
+        (op == lir.LI_SIMD_SPLAT) or (op == lir.LI_SIMD_LANE) or (op == lir.LI_SIMD_SWIZZLE) or
+        (op == lir.LI_SIMD_BINOP) or (op == lir.LI_SIMD_UNOP) or (op == lir.LI_SIMD_CMP_EQ) or
+        (op == lir.LI_SIMD_REDUCE) or (op == lir.LI_SIMD_SELECT) or (op == lir.LI_SIMD_FMA) {
+        return true
+    }
+    if (op == lir.LI_SIMD_INSERT) and (f.inst_src2[ci] == lir.INVALID_VREG) {
         return true
     }
     if ((op == lir.LI_LOAD) or (op == lir.LI_LOAD_SIB)) and ((flags & lir.IFLAG_IMMUTABLE) != 0u8) {
@@ -1348,7 +1398,10 @@ fn is_licm_safe_op(op: u16, flags: u8) -> bool {
         (op == lir.LI_FCMP) or (op == lir.LI_INT_TO_FLOAT) or (op == lir.LI_FLOAT_TO_INT) or
         (op == lir.LI_FLOAT_TO_FLOAT) or (op == lir.LI_BITCAST_GP_TO_XMM) or
         (op == lir.LI_BITCAST_XMM_TO_GP) or (op == lir.LI_LEA_SIB) or (op == lir.LI_RODATA_ADDR) or
-        (op == lir.LI_INT_MUL_WIDE) or (op == lir.LI_FLOAT_CLASSIFY) {
+        (op == lir.LI_INT_MUL_WIDE) or (op == lir.LI_FLOAT_CLASSIFY) or
+        (op == lir.LI_SIMD_SPLAT) or (op == lir.LI_SIMD_LANE) or (op == lir.LI_SIMD_SWIZZLE) or
+        (op == lir.LI_SIMD_BINOP) or (op == lir.LI_SIMD_UNOP) or (op == lir.LI_SIMD_CMP_EQ) or
+        (op == lir.LI_SIMD_REDUCE) or (op == lir.LI_SIMD_SELECT) or (op == lir.LI_SIMD_FMA) {
         return true
     }
     if ((op == lir.LI_ADD) or (op == lir.LI_SUB) or (op == lir.LI_MUL) or (op == lir.LI_NEG)) and
@@ -1364,6 +1417,12 @@ fn is_licm_safe_inst(in f: lir.LirFunc, ci: usize) -> bool {
     if op == lir.LI_INT_BITOP {
         let sub = f.inst_aux[ci]
         return (sub != lir.BITOP_ILOG2) and (sub != lir.BITOP_NEXT_POW2)
+    }
+    if op == lir.LI_SIMD_CONSTRUCT {
+        return true
+    }
+    if (op == lir.LI_SIMD_INSERT) and (f.inst_src2[ci] == lir.INVALID_VREG) {
+        return true
     }
     if is_licm_safe_op(op, flags) {
         return true
@@ -1566,10 +1625,22 @@ fn hoist_loop_invariants_tracked(inout f: lir.LirFunc, has_loops_hint: bool) -> 
                     let ci = usize.from(cur)
                     let next = f.inst_next[ci]
                     let dst = f.inst_dst[ci]
-                    if (dst != lir.INVALID_VREG) and is_licm_safe_inst(f, ci) and
+                    var args_outside = (dst != lir.INVALID_VREG) and is_licm_safe_inst(f, ci) and
                         vreg_defined_outside(f, f.inst_src0[ci], in_loop) and
                         vreg_defined_outside(f, f.inst_src1[ci], in_loop) and
-                        vreg_defined_outside(f, f.inst_src2[ci], in_loop) {
+                        vreg_defined_outside(f, f.inst_src2[ci], in_loop)
+                    if args_outside and lir.uses_call_desc(f.inst_op[ci]) {
+                        let cdi = usize.from(f.inst_aux[ci])
+                        let cas = usize.from(f.call_arg_start[cdi])
+                        let cac = usize.from(f.call_arg_count[cdi])
+                        for ai in 0usize..cac {
+                            if !vreg_defined_outside(f, f.call_arg_vreg_pool[cas + ai], in_loop) {
+                                args_outside = false
+                                break
+                            }
+                        }
+                    }
+                    if args_outside {
                         if preheader == lir.INVALID_BLK {
                             preheader = ensure_loop_preheader(inout f, cfg, hdr, in_loop)
                             if preheader == lir.INVALID_BLK {
@@ -2350,6 +2421,32 @@ fn bce_visit_block(
         if op == lir.LI_BOUNDS_CHECK {
             let idx_v = f.inst_src0[ci]
             let len_v = f.inst_src1[ci]
+            let win = f.inst_imm[ci]
+            if win != 0u64 {
+                // Window bounds check verifies (len >= win) and (idx <= len - win).
+                var covered_win = false
+                let (lc_ok, lv_u) = match_u64_const_masked(f, len_v)
+                if lc_ok and (lv_u >= win) {
+                    let (ub_ok, idx_ub) = vreg_unsigned_excl_ub(f, ubfacts, idx_v, 0u32)
+                    if ub_ok and (idx_ub <= (lv_u - win + 1u64)) {
+                        covered_win = true
+                    }
+                }
+                if covered_win {
+                    lir.unlink_inst(inout f, cur)
+                } else {
+                    Vec.push(inout facts, BceFact.{ len_vreg: len_v, base_vreg: idx_v, max_off: win - 1u64, est_blk: blk, est_inst: cur })
+                    if lc_ok and (lv_u >= win) {
+                        Vec.push(inout ubfacts, UbFact.{ vreg: idx_v, excl_ub: lv_u - win + 1u64 })
+                    }
+                }
+                if (idx_v != lir.INVALID_VREG) and (f.vreg_signed[usize.from(idx_v)] == 0u8) and
+                    (f.vreg_width[usize.from(idx_v)] == 64u8) {
+                    Vec.push(inout rfacts, RangeFact.{ vreg: idx_v, mask: RF_LT_MAX })
+                }
+                cur = next
+                continue
+            }
             let aff = match_checked_add_const(f, idx_v)
             let covered_direct = bce_facts_cover(facts, len_v, idx_v, 0u64)
             let covered_affine = aff.valid and bce_facts_cover(facts, len_v, aff.base_vreg, aff.off_k)
@@ -2392,7 +2489,7 @@ fn bce_visit_block(
                         let sop = f.inst_op[sci]
                         if lir.is_terminator_op(sop) { break }
                         if sop == lir.LI_BOUNDS_CHECK {
-                            if f.inst_src1[sci] == len_v {
+                            if (f.inst_imm[sci] == 0u64) and (f.inst_src1[sci] == len_v) {
                                 let saff = match_checked_add_const(f, f.inst_src0[sci])
                                 if saff.valid and (saff.base_vreg == idx_v) and (saff.off_k >= 1u64) and
                                     (saff.off_k <= 64u64) and (saff.off_k <= (cur_max_checked + 1u64)) {
@@ -2895,7 +2992,10 @@ fn can_dce_inst(in f: lir.LirFunc, ci: usize) -> bool {
         (op == lir.LI_RODATA_SLICE) or (op == lir.LI_INT_CHECKED_OP) or (op == lir.LI_INT_DIV_OP) or
         (op == lir.LI_CAST_TRY_FROM) or (op == lir.LI_IO_PRINT) or (op == lir.LI_SLICE_OP) or
         (op == lir.LI_CONT_EXT_OP) or (op == lir.LI_MEM_OP) or (op == lir.LI_SYSCALL) or
-        (op == lir.LI_SYS_OP) {
+        (op == lir.LI_SYS_OP) or (op == lir.LI_SIMD_EXTRACT_DYN) {
+        return false
+    }
+    if (op == lir.LI_SIMD_INSERT) and (f.inst_src2[ci] != lir.INVALID_VREG) {
         return false
     }
     if op == lir.LI_INT_BITOP {
@@ -3069,6 +3169,27 @@ pub fn copy_prop_and_dce(inout f: lir.LirFunc) needs Alloc {
                             if (di != lir.INVALID_INST) and (f.inst_dead[usize.from(di)] == 0u8) and
                                 can_dce_inst(f, usize.from(di)) {
                                 Vec.push(inout worklist, di)
+                            }
+                        }
+                    }
+                }
+                if lir.uses_call_desc(op) {
+                    let cdi = usize.from(f.inst_aux[ci])
+                    let cas = usize.from(f.call_arg_start[cdi])
+                    let cac = usize.from(f.call_arg_count[cdi])
+                    for ai in 0usize..cac {
+                        let av = f.call_arg_vreg_pool[cas + ai]
+                        if av != lir.INVALID_VREG {
+                            let avi = usize.from(av)
+                            if use_cnt[avi] > 0u32 {
+                                use_cnt[avi] = use_cnt[avi] - 1u32
+                                if use_cnt[avi] == 0u32 {
+                                    let di = f.vreg_def_inst[avi]
+                                    if (di != lir.INVALID_INST) and (f.inst_dead[usize.from(di)] == 0u8) and
+                                        can_dce_inst(f, usize.from(di)) {
+                                        Vec.push(inout worklist, di)
+                                    }
+                                }
                             }
                         }
                     }
@@ -3462,7 +3583,8 @@ pub fn promote_local_stack_slots(inout f: lir.LirFunc, in cfg: CfgDomInfo) needs
                 (op == lir.LI_FMT_VAL) or (op == lir.LI_BUMP_ARENA_NEW) or (op == lir.LI_TEMP_VEC_RESERVE) or
                 (op == lir.LI_TEMP_VEC_PUSH) or (op == lir.LI_TEMP_APPEND) or (op == lir.LI_TEMP_PUSH_CHAR) or
                 (op == lir.LI_VEC_CONTAINER_OP) or (op == lir.LI_TABLE_OP) or (op == lir.LI_FLOAT_ROUND) or
-                (op == lir.LI_IO_PRINT) or (op == lir.LI_SLICE_OP) or (op == lir.LI_CONT_EXT_OP) or
+                (op == lir.LI_SIMD_ROUND) or (op == lir.LI_IO_PRINT) or (op == lir.LI_SLICE_OP) or
+                (op == lir.LI_CONT_EXT_OP) or
                 (op == lir.LI_MEM_OP) or (op == lir.LI_SYSCALL) or (op == lir.LI_SYS_OP)) {
                 fn_has_loop_call = true
             }
@@ -3503,7 +3625,7 @@ pub fn promote_local_stack_slots(inout f: lir.LirFunc, in cfg: CfgDomInfo) needs
                     if b_depth > alloc_max_depth[ai] { alloc_max_depth[ai] = b_depth }
                     let ew = f.inst_aux[ci] & 0xFFu32
                     let disp = f.inst_imm[ci]
-                    let ew_ok = (ew == 1u32) or (ew == 2u32) or (ew == 4u32) or (ew == 8u32)
+                    let ew_ok = (ew == 1u32) or (ew == 2u32) or (ew == 4u32) or (ew == 8u32) or (ew == 16u32)
                     if (!ew_ok) or (disp > alloc_sz) or ((base_off + disp + u64.from(ew)) > alloc_sz) {
                         alloc_ok[ai] = 0u8
                     } else {
@@ -3511,7 +3633,8 @@ pub fn promote_local_stack_slots(inout f: lir.LirFunc, in cfg: CfgDomInfo) needs
                         let dw = f.vreg_width[di]
                         let w_match = (dw == u8.trunc(ew * 8u32)) or ((ew == 1u32) and (dw == 1u8))
                         let sgn = if (f.inst_flags[ci] & lir.IFLAG_SIGNED) != 0u8 { 1u8 } else { 0u8 }
-                        if (!w_match) or ((f.vreg_class[di] == lir.VCLASS_GP) and (f.vreg_signed[di] != sgn)) {
+                        if (!w_match) or ((ew == 16u32) and (f.vreg_class[di] != lir.VCLASS_XMM)) or
+                            ((f.vreg_class[di] == lir.VCLASS_GP) and (f.vreg_signed[di] != sgn)) {
                             alloc_ok[ai] = 0u8
                         } else {
                             find_or_add_promoted_field(
@@ -3535,14 +3658,14 @@ pub fn promote_local_stack_slots(inout f: lir.LirFunc, in cfg: CfgDomInfo) needs
                     if b_depth > alloc_max_depth[ai] { alloc_max_depth[ai] = b_depth }
                     let ew = f.inst_aux[ci] & 0xFFu32
                     let disp = f.inst_imm[ci]
-                    let ew_ok = (ew == 1u32) or (ew == 2u32) or (ew == 4u32) or (ew == 8u32)
+                    let ew_ok = (ew == 1u32) or (ew == 2u32) or (ew == 4u32) or (ew == 8u32) or (ew == 16u32)
                     if (!ew_ok) or (disp > alloc_sz) or ((base_off + disp + u64.from(ew)) > alloc_sz) or (s1 == lir.INVALID_VREG) {
                         alloc_ok[ai] = 0u8
                     } else {
                         let vi = usize.from(s1)
                         let vw = f.vreg_width[vi]
                         let w_match = (vw == u8.trunc(ew * 8u32)) or ((ew == 1u32) and (vw == 1u8))
-                        if !w_match {
+                        if (!w_match) or ((ew == 16u32) and (f.vreg_class[vi] != lir.VCLASS_XMM)) {
                             alloc_ok[ai] = 0u8
                         } else {
                             find_or_add_promoted_field(
@@ -3703,7 +3826,13 @@ pub fn promote_local_stack_slots(inout f: lir.LirFunc, in cfg: CfgDomInfo) needs
         let vs = final_fields[fi].vsigned != 0u8
         let zv = lir.new_vreg(inout f, vc, bw, vs)
         let zop = if vc == lir.VCLASS_XMM {
-            if bw == 32u8 { lir.LI_CONST_F32 } else { lir.LI_CONST_F64 }
+            if bw == 128u8 {
+                lir.LI_SIMD_SPLAT
+            } else if bw == 32u8 {
+                lir.LI_CONST_F32
+            } else {
+                lir.LI_CONST_F64
+            }
         } else {
             lir.LI_CONST_I
         }
@@ -4463,9 +4592,20 @@ fn rotate_top_tested_loops_tracked(inout f: lir.LirFunc, inout cfg: CfgDomInfo) 
             let pdst = f.inst_dst[pci]
             let is_checked_arith = (pop == lir.LI_ADD) or (pop == lir.LI_SUB) or (pop == lir.LI_MUL) or (pop == lir.LI_NEG)
             let is_pure_hoist = is_licm_safe_inst(f, pci)
-            let inv_srcs = vreg_defined_outside(f, f.inst_src0[pci], in_loop) and
+            var inv_srcs = vreg_defined_outside(f, f.inst_src0[pci], in_loop) and
                 vreg_defined_outside(f, f.inst_src1[pci], in_loop) and
                 vreg_defined_outside(f, f.inst_src2[pci], in_loop)
+            if inv_srcs and lir.uses_call_desc(pop) {
+                let cdi = usize.from(f.inst_aux[pci])
+                let cas = usize.from(f.call_arg_start[cdi])
+                let cac = usize.from(f.call_arg_count[cdi])
+                for ai in 0usize..cac {
+                    if !vreg_defined_outside(f, f.call_arg_vreg_pool[cas + ai], in_loop) {
+                        inv_srcs = false
+                        break
+                    }
+                }
+            }
             if (pdst != lir.INVALID_VREG) and (is_pure_hoist or is_checked_arith) and inv_srcs {
                 if gph == lir.INVALID_BLK {
                     let gph_depth = f.blk_loop_depth[hbi]
@@ -4607,7 +4747,8 @@ fn unswitch_zero_lt_loops_tracked(inout f: lir.LirFunc, inout cfg: CfgDomInfo) -
                             (op == lir.LI_TEMP_PUSH_CHAR) or (op == lir.LI_VEC_CONTAINER_OP) or
                             (op == lir.LI_TABLE_OP) or (op == lir.LI_RODATA_SLICE) or
                             (op == lir.LI_INT_CHECKED_OP) or (op == lir.LI_INT_DIV_OP) or
-                            (op == lir.LI_FLOAT_ROUND) or (op == lir.LI_CAST_TRY_FROM) or
+                            (op == lir.LI_FLOAT_ROUND) or (op == lir.LI_SIMD_ROUND) or (op == lir.LI_SIMD_CONSTRUCT) or
+                            (op == lir.LI_SIMD_EXTRACT_DYN) or (op == lir.LI_SIMD_FMA) or (op == lir.LI_CAST_TRY_FROM) or
                             (op == lir.LI_IO_PRINT) or (op == lir.LI_SLICE_OP) or
                             (op == lir.LI_CONT_EXT_OP) or (op == lir.LI_MEM_OP) or
                             (op == lir.LI_SYSCALL) or (op == lir.LI_SYS_OP) or (op == lir.LI_TAILCALL) {

@@ -525,6 +525,20 @@ const char* rvsdgOpName(RvsdgOp op)
         return "SysSyscall";
     case RvsdgOp::SysOp:
         return "SysOp";
+    case RvsdgOp::SimdLoad:
+        return "SimdLoad";
+    case RvsdgOp::SimdStore:
+        return "SimdStore";
+    case RvsdgOp::SimdSelect:
+        return "SimdSelect";
+    case RvsdgOp::SimdBitmask:
+        return "SimdBitmask";
+    case RvsdgOp::SimdAnyAll:
+        return "SimdAnyAll";
+    case RvsdgOp::SimdReduceMinMax:
+        return "SimdReduceMinMax";
+    case RvsdgOp::SimdRound:
+        return "SimdRound";
     case RvsdgOp::Return:
         return "Return";
     case RvsdgOp::Break:
@@ -4872,7 +4886,27 @@ private:
         argVals.reserve(lowerArgCount);
         for (uint32_t i = 0; i < lowerArgCount; ++i) {
             const NodeId arg = listItem(s, i);
-            const RvsdgNodeId v = lowerExpr(region, m_ast.a[arg]);
+            const NodeId argExpr = m_ast.a[arg];
+            RvsdgNodeId v = kInvalidRvsdgNode;
+            if (tk == TargetKind::SimdStore && i == 0U && argExpr != kInvalidNode
+                && argExpr < m_sema.nodeTypes.size()) {
+                TypeId u0 = m_sema.nodeTypes[argExpr];
+                while (m_sema.types.kindOf(u0) == TypeKind::Distinct) {
+                    u0 = m_sema.types.distinctInfo(u0).underlying;
+                }
+                const TypeKind k0 = m_sema.types.kindOf(u0);
+                if (k0 == TypeKind::Array || k0 == TypeKind::Vec || k0 == TypeKind::TempVec) {
+                    v = tryLowerPlaceRef(region, argExpr);
+                    if (v == kInvalidRvsdgNode) {
+                        const RvsdgNodeId on = m_graph.addNode(region, RvsdgOp::OpaqueExpr, ty, sp, id, {m_state});
+                        m_state = on;
+                        return on;
+                    }
+                }
+            }
+            if (v == kInvalidRvsdgNode) {
+                v = lowerExpr(region, argExpr);
+            }
             if (v == kInvalidRvsdgNode) {
                 return kInvalidRvsdgNode;
             }
@@ -4932,6 +4966,53 @@ private:
             return m_graph.addNode(region, RvsdgOp::SimdFloor, ty, sp, id, argVals, 0, 0, 0, kRvsdgFlagPure);
         case TargetKind::SimdCeil:
             return m_graph.addNode(region, RvsdgOp::SimdCeil, ty, sp, id, argVals, 0, 0, 0, kRvsdgFlagPure);
+        case TargetKind::SimdLoad:
+            if (argVals.size() == 2U) {
+                const RvsdgNodeId n = m_graph.addNode(region, RvsdgOp::SimdLoad, ty, sp, id,
+                                                      {m_state, argVals[0], argVals[1]}, 0, 0, 0, 0);
+                m_state = n;
+                return n;
+            }
+            return kInvalidRvsdgNode;
+        case TargetKind::SimdStore:
+            if (argVals.size() == 3U) {
+                const RvsdgNodeId n = m_graph.addNode(region, RvsdgOp::SimdStore, ty, sp, id,
+                                                      {m_state, argVals[0], argVals[1], argVals[2]}, 0, 0, 0, 0);
+                m_state = n;
+                return n;
+            }
+            return kInvalidRvsdgNode;
+        case TargetKind::SimdSelect:
+            if (argVals.size() == 3U) {
+                return m_graph.addNode(region, RvsdgOp::SimdSelect, ty, sp, id, argVals, 0, 0, 0, kRvsdgFlagPure);
+            }
+            return kInvalidRvsdgNode;
+        case TargetKind::SimdBitmask:
+            if (argVals.size() == 1U) {
+                return m_graph.addNode(region, RvsdgOp::SimdBitmask, ty, sp, id, argVals, 0, 0, 0, kRvsdgFlagPure);
+            }
+            return kInvalidRvsdgNode;
+        case TargetKind::SimdAny:
+        case TargetKind::SimdAll:
+            if (argVals.size() == 1U) {
+                return m_graph.addNode(region, RvsdgOp::SimdAnyAll, ty, sp, id, argVals, 0,
+                                       tk == TargetKind::SimdAll ? 1U : 0U, 0, kRvsdgFlagPure);
+            }
+            return kInvalidRvsdgNode;
+        case TargetKind::SimdReduceMin:
+        case TargetKind::SimdReduceMax:
+            if (argVals.size() == 1U) {
+                return m_graph.addNode(region, RvsdgOp::SimdReduceMinMax, ty, sp, id, argVals, 0,
+                                       tk == TargetKind::SimdReduceMax ? 1U : 0U, 0, kRvsdgFlagPure);
+            }
+            return kInvalidRvsdgNode;
+        case TargetKind::SimdTrunc:
+        case TargetKind::SimdRound:
+            if (argVals.size() == 1U) {
+                return m_graph.addNode(region, RvsdgOp::SimdRound, ty, sp, id, argVals, 0,
+                                       tk == TargetKind::SimdRound ? 3U : 0U, 0, kRvsdgFlagPure);
+            }
+            return kInvalidRvsdgNode;
         case TargetKind::GpuMath: {
             const auto mop = static_cast<GpuMathOp>(m_sema.nodeTargets[id]);
             const bool isDeriv = (mop == GpuMathOp::Dpdx || mop == GpuMathOp::Dpdy || mop == GpuMathOp::Fwidth);

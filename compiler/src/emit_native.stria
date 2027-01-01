@@ -26996,6 +26996,7 @@ test "emit_native lowers eligible function through SSA LIR and tracks lir_lowere
         allow_drop_and_rt_ops: false,
         allow_table_fmt_scratch: false,
         allow_sys_and_builtins: false,
+        allow_simd: false,
         has_with_alloc: false,
         with_alloc_tramp_count: 0usize,
     }
@@ -27012,6 +27013,7 @@ test "emit_native lowers eligible function through SSA LIR and tracks lir_lowere
         allow_drop_and_rt_ops: true,
         allow_table_fmt_scratch: false,
         allow_sys_and_builtins: false,
+        allow_simd: false,
         has_with_alloc: false,
         with_alloc_tramp_count: 0usize,
     }
@@ -27098,6 +27100,7 @@ test "emit_native gates sys, builtins, indexed place-refs, contracts, and tailca
         allow_drop_and_rt_ops: true,
         allow_table_fmt_scratch: true,
         allow_sys_and_builtins: false,
+        allow_simd: false,
         has_with_alloc: false,
         with_alloc_tramp_count: 0usize,
     }
@@ -27117,6 +27120,75 @@ test "emit_native gates sys, builtins, indexed place-refs, contracts, and tailca
         }
     }
     assert(gated_fns == 9u32)
+}
+
+test "emit_native gates 128-bit SIMD ops per target" {
+    var sm = source.new()
+    var strings = intern.new()
+    var diags = diag.new()
+    var pool = ast.new()
+
+    let src = "module lir_simd_gate\nstruct SimdBox { v: f32x4 }\nfn simd_f32_fn(a: f32x4, b: f32x4, lane: usize, in_sl: view [f32], inout out_sl: view mut [f32]) -> f32 {\n    let c = f32x4.new(a.x, b.y, a.z, b.w)\n    let s = f32x4.splat(1.5f32)\n    let ld = f32x4.load(in_sl, 0usize)\n    let m = vec.fma(c, s, ld)\n    let sw = m.wzyx\n    let mn = vec.min(sw, b)\n    let mx = vec.max(mn, a)\n    let ab = vec.abs(mx)\n    let sq = vec.sqrt(ab)\n    let fl = vec.floor(sq) + vec.ceil(sq) + vec.trunc(sq) + vec.round(sq)\n    let ex = vec.extract(fl, lane)\n    let ins = vec.insert(fl, lane, ex + 1.0f32)\n    f32x4.store(inout out_sl, 0usize, ins)\n    vec.dot(ins, c) + vec.sum(ins) + vec.reduce_min(ins) + vec.reduce_max(ins)\n}\nfn simd_int_mask_fn(a: i32x4, b: i32x4, x8: u8x16, y8: u8x16) -> u32 {\n    let sat = (x8 +| y8) -| y8\n    let mask = i32x4.new(-1, 0, -1, 0)\n    let sel = vec.select(mask, a +% b, a -% b)\n    let bm = vec.bitmask(mask)\n    let any_b = vec.any(mask)\n    let all_b = vec.all(mask)\n    let eq_b = a == b\n    let bc = bitcast.[f32x4](sel)\n    let mut_u = u32.from(vec.extract(sat, 0usize))\n    bm +% mut_u +% u32.trunc(i32.trunc(bc.x)) +% (if any_b or all_b or eq_b { 1u32 } else { 0u32 })\n}\nfn simd_box_fn(bx: SimdBox) -> f32 {\n    bx.v.x + bx.v.w\n}\nfn simd_f64_i64_fn(d: f64x2, q: i64x2) -> f64 {\n    let ds = vec.sqrt(vec.abs(d)) + vec.floor(d)\n    let qs = q +% i64x2.splat(3i64)\n    ds.x + ds.y + f64.from(qs.x)\n}\nfn main() -> i32 {\n    let arr: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]\n    var out_arr: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]\n    var out_sl = Slice.as_mut(inout out_arr)\n    let r0 = simd_f32_fn(f32x4.splat(1.0f32), f32x4.splat(2.0f32), 1usize, Slice.as_view(arr), inout out_sl)\n    let r1 = simd_int_mask_fn(i32x4.splat(1), i32x4.splat(2), u8x16.splat(5u8), u8x16.splat(3u8))\n    let r2 = simd_box_fn(SimdBox.{ v: f32x4.splat(3.0f32) })\n    let r3 = simd_f64_i64_fn(f64x2.splat(4.0), i64x2.splat(1i64))\n    i32.trunc(r0 + r2 + f32.trunc(r3)) +% i32.trunc(r1)\n}\n"
+    let prog = modules.program_from_single_source("lir_simd_gate.stria", src, false, inout sm, inout strings, inout pool, inout diags)
+    assert(!diag.has_errors(diags))
+    let sr = sema.check_program(inout pool, prog, inout strings, inout diags)
+    assert(!diag.has_errors(diags))
+    let rm = rvsdg.build_and_optimize(pool, strings, sr)
+    let dce = emit_native_dce.compute_dce_reachability(pool, sr, emit_native_dce.DCE_MODE_EXECUTABLE)
+    let inline_info = emit_native_inline.compute_combined_inline_analysis(pool, sr, strings, dce)
+    var em = emit_native_model.new_native_emitter_for_os(sr, inline_info, emit_native_model.TARGET_OS_LINUX)
+    let fn_count = Vec.len(sr.fns)
+    for fi in 0usize..fn_count {
+        em.fn_ret_abi[fi] = emit_native_model.classify_fn_ret_abi(sr, fi, false)
+    }
+    for ri in 0usize..Vec.len(rm.functions) {
+        let rfi = usize.from(rm.functions[ri].fn_idx)
+        if rfi < fn_count {
+            em.fn_to_rvsdg_idx[rfi] = u32.trunc(ri)
+        }
+    }
+    var checked_fns: u32 = 0u32
+    for fi in 0usize..fn_count {
+        if !sr.fns[fi].has_body { continue }
+        let nm = intern.get(strings, sr.fns[fi].name)
+        if (nm == "simd_f32_fn") or (nm == "simd_int_mask_fn") or (nm == "simd_box_fn") or (nm == "simd_f64_i64_fn") {
+            assert(rvsdg_to_lir.try_emit_function_via_lir(inout em, pool, sr, rm, strings, fi))
+            checked_fns = checked_fns + 1u32
+        }
+    }
+    assert(checked_fns == 4u32)
+
+    let a64_simd_off = rvsdg_to_lir.LirTargetContext.{
+        fn_to_rvsdg_idx: Vec.as_slice(em.fn_to_rvsdg_idx),
+        fn_ret_abi: Vec.as_slice(em.fn_ret_abi),
+        const_rodata_offs: Vec.as_slice(em.const_rodata_offs),
+        rodata: Vec.as_slice(em.rodata),
+        inline_candidates: Vec.as_slice(em.inline_candidates),
+        emit_debug_info: false,
+        sret_in_gp0: false,
+        max_gp_arg_regs: 8u32,
+        allow_vec_push: true,
+        allow_drop_and_rt_ops: true,
+        allow_table_fmt_scratch: true,
+        allow_sys_and_builtins: true,
+        allow_simd: false,
+        has_with_alloc: false,
+        with_alloc_tramp_count: 0usize,
+    }
+    var gated_fns: u32 = 0u32
+    for fi in 0usize..fn_count {
+        if !sr.fns[fi].has_body { continue }
+        let nm = intern.get(strings, sr.fns[fi].name)
+        if (nm == "simd_f32_fn") or (nm == "simd_int_mask_fn") or (nm == "simd_box_fn") or (nm == "simd_f64_i64_fn") {
+            let gated_a64 = match rvsdg_to_lir.build_optimized_lir_for_target(a64_simd_off, pool, sr, rm, strings, fi) {
+                .None => true,
+                .Some(_) => false,
+            }
+            assert(gated_a64)
+            gated_fns = gated_fns + 1u32
+        }
+    }
+    assert(gated_fns == 4u32)
 }
 
 fn elf_contains_ascii(in bytes: view [u8], needle: Str) -> bool {
