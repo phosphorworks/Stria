@@ -1244,8 +1244,10 @@ private:
                   << "#endif\n"
                   << "#endif\n";
         }
-        m_out << "#if defined(__clang__) || !defined(__GNUC__)\n"
+        m_out << "#if defined(__clang__) || (!defined(__GNUC__) && !defined(_MSC_VER))\n"
               << "#pragma STDC FP_CONTRACT OFF\n"
+              << "#elif defined(__GNUC__)\n"
+              << "#pragma GCC optimize(\"fp-contract=off\")\n"
               << "#endif\n"
               << "#include <float.h>\n"
               << "#include <inttypes.h>\n"
@@ -7959,16 +7961,6 @@ private:
                 m_capVarNames[cid] = "_cap_" + std::to_string(cid);
             }
         }
-        const bool isExactKernel = fn.isKernel && fn.kernelIdx < m_sema.kernels.size()
-            && m_sema.kernels[fn.kernelIdx].fpMode == KernelFpMode::Exact;
-        if (isExactKernel) {
-            m_out << "#if defined(__clang__)\n"
-                  << "#pragma STDC FP_CONTRACT OFF\n"
-                  << "#elif defined(__GNUC__)\n"
-                  << "#pragma GCC push_options\n"
-                  << "#pragma GCC optimize(\"fp-contract=off\")\n"
-                  << "#endif\n";
-        }
         resetLineDirectiveState();
         if (fn.declNode != kInvalidNode && fn.declNode < m_ast.spans.size()) {
             emitLineDirective(m_ast.spans[fn.declNode], m_out);
@@ -8040,13 +8032,6 @@ private:
         m_curTailCallFnIdx = std::numeric_limits<uint32_t>::max();
         m_range.clear();
         m_out << "}\n\n";
-        if (isExactKernel) {
-            m_out << "#if defined(__clang__)\n"
-                  << "#pragma STDC FP_CONTRACT DEFAULT\n"
-                  << "#elif defined(__GNUC__)\n"
-                  << "#pragma GCC pop_options\n"
-                  << "#endif\n\n";
-        }
     }
 
     void emitLambdaBodies()

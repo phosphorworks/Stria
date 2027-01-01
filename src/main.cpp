@@ -1100,8 +1100,15 @@ bool compileAndLinkProgram(const std::string& cc, const std::filesystem::path& c
 
     if (emitKind == EmitKind::Exe && objFiles.empty()) {
         std::vector<std::string> ccArgs = {
-            cc,      "-std=c11", optFlag,      "-ffunction-sections",
-            "-Wall", "-Wextra",  "-Wno-psabi", "-Werror=implicit-function-declaration",
+            cc,
+            "-std=c11",
+            "-ffp-contract=off",
+            optFlag,
+            "-ffunction-sections",
+            "-Wall",
+            "-Wextra",
+            "-Wno-psabi",
+            "-Werror=implicit-function-declaration",
         };
         if (debugSymbols) {
             ccArgs.emplace_back("-g");
@@ -1127,7 +1134,8 @@ bool compileAndLinkProgram(const std::string& cc, const std::filesystem::path& c
     const auto mainObj = tmpDir / "stria_main.o";
     {
         std::vector<std::string> ccArgs = {
-            cc, "-std=c11", optFlag, "-Wall", "-Wextra", "-Wno-psabi", "-Werror=implicit-function-declaration",
+            cc,      "-std=c11", "-ffp-contract=off", optFlag,
+            "-Wall", "-Wextra",  "-Wno-psabi",        "-Werror=implicit-function-declaration",
         };
         if (emitKind == EmitKind::Exe) {
             ccArgs.emplace_back("-ffunction-sections");
@@ -1844,8 +1852,15 @@ bool compileAndLinkSplitC11(const std::string& cc, const Stria::SplitCProgram& s
         }
 
         std::vector<std::string> ccArgs = {
-            cc,      "-std=c11", optFlag,      "-ffunction-sections",
-            "-Wall", "-Wextra",  "-Wno-psabi", "-Werror=implicit-function-declaration",
+            cc,
+            "-std=c11",
+            "-ffp-contract=off",
+            optFlag,
+            "-ffunction-sections",
+            "-Wall",
+            "-Wextra",
+            "-Wno-psabi",
+            "-Werror=implicit-function-declaration",
         };
         if (debugSymbols) {
             ccArgs.emplace_back("-g");
