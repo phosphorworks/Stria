@@ -1779,13 +1779,85 @@ fn parse_escape_seq(src: Str, inout pos: usize, inout out: Vec[u8]) needs Alloc 
     }
 }
 
-fn parse_basic_string(src: Str, inout pos: usize) -> Vec[u8] needs Alloc fails TomlError {
-    let n = Slice.len(src)
-    if (pos >= n) or (src[pos] != '"') {
-        fail TomlError.InvalidString
+// Scans forward from start until '"', '\\', control (< 0x20), or DEL (0x7F).
+fn scan_toml_basic_clean(src: Str, start: usize, n: usize) -> usize {
+    var p = start
+    let q_v = u8x16.splat('"')
+    let bs_v = u8x16.splat('\\')
+    let lo_v = u8x16.splat(0x1Fu8)
+    let del_v = u8x16.splat(0x7Fu8)
+    let bias = u8x16.splat(0x7Fu8)
+    loop {
+        if (p + 16usize) > n {
+            break
+        }
+        let v = u8x16.load(src, p)
+        let not_q = (v ^ q_v) +| bias
+        let not_bs = (v ^ bs_v) +| bias
+        let not_lt = (v -| lo_v) +| bias
+        let not_del = (v ^ del_v) +| bias
+        let clean = not_q & not_bs & not_lt & not_del
+        let stop_mask = (~vec.bitmask(clean)) & 0xFFFFu32
+        if stop_mask != 0u32 {
+            return p + usize.from(u32.ctz(stop_mask))
+        }
+        p = p + 16usize
     }
-    pos = pos + 1usize
-    var out = Vec.[u8].new()
+    loop {
+        if p >= n {
+            break
+        }
+        let ch = src[p]
+        if (ch == '"') or (ch == '\\') or (ch < 0x20u8) or (ch == 0x7Fu8) {
+            break
+        }
+        p = p + 1usize
+    }
+    p
+}
+
+// Scans forward from start until '\'', control (< 0x20), or DEL (0x7F).
+fn scan_toml_literal_clean(src: Str, start: usize, n: usize) -> usize {
+    var p = start
+    let q_v = u8x16.splat('\'')
+    let lo_v = u8x16.splat(0x1Fu8)
+    let del_v = u8x16.splat(0x7Fu8)
+    let bias = u8x16.splat(0x7Fu8)
+    loop {
+        if (p + 16usize) > n {
+            break
+        }
+        let v = u8x16.load(src, p)
+        let not_q = (v ^ q_v) +| bias
+        let not_lt = (v -| lo_v) +| bias
+        let not_del = (v ^ del_v) +| bias
+        let clean = not_q & not_lt & not_del
+        let stop_mask = (~vec.bitmask(clean)) & 0xFFFFu32
+        if stop_mask != 0u32 {
+            return p + usize.from(u32.ctz(stop_mask))
+        }
+        p = p + 16usize
+    }
+    loop {
+        if p >= n {
+            break
+        }
+        let ch = src[p]
+        if (ch == '\'') or (ch < 0x20u8) or (ch == 0x7Fu8) {
+            break
+        }
+        p = p + 1usize
+    }
+    p
+}
+
+fn parse_basic_string_slow(src: Str, start: usize, first_stop: usize, inout pos: usize) -> Vec[u8] needs Alloc fails TomlError {
+    let n = Slice.len(src)
+    var out = Vec.[u8].with_capacity((first_stop - start) + 16usize)
+    if first_stop > start {
+        Vec.extend_from_slice(inout out, Slice.sub(src, start, first_stop))
+    }
+    pos = first_stop
     loop {
         if pos >= n {
             fail TomlError.UnexpectedEof
@@ -1801,9 +1873,13 @@ fn parse_basic_string(src: Str, inout pos: usize) -> Vec[u8] needs Alloc fails T
         if ch == '\\' {
             pos = pos + 1usize
             parse_escape_seq(src, inout pos, inout out)?
-        } else {
-            Vec.push(inout out, ch)
+        } else if ch == '\t' {
+            Vec.push(inout out, '\t')
             pos = pos + 1usize
+        } else {
+            let run_end = scan_toml_basic_clean(src, pos, n)
+            Vec.extend_from_slice(inout out, Slice.sub(src, pos, run_end))
+            pos = run_end
         }
     }
 }
@@ -1891,34 +1967,38 @@ fn parse_ml_basic_string(src: Str, inout pos: usize) -> Vec[u8] needs Alloc fail
             }
         } else if is_bad_ctrl(ch) {
             fail TomlError.InvalidString
-        } else {
-            Vec.push(inout out, ch)
+        } else if ch == '\t' {
+            Vec.push(inout out, '\t')
             pos = pos + 1usize
+        } else {
+            let run_end = scan_toml_basic_clean(src, pos, n)
+            Vec.extend_from_slice(inout out, Slice.sub(src, pos, run_end))
+            pos = run_end
         }
     }
 }
 
-fn parse_literal_string(src: Str, inout pos: usize) -> Vec[u8] needs Alloc fails TomlError {
+fn parse_literal_string_slice(src: Str, inout pos: usize) -> Str fails TomlError {
     let n = Slice.len(src)
     if (pos >= n) or (src[pos] != '\'') {
         fail TomlError.InvalidString
     }
-    pos = pos + 1usize
-    var out = Vec.[u8].new()
+    let start = pos + 1usize
+    var p = start
     loop {
-        if pos >= n {
+        p = scan_toml_literal_clean(src, p, n)
+        if p >= n {
             fail TomlError.UnexpectedEof
         }
-        let ch = src[pos]
+        let ch = src[p]
         if ch == '\'' {
-            pos = pos + 1usize
-            return move out
+            pos = p + 1usize
+            return Slice.sub(src, start, p)
         }
         if (ch == '\n') or (ch == '\r') or is_bad_ctrl(ch) {
             fail TomlError.InvalidString
         }
-        Vec.push(inout out, ch)
-        pos = pos + 1usize
+        p = p + 1usize
     }
 }
 
@@ -1974,9 +2054,13 @@ fn parse_ml_literal_string(src: Str, inout pos: usize) -> Vec[u8] needs Alloc fa
             }
         } else if is_bad_ctrl(ch) {
             fail TomlError.InvalidString
-        } else {
-            Vec.push(inout out, ch)
+        } else if ch == '\t' {
+            Vec.push(inout out, '\t')
             pos = pos + 1usize
+        } else {
+            let run_end = scan_toml_literal_clean(src, pos, n)
+            Vec.extend_from_slice(inout out, Slice.sub(src, pos, run_end))
+            pos = run_end
         }
     }
 }
@@ -1993,7 +2077,15 @@ fn parse_single_key(src: Str, inout pos: usize, inout buf: Vec[u8]) -> KeySeg ne
         if ((pos + 2usize) < n) and (src[pos + 1usize] == '"') and (src[pos + 2usize] == '"') {
             fail TomlError.InvalidKey
         }
-        let decoded = parse_basic_string(src, inout pos)?
+        let fast_start = pos + 1usize
+        let stop = scan_toml_basic_clean(src, fast_start, n)
+        if (stop < n) and (src[stop] == '"') {
+            pos = stop + 1usize
+            let s = Slice.sub(src, fast_start, stop)
+            Vec.extend_from_slice(inout buf, s)
+            return KeySeg.{ off: off, len: stop - fast_start }
+        }
+        let decoded = parse_basic_string_slow(src, fast_start, stop, inout pos)?
         Vec.extend_from_slice(inout buf, Vec.as_slice(decoded))
         return KeySeg.{ off: off, len: Vec.len(decoded) }
     }
@@ -2001,9 +2093,9 @@ fn parse_single_key(src: Str, inout pos: usize, inout buf: Vec[u8]) -> KeySeg ne
         if ((pos + 2usize) < n) and (src[pos + 1usize] == '\'') and (src[pos + 2usize] == '\'') {
             fail TomlError.InvalidKey
         }
-        let decoded = parse_literal_string(src, inout pos)?
-        Vec.extend_from_slice(inout buf, Vec.as_slice(decoded))
-        return KeySeg.{ off: off, len: Vec.len(decoded) }
+        let decoded = parse_literal_string_slice(src, inout pos)?
+        Vec.extend_from_slice(inout buf, decoded)
+        return KeySeg.{ off: off, len: Slice.len(decoded) }
     }
     if !is_bare_key_char(ch) {
         fail TomlError.InvalidKey
@@ -2595,7 +2687,13 @@ fn parse_value(inout doc: TomlDoc, src: Str, inout pos: usize, depth: usize) -> 
             let bytes = parse_ml_basic_string(src, inout pos)?
             return add_string(inout doc, Vec.as_slice(bytes))?
         }
-        let bytes = parse_basic_string(src, inout pos)?
+        let fast_start = pos + 1usize
+        let stop = scan_toml_basic_clean(src, fast_start, n)
+        if (stop < n) and (src[stop] == '"') {
+            pos = stop + 1usize
+            return add_string(inout doc, Slice.sub(src, fast_start, stop))?
+        }
+        let bytes = parse_basic_string_slow(src, fast_start, stop, inout pos)?
         return add_string(inout doc, Vec.as_slice(bytes))?
     }
     if ch == '\'' {
@@ -2603,8 +2701,8 @@ fn parse_value(inout doc: TomlDoc, src: Str, inout pos: usize, depth: usize) -> 
             let bytes = parse_ml_literal_string(src, inout pos)?
             return add_string(inout doc, Vec.as_slice(bytes))?
         }
-        let bytes = parse_literal_string(src, inout pos)?
-        return add_string(inout doc, Vec.as_slice(bytes))?
+        let s = parse_literal_string_slice(src, inout pos)?
+        return add_string(inout doc, s)?
     }
     if ch == '[' {
         if (depth + 1usize) > MAX_DEPTH {
@@ -4263,6 +4361,90 @@ test "toml v1.0 date and time parsing validation formatting round-trip and zero 
     assert(st.free_count == st.alloc_count)
     assert(st.live_allocs == 0usize)
     assert(st.live_bytes == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
+}
+
+test "toml string scanners handle lengths 0..67 escapes tabs and bad controls at offsets 0..33" {
+    var ta = mem.TestingAllocator.with_capacity(524288usize, 8192usize)
+    with Alloc = ta {
+        // Basic and literal strings across lengths 0..67.
+        for len in 0usize..68usize {
+            var raw = Vec.[u8].with_capacity(len)
+            for i in 0usize..len {
+                Vec.push(inout raw, 'a' + u8.trunc(i % 26usize))
+            }
+            var src = String.with_capacity((len * 2usize) + 24usize)
+            String.push_str(inout src, "b = \"")
+            String.push_str(inout src, Vec.as_slice(raw))
+            String.push_str(inout src, "\"\nl = '")
+            String.push_str(inout src, Vec.as_slice(raw))
+            String.push_str(inout src, "'\n")
+            let d = parse(String.as_str(src)) catch |_| {
+                assert(false)
+                doc_new()
+            }
+            assert(match TomlDoc.get_str_path(in d, "b") { .Some(s) => s == Vec.as_slice(raw), .None => false })
+            assert(match TomlDoc.get_str_path(in d, "l") { .Some(s) => s == Vec.as_slice(raw), .None => false })
+        }
+
+        // Escapes, allowed tabs, and forbidden control chars (0x07 and 0x7F) across offsets 0..33.
+        for off in 0usize..34usize {
+            var pref = Vec.[u8].with_capacity(off)
+            for _ in 0usize..off {
+                Vec.push(inout pref, 'm')
+            }
+
+            // Tab inside basic and literal strings is valid in TOML 1.0.
+            var tab_src = String.with_capacity((off * 2usize) + 32usize)
+            String.push_str(inout tab_src, "b = \"")
+            String.push_str(inout tab_src, Vec.as_slice(pref))
+            String.push_str(inout tab_src, "\t\\nend\"\nl = '")
+            String.push_str(inout tab_src, Vec.as_slice(pref))
+            String.push_str(inout tab_src, "\tend'\n")
+            let dt = parse(String.as_str(tab_src)) catch |_| {
+                assert(false)
+                doc_new()
+            }
+            assert(match TomlDoc.get_str_path(in dt, "b") { .Some(s) => Slice.len(s) == (off + 5usize), .None => false })
+            assert(match TomlDoc.get_str_path(in dt, "l") { .Some(s) => Slice.len(s) == (off + 4usize), .None => false })
+
+            // DEL (0x7F) inside basic or literal string must fail with InvalidString.
+            var bad_b = Vec.[u8].with_capacity(off + 12usize)
+            Vec.extend_from_slice(inout bad_b, "b = \"")
+            Vec.extend_from_slice(inout bad_b, Vec.as_slice(pref))
+            Vec.push(inout bad_b, 0x7Fu8)
+            Vec.extend_from_slice(inout bad_b, "\"\n")
+            var saw_del_b = false
+            let _ = parse(Vec.as_slice(bad_b)) catch |e| {
+                saw_del_b = match e {
+                    .InvalidString => true,
+                    _ => false,
+                }
+                doc_new()
+            }
+            assert(saw_del_b)
+
+            var bad_l = Vec.[u8].with_capacity(off + 12usize)
+            Vec.extend_from_slice(inout bad_l, "l = '")
+            Vec.extend_from_slice(inout bad_l, Vec.as_slice(pref))
+            Vec.push(inout bad_l, 0x07u8)
+            Vec.extend_from_slice(inout bad_l, "'\n")
+            var saw_ctrl_l = false
+            let _ = parse(Vec.as_slice(bad_l)) catch |e| {
+                saw_ctrl_l = match e {
+                    .InvalidString => true,
+                    _ => false,
+                }
+                doc_new()
+            }
+            assert(saw_ctrl_l)
+        }
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
     let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
         assert(false)
     })

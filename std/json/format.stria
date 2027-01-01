@@ -20,18 +20,72 @@ struct NumScratch32 {
     bytes: [u8; 32],
 }
 
-fn append_indent(inout out: Vec[u8], spaces: usize) needs Alloc {
-    for _ in 0usize..spaces {
-        Vec.push(inout out, ' ')
+const INDENT_SPACES_64: Str = "                                                                "
+
+fn append_indent(inout out: String, spaces: usize) needs Alloc {
+    var rem = spaces
+    loop {
+        if rem == 0usize {
+            return
+        }
+        let step = if rem < 64usize { rem } else { 64usize }
+        String.push_str(inout out, Slice.sub(INDENT_SPACES_64, 0usize, step))
+        rem = rem - step
     }
+}
+
+// Scans forward from start until a byte requiring JSON escaping ('"', '\\', or < 0x20).
+fn scan_json_unescaped_out(s: Str, start: usize, n: usize) -> usize {
+    var p = start
+    let q_v = u8x16.splat('"')
+    let bs_v = u8x16.splat('\\')
+    let lo_v = u8x16.splat(0x1Fu8)
+    let bias = u8x16.splat(0x7Fu8)
+    loop {
+        if (p + 16usize) > n {
+            break
+        }
+        let v = u8x16.load(s, p)
+        let not_q = (v ^ q_v) +| bias
+        let not_bs = (v ^ bs_v) +| bias
+        let not_lt = (v -| lo_v) +| bias
+        let clean = not_q & not_bs & not_lt
+        let stop_mask = (~vec.bitmask(clean)) & 0xFFFFu32
+        if stop_mask != 0u32 {
+            return p + usize.from(u32.ctz(stop_mask))
+        }
+        p = p + 16usize
+    }
+    loop {
+        if p >= n {
+            break
+        }
+        let ch = s[p]
+        if (ch == '"') or (ch == '\\') or (ch < 0x20u8) {
+            break
+        }
+        p = p + 1usize
+    }
+    p
 }
 
 // Appends s as an RFC 8259 quoted and escaped JSON string to a byte buffer.
 pub fn append_escaped_bytes(inout out: Vec[u8], s: Str) needs Alloc {
-    Vec.push(inout out, '"')
     let n = Slice.len(s)
-    for i in 0usize..n {
-        let ch = s[i]
+    Vec.push(inout out, '"')
+    var pos: usize = 0usize
+    loop {
+        if pos >= n {
+            break
+        }
+        let stop = scan_json_unescaped_out(s, pos, n)
+        if stop > pos {
+            Vec.extend_from_slice(inout out, Slice.sub(s, pos, stop))
+        }
+        if stop >= n {
+            break
+        }
+        let ch = s[stop]
         if ch == '"' {
             Vec.extend_from_slice(inout out, "\\\"")
         } else if ch == '\\' {
@@ -46,115 +100,105 @@ pub fn append_escaped_bytes(inout out: Vec[u8], s: Str) needs Alloc {
             Vec.extend_from_slice(inout out, "\\r")
         } else if ch == '\t' {
             Vec.extend_from_slice(inout out, "\\t")
-        } else if ch < 0x20u8 {
-            Vec.extend_from_slice(inout out, "\\u00")
-            Vec.push(inout out, hex.nibble_lower(ch >> 4u8))
-            Vec.push(inout out, hex.nibble_lower(ch))
         } else {
-            Vec.push(inout out, ch)
+            var esc: [u8; 6] = ['\\', 'u', '0', '0', hex.nibble_lower(ch >> 4u8), hex.nibble_lower(ch)]
+            Vec.extend_from_slice(inout out, Slice.as_view(esc))
         }
+        pos = stop + 1usize
     }
     Vec.push(inout out, '"')
 }
 
 // Appends s as an RFC 8259 quoted and escaped JSON string to a String buffer.
 pub fn append_escaped_string(inout out: String, s: Str) needs Alloc {
-    String.push_str(inout out, "\"")
     let n = Slice.len(s)
-    var run_start: usize = 0usize
-    var i: usize = 0usize
+    String.push_str(inout out, "\"")
+    var pos: usize = 0usize
     loop {
-        if i >= n {
+        if pos >= n {
             break
         }
-        let c = s[i]
-        if (c == '"') or (c == '\\') or (c < 0x20u8) {
-            if i > run_start {
-                String.push_str(inout out, Slice.sub(s, run_start, i))
-            }
-            if c == '"' {
-                String.push_str(inout out, "\\\"")
-            } else if c == '\\' {
-                String.push_str(inout out, "\\\\")
-            } else if c == 0x08u8 {
-                String.push_str(inout out, "\\b")
-            } else if c == 0x0Cu8 {
-                String.push_str(inout out, "\\f")
-            } else if c == '\n' {
-                String.push_str(inout out, "\\n")
-            } else if c == '\r' {
-                String.push_str(inout out, "\\r")
-            } else if c == '\t' {
-                String.push_str(inout out, "\\t")
-            } else {
-                var esc: [u8; 6] = ['\\', 'u', '0', '0', hex.nibble_lower(c >> 4u8), hex.nibble_lower(c)]
-                String.push_str(inout out, Slice.as_view(esc))
-            }
-            run_start = i + 1usize
+        let stop = scan_json_unescaped_out(s, pos, n)
+        if stop > pos {
+            String.push_str(inout out, Slice.sub(s, pos, stop))
         }
-        i = i + 1usize
-    }
-    if n > run_start {
-        String.push_str(inout out, Slice.sub(s, run_start, n))
+        if stop >= n {
+            break
+        }
+        let c = s[stop]
+        if c == '"' {
+            String.push_str(inout out, "\\\"")
+        } else if c == '\\' {
+            String.push_str(inout out, "\\\\")
+        } else if c == 0x08u8 {
+            String.push_str(inout out, "\\b")
+        } else if c == 0x0Cu8 {
+            String.push_str(inout out, "\\f")
+        } else if c == '\n' {
+            String.push_str(inout out, "\\n")
+        } else if c == '\r' {
+            String.push_str(inout out, "\\r")
+        } else if c == '\t' {
+            String.push_str(inout out, "\\t")
+        } else {
+            var esc: [u8; 6] = ['\\', 'u', '0', '0', hex.nibble_lower(c >> 4u8), hex.nibble_lower(c)]
+            String.push_str(inout out, Slice.as_view(esc))
+        }
+        pos = stop + 1usize
     }
     String.push_str(inout out, "\"")
 }
 
-fn append_escaped_str(inout out: Vec[u8], s: Str) needs Alloc {
-    append_escaped_bytes(inout out, s)
-}
-
-fn append_u64_decimal(inout out: Vec[u8], n: u64) needs Alloc {
+fn append_u64_decimal(inout out: String, n: u64) needs Alloc {
     var scratch = NumScratch32.{ ..zeroed }
     var s = Slice.as_mut(inout scratch.bytes)
     let written = fmt.format_u64(n, inout s)
-    Vec.extend_from_slice(inout out, Slice.sub(Slice.as_view(scratch.bytes), 0usize, written))
+    String.push_str(inout out, Slice.sub(Slice.as_view(scratch.bytes), 0usize, written))
 }
 
-fn append_i64_decimal(inout out: Vec[u8], n: i64) needs Alloc {
+fn append_i64_decimal(inout out: String, n: i64) needs Alloc {
     var scratch = NumScratch32.{ ..zeroed }
     var s = Slice.as_mut(inout scratch.bytes)
     let written = fmt.format_i64(n, inout s)
-    Vec.extend_from_slice(inout out, Slice.sub(Slice.as_view(scratch.bytes), 0usize, written))
+    String.push_str(inout out, Slice.sub(Slice.as_view(scratch.bytes), 0usize, written))
 }
 
-fn append_number(inout out: Vec[u8], v: f64) needs Alloc {
+fn append_number(inout out: String, v: f64) needs Alloc {
     let bits = bitcast.[u64](v)
     let biased_exp = (bits >> 52u64) & 0x7FFu64
     if biased_exp == 0x7FFu64 {
-        Vec.extend_from_slice(inout out, "null")
+        String.push_str(inout out, "null")
         return
     }
-    let formatted = strconv.format_f64_general(v)
-    Vec.extend_from_slice(inout out, String.as_bytes(formatted))
+    strconv.append_f64_general(inout out, v)
 }
 
-fn serialize_node(in doc: jdoc.JsonDoc, id: u32, inout out: Vec[u8], pretty: bool, indent_step: usize, level: usize) needs Alloc {
+fn serialize_node(in doc: jdoc.JsonDoc, id: u32, inout out: String, pretty: bool, indent_step: usize, level: usize) needs Alloc {
     if (level > MAX_FORMAT_DEPTH) or (id == jdoc.JSON_NONE) {
-        Vec.extend_from_slice(inout out, "null")
+        String.push_str(inout out, "null")
         return
     }
     let node = match jdoc.JsonDoc.node_at(doc, id) {
         .Some(n) => n,
         .None => {
-            Vec.extend_from_slice(inout out, "null")
+            String.push_str(inout out, "null")
             return
         }
     }
     match node.kind {
-        .Null => Vec.extend_from_slice(inout out, "null"),
+        .Null => String.push_str(inout out, "null"),
         .Bool => {
             if node.bool_val {
-                Vec.extend_from_slice(inout out, "true")
+                String.push_str(inout out, "true")
             } else {
-                Vec.extend_from_slice(inout out, "false")
+                String.push_str(inout out, "false")
             }
         }
         .Number => {
             match node.num_kind {
                 .Int => {
                     if (node.int_val == 0i64) and ((bitcast.[u64](node.num_val) >> 63u64) != 0u64) {
-                        Vec.extend_from_slice(inout out, "-0")
+                        String.push_str(inout out, "-0")
                     } else {
                         append_i64_decimal(inout out, node.int_val)
                     }
@@ -165,10 +209,10 @@ fn serialize_node(in doc: jdoc.JsonDoc, id: u32, inout out: Vec[u8], pretty: boo
         }
         .String => {
             let s = Slice.sub(Vec.as_slice(doc.strings), node.str_off, node.str_off + node.str_len)
-            append_escaped_str(inout out, s)
+            append_escaped_string(inout out, s)
         }
         .Array => {
-            Vec.push(inout out, '[')
+            String.push_str(inout out, "[")
             if node.count > 0usize {
                 var cur = node.head
                 var first = true
@@ -177,11 +221,11 @@ fn serialize_node(in doc: jdoc.JsonDoc, id: u32, inout out: Vec[u8], pretty: boo
                         break
                     }
                     if !first {
-                        Vec.push(inout out, ',')
+                        String.push_str(inout out, ",")
                     }
                     first = false
                     if pretty {
-                        Vec.push(inout out, '\n')
+                        String.push_str(inout out, "\n")
                         append_indent(inout out, (level + 1usize) * indent_step)
                     }
                     let val_id = jdoc.JsonDoc.array_item_val(doc, cur)
@@ -189,14 +233,14 @@ fn serialize_node(in doc: jdoc.JsonDoc, id: u32, inout out: Vec[u8], pretty: boo
                     cur = jdoc.JsonDoc.array_item_next(doc, cur)
                 }
                 if pretty {
-                    Vec.push(inout out, '\n')
+                    String.push_str(inout out, "\n")
                     append_indent(inout out, level * indent_step)
                 }
             }
-            Vec.push(inout out, ']')
+            String.push_str(inout out, "]")
         }
         .Object => {
-            Vec.push(inout out, '{')
+            String.push_str(inout out, "{")
             if node.count > 0usize {
                 var cur = node.head
                 var first = true
@@ -205,39 +249,40 @@ fn serialize_node(in doc: jdoc.JsonDoc, id: u32, inout out: Vec[u8], pretty: boo
                         break
                     }
                     if !first {
-                        Vec.push(inout out, ',')
+                        String.push_str(inout out, ",")
                     }
                     first = false
                     if pretty {
-                        Vec.push(inout out, '\n')
+                        String.push_str(inout out, "\n")
                         append_indent(inout out, (level + 1usize) * indent_step)
                     }
                     let key = jdoc.JsonDoc.object_entry_key(doc, cur)
-                    append_escaped_str(inout out, key)
+                    append_escaped_string(inout out, key)
                     if pretty {
-                        Vec.extend_from_slice(inout out, ": ")
+                        String.push_str(inout out, ": ")
                     } else {
-                        Vec.push(inout out, ':')
+                        String.push_str(inout out, ":")
                     }
                     let val_id = jdoc.JsonDoc.object_entry_val(doc, cur)
                     serialize_node(doc, val_id, inout out, pretty, indent_step, level + 1usize)
                     cur = jdoc.JsonDoc.object_entry_next(doc, cur)
                 }
                 if pretty {
-                    Vec.push(inout out, '\n')
+                    String.push_str(inout out, "\n")
                     append_indent(inout out, level * indent_step)
                 }
             }
-            Vec.push(inout out, '}')
+            String.push_str(inout out, "}")
         }
     }
 }
 
 // Serializes a single node of doc into compact RFC 8259 JSON text.
 pub fn node_to_string(in doc: jdoc.JsonDoc, id: u32) -> String needs Alloc {
-    var out = Vec.[u8].new()
+    let est = if id == doc.root { Vec.len(doc.strings) + 64usize } else { 64usize }
+    var out = String.with_capacity(est)
     serialize_node(doc, id, inout out, false, 0usize, 0usize)
-    String.from_str(Vec.as_slice(out))
+    move out
 }
 
 // Serializes doc into compact RFC 8259 JSON text.
@@ -248,9 +293,9 @@ pub fn to_string(in doc: jdoc.JsonDoc) -> String needs Alloc {
 // Serializes doc into pretty-printed JSON text using indent_spaces per nesting level (clamped to 256).
 pub fn to_pretty_string(in doc: jdoc.JsonDoc, indent_spaces: usize) -> String needs Alloc {
     let eff_indent = if indent_spaces > MAX_PRETTY_INDENT { MAX_PRETTY_INDENT } else { indent_spaces }
-    var out = Vec.[u8].new()
+    var out = String.with_capacity(Vec.len(doc.strings) + 64usize)
     serialize_node(doc, doc.root, inout out, true, eff_indent, 0usize)
-    String.from_str(Vec.as_slice(out))
+    move out
 }
 
 // Serializes doc into compact RFC 8259 JSON text.
@@ -277,47 +322,40 @@ fn write_indent[W: stream.Write](inout w: W, spaces: usize) needs Alloc fails st
 }
 
 fn write_escaped_str[W: stream.Write](inout w: W, s: Str) needs Alloc fails stream.IoError {
-    let hex: Str = "0123456789abcdef"
     stream.write_str(inout w, "\"")?
     let n = Slice.len(s)
-    var run_start: usize = 0usize
-    for i in 0usize..n {
-        let ch = s[i]
-        let needs_esc = (ch == '"') or (ch == '\\') or (ch < 0x20u8)
-        if needs_esc {
-            if i > run_start {
-                stream.write_all(inout w, Slice.sub(s, run_start, i))?
-            }
-            if ch == '"' {
-                stream.write_str(inout w, "\\\"")?
-            } else if ch == '\\' {
-                stream.write_str(inout w, "\\\\")?
-            } else if ch == 0x08u8 {
-                stream.write_str(inout w, "\\b")?
-            } else if ch == 0x0Cu8 {
-                stream.write_str(inout w, "\\f")?
-            } else if ch == '\n' {
-                stream.write_str(inout w, "\\n")?
-            } else if ch == '\r' {
-                stream.write_str(inout w, "\\r")?
-            } else if ch == '\t' {
-                stream.write_str(inout w, "\\t")?
-            } else {
-                var esc: [u8; 6] = [
-                    '\\',
-                    'u',
-                    '0',
-                    '0',
-                    hex[usize.from(ch >> 4u8)],
-                    hex[usize.from(ch & 0x0Fu8)],
-                ]
-                stream.write_all(inout w, Slice.as_view(esc))?
-            }
-            run_start = i + 1usize
+    var pos: usize = 0usize
+    loop {
+        if pos >= n {
+            break
         }
-    }
-    if run_start < n {
-        stream.write_all(inout w, Slice.sub(s, run_start, n))?
+        let stop = scan_json_unescaped_out(s, pos, n)
+        if stop > pos {
+            stream.write_all(inout w, Slice.sub(s, pos, stop))?
+        }
+        if stop >= n {
+            break
+        }
+        let ch = s[stop]
+        if ch == '"' {
+            stream.write_str(inout w, "\\\"")?
+        } else if ch == '\\' {
+            stream.write_str(inout w, "\\\\")?
+        } else if ch == 0x08u8 {
+            stream.write_str(inout w, "\\b")?
+        } else if ch == 0x0Cu8 {
+            stream.write_str(inout w, "\\f")?
+        } else if ch == '\n' {
+            stream.write_str(inout w, "\\n")?
+        } else if ch == '\r' {
+            stream.write_str(inout w, "\\r")?
+        } else if ch == '\t' {
+            stream.write_str(inout w, "\\t")?
+        } else {
+            var esc: [u8; 6] = ['\\', 'u', '0', '0', hex.nibble_lower(ch >> 4u8), hex.nibble_lower(ch)]
+            stream.write_all(inout w, Slice.as_view(esc))?
+        }
+        pos = stop + 1usize
     }
     stream.write_str(inout w, "\"")?
 }
@@ -731,6 +769,67 @@ test "json format streaming write_compact write_pretty parity and TestingAllocat
     assert(st.live_bytes == 0usize)
     assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
     assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
+}
+
+test "json format escapes strings at every offset 0..33 and round-trips floats without leaks" {
+    var ta = mem.TestingAllocator.with_capacity(524288usize, 8192usize)
+    with Alloc = ta {
+        // Test unescaped and escaped strings across offsets 0..33 for both String and Vec[u8] paths.
+        for off in 0usize..34usize {
+            var raw = Vec.[u8].with_capacity(off + 8usize)
+            for i in 0usize..off {
+                Vec.push(inout raw, 'A' + u8.trunc(i % 26usize))
+            }
+            // Pure unescaped ASCII + UTF-8 passes through intact.
+            var s_out = String.new()
+            var b_out = Vec.[u8].new()
+            append_escaped_string(inout s_out, Vec.as_slice(raw))
+            append_escaped_bytes(inout b_out, Vec.as_slice(raw))
+            assert(String.as_str(s_out) == Vec.as_slice(b_out))
+            assert(String.len(s_out) == (off + 2usize))
+
+            // Special chars at offset off: '"', '\\', '\n', and 0x07 control byte.
+            Vec.push(inout raw, '"')
+            Vec.push(inout raw, '\\')
+            Vec.push(inout raw, '\n')
+            Vec.push(inout raw, 0x07u8)
+            Vec.push(inout raw, 'Z')
+            var se = String.new()
+            var be = Vec.[u8].new()
+            append_escaped_string(inout se, Vec.as_slice(raw))
+            append_escaped_bytes(inout be, Vec.as_slice(raw))
+            assert(String.as_str(se) == Vec.as_slice(be))
+            let reparsed = jparse.parse(String.as_str(se)) catch |_| {
+                assert(false)
+                jdoc.JsonDoc.new()
+            }
+            let back = jdoc.JsonDoc.as_str(in reparsed, jdoc.JsonDoc.root(in reparsed))
+            assert(match back { .Some(sv) => sv == Vec.as_slice(raw), .None => false })
+        }
+
+        // Verify float formatting round-trip through direct strconv.append_f64_general.
+        let src: Str = "{\"a\":0.1,\"b\":-12345.6789,\"c\":1e-20,\"d\":-0,\"e\":18446744073709551615}"
+        let doc = jparse.parse(src) catch |_| {
+            assert(false)
+            jdoc.JsonDoc.new()
+        }
+        let compact = to_string(in doc)
+        let rep = jparse.parse(String.as_str(compact)) catch |_| {
+            assert(false)
+            jdoc.JsonDoc.new()
+        }
+        let r = jdoc.JsonDoc.root(in rep)
+        assert(match jdoc.JsonDoc.get_number(in rep, r, "a") { .Some(v) => v == 0.1, .None => false })
+        assert(match jdoc.JsonDoc.get_number(in rep, r, "b") { .Some(v) => v == -12345.6789, .None => false })
+        assert(match jdoc.JsonDoc.get_number(in rep, r, "c") { .Some(v) => v == 1e-20, .None => false })
+        assert(match jdoc.JsonDoc.get_u64(in rep, r, "e") { .Some(v) => v == 18446744073709551615u64, .None => false })
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
     let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
         assert(false)
     })
