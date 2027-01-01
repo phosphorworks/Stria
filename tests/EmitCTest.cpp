@@ -2405,4 +2405,223 @@ fn main() -> i32 needs Alloc {
 #endif
 }
 
+TEST(EmitCTest, C11DisablesFpContractionAcrossScalarSimdKernelsAndCompilers)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto compilers = StriaTest::detectCCompilers();
+    if (compilers.empty()) {
+        GTEST_SKIP() << "no C compiler found";
+    }
+
+    const auto tmpDir = StriaTest::makeUniqueTempDir("stria_c11_fp_contract");
+    ASSERT_FALSE(tmpDir.empty());
+    const StriaTest::TempDirGuard guard(tmpDir);
+
+    // Include an exact @compute kernel before host functions to catch any trailing FP_CONTRACT DEFAULT reset.
+    const auto srcPath = guard.path() / "fp_contract.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, R"stria(module fp_contract
+import std/io as io
+
+@flat @layout(std430)
+struct KernelParams {
+    scale: f32,
+    bias: f32,
+    count: u32,
+}
+
+@compute(wg = (4, 1, 1), fp = .exact)
+fn exact_saxpy(gid: u32, p: KernelParams, src: view [f32], dst: view mut [f32]) {
+    if gid < p.count {
+        dst[gid] = src[gid] * p.scale + p.bias
+    }
+}
+
+fn scalar_mul_add_f32(a: f32, b: f32, c: f32) -> f32 {
+    a * b + c
+}
+
+fn scalar_fma_f32(a: f32, b: f32, c: f32) -> f32 {
+    f32.fma(a, b, c)
+}
+
+fn simd_mul_add_f32(a: f32x4, b: f32x4, c: f32x4) -> f32x4 {
+    (a * b) + c
+}
+
+fn simd_fma_f32(a: f32x4, b: f32x4, c: f32x4) -> f32x4 {
+    vec.fma(a, b, c)
+}
+
+fn scalar_mul_add_f64(a: f64, b: f64, c: f64) -> f64 {
+    a * b + c
+}
+
+fn scalar_fma_f64(a: f64, b: f64, c: f64) -> f64 {
+    f64.fma(a, b, c)
+}
+
+fn simd_mul_add_f64(a: f64x2, b: f64x2, c: f64x2) -> f64x2 {
+    (a * b) + c
+}
+
+fn simd_fma_f64(a: f64x2, b: f64x2, c: f64x2) -> f64x2 {
+    vec.fma(a, b, c)
+}
+
+fn main(args: view [Str]) -> i32 {
+    let z32 = f32.from(Slice.len(args)) * 0.0f32
+    let z64 = f64.from(Slice.len(args)) * 0.0
+
+    // For f32, (1 + 2^-23)^2 equals 1 + 2^-22 + 2^-46. Two-step rounding gives 0, and FMA keeps 2^-46 (0x28800000).
+    let a32 = f32.from_bits(0x3F80_0001u32) + z32
+    let b32 = f32.from_bits(0x3F80_0001u32) + z32
+    let c32 = f32.from_bits(0xBF80_0002u32) + z32
+    let sc32_ma = f32.to_bits(scalar_mul_add_f32(a32, b32, c32))
+    let sc32_fma = f32.to_bits(scalar_fma_f32(a32, b32, c32))
+    let va32 = f32x4.splat(a32)
+    let vb32 = f32x4.splat(b32)
+    let vc32 = f32x4.splat(c32)
+    let vr32_ma = simd_mul_add_f32(va32, vb32, vc32)
+    let vr32_fma = simd_fma_f32(va32, vb32, vc32)
+    let dot32 = f32.to_bits(vec.dot(f32x4.new(a32, 1.0f32, 0.0f32, 0.0f32), f32x4.new(b32, c32, 0.0f32, 0.0f32)))
+
+    // For f64, (1 + 2^-27)^2 equals 1 + 2^-26 + 2^-54. Two-step rounding gives 0, and FMA keeps 2^-54 (0x3C90000000000000).
+    let a64 = f64.from_bits(0x3FF0_0000_0200_0000u64) + z64
+    let b64 = f64.from_bits(0x3FF0_0000_0200_0000u64) + z64
+    let c64 = f64.from_bits(0xBFF0_0000_0400_0000u64) + z64
+    let sc64_ma = f64.to_bits(scalar_mul_add_f64(a64, b64, c64))
+    let sc64_fma = f64.to_bits(scalar_fma_f64(a64, b64, c64))
+    let va64 = f64x2.splat(a64)
+    let vb64 = f64x2.splat(b64)
+    let vc64 = f64x2.splat(c64)
+    let vr64_ma = simd_mul_add_f64(va64, vb64, vc64)
+    let vr64_fma = simd_fma_f64(va64, vb64, vc64)
+
+    assert(sc32_ma == 0u32)
+    assert(f32.to_bits(vr32_ma.x) == sc32_ma)
+    assert(f32.to_bits(vr32_ma.w) == sc32_ma)
+    assert(dot32 == 0u32)
+    assert(sc32_fma == 0x2880_0000u32)
+    assert(f32.to_bits(vr32_fma.x) == sc32_fma)
+    assert(f32.to_bits(vr32_fma.w) == sc32_fma)
+
+    assert(sc64_ma == 0u64)
+    assert(f64.to_bits(vr64_ma.x) == sc64_ma)
+    assert(f64.to_bits(vr64_ma.y) == sc64_ma)
+    assert(sc64_fma == 0x3C90_0000_0000_0000u64)
+    assert(f64.to_bits(vr64_fma.x) == sc64_fma)
+    assert(f64.to_bits(vr64_fma.y) == sc64_fma)
+
+    io.println(sc32_ma)
+    io.println(f32.to_bits(vr32_ma.x))
+    io.println(sc32_fma)
+    io.println(f32.to_bits(vr32_fma.x))
+    io.println(sc64_ma)
+    io.println(f64.to_bits(vr64_ma.x))
+    io.println(sc64_fma)
+    io.println(f64.to_bits(vr64_fma.x))
+    0
+}
+)stria"));
+
+    constexpr std::string_view kExpectedStdout =
+        "0\n"
+        "0\n"
+        "679477248\n"
+        "679477248\n"
+        "0\n"
+        "0\n"
+        "4363988038922010624\n"
+        "4363988038922010624\n";
+
+    const auto stdDir = (std::filesystem::path(STRIA_SOURCE_DIR) / "std").string();
+
+    // Write the probe source once to test whether the host CPU and each compiler execute -mfma instructions.
+    const auto fmaProbeC = guard.path() / "fma_probe.c";
+    ASSERT_TRUE(StriaTest::writeTextFile(fmaProbeC,
+                                         "#include <math.h>\n"
+                                         "#include <signal.h>\n"
+                                         "#include <stdlib.h>\n"
+                                         "static void on_ill(int s) { (void)s; _Exit(2); }\n"
+                                         "int main(void) {\n"
+                                         "    signal(SIGILL, on_ill);\n"
+                                         "    volatile float a = 1.0f;\n"
+                                         "    return fmaf(a, a, -1.0f) == 0.0f ? 0 : 1;\n"
+                                         "}\n"));
+
+    auto verifyEmittedC = [&](const std::string& striaBin, const std::string& tag) {
+        const auto cPath = guard.path() / (tag + ".c");
+        const ProcResult emitRes = StriaTest::runCommandWithEnv(
+            {striaBin, "emit-c", srcPath.string(), "-o", cPath.string()}, {{"STRIA_STD_DIR", stdDir}});
+        ASSERT_EQ(emitRes.exitCode, 0) << tag << " emit-c:\n" << emitRes.stderrText;
+
+        const std::string emittedC = readWholeTextFile(cPath);
+        ASSERT_FALSE(emittedC.empty()) << tag;
+        EXPECT_NE(emittedC.find("#pragma STDC FP_CONTRACT OFF"), std::string::npos) << tag;
+        EXPECT_NE(emittedC.find("!defined(_MSC_VER)"), std::string::npos) << tag;
+        EXPECT_NE(emittedC.find("#pragma GCC optimize(\"fp-contract=off\")"), std::string::npos) << tag;
+        EXPECT_EQ(emittedC.find("#pragma STDC FP_CONTRACT DEFAULT"), std::string::npos) << tag;
+
+        // Compile WITHOUT -ffp-contract=off so the emitted file-scope pragmas carry the guarantee alone.
+        for (size_t ci = 0; ci < compilers.size(); ++ci) {
+            const std::string& cc = compilers[ci];
+            for (const char* optFlag : {"-O1", "-O2"}) {
+                const auto exePath = guard.path() / (tag + "_" + std::to_string(ci) + "_" + (optFlag + 1) + ".out");
+                const ProcResult ccRes = runCommand({cc, "-std=c11", optFlag, "-Wall", "-Wextra", "-Wpedantic",
+                                                     "-Wunknown-pragmas", "-Werror", "-Wno-overlength-strings",
+                                                     cPath.string(), "-o", exePath.string(), "-lm", "-pthread"});
+                ASSERT_EQ(ccRes.exitCode, 0) << tag << " " << cc << " " << optFlag << ":\n" << ccRes.stderrText;
+                const ProcResult runRes = runCommand({exePath.string()});
+                ASSERT_EQ(runRes.exitCode, 0) << tag << " " << cc << " " << optFlag << ":\n" << runRes.stderrText;
+                EXPECT_TRUE(runRes.stderrText.empty()) << tag << " " << cc << " " << optFlag;
+                EXPECT_EQ(runRes.stdoutText, kExpectedStdout) << tag << " " << cc << " " << optFlag;
+            }
+
+            // When the host executes -mfma, verify Clang and GCC do not contract scalar or SIMD mul+add into FMA.
+            const auto probeBin = guard.path() / (tag + "_fmaprobe_" + std::to_string(ci));
+            const ProcResult probeCc =
+                runCommand({cc, "-std=c11", "-O2", "-mfma", fmaProbeC.string(), "-o", probeBin.string(), "-lm"});
+            if (probeCc.exitCode == 0 && runCommand({probeBin.string()}).exitCode == 0) {
+                const auto fmaExe = guard.path() / (tag + "_" + std::to_string(ci) + "_mfma.out");
+                const ProcResult fmaCc = runCommand({cc, "-std=c11", "-O2", "-mfma", "-Wall", "-Wextra", "-Wpedantic",
+                                                     "-Wunknown-pragmas", "-Werror", "-Wno-overlength-strings",
+                                                     cPath.string(), "-o", fmaExe.string(), "-lm", "-pthread"});
+                ASSERT_EQ(fmaCc.exitCode, 0) << tag << " " << cc << " -mfma:\n" << fmaCc.stderrText;
+                const ProcResult fmaRun = runCommand({fmaExe.string()});
+                ASSERT_EQ(fmaRun.exitCode, 0) << tag << " " << cc << " -mfma:\n" << fmaRun.stderrText;
+                EXPECT_EQ(fmaRun.stdoutText, kExpectedStdout) << tag << " " << cc << " -mfma";
+
+                // Also verify default dialect (without -std=c11, e.g. GCC gnu17) keeps contraction disabled.
+                const auto gnuExe = guard.path() / (tag + "_" + std::to_string(ci) + "_gnu_mfma.out");
+                const ProcResult gnuCc =
+                    runCommand({cc, "-O2", "-mfma", "-Wall", "-Wextra", "-Wunknown-pragmas", "-Werror",
+                                "-Wno-overlength-strings", cPath.string(), "-o", gnuExe.string(), "-lm", "-pthread"});
+                ASSERT_EQ(gnuCc.exitCode, 0) << tag << " " << cc << " gnu -mfma:\n" << gnuCc.stderrText;
+                const ProcResult gnuRun = runCommand({gnuExe.string()});
+                ASSERT_EQ(gnuRun.exitCode, 0) << tag << " " << cc << " gnu -mfma:\n" << gnuRun.stderrText;
+                EXPECT_EQ(gnuRun.stdoutText, kExpectedStdout) << tag << " " << cc << " gnu -mfma";
+            }
+        }
+    };
+
+    ASSERT_NO_FATAL_FAILURE(verifyEmittedC(STRIA_BIN_PATH, "bootstrap"));
+
+#if defined(__linux__) && defined(__x86_64__)
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    ASSERT_NO_FATAL_FAILURE(verifyEmittedC(selfHost->native.string(), "selfhost_native"));
+
+    // Verify native x86-64 ELF64 backend matches C11 bit-for-bit on scalar and SIMD mul+add vs FMA.
+    const auto natBin = guard.path() / "fp_contract_native";
+    const ProcResult natBuild = StriaTest::runCommandWithEnv(
+        {selfHost->native.string(), "build-native", srcPath.string(), "-o", natBin.string()},
+        {{"PATH", ""}, {"STRIA_STD_DIR", stdDir}});
+    ASSERT_EQ(natBuild.exitCode, 0) << "native build:\n" << natBuild.stderrText;
+    const ProcResult natRun = runCommand({natBin.string()});
+    ASSERT_EQ(natRun.exitCode, 0) << "native run:\n" << natRun.stderrText;
+    EXPECT_TRUE(natRun.stderrText.empty()) << natRun.stderrText;
+    EXPECT_EQ(natRun.stdoutText, kExpectedStdout);
+#endif
+}
+
 } // namespace
