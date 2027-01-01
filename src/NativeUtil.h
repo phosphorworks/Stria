@@ -90,6 +90,59 @@ inline constexpr size_t kInvalidPos = static_cast<size_t>(-1);
     return acc;
 }
 
+struct U128Parts
+{
+    uint64_t lo = 0ULL;
+    uint64_t hi = 0ULL;
+};
+
+[[nodiscard]] inline U128Parts parseU128Literal(std::string_view raw)
+{
+    size_t i = 0U;
+    uint64_t base = 10ULL;
+    if (raw.size() >= 2U && raw[0] == '0') {
+        if (raw[1] == 'x' || raw[1] == 'X') {
+            base = 16ULL;
+            i = 2U;
+        } else if (raw[1] == 'b' || raw[1] == 'B') {
+            base = 2ULL;
+            i = 2U;
+        } else if (raw[1] == 'o' || raw[1] == 'O') {
+            base = 8ULL;
+            i = 2U;
+        }
+    }
+    uint64_t lo = 0ULL;
+    uint64_t hi = 0ULL;
+    for (; i < raw.size(); ++i) {
+        const char ch = raw[i];
+        if (ch == '_') {
+            continue;
+        }
+        uint64_t digit = 0ULL;
+        if (ch >= '0' && ch <= '9') {
+            digit = static_cast<uint64_t>(ch - '0');
+        } else if (base == 16ULL && ch >= 'a' && ch <= 'f') {
+            digit = static_cast<uint64_t>(10 + (ch - 'a'));
+        } else if (base == 16ULL && ch >= 'A' && ch <= 'F') {
+            digit = static_cast<uint64_t>(10 + (ch - 'A'));
+        } else {
+            break;
+        }
+        if (digit >= base) {
+            break;
+        }
+        const uint64_t loL = lo & 0xFFFFFFFFULL;
+        const uint64_t loH = lo >> 32U;
+        const uint64_t p0 = (loL * base) + digit;
+        const uint64_t p1 = (loH * base) + (p0 >> 32U);
+        const uint64_t carry = p1 >> 32U;
+        hi = (hi * base) + carry;
+        lo = (p0 & 0xFFFFFFFFULL) | ((p1 & 0xFFFFFFFFULL) << 32U);
+    }
+    return U128Parts{lo, hi};
+}
+
 [[nodiscard]] inline double parseDecimalF64Fallback(const std::string& clean)
 {
     std::istringstream ss(clean);

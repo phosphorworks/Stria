@@ -140,8 +140,9 @@ std::expected<uint64_t, std::string> elf64StaticTextVaddr(const MachineCodePaylo
                                                           ElfOsAbi osAbi = ElfOsAbi::SysV);
 std::expected<std::vector<uint8_t>, std::string> buildElf64Executable(const MachineCodePayload& payload,
                                                                       ElfOsAbi osAbi = ElfOsAbi::SysV);
-std::expected<std::vector<uint8_t>, std::string> buildElf64DynamicExecutable(const MachineCodePayload& payload,
-                                                                             ElfOsAbi osAbi = ElfOsAbi::SysV);
+std::expected<std::vector<uint8_t>, std::string>
+buildElf64DynamicExecutable(const MachineCodePayload& payload, ElfOsAbi osAbi = ElfOsAbi::SysV,
+                            const ElfDebugSections* debugSecs = nullptr);
 std::expected<std::vector<uint8_t>, std::string> buildElf64ExecutableWithDebug(const MachineCodePayload& payload,
                                                                                const ElfDebugSections& debugSecs,
                                                                                ElfOsAbi osAbi = ElfOsAbi::SysV);
