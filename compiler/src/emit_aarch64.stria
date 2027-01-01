@@ -8121,7 +8121,7 @@ fn emit_aarch64_core(
             allow_drop_and_rt_ops: true,
             allow_table_fmt_scratch: true,
             allow_sys_and_builtins: true,
-            allow_simd: false,
+            allow_simd: true,
             has_with_alloc: wa_count > 0usize,
             with_alloc_tramp_count: wa_count,
         }
@@ -8950,6 +8950,43 @@ test "emit_aarch64 lowers Table, fmt, Scratch, Vec container ops, assert, and St
     assert(emit_aarch64_core(pool, strings, sr, TARGET_OS_LINUX, false, true, inout em, inout syms, inout entry_off, inout diags))
     assert(!diag.has_errors(diags))
     assert(em.lir_lowered_count == u32.trunc(Vec.len(sr.fns)))
+
+    match emit_program_aarch64_payload_for_os(pool, strings, sr, TARGET_OS_MACOS, false, inout diags) {
+        .Some(payload) => {
+            match obj_formats.build_macho64_executable(payload) {
+                .Some(macho) => {
+                    assert(Vec.len(macho) >= 128usize)
+                    assert(bin.read_u32_le(Vec.as_slice(macho), 0usize) == 0xFEEDFACFu32)
+                }
+                .None => { assert(false) }
+            }
+        }
+        .None => { assert(false) }
+    }
+}
+
+test "emit_aarch64 lowers 128-bit SIMD ops across all vector types via LIR" {
+    var sm = source.new()
+    var strings = intern.new()
+    var diags = diag.new()
+    var pool = ast.new()
+
+    let src = "module arm_simd_lir\nfn f32_loop(a: f32x4, b: f32x4) -> f32x4 {\n    var acc = f32x4.new(a.x, a.y, a.z, a.w)\n    for _ in 0u64..8u64 {\n        acc = vec.fma(acc, b, a.wzyx)\n    }\n    acc\n}\nfn int_and_f64_ops(d: f64x2, ix: i32x4, ux: u16x8, bx: i8x16, qx: i64x2, idx: usize) -> i64 {\n    let d2 = vec.fma(d, f64x2.splat(2.0), vec.floor(d))\n    let m = i32x4.new(-1, 0, -1, 0)\n    let sel = vec.select(m, ix, i32x4.splat(7))\n    let bm = vec.bitmask(sel)\n    let any_b = if vec.any(sel) and (!vec.all(m)) { 1i64 } else { 0i64 }\n    let u2 = (ux +| u16x8.splat(100u16)) -| u16x8.splat(10u16)\n    let b2 = vec.abs(bx) ^ i8x16.splat(3i8)\n    let q2 = vec.min(qx, i64x2.splat(5i64)) +% vec.max(qx, i64x2.splat(-5i64))\n    let lane = vec.extract(vec.insert(sel, idx, 9), idx)\n    i64.from(bm) +% any_b +% i64.from(vec.sum(u2)) +% i64.from(vec.sum(b2)) +% vec.sum(q2) +% i64.from(lane) +% i64.trunc(vec.sum(d2))\n}\nfn main() -> i32 {\n    let a = f32x4.new(1.0f32, 2.0f32, 3.0f32, 4.0f32)\n    let b = f32x4.splat(0.5f32)\n    let r = f32_loop(a, b)\n    let k = int_and_f64_ops(f64x2.new(1.5, -2.5), i32x4.splat(3), u16x8.splat(10u16), i8x16.splat(-128i8), i64x2.new(-9i64, 12i64), 1usize)\n    i32.trunc(i64.trunc(vec.sum(r)) +% k)\n}\n"
+    let prog = modules.program_from_single_source("arm_simd_lir.stria", src, false, inout sm, inout strings, inout pool, inout diags)
+    assert(!diag.has_errors(diags))
+    let sr = sema.check_program(inout pool, prog, inout strings, inout diags)
+    assert(!diag.has_errors(diags))
+
+    var em = init_aarch64_emitter(pool, sr, TARGET_OS_LINUX, false, true)
+    var syms = Vec.[obj_formats.ObjectSymbol].new()
+    var entry_off: u32 = 0u32
+    assert(emit_aarch64_core(pool, strings, sr, TARGET_OS_LINUX, false, true, inout em, inout syms, inout entry_off, inout diags))
+    assert(!diag.has_errors(diags))
+    assert(em.lir_lowered_count == u32.trunc(Vec.len(sr.fns)))
+
+    let fbsd = emit_program_aarch64_freebsd_elf64(pool, strings, sr, inout diags)
+    assert(!diag.has_errors(diags))
+    assert(Vec.len(fbsd) >= 128usize)
 
     match emit_program_aarch64_payload_for_os(pool, strings, sr, TARGET_OS_MACOS, false, inout diags) {
         .Some(payload) => {

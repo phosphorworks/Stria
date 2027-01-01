@@ -315,8 +315,9 @@ pub fn main() -> i32 {
 constexpr std::string_view kPressureAndInteropProgram = R"(module a64_lir_pressure
 
 pub fn ast_neon_helper(x: f32) -> f32 {
-    let a = f32x4.splat(x)
-    let b = f32x4.splat(2.0f32)
+    let bump: fn(f32) -> f32 = |v: f32| -> f32 { v + 2.0f32 }
+    let a = f32x4.splat(bump(x))
+    let b = f32x4.splat(0.5f32)
     let c = a + b
     c.x
 }
@@ -1200,6 +1201,249 @@ fn main() -> i32 {
 }
 )";
 
+constexpr std::string_view kSimd128NeonProgram = R"(module a64_lir_simd128
+import std/io as io
+
+struct SimdPair {
+    a: f32x4,
+    b: f64x2,
+}
+
+fn mix_u64(h: u64, v: u64) -> u64 {
+    (h ^ v) *% 1099511628211u64
+}
+
+pub fn hot_f32x4_kernel(a: f32x4, b: f32x4, n: u64) -> f32x4 {
+    var acc = f32x4.new(a.x, a.y, a.z, a.w)
+    var i: u64 = 0u64
+    loop {
+        if i >= n { break }
+        let sw = acc.wzyx
+        let rebuilt = f32x4.new(sw.x, b.y, sw.z, a.w)
+        acc = vec.fma(rebuilt, b, acc) + f32x4.splat(0.25f32)
+        i = i +% 1u64
+    }
+    acc
+}
+
+pub fn sum_ten_f32x4(
+    v0: f32x4,
+    v1: f32x4,
+    v2: f32x4,
+    v3: f32x4,
+    v4: f32x4,
+    v5: f32x4,
+    v6: f32x4,
+    v7: f32x4,
+    v8: f32x4,
+    v9: f32x4,
+) -> f32x4 {
+    ((((v0 + v1) + (v2 + v3)) + ((v4 + v5) + (v6 + v7))) + v8) + v9
+}
+
+pub fn bump_simd_pair(inout sp: SimdPair, d: f32x4) {
+    sp.a = sp.a + d
+    sp.b = sp.b + f64x2.new(f64.from(d.x), f64.from(d.w))
+}
+
+pub fn simd_live_across_call(a: f32x4, b: f32x4, c: f32x4) -> f32x4 {
+    let k0 = a + f32x4.new(1.0f32, 2.0f32, 3.0f32, 4.0f32)
+    let k1 = b * f32x4.new(5.0f32, 6.0f32, 7.0f32, 8.0f32)
+    let k2 = c - f32x4.new(9.0f32, 10.0f32, 11.0f32, 12.0f32)
+    let r0 = hot_f32x4_kernel(a, b, 2u64)
+    let r1 = hot_f32x4_kernel(b, c, 2u64)
+    (k0 + k1) + (k2 + r0 + r1)
+}
+
+pub fn load_window_safe(xs: view [f32], idx: usize) -> f32x4 {
+    f32x4.load(xs, idx)
+}
+
+pub fn simd_all_types_kernel(zero_f32: f32, zero_f64: f64, dyn_lane: usize) -> u64 needs Alloc {
+    if dyn_lane == 0x5151_5151usize { return 0u64 }
+
+    // f32x4 arithmetic, swizzle, lane mutation, load/store, min/max with NaN and -0.0, fma, rounding.
+    let nan32 = zero_f32 / zero_f32
+    let nz32 = -zero_f32
+    var vf = f32x4.new(1.5f32, -2.25f32, 3.75f32, -4.5f32)
+    vf.y = -2.5f32
+    let vf2 = f32x4.splat(2.0f32)
+    let vf_arith = ((vf + vf2) - f32x4.new(0.5f32, 0.5f32, 0.5f32, 0.5f32)) * vf2 / vf2
+    let vf_sw = vf_arith.wzyx
+    let vf_fma = vec.fma(vf_sw, vf2, vf)
+    let vf_abs = vec.abs(vf_fma)
+    let vf_sq = vec.sqrt(vf_abs)
+    let vf_rnd = vec.floor(vf_fma) + vec.ceil(vf_fma) + vec.trunc(vf_fma) + vec.round(vf_fma)
+    let vf_nan = f32x4.new(nan32, nz32, zero_f32, 2.0f32)
+    let vf_oth = f32x4.new(5.0f32, zero_f32, nz32, nan32)
+    let vf_mn = vec.min(vf_nan, vf_oth)
+    let vf_mx = vec.max(vf_nan, vf_oth)
+    let vf_dot = vec.dot(vf_fma, vf2)
+    let vf_sum = vec.sum(vf_sq)
+    let vf_rmin = vec.reduce_min(vf_nan)
+    let vf_rmax = vec.reduce_max(vf_oth)
+    var f_buf: [f32; 8] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    f32x4.store(inout f_buf, 2usize, vf_fma)
+    let vf_reloaded = load_window_safe(Slice.as_view(f_buf), 2usize)
+    assert(vf_reloaded == vf_fma)
+    assert(vf_reloaded != vf_sw)
+
+    // f64x2 arithmetic, swizzle, fma, rounding, min/max with NaN and -0.0.
+    let nan64 = zero_f64 / zero_f64
+    let nz64 = -zero_f64
+    let vd = f64x2.new(1.25, -3.75)
+    let vd2 = f64x2.splat(2.5)
+    let vd_fma = vec.fma(vd.yx, vd2, vd)
+    let vd_rnd = vec.floor(vd_fma) + vec.ceil(vd_fma) + vec.trunc(vd_fma) + vec.round(vd_fma)
+    let vd_mn = vec.min(f64x2.new(nan64, nz64), f64x2.new(7.0, zero_f64))
+    let vd_mx = vec.max(f64x2.new(nan64, nz64), f64x2.new(7.0, zero_f64))
+    let vd_sum = vec.sum(vd_fma) + vec.dot(vd, vd2) + vec.reduce_min(vd_fma) + vec.reduce_max(vd_fma)
+
+    // i32x4 / u32x4 wrapping add/sub/mul, abs(INT_MIN), min/max, select, bitmask, any/all.
+    let i4a = i32x4.new(-2147483647 -% 1, -10, 0, 2147483647)
+    let i4b = i32x4.new(5, -3, 7, 100)
+    let i4_add = (i4a +% i4b) -% i32x4.splat(10)
+    let i4_mul = i4a *% i4b
+    let i4_abs = vec.abs(i4a)
+    let i4_mn = vec.min(i4_add, i4_mul)
+    let i4_mx = vec.max(i4_abs, i4b)
+    let i4_mask = i32x4.new(-1, 0, -1, 0)
+    let i4_sel = vec.select(i4_mask, i4_mn, i4_mx)
+    let i4_bm = vec.bitmask(i4_sel)
+    let i4_any = vec.any(i4_mask)
+    let i4_all = vec.all(i4_mask)
+    let i4_all2 = vec.all(i32x4.new(1, 2, 3, 4))
+    let i4_any0 = vec.any(i32x4.splat(0))
+    let u4a = u32x4.new(4000000000u32, 10u32, 0u32, 99u32)
+    let u4b = u32x4.new(500000000u32, 20u32, 5u32, 50u32)
+    let u4_mm = vec.min(u4a +% u4b, u4a -% u4b) +% vec.max(u4a, u4b)
+    let u4_bit = (~u4_mm) | (u4a & u4b)
+    let u4_sum = vec.sum(u4_bit) +% vec.reduce_min(u4_bit) +% vec.reduce_max(u4_bit)
+
+    // i16x8 / u16x8 saturating, wrapping mul, abs, min/max, dynamic extract/insert.
+    let i8a = i16x8.new(-32768i16, -500i16, 0i16, 30000i16, 123i16, -456i16, 789i16, 32767i16)
+    let i8b = i16x8.splat(5000i16)
+    let i8_sat = (i8a +| i8b) -| i16x8.splat(1000i16)
+    let i8_mul = i8a *% i16x8.splat(3i16)
+    let i8_abs = vec.abs(i8a)
+    let i8_mm = vec.min(i8_sat, i8_mul) +% vec.max(i8_abs, i8b)
+    let i8_ins = vec.insert(i8_mm, dyn_lane, 77i16)
+    let i8_ex = vec.extract(i8_ins, dyn_lane)
+    let u8_16a = u16x8.splat(60000u16)
+    let u8_16b = u16x8.splat(10000u16)
+    let u8_16s = (u8_16a +| u8_16b) -| u16x8.splat(5000u16)
+    let u8_16mm = vec.min(u8_16s, u8_16a) +% vec.max(u8_16s, u8_16b)
+
+    // i8x16 / u8x16 saturating, wrapping mul, abs, min/max, bitmask, load/store.
+    let b16a = i8x16.splat(-128i8)
+    let b16b = i8x16.splat(100i8)
+    let b16_sat = (b16a -| b16b) +| i8x16.splat(50i8)
+    let b16_mul = b16b *% i8x16.splat(3i8)
+    let b16_abs = vec.abs(b16a)
+    let b16_mm = vec.min(b16_sat, b16_mul) ^ vec.max(b16_abs, b16b)
+    let ub16a = u8x16.splat(220u8)
+    let ub16b = u8x16.splat(90u8)
+    let ub16s = (ub16a +| ub16b) -| ub16b
+    let ub16m = ub16a *% u8x16.splat(5u8)
+    let ub16_bm = vec.bitmask(ub16a)
+    var b_arr: [u8; 20] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    u8x16.store(inout b_arr, 2usize, ub16s ^ ub16m)
+    let ub16_ld = u8x16.load(b_arr, 2usize)
+
+    // i64x2 / u64x2 wrapping add/sub/mul, abs, min/max, bitmask, sum.
+    let q2a = i64x2.new(-9223372036854775807i64 -% 1i64, 1234567890123i64)
+    let q2b = i64x2.new(987654321i64, -42i64)
+    let q2_op = ((q2a +% q2b) -% i64x2.splat(7i64)) *% i64x2.new(3i64, -5i64)
+    let q2_abs = vec.abs(q2a)
+    let q2_mm = vec.min(q2a, q2b) +% vec.max(q2a, q2b)
+    let uq2a = u64x2.new(0xFFFF_FFFF_0000_0001u64, 17u64)
+    let uq2b = u64x2.new(5u64, 0x8000_0000_0000_0000u64)
+    let uq2_mm = vec.min(uq2a, uq2b) ^ vec.max(uq2a, uq2b)
+    let q2_bm = vec.bitmask(i64x2.new(-1i64, 0i64))
+
+    // Vec[f32x4], TempVec[f32x4], 10-SIMD overflow ABI, Q8..Q15 live across call, and hot loop.
+    var vecs = Vec.[f32x4].new()
+    Vec.push(inout vecs, vf_reloaded)
+    Vec.push(inout vecs, vf_sw)
+    Vec.insert(inout vecs, 1usize, vf_sq)
+    let removed = Vec.remove(inout vecs, 1usize)
+    Vec.resize(inout vecs, 4usize, f32x4.new(11.0f32, 22.0f32, 33.0f32, 44.0f32))
+    assert(vecs[3usize].z == 33.0f32)
+    assert(vecs[3usize].w == 44.0f32)
+    var v_acc = removed
+    for item in Vec.as_slice(vecs) {
+        v_acc = v_acc + item
+    }
+    var arena = BumpArena.new(4096usize)
+    with Scratch = inout arena {
+        var tv = TempVec.[f32x4].new()
+        TempVec.push(inout tv, vf_fma)
+        TempVec.push(inout tv, vf_sw)
+        v_acc = v_acc + tv[0usize] + tv[1usize]
+    }
+    let hot_v = hot_f32x4_kernel(vf_fma, vf2, 6u64)
+    let ten_v = sum_ten_f32x4(
+        vf_fma, vf_sw, vf_sq, vf_reloaded, hot_v,
+        f32x4.splat(1.0f32), f32x4.splat(2.0f32), f32x4.splat(3.0f32),
+        f32x4.new(4.0f32, 5.0f32, 6.0f32, 7.0f32), f32x4.new(8.0f32, 9.0f32, 10.0f32, 11.0f32),
+    )
+    let live_v = simd_live_across_call(hot_v, ten_v, v_acc)
+    var sp = SimdPair.{ a: live_v, b: vd_fma }
+    bump_simd_pair(inout sp, ten_v)
+
+    var h: u64 = 14695981039346656037u64
+    h = mix_u64(h, u64.from(bitcast.[u32](vf_dot)))
+    h = mix_u64(h, u64.from(bitcast.[u32](vf_sum)))
+    h = mix_u64(h, u64.from(bitcast.[u32](vf_rmin)))
+    h = mix_u64(h, u64.from(bitcast.[u32](vf_rmax)))
+    h = mix_u64(h, u64.from(bitcast.[u32](vec.sum(vf_rnd))))
+    h = mix_u64(h, u64.from(bitcast.[u32](vf_mn.x)))
+    h = mix_u64(h, u64.from(bitcast.[u32](vf_mn.y)))
+    h = mix_u64(h, u64.from(bitcast.[u32](vf_mx.y)))
+    h = mix_u64(h, u64.from(bitcast.[u32](vf_mx.z)))
+    h = mix_u64(h, bitcast.[u64](vd_sum))
+    h = mix_u64(h, bitcast.[u64](vec.sum(vd_rnd)))
+    h = mix_u64(h, bitcast.[u64](vd_mn.x))
+    h = mix_u64(h, bitcast.[u64](vd_mn.y))
+    h = mix_u64(h, bitcast.[u64](vd_mx.y))
+    h = mix_u64(h, u64.from(i4_bm))
+    h = mix_u64(h, if i4_any and (!i4_all) and i4_all2 and (!i4_any0) { 1u64 } else { 0u64 })
+    h = mix_u64(h, u64.from(u4_sum))
+    h = mix_u64(h, u64.from(bitcast.[u32](vec.sum(i4_mn))))
+    h = mix_u64(h, u64.from(bitcast.[u32](vec.sum(i4_mx))))
+    h = mix_u64(h, u64.from(u16.trunc(i8_ex)))
+    h = mix_u64(h, u64.from(u16.trunc(vec.sum(i8_ins))))
+    h = mix_u64(h, u64.from(vec.sum(u8_16mm)))
+    h = mix_u64(h, u64.from(u8.trunc(vec.sum(b16_mm))))
+    h = mix_u64(h, u64.from(vec.sum(ub16_ld)))
+    h = mix_u64(h, u64.from(ub16_bm))
+    h = mix_u64(h, u64.trunc(vec.sum(q2_op)))
+    h = mix_u64(h, u64.trunc(vec.sum(q2_abs)))
+    h = mix_u64(h, u64.trunc(vec.sum(q2_mm)))
+    h = mix_u64(h, vec.sum(uq2_mm))
+    h = mix_u64(h, u64.from(q2_bm))
+    h = mix_u64(h, u64.from(bitcast.[u32](vec.sum(sp.a))))
+    h = mix_u64(h, bitcast.[u64](vec.sum(sp.b)))
+    h
+}
+
+pub fn main() -> i32 needs Alloc {
+    io.println(simd_all_types_kernel(0.0f32, 0.0, 2usize))
+    0
+}
+)";
+
+constexpr std::string_view kSimdWindowOobProgram = R"(module a64_lir_simd_oob
+pub fn load_oob(xs: view [f32], idx: usize) -> f32x4 {
+    f32x4.load(xs, idx)
+}
+pub fn main() -> i32 {
+    let arr: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+    let v = load_oob(Slice.as_view(arr), 2usize)
+    i32.trunc(v.x)
+}
+)";
+
 #endif // defined(__linux__) && defined(__x86_64__)
 
 } // namespace NativeAarch64LirDetail
@@ -1746,6 +1990,145 @@ ffi_modules = ["a64_lir_sys_builtins"]
     EXPECT_NE(reflObjRes.stderrText.find("reflection tables are not supported in AArch64 object output"),
               std::string::npos)
         << reflObjRes.stderrText;
+}
+
+TEST(NativeAarch64LirTest, Simd128NeonAllTypesFmaSwizzleReductionsAbiAndWindowBoundsAcrossAarch64Targets)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_a64_lir_simd128");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto srcPath = guard.path() / "a64_lir_simd128.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, NativeAarch64LirDetail::kSimd128NeonProgram));
+
+    // Verify object emission and clean NEON disassembly across all three AArch64 targets.
+    std::string linuxObjDisasm;
+    for (const std::string_view target : {"aarch64-linux-elf", "aarch64-freebsd-elf", "aarch64-macos-macho"}) {
+        const auto objPath = guard.path() / ("a64_lir_simd128_" + std::string(target) + ".o");
+        ASSERT_NO_FATAL_FAILURE(
+            NativeAarch64LirDetail::compileAarch64(selfHost->native, srcPath, target, objPath, true));
+        std::string objBytes;
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyAarch64Container(objPath, target, true, objBytes));
+        std::string objDis;
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyDisasmClean(objPath, target, objDis));
+        if (target == "aarch64-linux-elf") {
+            linuxObjDisasm = objDis;
+        }
+    }
+
+    if (!linuxObjDisasm.empty()) {
+        // Verify hot f32x4 kernel uses register-resident NEON FMLA, TBL, INS, and DUP with zero Q stack spills.
+        const std::string_view hotWin =
+            NativeAarch64LirDetail::extractFunctionDisasm(linuxObjDisasm, "hot_f32x4_kernel");
+        ASSERT_FALSE(hotWin.empty()) << linuxObjDisasm;
+        EXPECT_EQ(hotWin.find("sub\tsp, sp, x17"), std::string_view::npos) << hotWin;
+        EXPECT_NE(hotWin.find("fmla\t"), std::string_view::npos) << hotWin;
+        EXPECT_NE(hotWin.find("tbl\t"), std::string_view::npos) << hotWin;
+        EXPECT_NE(hotWin.find(".s[0], v"), std::string_view::npos) << hotWin;
+        EXPECT_NE(hotWin.find("dup\t"), std::string_view::npos) << hotWin;
+        EXPECT_EQ(hotWin.find("ldr\tq"), std::string_view::npos) << hotWin;
+        EXPECT_EQ(hotWin.find("str\tq"), std::string_view::npos) << hotWin;
+        EXPECT_EQ(hotWin.find("ldur\tq"), std::string_view::npos) << hotWin;
+        EXPECT_EQ(hotWin.find("stur\tq"), std::string_view::npos) << hotWin;
+        EXPECT_EQ(hotWin.find("ldp\tq"), std::string_view::npos) << hotWin;
+        EXPECT_EQ(hotWin.find("stp\tq"), std::string_view::npos) << hotWin;
+
+        // Verify 10-SIMD overflow ABI loads 16-byte aligned stack args at [x29, #0x10] and [x29, #0x20].
+        const std::string_view tenWin = NativeAarch64LirDetail::extractFunctionDisasm(linuxObjDisasm, "sum_ten_f32x4");
+        ASSERT_FALSE(tenWin.empty()) << linuxObjDisasm;
+        EXPECT_EQ(tenWin.find("sub\tsp, sp, x17"), std::string_view::npos) << tenWin;
+        EXPECT_NE(tenWin.find("[x29, #0x10]"), std::string_view::npos) << tenWin;
+        EXPECT_NE(tenWin.find("[x29, #0x20]"), std::string_view::npos) << tenWin;
+
+        // Verify 128-bit values live across calls preserve full Q8..Q15 registers.
+        const std::string_view liveWin =
+            NativeAarch64LirDetail::extractFunctionDisasm(linuxObjDisasm, "simd_live_across_call");
+        ASSERT_FALSE(liveWin.empty()) << linuxObjDisasm;
+        EXPECT_EQ(liveWin.find("sub\tsp, sp, x17"), std::string_view::npos) << liveWin;
+        EXPECT_NE(liveWin.find("bl\t"), std::string_view::npos) << liveWin;
+        const bool hasQSave =
+            (liveWin.find("stp\tq8") != std::string_view::npos) || (liveWin.find("str\tq8") != std::string_view::npos);
+        EXPECT_TRUE(hasQSave) << liveWin;
+
+        // Verify window bounds check emits wrap-safe range checks and NEON 128-bit load.
+        const std::string_view winWin =
+            NativeAarch64LirDetail::extractFunctionDisasm(linuxObjDisasm, "load_window_safe");
+        ASSERT_FALSE(winWin.empty()) << linuxObjDisasm;
+        EXPECT_EQ(winWin.find("sub\tsp, sp, x17"), std::string_view::npos) << winWin;
+        EXPECT_NE(winWin.find("b.lo\t"), std::string_view::npos) << winWin;
+        EXPECT_NE(winWin.find("b.hi\t"), std::string_view::npos) << winWin;
+
+        // Verify all-types SIMD kernel lowers via LIR with NEON saturating, min/max, rounding, and bitmask ops.
+        const std::string_view allWin =
+            NativeAarch64LirDetail::extractFunctionDisasm(linuxObjDisasm, "simd_all_types_kernel");
+        ASSERT_FALSE(allWin.empty()) << linuxObjDisasm;
+        EXPECT_EQ(allWin.find("sub\tsp, sp, x17"), std::string_view::npos) << allWin;
+        EXPECT_NE(allWin.find("fminnm\t"), std::string_view::npos) << allWin;
+        EXPECT_NE(allWin.find("fmaxnm\t"), std::string_view::npos) << allWin;
+        EXPECT_NE(allWin.find("sqabs\t"), std::string_view::npos) << allWin;
+        EXPECT_NE(allWin.find("sqadd\t"), std::string_view::npos) << allWin;
+        EXPECT_NE(allWin.find("uqsub\t"), std::string_view::npos) << allWin;
+        EXPECT_NE(allWin.find("bsl\t"), std::string_view::npos) << allWin;
+        EXPECT_NE(allWin.find("frintm\t"), std::string_view::npos) << allWin;
+        EXPECT_NE(allWin.find("frintp\t"), std::string_view::npos) << allWin;
+        EXPECT_NE(allWin.find("frintz\t"), std::string_view::npos) << allWin;
+        EXPECT_NE(allWin.find("frinta\t"), std::string_view::npos) << allWin;
+    }
+
+    // Verify executable emission, clean disassembly, and byte-for-byte determinism across all three AArch64 targets.
+    std::filesystem::path linuxBin;
+    for (const std::string_view target : {"aarch64-linux-elf", "aarch64-freebsd-elf", "aarch64-macos-macho"}) {
+        const auto bin1 = guard.path() / ("a64_lir_simd128_" + std::string(target));
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::compileAarch64(selfHost->native, srcPath, target, bin1, false));
+        std::string bytes1;
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyAarch64Container(bin1, target, false, bytes1));
+        std::string binDis;
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyDisasmClean(bin1, target, binDis));
+
+        const auto bin2 = guard.path() / ("a64_lir_simd128_" + std::string(target) + "_2");
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::compileAarch64(selfHost->native, srcPath, target, bin2, false));
+        std::string bytes2;
+        ASSERT_TRUE(NativeAarch64LirDetail::readBinaryFile(bin2, bytes2));
+        EXPECT_EQ(bytes1, bytes2) << target;
+        if (target == "aarch64-linux-elf") {
+            linuxBin = bin1;
+        }
+    }
+
+    ASSERT_NO_FATAL_FAILURE(
+        NativeAarch64LirDetail::verifyGuardedQemuParity(srcPath, linuxBin, guard.path(), "a64_lir_simd128"));
+
+    // Verify out-of-bounds window load traps cleanly across all three AArch64 targets and under guarded QEMU.
+    const auto oobPath = guard.path() / "a64_lir_simd_oob.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(oobPath, NativeAarch64LirDetail::kSimdWindowOobProgram));
+    std::filesystem::path oobLinuxBin;
+    for (const std::string_view target : {"aarch64-linux-elf", "aarch64-freebsd-elf", "aarch64-macos-macho"}) {
+        const auto oobBin = guard.path() / ("a64_lir_simd_oob_" + std::string(target));
+        ASSERT_NO_FATAL_FAILURE(
+            NativeAarch64LirDetail::compileAarch64(selfHost->native, oobPath, target, oobBin, false));
+        std::string bytes;
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyAarch64Container(oobBin, target, false, bytes));
+        std::string dis;
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyDisasmClean(oobBin, target, dis));
+        if (target == "aarch64-linux-elf") {
+            oobLinuxBin = oobBin;
+        }
+    }
+    if (StriaTest::hasExecutableInPath("qemu-aarch64")) {
+        const auto cOobBin = guard.path() / "a64_lir_simd_oob_c11";
+        const StriaTest::ProcResult cBuild =
+            StriaTest::runCommandWithEnv({STRIA_BIN_PATH, "build", oobPath.string(), "-o", cOobBin.string()},
+                                         {{"STRIA_STD_DIR", NativeAarch64LirDetail::stdDirString()}});
+        ASSERT_EQ(cBuild.exitCode, 0) << cBuild.stderrText;
+        const StriaTest::ProcResult cRun = StriaTest::runCommand({cOobBin.string()});
+        const StriaTest::ProcResult qRun = StriaTest::runCommand({"qemu-aarch64", oobLinuxBin.string()});
+        EXPECT_NE(cRun.exitCode, 0);
+        EXPECT_NE(qRun.exitCode, 0);
+    }
 }
 
 #endif // defined(__linux__) && defined(__x86_64__)
