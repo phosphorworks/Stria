@@ -76,17 +76,20 @@ const FREEBSD_AARCH64_SYS_WRITE: u16 = 4u16
 
 const INVALID_POS: u32 = 0xFFFFFFFFu32
 
-// BSS layout for the self-contained bump allocator, scoped `with Alloc` hook, and signal flag tables.
+// BSS layout for the self-contained bump allocator, scoped `with Alloc` hook, default RNG state, signal flags, and user caps.
 const BSS_ALLOC_CTX_OFF: u32 = 0u32
 const BSS_ALLOC_FN_OFF: u32 = 8u32
 const BSS_REALLOC_FN_OFF: u32 = 16u32
 const BSS_FREE_FN_OFF: u32 = 24u32
 const BSS_HEAP_CUR_OFF: u32 = 32u32
+const BSS_DEFAULT_RNG_STATE_OFF: u32 = 40u32
 const BSS_SIG_FLAGS_OFF: u32 = 64u32
 const BSS_SIG_ACTIVE_OFF: u32 = 320u32
-const BSS_HEAP_BASE_OFF: u32 = 576u32
+const BSS_USER_CAP_BASE: u32 = 576u32
+const BSS_HEAP_BASE_OFF: u32 = 2624u32
 const BSS_HEAP_SIZE: u32 = 1048576u32
-const BSS_TOTAL_SIZE: u32 = 1049152u32
+const BSS_TOTAL_SIZE: u32 = 1051200u32
+const BSS_CAPS_ONLY_SIZE: u32 = 2624u32
 const BSS_SIG_ONLY_SIZE: u32 = 576u32
 
 const CLEANUP_DEFER: u8 = 0u8
@@ -132,6 +135,7 @@ struct Aarch64Emitter {
     rt_free_lbl: u32,
     need_rt_alloc: bool,
     need_bss_sig: bool,
+    need_bss_caps: bool,
     local_offs: Vec[u32],
     local_is_ptr: Vec[u8],
     expr_slots: Vec[u32],
@@ -7723,6 +7727,17 @@ fn patch_branches(inout em: Aarch64Emitter) -> bool {
                 patch32(inout em, fx.insn_offset, word)
                 continue
             }
+            if fx.kind == lir_isel_a64.BR_ADR_FAR32 {
+                if (diff_bytes < -2147483648i64) or (diff_bytes > 2147483647i64) { return false }
+                let u = u32.trunc(bitcast.[u64](diff_bytes))
+                let lo16 = u & 0xFFFFu32
+                let hi16 = (u >> 16u32) & 0xFFFFu32
+                let w_lo = (read32(em, fx.insn_offset + 4u32) & 0xFFE0001Fu32) | (lo16 << 5u32)
+                let w_hi = (read32(em, fx.insn_offset + 8u32) & 0xFFE0001Fu32) | (hi16 << 5u32)
+                patch32(inout em, fx.insn_offset + 4u32, w_lo)
+                patch32(inout em, fx.insn_offset + 8u32, w_hi)
+                continue
+            }
             if (diff_bytes & 3i64) != 0i64 { return false }
             let diff_insns = diff_bytes / 4i64
             if (fx.kind == lir_isel_a64.BR_B26) or (fx.kind == lir_isel_a64.BR_BL26) {
@@ -7980,6 +7995,17 @@ fn emit_aarch64_core(
         weak_weak_count: new_label(inout em),
         weak_lock_lock: new_label(inout em),
         weak_lock_unlock: new_label(inout em),
+        trap_range: new_label(inout em),
+        trap_div0: new_label(inout em),
+        trap_overflow: new_label(inout em),
+        cstr_len: new_label(inout em),
+        clock_now_ns: new_label(inout em),
+        rng_next_u64: new_label(inout em),
+        rng_range_u64: new_label(inout em),
+        rng_fill_bytes: new_label(inout em),
+        u128_divmod: new_label(inout em),
+        u128_mul_ovf: new_label(inout em),
+        i128_mul_ovf: new_label(inout em),
     }
     var rt_state = lir_isel_a64.new_lir_runtime(
         rt_lbls,
@@ -7987,8 +8013,12 @@ fn emit_aarch64_core(
         BSS_ALLOC_CTX_OFF,
         BSS_SIG_FLAGS_OFF,
         BSS_SIG_ACTIVE_OFF,
+        BSS_DEFAULT_RNG_STATE_OFF,
+        BSS_USER_CAP_BASE,
         u64.from(BSS_HEAP_SIZE),
     )
+    Vec.extend_from_slice(inout rt_state.lam_labels, Vec.as_slice(em.lam_labels))
+    Vec.resize(inout rt_state.lam_needed, lam_count, 0u8)
 
     let has_entry_main = (sr.entry_main_fn_idx != sema.INVALID_INDEX) and (usize.from(sr.entry_main_fn_idx) < fn_count)
     let main_is_fallible = has_entry_main and (sr.fns[usize.from(sr.entry_main_fn_idx)].error_type != types.TY_ERROR)
@@ -8088,6 +8118,14 @@ fn emit_aarch64_core(
     let empty_u32 = Vec.[u32].new()
     var lir_fn_labels = Vec.[u32].with_capacity(fn_count)
     Vec.extend_from_slice(inout lir_fn_labels, Vec.as_slice(em.fn_labels))
+    var lir_extern_got_index = Vec.[u32].with_capacity(fn_count)
+    for fi_ext in 0usize..fn_count {
+        if allow_extern_calls and sr.fns[fi_ext].is_extern_c {
+            Vec.push(inout lir_extern_got_index, u32.trunc(fi_ext))
+        } else {
+            Vec.push(inout lir_extern_got_index, 0xFFFFFFFFu32)
+        }
+    }
     var lir_wa_alloc = Vec.[u32].with_capacity(wa_count)
     var lir_wa_realloc = Vec.[u32].with_capacity(wa_count)
     var lir_wa_free = Vec.[u32].with_capacity(wa_count)
@@ -8155,13 +8193,13 @@ fn emit_aarch64_core(
             allow_sys_and_builtins: true,
             allow_simd: true,
             allow_sync_ops: true,
-            allow_closures_and_ffi: false,
+            allow_closures_and_ffi: true,
             target_os: if target_os == TARGET_OS_LINUX { emit_native_model.TARGET_OS_LINUX } else { emit_native_model.TARGET_OS_FREEBSD },
             has_with_alloc: wa_count > 0usize,
             with_alloc_tramp_count: wa_count,
             is_dynamic_elf: false,
             need_mt_tls: false,
-            extern_got_index: Vec.as_slice(empty_u32),
+            extern_got_index: Vec.as_slice(lir_extern_got_index),
         }
         let unit_ret = is_unit_or_never(sr.types, em.cur_ret_ty)
         var emitted_by_lir = false
@@ -8318,6 +8356,19 @@ fn emit_aarch64_core(
         )
     }
 
+    // Propagate LIR-referenced lambdas and extern C call relocations before emitting lambdas and runtime helpers.
+    for li_r in 0usize..lam_count {
+        if (li_r < Vec.len(rt_state.lam_needed)) and (rt_state.lam_needed[li_r] != 0u8) {
+            em.lam_needed[li_r] = 1u8
+        }
+    }
+    for er_i in 0usize..Vec.len(rt_state.extern_reloc_offs) {
+        Vec.push(
+            inout em.extern_relocs,
+            ArmExternReloc.{ insn_offset: rt_state.extern_reloc_offs[er_i], fn_idx: rt_state.extern_reloc_fns[er_i] },
+        )
+    }
+
     em.in_kernel = false
     var lam_emitted = Vec.[u8].with_capacity(lam_count)
     Vec.resize(inout lam_emitted, lam_count, 0u8)
@@ -8338,12 +8389,16 @@ fn emit_aarch64_core(
         }
         if !did_emit { break }
     }
+    lir_isel_a64.emit_a64_cfn_cb_thunks(inout em.cb, inout rt_state, sr, Vec.as_slice(lir_fn_labels))
     lir_isel_a64.emit_a64_lir_runtime_and_drops(inout em.cb, inout rt_state, sr.types)
     if rt_state.need_rt_alloc {
         em.need_rt_alloc = true
     }
     if rt_state.need_bss_sig {
         em.need_bss_sig = true
+    }
+    if rt_state.need_bss_caps {
+        em.need_bss_caps = true
     }
     if wa_count > 0usize {
         emit_with_alloc_trampolines(inout em, sr, dce.fns)
@@ -8404,6 +8459,7 @@ fn init_aarch64_emitter(
         rt_free_lbl: 0u32,
         need_rt_alloc: false,
         need_bss_sig: false,
+        need_bss_caps: false,
         local_offs: Vec.[u32].with_capacity(local_count),
         local_is_ptr: Vec.[u8].with_capacity(local_count),
         expr_slots: Vec.[u32].with_capacity(node_count),
@@ -8575,6 +8631,8 @@ pub fn emit_program_aarch64_payload_with_options(
     Vec.extend_from_slice(inout ro_ptr_copy, Vec.as_slice(em.cb.rodata_ptr_relocs))
     let bss_sz: u64 = if em.need_rt_alloc {
         u64.from(BSS_TOTAL_SIZE)
+    } else if em.need_bss_caps {
+        u64.from(BSS_CAPS_ONLY_SIZE)
     } else if em.need_bss_sig {
         u64.from(BSS_SIG_ONLY_SIZE)
     } else {
@@ -8776,6 +8834,8 @@ pub fn emit_program_aarch64_object_payload(
     Vec.extend_from_slice(inout rodata_copy, Vec.as_slice(em.cb.rodata))
     let obj_bss_sz: u64 = if em.need_rt_alloc {
         u64.from(BSS_TOTAL_SIZE)
+    } else if em.need_bss_caps {
+        u64.from(BSS_CAPS_ONLY_SIZE)
     } else if em.need_bss_sig {
         u64.from(BSS_SIG_ONLY_SIZE)
     } else {
@@ -9105,4 +9165,42 @@ test "emit_aarch64 lowers Atomic, ArcBox, WeakBox, and WeakLock via LIR" {
     assert(emit_aarch64_core(pool2, strings2, wl_sr, TARGET_OS_LINUX, false, true, inout wl_em, inout wl_syms, inout wl_entry, inout diags2))
     assert(!diag.has_errors(diags2))
     assert(wl_em.lir_lowered_count == u32.trunc(Vec.len(wl_sr.fns)))
+}
+
+test "emit_aarch64 lowers closures caps FFI i128 const arrays and 64KiB structs via LIR" {
+    var sm = source.new()
+    var strings = intern.new()
+    var diags = diag.new()
+    var pool = ast.new()
+
+    let src = "module arm_closures_ffi_lir\ncap Counter { fn next() -> i64 }\nstruct BigBuf { data: [u64; 8192] }\nconst TAGS: [Str; 3] = [\"alpha\", \"beta\", \"gamma\"]\nfn add_one(x: i64) -> i64 { x +% 1i64 }\nfn apply_fn(f: fn(i64) -> i64, v: i64) -> i64 { f(v) }\nfn use_cap_and_rng() -> i64 needs Clock, Rng {\n    let t0 = Clock.now_ns()\n    let r0 = Rng.next_u64()\n    let r1 = Rng.range_u64(100u64)\n    let rf = Rng.next_f64()\n    var buf: [u8; 11] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]\n    var bmut = Slice.as_mut(inout buf)\n    Rng.fill_bytes(inout bmut)\n    let step: i64 = 10i64\n    let h = Counter.{ next: || -> i64 { step +% 1i64 } }\n    var cval: i64 = 0i64\n    with Counter = h {\n        cval = Counter.next() +% Counter.next()\n    }\n    i64.trunc(t0 & 1u64) +% i64.trunc(r0 & 15u64) +% i64.trunc(r1) +% i64.trunc(rf * 10.0) +% i64.from(buf[10usize]) +% cval\n}\nfn use_i128_and_const_and_big(x: i64, y: i64) -> i64 {\n    let a: i128 = i128.from(x) * i128.from(y)\n    let b: i128 = (a + i128.from(17i64)) / i128.from(3i64)\n    let c: i128 = (b << 2i128) | (b >> 1i128)\n    let big = BigBuf.{ ..zeroed }\n    let slen = i64.trunc(Slice.len(TAGS[0usize]) + Slice.len(TAGS[2usize]))\n    let cmp_b = if c > i128.from(0i64) { 1i64 } else { 0i64 }\n    i64.trunc(c) +% i64.trunc(big.data[8191usize]) +% slen +% cmp_b\n}\nfn main() -> i32 needs Clock, Rng {\n    let fref: fn(i64) -> i64 = add_one\n    let base: i64 = 5i64\n    let clos: fn(i64) -> i64 = |v: i64| -> i64 { v +% base }\n    let a = apply_fn(fref, 4i64) +% apply_fn(clos, 6i64)\n    let b = use_cap_and_rng() +% use_i128_and_const_and_big(1000000i64, 2000000i64)\n    i32.trunc(a +% b)\n}\n"
+    let prog = modules.program_from_single_source("arm_closures_ffi_lir.stria", src, false, inout sm, inout strings, inout pool, inout diags)
+    assert(!diag.has_errors(diags))
+    let sr = sema.check_program(inout pool, prog, inout strings, inout diags)
+    assert(!diag.has_errors(diags))
+
+    var em = init_aarch64_emitter(pool, sr, TARGET_OS_LINUX, false, true)
+    var syms = Vec.[obj_formats.ObjectSymbol].new()
+    var entry_off: u32 = 0u32
+    assert(emit_aarch64_core(pool, strings, sr, TARGET_OS_LINUX, false, true, inout em, inout syms, inout entry_off, inout diags))
+    assert(!diag.has_errors(diags))
+    assert(em.lir_lowered_count == u32.trunc(Vec.len(sr.fns)))
+    assert(em.need_bss_caps)
+
+    let fbsd = emit_program_aarch64_freebsd_elf64(pool, strings, sr, inout diags)
+    assert(!diag.has_errors(diags))
+    assert(Vec.len(fbsd) >= 128usize)
+
+    match emit_program_aarch64_payload_for_os(pool, strings, sr, TARGET_OS_MACOS, false, inout diags) {
+        .Some(payload) => {
+            match obj_formats.build_macho64_executable(payload) {
+                .Some(macho) => {
+                    assert(Vec.len(macho) >= 128usize)
+                    assert(bin.read_u32_le(Vec.as_slice(macho), 0usize) == 0xFEEDFACFu32)
+                }
+                .None => { assert(false) }
+            }
+        }
+        .None => { assert(false) }
+    }
 }
