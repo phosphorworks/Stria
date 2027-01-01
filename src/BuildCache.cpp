@@ -749,7 +749,7 @@ bool programHasExternalFfi(const Program& program, const AstPool& ast, const Str
         }
     }
     for (const auto& lm : program.modules) {
-        if (lm.isStd && program.target.os == TargetOs::Linux) {
+        if (lm.isStd && (program.target.os == TargetOs::Linux || program.target.os == TargetOs::FreeBSD)) {
             continue;
         }
         if (!lm.cHeaders.empty() || !lm.cSources.empty() || !lm.cppHeaders.empty()) {

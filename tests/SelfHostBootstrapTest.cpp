@@ -1334,6 +1334,7 @@ pub fn mix_deferred(a: i32, b: i32) -> i32 {
         EXPECT_EQ(runC.stdoutText, runNat.stdoutText) << compilers[ci];
     }
 
+#if defined(__linux__)
     // Build a dynamic package exercising --link c, @extern("C"), glibc qsort with CFn.from_fn,
     // 16-byte aligned andps/andpd rodata masks, and deferred imported inlineable helpers.
     const auto dynPkg = guard.path() / "dyn_par_pkg";
@@ -1443,6 +1444,7 @@ fn cmp_i32(a: CPtr[()], b: CPtr[()]) -> i32 needs Ffi {
         EXPECT_TRUE(runC.stderrText.empty()) << compilers[ci] << " stderr:\n" << runC.stderrText;
         EXPECT_EQ(runC.stdoutText, runDyn.stdoutText) << compilers[ci];
     }
+#endif
 }
 
 TEST(SelfHostBootstrapTest, NativeDispatchCpuPreservesR8R9SliceArgs)

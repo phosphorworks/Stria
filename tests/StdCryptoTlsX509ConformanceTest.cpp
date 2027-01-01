@@ -2010,6 +2010,8 @@ TEST(StdCryptoTlsX509ConformanceTest, LiveOpenSslInteropRsaOaepPssAndTls13MtlsRe
             "-Verify",
             "1",
             "-tls1_3",
+            "-groups",
+            "X25519:P-256:P-384",
             "-ciphersuites",
             "TLS_AES_256_GCM_SHA384",
             "-rev",
@@ -2056,65 +2058,93 @@ TEST(StdCryptoTlsX509ConformanceTest, LiveOpenSslInteropRsaOaepPssAndTls13MtlsRe
     prog += "import std/text/str as str\n";
     prog += "@flat struct Buf128 { bytes: [u8; 128] }\n";
     prog += "fn test_rsa_openssl_interop() needs Alloc {\n";
-    prog += "    let sk_der = fs_ops.read_file(\"" + cliKeyDer.string() + "\") catch |_| { assert(false)\nreturn }\n";
+    prog += "    let sk_der = fs_ops.read_file(\"" + cliKeyDer.string()
+        + "\") catch |_| { io.eprintln(\"rsa: read sk_der failed\")\nassert(false)\nreturn }\n";
+    prog += "    let ossl_sig = fs_ops.read_file(\"" + osslPssSig.string()
+        + "\") catch |_| { io.eprintln(\"rsa: read ossl_sig failed\")\nassert(false)\nreturn }\n";
+    prog += "    let ossl_ct = fs_ops.read_file(\"" + osslOaepCt.string()
+        + "\") catch |_| { io.eprintln(\"rsa: read ossl_ct failed\")\nassert(false)\nreturn }\n";
     prog +=
-        "    let ossl_sig = fs_ops.read_file(\"" + osslPssSig.string() + "\") catch |_| { assert(false)\nreturn }\n";
-    prog += "    let ossl_ct = fs_ops.read_file(\"" + osslOaepCt.string() + "\") catch |_| { assert(false)\nreturn }\n";
-    prog += "    var sk = rsa.RsaPrivateKey.from_pkcs8_der(Vec.as_slice(sk_der)) catch |_| { assert(false)\nreturn }\n";
+        "    var sk = rsa.RsaPrivateKey.from_pkcs8_der(Vec.as_slice(sk_der)) catch |_| { io.eprintln(\"rsa: parse "
+        "pkcs8 failed\")\nassert(false)\nreturn }\n";
     prog += "    let pk = rsa.RsaPrivateKey.public_key(in sk)\n";
     prog += "    let msg: Str = \"" + kMsg + "\"\n";
-    prog += "    assert(rsa.verify_pss(in pk, rsa.RsaHash.Sha256, 32usize, msg, Vec.as_slice(ossl_sig)))\n";
+    prog +=
+        "    if !rsa.verify_pss(in pk, rsa.RsaHash.Sha256, 32usize, msg, Vec.as_slice(ossl_sig)) { "
+        "io.eprintln(\"rsa: verify_pss failed\")\nassert(false) }\n";
     prog +=
         "    let dec = rsa.decrypt_oaep(in sk, rsa.RsaHash.Sha256, \"\", Vec.as_slice(ossl_ct)) catch |_| { "
-        "assert(false)\nreturn }\n";
-    prog += "    assert(Vec.as_slice(dec) == msg)\n";
-    prog += "    var rng = csprng.Csprng.from_os_entropy() catch |_| { assert(false)\nreturn }\n";
+        "io.eprintln(\"rsa: decrypt_oaep failed\")\nassert(false)\nreturn }\n";
+    prog += "    if Vec.as_slice(dec) != msg { io.eprintln(\"rsa: oaep mismatch\")\nassert(false) }\n";
+    prog +=
+        "    var rng = csprng.Csprng.from_os_entropy() catch |_| { io.eprintln(\"rsa: os_entropy "
+        "failed\")\nassert(false)\nreturn }\n";
     prog +=
         "    let my_sig = rsa.sign_pss(in sk, rsa.RsaHash.Sha256, 32usize, msg, inout rng) catch |_| { "
-        "assert(false)\nreturn }\n";
+        "io.eprintln(\"rsa: sign_pss failed\")\nassert(false)\nreturn }\n";
     prog +=
         "    let my_ct = rsa.encrypt_oaep(in pk, rsa.RsaHash.Sha256, \"\", msg, inout rng) catch |_| { "
-        "assert(false)\nreturn }\n";
-    prog += "    let my_p8 = rsa.RsaPrivateKey.to_pkcs8_der(in sk) catch |_| { assert(false)\nreturn }\n";
+        "io.eprintln(\"rsa: encrypt_oaep failed\")\nassert(false)\nreturn }\n";
     prog +=
-        "    fs_ops.write_file(\"" + striaPssSig.string() + "\", Vec.as_slice(my_sig)) catch |_| { assert(false) }\n";
-    prog +=
-        "    fs_ops.write_file(\"" + striaOaepCt.string() + "\", Vec.as_slice(my_ct)) catch |_| { assert(false) }\n";
-    prog +=
-        "    fs_ops.write_file(\"" + striaPkcs8Out.string() + "\", Vec.as_slice(my_p8)) catch |_| { assert(false) }\n";
+        "    let my_p8 = rsa.RsaPrivateKey.to_pkcs8_der(in sk) catch |_| { io.eprintln(\"rsa: to_pkcs8 "
+        "failed\")\nassert(false)\nreturn }\n";
+    prog += "    fs_ops.write_file(\"" + striaPssSig.string()
+        + "\", Vec.as_slice(my_sig)) catch |_| { io.eprintln(\"rsa: write sig failed\")\nassert(false) }\n";
+    prog += "    fs_ops.write_file(\"" + striaOaepCt.string()
+        + "\", Vec.as_slice(my_ct)) catch |_| { io.eprintln(\"rsa: write ct failed\")\nassert(false) }\n";
+    prog += "    fs_ops.write_file(\"" + striaPkcs8Out.string()
+        + "\", Vec.as_slice(my_p8)) catch |_| { io.eprintln(\"rsa: write p8 failed\")\nassert(false) }\n";
     prog += "    csprng.Csprng.zeroize(inout rng)\n";
     prog += "    rsa.RsaPrivateKey.zeroize(inout sk)\n";
     prog += "}\n";
     prog += "fn test_openssl_mtls_and_resumption(port: u16, hrr_port: u16, now_s: i64) needs Alloc {\n";
     prog += "    let roots = x509.load_roots_from_pem_file(\"" + caCert.string()
-        + "\") catch |_| { assert(false)\nreturn }\n";
+        + "\") catch |_| { io.eprintln(\"tls: load roots failed\")\nassert(false)\nreturn }\n";
     prog += "    assert(Vec.len(roots) == 1usize)\n";
-    prog += "    let cli_der = fs_ops.read_file(\"" + cliCertDer.string() + "\") catch |_| { assert(false)\nreturn }\n";
-    prog += "    let sk_der = fs_ops.read_file(\"" + cliKeyDer.string() + "\") catch |_| { assert(false)\nreturn }\n";
-    prog += "    var sk = rsa.RsaPrivateKey.from_pkcs8_der(Vec.as_slice(sk_der)) catch |_| { assert(false)\nreturn }\n";
-    prog += "    var rng = csprng.Csprng.from_os_entropy() catch |_| { assert(false)\nreturn }\n";
+    prog += "    let cli_der = fs_ops.read_file(\"" + cliCertDer.string()
+        + "\") catch |_| { io.eprintln(\"tls: read cli_der failed\")\nassert(false)\nreturn }\n";
+    prog += "    let sk_der = fs_ops.read_file(\"" + cliKeyDer.string()
+        + "\") catch |_| { io.eprintln(\"tls: read sk_der failed\")\nassert(false)\nreturn }\n";
+    prog +=
+        "    var sk = rsa.RsaPrivateKey.from_pkcs8_der(Vec.as_slice(sk_der)) catch |_| { io.eprintln(\"tls: parse "
+        "sk failed\")\nassert(false)\nreturn }\n";
+    prog +=
+        "    var rng = csprng.Csprng.from_os_entropy() catch |_| { io.eprintln(\"tls: os_entropy "
+        "failed\")\nassert(false)\nreturn }\n";
     prog += "    // Connection 1 performs mTLS with an RSA client cert and collects OpenSSL NewSessionTicket.\n";
     prog +=
         "    var sock1 = tcp.TcpStream.connect_addr_timeout_ms(addr.SocketAddr.V4(addr.SocketAddrV4.localhost(port)), "
-        "5000u64) catch |_| { assert(false)\nreturn }\n";
-    prog += "    tcp.TcpStream.set_read_timeout_ms(in sock1, 5000u64) catch |_| { assert(false) }\n";
-    prog += "    tcp.TcpStream.set_write_timeout_ms(in sock1, 5000u64) catch |_| { assert(false) }\n";
-    prog += "    var cfg1 = tls13.ClientConfig.new(\"localhost\", now_s) catch |_| { assert(false)\nreturn }\n";
+        "5000u64) catch |e| { let msg = String.fmt(\"sock1 connect err: {}\", e)\nio.eprintln(String.as_str(msg))\n"
+        "assert(false)\nreturn }\n";
+    prog +=
+        "    tcp.TcpStream.set_read_timeout_ms(in sock1, 5000u64) catch |e| { let msg = String.fmt(\"sock1 rto err: "
+        "{}\", e)\nio.eprintln(String.as_str(msg))\nassert(false) }\n";
+    prog +=
+        "    tcp.TcpStream.set_write_timeout_ms(in sock1, 5000u64) catch |e| { let msg = String.fmt(\"sock1 wto err: "
+        "{}\", e)\nio.eprintln(String.as_str(msg))\nassert(false) }\n";
+    prog +=
+        "    var cfg1 = tls13.ClientConfig.new(\"localhost\", now_s) catch |_| { io.eprintln(\"cfg1 new "
+        "failed\")\nassert(false)\nreturn }\n";
     prog +=
         "    tls13.ClientConfig.add_trust_anchor(inout cfg1, x509.parse_der(x509.Certificate.der_bytes(in "
-        "roots[0usize])) catch |_| { assert(false)\nreturn })\n";
+        "roots[0usize])) catch |_| { io.eprintln(\"cfg1 anchor failed\")\nassert(false)\nreturn })\n";
     prog += "    tls13.ClientConfig.set_preferred_cipher(inout cfg1, tls13.CipherSuite.Aes256GcmSha384)\n";
     prog += "    var cchain = Vec.[Vec[u8]].new()\n";
     prog += "    Vec.push(inout cchain, move cli_der)\n";
     prog +=
         "    tls13.ClientConfig.set_client_identity(inout cfg1, move cchain, tls13.ServerPrivateKey.Rsa(move sk))\n";
     prog +=
-        "    let sess1 = tls13.perform_client_handshake(inout sock1, in cfg1, inout rng) catch |_| { "
+        "    let sess1 = tls13.perform_client_handshake(inout sock1, in cfg1, inout rng) catch |e| { var msg = "
+        "String.from_str(\"hs1 err: \")\ntls13.TlsError.fmt_display(in e, inout msg)\nio.eprintln(String.as_str(msg))\n"
         "assert(false)\nreturn }\n";
     prog += "    assert(!tls13.TlsSession.is_resumed(in sess1))\n";
     prog += "    var ts1 = tls13.TlsStream.[tcp.TcpStream].from_session(move sock1, move sess1)\n";
-    prog += "    stream.write_str(inout ts1, \"mtls-first\\n\") catch |_| { assert(false) }\n";
-    prog += "    tls13.TlsStream.[tcp.TcpStream].flush(inout ts1) catch |_| { assert(false) }\n";
+    prog +=
+        "    stream.write_str(inout ts1, \"mtls-first\\n\") catch |_| { io.eprintln(\"ts1 write "
+        "failed\")\nassert(false) }\n";
+    prog +=
+        "    tls13.TlsStream.[tcp.TcpStream].flush(inout ts1) catch |e| { var msg = String.from_str(\"ts1 flush err: "
+        "\")\ntls13.TlsError.fmt_display(in e, inout msg)\nio.eprintln(String.as_str(msg))\nassert(false) }\n";
     prog += "    var buf1 = Buf128.{ ..zeroed }\n";
     prog += "    var line1 = String.new()\n";
     prog += "    loop {\n";
@@ -2134,7 +2164,9 @@ TEST(StdCryptoTlsX509ConformanceTest, LiveOpenSslInteropRsaOaepPssAndTls13MtlsRe
     prog +=
         "    if Vec.len(tickets) < 1usize { let msg = String.fmt(\"tickets len: {}\", "
         "u64.from(Vec.len(tickets)))\nio.eprintln(String.as_str(msg))\nassert(false) }\n";
-    prog += "    tls13.TlsStream.[tcp.TcpStream].close_notify(inout ts1) catch |_| { assert(false) }\n";
+    prog +=
+        "    tls13.TlsStream.[tcp.TcpStream].close_notify(inout ts1) catch |_| { io.eprintln(\"ts1 close_notify "
+        "failed\")\nassert(false) }\n";
     prog += "    var raw1 = tls13.TlsStream.[tcp.TcpStream].into_inner(move ts1)\n";
     prog += "    let _ = tcp.TcpStream.close(inout raw1)\n";
     prog += "    tls13.ClientConfig.zeroize_key(inout cfg1)\n";
@@ -2145,13 +2177,20 @@ TEST(StdCryptoTlsX509ConformanceTest, LiveOpenSslInteropRsaOaepPssAndTls13MtlsRe
         "tz) }, .None => { break } } }\n";
     prog +=
         "    var sock2 = tcp.TcpStream.connect_addr_timeout_ms(addr.SocketAddr.V4(addr.SocketAddrV4.localhost(port)), "
-        "5000u64) catch |_| { assert(false)\nreturn }\n";
-    prog += "    tcp.TcpStream.set_read_timeout_ms(in sock2, 5000u64) catch |_| { assert(false) }\n";
-    prog += "    tcp.TcpStream.set_write_timeout_ms(in sock2, 5000u64) catch |_| { assert(false) }\n";
-    prog += "    var cfg2 = tls13.ClientConfig.new(\"localhost\", now_s) catch |_| { assert(false)\nreturn }\n";
+        "5000u64) catch |e| { let msg = String.fmt(\"sock2 connect err: {}\", e)\nio.eprintln(String.as_str(msg))\n"
+        "assert(false)\nreturn }\n";
+    prog +=
+        "    tcp.TcpStream.set_read_timeout_ms(in sock2, 5000u64) catch |e| { let msg = String.fmt(\"sock2 rto err: "
+        "{}\", e)\nio.eprintln(String.as_str(msg))\nassert(false) }\n";
+    prog +=
+        "    tcp.TcpStream.set_write_timeout_ms(in sock2, 5000u64) catch |e| { let msg = String.fmt(\"sock2 wto err: "
+        "{}\", e)\nio.eprintln(String.as_str(msg))\nassert(false) }\n";
+    prog +=
+        "    var cfg2 = tls13.ClientConfig.new(\"localhost\", now_s) catch |_| { io.eprintln(\"cfg2 new "
+        "failed\")\nassert(false)\nreturn }\n";
     prog +=
         "    tls13.ClientConfig.add_trust_anchor(inout cfg2, x509.parse_der(x509.Certificate.der_bytes(in "
-        "roots[0usize])) catch |_| { assert(false)\nreturn })\n";
+        "roots[0usize])) catch |_| { io.eprintln(\"cfg2 anchor failed\")\nassert(false)\nreturn })\n";
     prog += "    tls13.ClientConfig.set_resumption_ticket(inout cfg2, move tk)\n";
     prog +=
         "    let sess2 = tls13.perform_client_handshake(inout sock2, in cfg2, inout rng) catch |e| { var msg = "
@@ -2159,21 +2198,31 @@ TEST(StdCryptoTlsX509ConformanceTest, LiveOpenSslInteropRsaOaepPssAndTls13MtlsRe
         "msg)\nio.eprintln(String.as_str(msg))\nassert(false)\nreturn }\n";
     prog += "    if !tls13.TlsSession.is_resumed(in sess2) { io.eprintln(\"hs2 not resumed\")\nassert(false) }\n";
     prog += "    var ts2 = tls13.TlsStream.[tcp.TcpStream].from_session(move sock2, move sess2)\n";
-    prog += "    stream.write_str(inout ts2, \"psk-resumed\\n\") catch |_| { assert(false) }\n";
-    prog += "    tls13.TlsStream.[tcp.TcpStream].flush(inout ts2) catch |_| { assert(false) }\n";
+    prog +=
+        "    stream.write_str(inout ts2, \"psk-resumed\\n\") catch |_| { io.eprintln(\"ts2 write "
+        "failed\")\nassert(false) }\n";
+    prog +=
+        "    tls13.TlsStream.[tcp.TcpStream].flush(inout ts2) catch |e| { var msg = String.from_str(\"ts2 flush err: "
+        "\")\ntls13.TlsError.fmt_display(in e, inout msg)\nio.eprintln(String.as_str(msg))\nassert(false) }\n";
     prog += "    var buf2 = Buf128.{ ..zeroed }\n";
     prog += "    var line2 = String.new()\n";
     prog += "    loop {\n";
     prog += "        var bm = Slice.as_mut(inout buf2.bytes)\n";
     prog +=
-        "        let nr = tls13.TlsStream.[tcp.TcpStream].read_app(inout ts2, inout bm) catch |_| { "
+        "        let nr = tls13.TlsStream.[tcp.TcpStream].read_app(inout ts2, inout bm) catch |e| { var msg = "
+        "String.from_str(\"read2 err: \")\ntls13.TlsError.fmt_display(in e, inout "
+        "msg)\nio.eprintln(String.as_str(msg))\n"
         "assert(false)\n0usize }\n";
     prog += "        if nr == 0usize { break }\n";
     prog += "        String.push_str(inout line2, Slice.sub(Slice.as_view(buf2.bytes), 0usize, nr))\n";
     prog += "        if str.contains(String.as_str(line2), \"\\n\") { break }\n";
     prog += "    }\n";
-    prog += "    assert(str.contains(String.as_str(line2), \"demuser-ksp\"))\n";
-    prog += "    tls13.TlsStream.[tcp.TcpStream].close_notify(inout ts2) catch |_| { assert(false) }\n";
+    prog +=
+        "    if !str.contains(String.as_str(line2), \"demuser-ksp\") { "
+        "io.eprintln(String.as_str(line2))\nassert(false) }\n";
+    prog +=
+        "    tls13.TlsStream.[tcp.TcpStream].close_notify(inout ts2) catch |_| { io.eprintln(\"ts2 close_notify "
+        "failed\")\nassert(false) }\n";
     prog += "    var raw2 = tls13.TlsStream.[tcp.TcpStream].into_inner(move ts2)\n";
     prog += "    let _ = tcp.TcpStream.close(inout raw2)\n";
     prog += "    tls13.ClientConfig.zeroize_key(inout cfg2)\n";
@@ -2181,35 +2230,56 @@ TEST(StdCryptoTlsX509ConformanceTest, LiveOpenSslInteropRsaOaepPssAndTls13MtlsRe
     prog +=
         "    var hsock1 = "
         "tcp.TcpStream.connect_addr_timeout_ms(addr.SocketAddr.V4(addr.SocketAddrV4.localhost(hrr_port)), "
-        "5000u64) catch |_| { assert(false)\nreturn }\n";
-    prog += "    tcp.TcpStream.set_read_timeout_ms(in hsock1, 5000u64) catch |_| { assert(false) }\n";
-    prog += "    tcp.TcpStream.set_write_timeout_ms(in hsock1, 5000u64) catch |_| { assert(false) }\n";
-    prog += "    var hcfg1 = tls13.ClientConfig.new(\"localhost\", now_s) catch |_| { assert(false)\nreturn }\n";
+        "5000u64) catch |e| { let msg = String.fmt(\"hsock1 connect err: {}\", e)\nio.eprintln(String.as_str(msg))\n"
+        "assert(false)\nreturn }\n";
+    prog +=
+        "    tcp.TcpStream.set_read_timeout_ms(in hsock1, 5000u64) catch |e| { let msg = String.fmt(\"hsock1 rto err: "
+        "{}\", e)\nio.eprintln(String.as_str(msg))\nassert(false) }\n";
+    prog +=
+        "    tcp.TcpStream.set_write_timeout_ms(in hsock1, 5000u64) catch |e| { let msg = String.fmt(\"hsock1 wto err: "
+        "{}\", e)\nio.eprintln(String.as_str(msg))\nassert(false) }\n";
+    prog +=
+        "    var hcfg1 = tls13.ClientConfig.new(\"localhost\", now_s) catch |_| { io.eprintln(\"hcfg1 new "
+        "failed\")\nassert(false)\nreturn }\n";
     prog +=
         "    tls13.ClientConfig.add_trust_anchor(inout hcfg1, x509.parse_der(x509.Certificate.der_bytes(in "
-        "roots[0usize])) catch |_| { assert(false)\nreturn })\n";
+        "roots[0usize])) catch |_| { io.eprintln(\"hcfg1 anchor failed\")\nassert(false)\nreturn })\n";
     prog +=
-        "    let hsess1 = tls13.perform_client_handshake(inout hsock1, in hcfg1, inout rng) catch |_| { "
+        "    let hsess1 = tls13.perform_client_handshake(inout hsock1, in hcfg1, inout rng) catch |e| { var msg = "
+        "String.from_str(\"hrr1 err: \")\ntls13.TlsError.fmt_display(in e, inout "
+        "msg)\nio.eprintln(String.as_str(msg))\n"
         "assert(false)\nreturn }\n";
     prog += "    assert(!tls13.TlsSession.is_resumed(in hsess1))\n";
     prog += "    var hts1 = tls13.TlsStream.[tcp.TcpStream].from_session(move hsock1, move hsess1)\n";
-    prog += "    stream.write_str(inout hts1, \"hrr-first\\n\") catch |_| { assert(false) }\n";
-    prog += "    tls13.TlsStream.[tcp.TcpStream].flush(inout hts1) catch |_| { assert(false) }\n";
+    prog +=
+        "    stream.write_str(inout hts1, \"hrr-first\\n\") catch |_| { io.eprintln(\"hts1 write "
+        "failed\")\nassert(false) }\n";
+    prog +=
+        "    tls13.TlsStream.[tcp.TcpStream].flush(inout hts1) catch |e| { var msg = String.from_str(\"hts1 flush err: "
+        "\")\ntls13.TlsError.fmt_display(in e, inout msg)\nio.eprintln(String.as_str(msg))\nassert(false) }\n";
     prog += "    var hbuf1 = Buf128.{ ..zeroed }\n";
     prog += "    var hline1 = String.new()\n";
     prog += "    loop {\n";
     prog += "        var bm = Slice.as_mut(inout hbuf1.bytes)\n";
     prog +=
-        "        let nr = tls13.TlsStream.[tcp.TcpStream].read_app(inout hts1, inout bm) catch |_| { "
+        "        let nr = tls13.TlsStream.[tcp.TcpStream].read_app(inout hts1, inout bm) catch |e| { var msg = "
+        "String.from_str(\"hread1 err: \")\ntls13.TlsError.fmt_display(in e, inout "
+        "msg)\nio.eprintln(String.as_str(msg))\n"
         "assert(false)\n0usize }\n";
     prog += "        if nr == 0usize { break }\n";
     prog += "        String.push_str(inout hline1, Slice.sub(Slice.as_view(hbuf1.bytes), 0usize, nr))\n";
     prog += "        if str.contains(String.as_str(hline1), \"\\n\") { break }\n";
     prog += "    }\n";
-    prog += "    assert(str.contains(String.as_str(hline1), \"tsrif-rrh\"))\n";
+    prog +=
+        "    if !str.contains(String.as_str(hline1), \"tsrif-rrh\") { "
+        "io.eprintln(String.as_str(hline1))\nassert(false) }\n";
     prog += "    var htickets = tls13.TlsStream.[tcp.TcpStream].take_session_tickets(inout hts1)\n";
-    prog += "    assert(Vec.len(htickets) >= 1usize)\n";
-    prog += "    tls13.TlsStream.[tcp.TcpStream].close_notify(inout hts1) catch |_| { assert(false) }\n";
+    prog +=
+        "    if Vec.len(htickets) < 1usize { let msg = String.fmt(\"htickets len: {}\", "
+        "u64.from(Vec.len(htickets)))\nio.eprintln(String.as_str(msg))\nassert(false) }\n";
+    prog +=
+        "    tls13.TlsStream.[tcp.TcpStream].close_notify(inout hts1) catch |_| { io.eprintln(\"hts1 close_notify "
+        "failed\")\nassert(false) }\n";
     prog += "    var hraw1 = tls13.TlsStream.[tcp.TcpStream].into_inner(move hts1)\n";
     prog += "    let _ = tcp.TcpStream.close(inout hraw1)\n";
     prog += "    let htk = match Vec.pop(inout htickets) { .Some(t) => move t, .None => { assert(false)\nreturn } }\n";
@@ -2219,34 +2289,53 @@ TEST(StdCryptoTlsX509ConformanceTest, LiveOpenSslInteropRsaOaepPssAndTls13MtlsRe
     prog +=
         "    var hsock2 = "
         "tcp.TcpStream.connect_addr_timeout_ms(addr.SocketAddr.V4(addr.SocketAddrV4.localhost(hrr_port)), "
-        "5000u64) catch |_| { assert(false)\nreturn }\n";
-    prog += "    tcp.TcpStream.set_read_timeout_ms(in hsock2, 5000u64) catch |_| { assert(false) }\n";
-    prog += "    tcp.TcpStream.set_write_timeout_ms(in hsock2, 5000u64) catch |_| { assert(false) }\n";
-    prog += "    var hcfg2 = tls13.ClientConfig.new(\"localhost\", now_s) catch |_| { assert(false)\nreturn }\n";
+        "5000u64) catch |e| { let msg = String.fmt(\"hsock2 connect err: {}\", e)\nio.eprintln(String.as_str(msg))\n"
+        "assert(false)\nreturn }\n";
+    prog +=
+        "    tcp.TcpStream.set_read_timeout_ms(in hsock2, 5000u64) catch |e| { let msg = String.fmt(\"hsock2 rto err: "
+        "{}\", e)\nio.eprintln(String.as_str(msg))\nassert(false) }\n";
+    prog +=
+        "    tcp.TcpStream.set_write_timeout_ms(in hsock2, 5000u64) catch |e| { let msg = String.fmt(\"hsock2 wto err: "
+        "{}\", e)\nio.eprintln(String.as_str(msg))\nassert(false) }\n";
+    prog +=
+        "    var hcfg2 = tls13.ClientConfig.new(\"localhost\", now_s) catch |_| { io.eprintln(\"hcfg2 new "
+        "failed\")\nassert(false)\nreturn }\n";
     prog +=
         "    tls13.ClientConfig.add_trust_anchor(inout hcfg2, x509.parse_der(x509.Certificate.der_bytes(in "
-        "roots[0usize])) catch |_| { assert(false)\nreturn })\n";
+        "roots[0usize])) catch |_| { io.eprintln(\"hcfg2 anchor failed\")\nassert(false)\nreturn })\n";
     prog += "    tls13.ClientConfig.set_resumption_ticket(inout hcfg2, move htk)\n";
     prog +=
-        "    let hsess2 = tls13.perform_client_handshake(inout hsock2, in hcfg2, inout rng) catch |_| { "
+        "    let hsess2 = tls13.perform_client_handshake(inout hsock2, in hcfg2, inout rng) catch |e| { var msg = "
+        "String.from_str(\"hrr2 err: \")\ntls13.TlsError.fmt_display(in e, inout "
+        "msg)\nio.eprintln(String.as_str(msg))\n"
         "assert(false)\nreturn }\n";
-    prog += "    assert(tls13.TlsSession.is_resumed(in hsess2))\n";
+    prog += "    if !tls13.TlsSession.is_resumed(in hsess2) { io.eprintln(\"hrr2 not resumed\")\nassert(false) }\n";
     prog += "    var hts2 = tls13.TlsStream.[tcp.TcpStream].from_session(move hsock2, move hsess2)\n";
-    prog += "    stream.write_str(inout hts2, \"hrr-psk-ok\\n\") catch |_| { assert(false) }\n";
-    prog += "    tls13.TlsStream.[tcp.TcpStream].flush(inout hts2) catch |_| { assert(false) }\n";
+    prog +=
+        "    stream.write_str(inout hts2, \"hrr-psk-ok\\n\") catch |_| { io.eprintln(\"hts2 write "
+        "failed\")\nassert(false) }\n";
+    prog +=
+        "    tls13.TlsStream.[tcp.TcpStream].flush(inout hts2) catch |e| { var msg = String.from_str(\"hts2 flush err: "
+        "\")\ntls13.TlsError.fmt_display(in e, inout msg)\nio.eprintln(String.as_str(msg))\nassert(false) }\n";
     prog += "    var hbuf2 = Buf128.{ ..zeroed }\n";
     prog += "    var hline2 = String.new()\n";
     prog += "    loop {\n";
     prog += "        var bm = Slice.as_mut(inout hbuf2.bytes)\n";
     prog +=
-        "        let nr = tls13.TlsStream.[tcp.TcpStream].read_app(inout hts2, inout bm) catch |_| { "
+        "        let nr = tls13.TlsStream.[tcp.TcpStream].read_app(inout hts2, inout bm) catch |e| { var msg = "
+        "String.from_str(\"hread2 err: \")\ntls13.TlsError.fmt_display(in e, inout "
+        "msg)\nio.eprintln(String.as_str(msg))\n"
         "assert(false)\n0usize }\n";
     prog += "        if nr == 0usize { break }\n";
     prog += "        String.push_str(inout hline2, Slice.sub(Slice.as_view(hbuf2.bytes), 0usize, nr))\n";
     prog += "        if str.contains(String.as_str(hline2), \"\\n\") { break }\n";
     prog += "    }\n";
-    prog += "    assert(str.contains(String.as_str(hline2), \"ko-ksp-rrh\"))\n";
-    prog += "    tls13.TlsStream.[tcp.TcpStream].close_notify(inout hts2) catch |_| { assert(false) }\n";
+    prog +=
+        "    if !str.contains(String.as_str(hline2), \"ko-ksp-rrh\") { "
+        "io.eprintln(String.as_str(hline2))\nassert(false) }\n";
+    prog +=
+        "    tls13.TlsStream.[tcp.TcpStream].close_notify(inout hts2) catch |_| { io.eprintln(\"hts2 close_notify "
+        "failed\")\nassert(false) }\n";
     prog += "    var hraw2 = tls13.TlsStream.[tcp.TcpStream].into_inner(move hts2)\n";
     prog += "    let _ = tcp.TcpStream.close(inout hraw2)\n";
     prog += "    tls13.ClientConfig.zeroize_key(inout hcfg2)\n";
@@ -2281,6 +2370,9 @@ TEST(StdCryptoTlsX509ConformanceTest, LiveOpenSslInteropRsaOaepPssAndTls13MtlsRe
     }
 
     const ProcResult runRes = runCommand({nativeBin.string()});
+    mtlsServer.stop();
+    hrrServer.stop();
+
     std::string srvLog;
     (void)StriaSelfHost::readFileBytes(srvLogPath, srvLog);
     std::string hrrLog;
@@ -2292,9 +2384,6 @@ TEST(StdCryptoTlsX509ConformanceTest, LiveOpenSslInteropRsaOaepPssAndTls13MtlsRe
                                   << hrrLog;
     EXPECT_TRUE(runRes.stderrText.empty()) << runRes.stderrText;
     EXPECT_EQ(runRes.stdoutText, "openssl rsa mtls psk interop ok\n");
-
-    mtlsServer.stop();
-    hrrServer.stop();
 
     // 4. Cross-verify Stria-produced RSA PSS signature, OAEP ciphertext, and PKCS#8 DER with OpenSSL.
     ASSERT_NO_FATAL_FAILURE(runOpenSslChecked({"openssl", "dgst", "-sha256", "-verify", cliPubPem.string(), "-sigopt",
