@@ -3408,42 +3408,53 @@ fn emit_binary_expr(
     // String, Str, TempStr, and structural aggregate equality.
     let lk = types.kind_of(sr.types, lhs_ty)
     if emit_native_model.is_aggregate(sr.types, lhs_ty) and ((op == token.TOK_EQ_EQ) or (op == token.TOK_BANG_EQ)) {
-        let lhs_drop = (!emit_native_model.is_place_expr_node(pool, lhs_node)) and types.needs_drop(sr.types, lhs_ty)
-        let rhs_drop = (!emit_native_model.is_place_expr_node(pool, rhs_node)) and types.needs_drop(sr.types, rhs_ty)
         let l_ptr_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
         let r_ptr_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
-        var l_own_slot: i32 = 0
-        var r_own_slot: i32 = 0
+        let clean_mark = Vec.len(em.cleanups)
+        var post_drop_slots = Vec.[i32].new()
+        var post_drop_tys = Vec.[u32].new()
 
-        if !emit_expr(inout em, pool, sr, rm, strings, lhs_node, inout diags) { return false }
-        if lhs_drop {
-            l_own_slot = emit_native_model.alloc_slot(inout em, emit_native_model.type_size(sr.types, lhs_ty), emit_native_model.type_align(sr.types, lhs_ty))
-            x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, l_own_slot)
-            emit_native_model.emit_copy_bytes(inout em, x86_64.RDI, x86_64.RAX, emit_native_model.type_size(sr.types, lhs_ty))
-            x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, l_own_slot)
+        if emit_native_model.is_place_expr(pool, sr, lhs_node, true) {
+            if !emit_expr(inout em, pool, sr, rm, strings, lhs_node, inout diags) { return false }
+        } else {
+            if !emit_byptr_expr_addr(inout em, pool, sr, rm, strings, lhs_node, inout post_drop_slots, inout post_drop_tys, inout diags) {
+                Vec.truncate(inout em.cleanups, clean_mark)
+                return false
+            }
         }
         x86_64.mov_mr64(inout em.cb, x86_64.RBP, l_ptr_slot, x86_64.RAX)
 
-        if !emit_expr(inout em, pool, sr, rm, strings, rhs_node, inout diags) { return false }
-        if rhs_drop {
-            r_own_slot = emit_native_model.alloc_slot(inout em, emit_native_model.type_size(sr.types, rhs_ty), emit_native_model.type_align(sr.types, rhs_ty))
-            x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, r_own_slot)
-            emit_native_model.emit_copy_bytes(inout em, x86_64.RDI, x86_64.RAX, emit_native_model.type_size(sr.types, rhs_ty))
-            x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, r_own_slot)
+        if emit_native_model.is_place_expr(pool, sr, rhs_node, true) {
+            if !emit_expr(inout em, pool, sr, rm, strings, rhs_node, inout diags) {
+                Vec.truncate(inout em.cleanups, clean_mark)
+                return false
+            }
+        } else {
+            if !emit_byptr_expr_addr(inout em, pool, sr, rm, strings, rhs_node, inout post_drop_slots, inout post_drop_tys, inout diags) {
+                Vec.truncate(inout em.cleanups, clean_mark)
+                return false
+            }
         }
         x86_64.mov_mr64(inout em.cb, x86_64.RBP, r_ptr_slot, x86_64.RAX)
 
         if !emit_native_data.emit_eq_addrs(inout em, sr, lhs_ty, l_ptr_slot, r_ptr_slot, ast.span_of(pool, id), inout diags) {
+            Vec.truncate(inout em.cleanups, clean_mark)
             return false
         }
         if op == token.TOK_BANG_EQ {
             x86_64.xor_ri64(inout em.cb, x86_64.RAX, 1)
         }
-        if lhs_drop or rhs_drop {
+        Vec.truncate(inout em.cleanups, clean_mark)
+        let dn = Vec.len(post_drop_slots)
+        if dn > 0usize {
             let res_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
             x86_64.mov_mr64(inout em.cb, x86_64.RBP, res_slot, x86_64.RAX)
-            if rhs_drop { emit_native_data.emit_drop_at_slot(inout em, sr, rhs_ty, r_own_slot) }
-            if lhs_drop { emit_native_data.emit_drop_at_slot(inout em, sr, lhs_ty, l_own_slot) }
+            var di = dn
+            loop {
+                if di == 0usize { break }
+                di = di - 1usize
+                emit_native_data.emit_drop_at_slot(inout em, sr, post_drop_tys[di], post_drop_slots[di])
+            }
             x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, res_slot)
         }
         return true
@@ -5255,24 +5266,55 @@ fn emit_fmt_call(
     let an = Vec.len(fc[0usize].arg_types)
     var arg_slots = Vec.[i32].with_capacity(an)
     var arg_drops = Vec.[u8].with_capacity(an)
+    let fmt_clean_mark = Vec.len(em.cleanups)
+    var fmt_post_drop_slots = Vec.[i32].new()
+    var fmt_post_drop_tys = Vec.[u32].new()
     for ai in 0usize..an {
         let ae = pool.a[usize.from(emit_native_model.list_item(pool, s, arg_start_idx + u32.trunc(ai)))]
         let at = emit_native_model.unwrap_distinct(sr.types, fc[0usize].arg_types[ai])
-        if !emit_expr(inout em, pool, sr, rm, strings, ae, inout diags) { return false }
         let asz = emit_native_model.type_size(sr.types, at)
         let aal = emit_native_model.type_align(sr.types, at)
         let aslot = emit_native_model.alloc_slot(inout em, asz, aal)
-        x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, aslot)
-        emit_native_model.emit_store_result_to_addr(inout em, sr.types, at, x86_64.RDI)
-        Vec.push(inout arg_slots, aslot)
-        let need_d: u8 = if (!emit_native_model.is_place_expr_node(pool, ae)) and types.needs_drop(sr.types, at) { 1u8 } else { 0u8 }
-        Vec.push(inout arg_drops, need_d)
+        if (!emit_native_model.is_place_expr(pool, sr, ae, true)) and (emit_native_model.is_aggregate(sr.types, at) or types.needs_drop(sr.types, at)) {
+            if !emit_byptr_expr_addr(inout em, pool, sr, rm, strings, ae, inout fmt_post_drop_slots, inout fmt_post_drop_tys, inout diags) {
+                Vec.truncate(inout em.cleanups, fmt_clean_mark)
+                return false
+            }
+            x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, aslot)
+            emit_native_model.emit_copy_bytes(inout em, x86_64.RDI, x86_64.RAX, asz)
+            Vec.push(inout arg_slots, aslot)
+            Vec.push(inout arg_drops, 0u8)
+        } else {
+            if !emit_expr(inout em, pool, sr, rm, strings, ae, inout diags) {
+                Vec.truncate(inout em.cleanups, fmt_clean_mark)
+                return false
+            }
+            x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, aslot)
+            emit_native_model.emit_store_result_to_addr(inout em, sr.types, at, x86_64.RDI)
+            Vec.push(inout arg_slots, aslot)
+            Vec.push(inout arg_drops, 0u8)
+        }
     }
 
-    emit_native_containers.emit_fmt_segments_from_slots(
+    let ok = emit_native_containers.emit_fmt_segments_from_slots(
         inout em, pool, sr, id, tk, fi_idx, arg_slots, arg_drops,
         dst_ptr_slot, dst_len_slot, ok_slot, pos_slot, out_slot, inout diags,
     )
+    Vec.truncate(inout em.cleanups, fmt_clean_mark)
+    if !ok { return false }
+    let dn = Vec.len(fmt_post_drop_slots)
+    if dn > 0usize {
+        let res_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+        x86_64.mov_mr64(inout em.cb, x86_64.RBP, res_slot, x86_64.RAX)
+        var di = dn
+        loop {
+            if di == 0usize { break }
+            di = di - 1usize
+            emit_native_data.emit_drop_at_slot(inout em, sr, fmt_post_drop_tys[di], fmt_post_drop_slots[di])
+        }
+        x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, res_slot)
+    }
+    true
 }
 
 // Evaluates a by-pointer call argument into RAX, materializing non-place rvalues into a
@@ -5375,7 +5417,8 @@ fn emit_byptr_expr_addr(
         if !is_non_proj {
             let base_node = pool.a[idx]
             let base_ty = emit_native_model.unwrap_distinct(sr.types, emit_native_model.node_ty(sr, base_node))
-            if types.kind_of(sr.types, base_ty) == types.TK_STRUCT {
+            if (types.kind_of(sr.types, base_ty) == types.TK_STRUCT) and
+                (sr.types.structs[usize.from(types.payload_of(sr.types, base_ty))].layout_kind != types.LAYOUT_PACKED) {
                 if !emit_native_model.check_native_type(inout em, sr.types, base_ty, ast.span_of(pool, ae), inout diags) { return false }
                 let fsym = pool.names[idx]
                 match types.offset_of_field(sr.types, base_ty, fsym) {
@@ -5520,6 +5563,188 @@ fn emit_byptr_expr_addr(
         Vec.push(inout post_drop_tys, at)
     }
     x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, hold_slot)
+    true
+}
+
+// Checks whether emit_byptr_expr_addr can evaluate a non-place projection chain and drop its owning root.
+fn can_byptr_proj_load(in pool: ast.AstPool, in sr: sema.SemaResult, id: u32) -> bool {
+    let root_n = emit_native_model.byptr_temp_root(pool, sr, id)
+    if (root_n == ast.INVALID_NODE) or (root_n == id) {
+        return false
+    }
+    let root_ty = emit_native_model.unwrap_distinct(sr.types, emit_native_model.node_ty(sr, root_n))
+    if !types.needs_drop(sr.types, root_ty) {
+        return false
+    }
+    var cur = id
+    loop {
+        if cur == root_n {
+            return true
+        }
+        if (cur == ast.INVALID_NODE) or (usize.from(cur) >= Vec.len(pool.kinds)) {
+            return false
+        }
+        let ci = usize.from(cur)
+        let nk = pool.kinds[ci]
+        if nk == ast.NODE_FIELD_EXPR {
+            let tk = emit_native_model.node_tk(sr, cur)
+            let is_non_proj = (tk == sema.TGT_CONST) or (tk == sema.TGT_OPTION_NONE) or (tk == sema.TGT_ENUM_VARIANT) or
+                (tk == sema.TGT_TABLE_COL_FIELD) or (tk == sema.TGT_ID_NULL) or (tk == sema.TGT_FN_VALUE) or
+                (tk == sema.TGT_SIMD_LANE) or (tk == sema.TGT_SIMD_SWIZZLE)
+            if is_non_proj { return false }
+            let base = pool.a[ci]
+            let bt = emit_native_model.unwrap_distinct(sr.types, emit_native_model.node_ty(sr, base))
+            let bk = types.kind_of(sr.types, bt)
+            if bk == types.TK_STRUCT {
+                if sr.types.structs[usize.from(types.payload_of(sr.types, bt))].layout_kind == types.LAYOUT_PACKED {
+                    return false
+                }
+            } else if bk != types.TK_TABLE_ROW {
+                return false
+            }
+            cur = base
+        } else if nk == ast.NODE_TUPLE_INDEX_EXPR {
+            cur = pool.a[ci]
+        } else if nk == ast.NODE_INDEX_EXPR {
+            let base = pool.a[ci]
+            if emit_native_model.node_tk(sr, base) == sema.TGT_TABLE_COL_FIELD {
+                return false
+            }
+            let bt = emit_native_model.unwrap_distinct(sr.types, emit_native_model.node_ty(sr, base))
+            let bk = types.kind_of(sr.types, bt)
+            if (bk != types.TK_ARRAY) and (bk != types.TK_VEC) and (bk != types.TK_TEMP_VEC) and (bk != types.TK_VIEW_SLICE) {
+                return false
+            }
+            cur = base
+        } else if (nk == ast.NODE_CALL_EXPR) and emit_native_model.is_view_borrowing_call_tk(emit_native_model.node_tk(sr, cur)) and (pool.b[ci] >= 1u32) {
+            cur = pool.a[usize.from(emit_native_model.list_item(pool, pool.a[ci], 0u32))]
+        } else {
+            return false
+        }
+    }
+    false
+}
+
+// Loads a value projected from an owning rvalue temporary, zeroing a moved-out droppable subvalue before dropping the root.
+fn emit_rvalue_proj_load(
+    inout em: emit_native_model.NativeEmitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in rm: rvsdg.RvsdgModule,
+    in strings: intern.StringInterner,
+    id: u32,
+    ty: u32,
+    inout diags: diag.DiagBag,
+) -> bool needs Alloc {
+    let saved_dest_mode = em.dest_mode
+    em.dest_mode = 0u8
+    em.dest_used = false
+    let clean_mark = Vec.len(em.cleanups)
+    var post_drop_slots = Vec.[i32].new()
+    var post_drop_tys = Vec.[u32].new()
+    if !emit_byptr_expr_addr(inout em, pool, sr, rm, strings, id, inout post_drop_slots, inout post_drop_tys, inout diags) {
+        Vec.truncate(inout em.cleanups, clean_mark)
+        em.dest_mode = saved_dest_mode
+        return false
+    }
+    em.dest_mode = saved_dest_mode
+    let sz = emit_native_model.type_size(sr.types, ty)
+    let al = emit_native_model.type_align(sr.types, ty)
+    var res_slot: i32 = 0
+    if emit_native_model.is_aggregate(sr.types, ty) {
+        res_slot = emit_native_model.alloc_slot(inout em, sz, al)
+        let src_ptr_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+        x86_64.mov_mr64(inout em.cb, x86_64.RBP, src_ptr_slot, x86_64.RAX)
+        x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, res_slot)
+        emit_native_model.emit_copy_bytes(inout em, x86_64.RDI, x86_64.RAX, sz)
+        if types.needs_drop(sr.types, ty) {
+            x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, src_ptr_slot)
+            emit_native_model.emit_zero_bytes(inout em, x86_64.RDI, sz)
+        }
+    } else if ty != types.TY_UNIT {
+        var src_ptr_slot: i32 = 0
+        if types.needs_drop(sr.types, ty) {
+            src_ptr_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+            x86_64.mov_mr64(inout em.cb, x86_64.RBP, src_ptr_slot, x86_64.RAX)
+        }
+        emit_native_model.emit_load_from_addr(inout em, sr.types, ty, x86_64.RAX)
+        if Vec.len(post_drop_slots) > 0usize {
+            res_slot = emit_native_model.alloc_slot(inout em, sz, al)
+            x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, res_slot)
+            emit_native_model.emit_store_result_to_addr(inout em, sr.types, ty, x86_64.RDI)
+            if types.needs_drop(sr.types, ty) {
+                x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, src_ptr_slot)
+                emit_native_model.emit_zero_bytes(inout em, x86_64.RDI, sz)
+            }
+        }
+    }
+    Vec.truncate(inout em.cleanups, clean_mark)
+    let dn = Vec.len(post_drop_slots)
+    if dn > 0usize {
+        var di = dn
+        loop {
+            if di == 0usize { break }
+            di = di - 1usize
+            emit_native_data.emit_drop_at_slot(inout em, sr, post_drop_tys[di], post_drop_slots[di])
+        }
+    }
+    if emit_native_model.is_aggregate(sr.types, ty) {
+        x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, res_slot)
+    } else if (ty != types.TY_UNIT) and (dn > 0usize) {
+        x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, res_slot)
+        emit_native_model.emit_load_from_addr(inout em, sr.types, ty, x86_64.RAX)
+    }
+    true
+}
+
+// Reads a header field (len, capacity, or is_empty) from a Vec or String, dropping any owning rvalue root.
+fn emit_container_header_query(
+    inout em: emit_native_model.NativeEmitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in rm: rvsdg.RvsdgModule,
+    in strings: intern.StringInterner,
+    arg0: u32,
+    field_off: i32,
+    is_empty_op: bool,
+    inout diags: diag.DiagBag,
+) -> bool needs Alloc {
+    if emit_native_model.is_place_expr(pool, sr, arg0, true) {
+        if !emit_expr(inout em, pool, sr, rm, strings, arg0, inout diags) { return false }
+        x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RAX, field_off)
+        if is_empty_op {
+            x86_64.test_rr64(inout em.cb, x86_64.RAX, x86_64.RAX)
+            x86_64.setcc(inout em.cb, x86_64.CC_E, x86_64.RAX)
+            x86_64.movzx_r64_r8(inout em.cb, x86_64.RAX, x86_64.RAX)
+        }
+        return true
+    }
+    let clean_mark = Vec.len(em.cleanups)
+    var post_drop_slots = Vec.[i32].new()
+    var post_drop_tys = Vec.[u32].new()
+    if !emit_byptr_expr_addr(inout em, pool, sr, rm, strings, arg0, inout post_drop_slots, inout post_drop_tys, inout diags) {
+        Vec.truncate(inout em.cleanups, clean_mark)
+        return false
+    }
+    x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RAX, field_off)
+    if is_empty_op {
+        x86_64.test_rr64(inout em.cb, x86_64.RAX, x86_64.RAX)
+        x86_64.setcc(inout em.cb, x86_64.CC_E, x86_64.RAX)
+        x86_64.movzx_r64_r8(inout em.cb, x86_64.RAX, x86_64.RAX)
+    }
+    Vec.truncate(inout em.cleanups, clean_mark)
+    let dn = Vec.len(post_drop_slots)
+    if dn > 0usize {
+        let res_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+        x86_64.mov_mr64(inout em.cb, x86_64.RBP, res_slot, x86_64.RAX)
+        var di = dn
+        loop {
+            if di == 0usize { break }
+            di = di - 1usize
+            emit_native_data.emit_drop_at_slot(inout em, sr, post_drop_tys[di], post_drop_slots[di])
+        }
+        x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, res_slot)
+    }
     true
 }
 
@@ -11955,24 +12180,18 @@ fn emit_call_expr_inner(
         return true
     }
     if (tk == sema.TGT_VEC_LEN) or (tk == sema.TGT_STRING_LEN) or (tk == sema.TGT_TEMP_VEC_LEN) or (tk == sema.TGT_TEMP_STR_LEN) {
-        if !emit_expr(inout em, pool, sr, rm, strings, pool.a[usize.from(emit_native_model.list_item(pool, s, 0u32))], inout diags) { return false }
-        x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RAX, 8)
-        return true
+        let arg0 = pool.a[usize.from(emit_native_model.list_item(pool, s, 0u32))]
+        return emit_container_header_query(inout em, pool, sr, rm, strings, arg0, 8, false, inout diags)
     }
     if (tk == sema.TGT_VEC_CAPACITY) or (tk == sema.TGT_STRING_CAPACITY) or
         (tk == sema.TGT_TEMP_VEC_CAPACITY) or (tk == sema.TGT_TEMP_STR_CAPACITY) {
-        if !emit_expr(inout em, pool, sr, rm, strings, pool.a[usize.from(emit_native_model.list_item(pool, s, 0u32))], inout diags) { return false }
-        x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RAX, 16)
-        return true
+        let arg0 = pool.a[usize.from(emit_native_model.list_item(pool, s, 0u32))]
+        return emit_container_header_query(inout em, pool, sr, rm, strings, arg0, 16, false, inout diags)
     }
     if (tk == sema.TGT_VEC_IS_EMPTY) or (tk == sema.TGT_STRING_IS_EMPTY) or
         (tk == sema.TGT_TEMP_VEC_IS_EMPTY) or (tk == sema.TGT_TEMP_STR_IS_EMPTY) {
-        if !emit_expr(inout em, pool, sr, rm, strings, pool.a[usize.from(emit_native_model.list_item(pool, s, 0u32))], inout diags) { return false }
-        x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RAX, 8)
-        x86_64.test_rr64(inout em.cb, x86_64.RAX, x86_64.RAX)
-        x86_64.setcc(inout em.cb, x86_64.CC_E, x86_64.RAX)
-        x86_64.movzx_r64_r8(inout em.cb, x86_64.RAX, x86_64.RAX)
-        return true
+        let arg0 = pool.a[usize.from(emit_native_model.list_item(pool, s, 0u32))]
+        return emit_container_header_query(inout em, pool, sr, rm, strings, arg0, 8, true, inout diags)
     }
     if tk == sema.TGT_VEC_CLEAR {
         let v_arg = pool.a[usize.from(emit_native_model.list_item(pool, s, 0u32))]
@@ -16807,6 +17026,9 @@ fn emit_expr(
                 }
             }
         }
+        if can_byptr_proj_load(pool, sr, id) {
+            return emit_rvalue_proj_load(inout em, pool, sr, rm, strings, id, ty, inout diags)
+        }
         if !emit_place_addr(inout em, pool, sr, rm, strings, id, inout diags) { return false }
         emit_native_model.emit_load_from_addr(inout em, sr.types, ty, x86_64.RAX)
         emit_native_analysis.gvn_cache_repeated_rax(inout em, pool, sr, strings, id)
@@ -16838,6 +17060,9 @@ fn emit_expr(
                     return true
                 }
             }
+        }
+        if can_byptr_proj_load(pool, sr, id) {
+            return emit_rvalue_proj_load(inout em, pool, sr, rm, strings, id, ty, inout diags)
         }
         if !emit_place_addr(inout em, pool, sr, rm, strings, id, inout diags) { return false }
         emit_native_model.emit_load_from_addr(inout em, sr.types, ty, x86_64.RAX)
@@ -17012,6 +17237,9 @@ fn emit_expr(
                 x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, out_slot)
                 return true
             }
+        }
+        if can_byptr_proj_load(pool, sr, id) {
+            return emit_rvalue_proj_load(inout em, pool, sr, rm, strings, id, ty, inout diags)
         }
         if emit_native_model.is_scalar_float(sr.types, ty) {
             let fl_rc = try_emit_float_index_load_to_xmm(inout em, pool, sr, rm, strings, id, x86_64.XMM0, inout diags)
@@ -23605,7 +23833,7 @@ fn emit_stmt_inner(
         em.cur_tail_pos = stmt_tail and emit_native_analysis.ret_types_match_for_tailcall(sr.types, em.cur_ret_ty, ety)
         if !emit_expr(inout em, pool, sr, rm, strings, en, inout diags) { return false }
         if em.last_emitted_tailcall { return true }
-        if types.needs_drop(sr.types, ety) and (!emit_native_model.is_place_expr_node(pool, en)) {
+        if types.needs_drop(sr.types, ety) and (!emit_native_model.is_place_expr(pool, sr, en, true)) {
             let tmp_slot = emit_native_model.alloc_slot(inout em, emit_native_model.type_size(sr.types, ety), emit_native_model.type_align(sr.types, ety))
             x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, tmp_slot)
             emit_native_model.emit_store_result_to_addr(inout em, sr.types, ety, x86_64.RDI)

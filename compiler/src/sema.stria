@@ -6738,6 +6738,66 @@ fn extract_readable_slice_elem(
     types.TY_ERROR
 }
 
+// Checks whether an expression addresses a live storage place or view slice element for borrowing views.
+fn is_borrowable_place_expr(
+    in ck: sema_model.Checker,
+    in pool: ast.AstPool,
+    expr: u32,
+    allow_const: bool,
+) -> bool {
+    var cur = expr
+    loop {
+        if (cur == ast.INVALID_NODE) or (usize.from(cur) >= Vec.len(pool.kinds)) {
+            return false
+        }
+        let ci = usize.from(cur)
+        let k = pool.kinds[ci]
+        let tk = if ci < Vec.len(ck.out[0usize].node_target_kinds) {
+            ck.out[0usize].node_target_kinds[ci]
+        } else {
+            sema_model.TGT_NONE
+        }
+        if k == ast.NODE_IDENT_EXPR {
+            return (tk == sema_model.TGT_LOCAL) or (allow_const and (tk == sema_model.TGT_CONST))
+        }
+        if k == ast.NODE_FIELD_EXPR {
+            if tk == sema_model.TGT_CONST {
+                return allow_const
+            }
+            if (tk == sema_model.TGT_OPTION_NONE) or (tk == sema_model.TGT_ENUM_VARIANT) or
+                (tk == sema_model.TGT_TABLE_COL_FIELD) or (tk == sema_model.TGT_ID_NULL) or
+                (tk == sema_model.TGT_FN_VALUE) or (tk == sema_model.TGT_NUMERIC_CONST) or
+                (tk == sema_model.TGT_SIMD_SWIZZLE) {
+                return false
+            }
+            cur = pool.a[ci]
+        } else if k == ast.NODE_TUPLE_INDEX_EXPR {
+            cur = pool.a[ci]
+        } else if k == ast.NODE_INDEX_EXPR {
+            let base = pool.a[ci]
+            if (base == ast.INVALID_NODE) or (usize.from(base) >= Vec.len(pool.kinds)) {
+                return false
+            }
+            let bi = usize.from(base)
+            if (bi < Vec.len(ck.out[0usize].node_target_kinds)) and
+                (ck.out[0usize].node_target_kinds[bi] == sema_model.TGT_TABLE_COL_FIELD) {
+                cur = pool.a[usize.from(pool.a[bi])]
+            } else if bi < Vec.len(ck.out[0usize].node_types) {
+                let bt = types.unwrap_distinct(ck.out[0usize].types, ck.out[0usize].node_types[bi])
+                if (types.kind_of(ck.out[0usize].types, bt) == types.TK_VIEW_SLICE) or (bt == types.TY_STR) {
+                    return true
+                }
+                cur = base
+            } else {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    false
+}
+
 fn check_slice_builtin(
     inout ck: sema_model.Checker,
     in pool: ast.AstPool,
@@ -6770,6 +6830,8 @@ fn check_slice_builtin(
         if sk == types.TK_ARRAY {
             if is_non_addressable_std140_or_matrix_col(ck, pool, ae) {
                 diag.error(inout diags, "E_SEMA_LAYOUT_INVALID", ast.span_of(pool, ae), "cannot take contiguous 'view' slice of strided '@layout(std140)' array")
+            } else if !is_borrowable_place_expr(ck, pool, ae, true) {
+                diag.error(inout diags, "E_SEMA_TEMP_TABLE_SLICE", ast.span_of(pool, ae), "cannot form a view slice from a temporary array")
             }
             let elem = ck.out[0usize].types.arrays[usize.from(types.payload_of(ck.out[0usize].types, st))].elem
             dst = if elem == types.TY_U8 { types.TY_STR } else { types.intern_view_slice(inout ck.out[0usize].types, elem, false) }
@@ -7221,6 +7283,9 @@ fn check_vec_builtin(
         return opt
     }
     if mname == "as_slice" {
+        if !is_borrowable_place_expr(ck, pool, v_expr, false) {
+            diag.error(inout diags, "E_SEMA_TEMP_TABLE_SLICE", ast.span_of(pool, v_expr), "cannot form a view slice from a temporary Vec")
+        }
         let st = if elem == types.TY_U8 { types.TY_STR } else { types.intern_view_slice(inout ck.out[0usize].types, elem, false) }
         sema_model.set_node(inout ck, expr, st, sema_model.TGT_VEC_AS_SLICE, vt)
         sema_model.ensure_node_slots(inout ck, expr)
@@ -7447,6 +7512,9 @@ fn check_string_builtin(
         let ae = pool.a[usize.from(sema_model.list_item(pool, arg_start, 0u32))]
         let st = check_expr(inout ck, pool, prog, ae, types.TY_STRING, inout strings, inout diags)
         sema_model.check_assignable(ck, types.TY_STRING, st, ast.span_of(pool, ae), "'String.as_str'", strings, inout diags)
+        if (st != types.TY_NEVER) and (st != types.TY_ERROR) and (!is_borrowable_place_expr(ck, pool, ae, false)) {
+            diag.error(inout diags, "E_SEMA_TEMP_TABLE_SLICE", ast.span_of(pool, ae), "cannot form a borrowed Str view from a temporary String")
+        }
         sema_model.set_node(inout ck, expr, types.TY_STR, if mname == "as_str" { sema_model.TGT_STRING_AS_STR } else { sema_model.TGT_STRING_AS_BYTES }, 0u32)
         sema_model.ensure_node_slots(inout ck, expr)
         let rlid = sema_ownership.root_local_of_expr(ck, pool, ae)

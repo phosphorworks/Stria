@@ -835,6 +835,95 @@ TEST(SelfHostSemaTest, PreservesPerFunctionLocalStateAndTypePropCacheAcrossFunct
     }
 }
 
+TEST(SelfHostSemaTest, TempViewBorrowRejectionAndPlaceParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const std::string binPath = selfHost->native.string();
+    const std::string bootBin = STRIA_BOOTSTRAP_BIN_PATH;
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_selfhost_temp_view_");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    struct NegCase
+    {
+        const char* name;
+        const char* source;
+    };
+    const std::vector<NegCase> negCases = {
+        {"string_as_str_temp.stria",
+         "module t\n"
+         "fn make_s() -> String needs Alloc { String.from_str(\"hi\") }\n"
+         "fn f() -> usize needs Alloc { Slice.len(String.as_str(make_s())) }\n"},
+        {"string_as_bytes_temp.stria",
+         "module t\n"
+         "fn make_s() -> String needs Alloc { String.from_str(\"hi\") }\n"
+         "fn f() -> usize needs Alloc { Slice.len(String.as_bytes(make_s())) }\n"},
+        {"string_as_str_temp_field.stria",
+         "module t\n"
+         "struct Holder { s: String }\n"
+         "fn make_h() -> Holder needs Alloc { Holder.{ s: String.from_str(\"hi\") } }\n"
+         "fn f() -> usize needs Alloc { Slice.len(String.as_str(make_h().s)) }\n"},
+        {"vec_as_slice_temp.stria",
+         "module t\n"
+         "fn make_v() -> Vec[u32] needs Alloc {\n"
+         "    var v = Vec.[u32].new()\n"
+         "    Vec.push(inout v, 1u32)\n"
+         "    v\n"
+         "}\n"
+         "fn f() -> usize needs Alloc { Slice.len(Vec.as_slice(make_v())) }\n"},
+        {"slice_as_view_temp_array.stria",
+         "module t\n"
+         "fn f() -> usize { Slice.len(Slice.as_view([1u32, 2u32])) }\n"},
+    };
+
+    const std::vector<std::string> compilers = {bootBin, binPath};
+    for (const auto& tc : negCases) {
+        const auto filePath = guard.path() / tc.name;
+        ASSERT_TRUE(StriaTest::writeTextFile(filePath, tc.source));
+        for (const auto& compiler : compilers) {
+            const ProcResult r = runCommand({compiler, "check", filePath.string(), "--json"});
+            EXPECT_NE(r.exitCode, 0) << tc.name << " (" << compiler << ")";
+            EXPECT_NE(r.stdoutText.find("E_SEMA_TEMP_TABLE_SLICE"), std::string::npos)
+                << tc.name << " (" << compiler << ") stdout:\n"
+                << r.stdoutText;
+        }
+    }
+
+    const std::vector<NegCase> posCases = {
+        {"view_slice_index_string_as_str_ok.stria",
+         "module t\n"
+         "fn f(inout names: Vec[String]) -> usize {\n"
+         "    let s = Vec.as_slice(names)\n"
+         "    Slice.len(String.as_str(s[0usize]))\n"
+         "}\n"},
+        {"inout_vec_field_as_slice_ok.stria",
+         "module t\n"
+         "struct Item { pixels: Vec[u8] }\n"
+         "fn f(inout items: Vec[Item]) -> usize {\n"
+         "    Slice.len(Vec.as_slice(items[0usize].pixels))\n"
+         "}\n"},
+        {"const_array_as_view_ok.stria",
+         "module t\n"
+         "const ARR: [u32; 2] = [1u32, 2u32]\n"
+         "fn f() -> usize { Slice.len(Slice.as_view(ARR)) }\n"},
+    };
+
+    for (const auto& tc : posCases) {
+        const auto filePath = guard.path() / tc.name;
+        ASSERT_TRUE(StriaTest::writeTextFile(filePath, tc.source));
+        for (const auto& compiler : compilers) {
+            const ProcResult r = runCommand({compiler, "check", filePath.string(), "--json"});
+            EXPECT_EQ(r.exitCode, 0) << tc.name << " (" << compiler << ") stdout:\n"
+                                     << r.stdoutText << "\nstderr:\n"
+                                     << r.stderrText;
+            EXPECT_NE(r.stdoutText.find("\"ok\":true"), std::string::npos) << tc.name << " (" << compiler << ")";
+        }
+    }
+}
+
 #endif
 
 } // namespace SelfHostSemaDetail
