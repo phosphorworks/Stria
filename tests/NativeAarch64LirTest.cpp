@@ -927,6 +927,279 @@ fn main() -> i32 needs Alloc {
 }
 )";
 
+constexpr std::string_view kSysBuiltinsAndTailcallProgram = R"(module a64_lir_sys_builtins
+import std/core as core
+
+@compute(wg = (1, 1, 1), fp = .exact)
+fn noop_kernel() {}
+
+@flat
+struct Wide3 {
+    a: u64,
+    b: u64,
+    c: u64,
+}
+
+@tailcall
+pub fn tail_sum(n: i64, acc: i64) -> i64 {
+    if n <= 0i64 { return acc }
+    tail_sum(n -% 1i64, acc +% n)
+}
+
+pub fn ping(n: i64, acc: i64) -> i64 {
+    if n <= 0i64 { return acc }
+    pong(n -% 1i64, acc +% 1i64)
+}
+
+pub fn pong(n: i64, acc: i64) -> i64 {
+    if n <= 0i64 { return acc }
+    ping(n -% 1i64, acc +% 2i64)
+}
+
+pub fn numeric_and_bitops(x: u64, sh: u32) -> u64 {
+    let l8 = u64.from(u8.ilog2(129u8))
+    let l32 = u64.from(u32.ilog2(1024u32))
+    let l64 = u64.from(u64.ilog2(x))
+    let li = u64.from(i32.ilog2(65))
+    let b16 = u64.from(u16.bswap(0x1234u16))
+    let b32 = u64.from(u32.bswap(0x12345678u32))
+    let b64 = u64.bswap(0x0102030405060708u64) & 0xFFFFu64
+    let r8l = u64.from(u8.rotl(0x81u8, 1u32))
+    let r8r = u64.from(u8.rotr(0x81u8, 1u32))
+    let r16l = u64.from(u16.rotl(0x8001u16, 4u32))
+    let r16r = u64.from(u16.rotr(0x8001u16, 0u32))
+    let r32l = u64.from(u32.rotl(0x12345678u32, sh))
+    let r64r = u64.rotr(x, sh) & 0xFFFFu64
+    let p0 = u64.next_power_of_two(0u64)
+    let p1 = u64.next_power_of_two(1u64)
+    let p33 = u64.next_power_of_two(33u64)
+    let cl0 = u64.from(u32.clz(0x0F000000u32))
+    let ct0 = u64.from(u32.ctz(0x00000080u32))
+    let pc0 = u64.from(u32.popcnt(0xF0F00F0Fu32))
+    let be = u64.from(u32_be.to_native(u32_be.from(0xCAFEBABEu32)) & 0xFFu32)
+    let le = u64.from(u32_le.to_native(u32_le.from(0x12345678u32)) & 0xFFu32)
+    l8 +% l32 +% l64 +% li +% b16 +% (b32 & 0xFFFFu64) +% b64 +% r8l +% r8r +% r16l +% r16r +% (r32l & 0xFFFFu64) +% r64r +% p0 +% p1 +% p33 +% cl0 +% ct0 +% pc0 +% be +% le
+}
+
+pub fn checked_div_mul_float_cast(a: i64, b: i64, f: f64, f32v: f32) -> i64 {
+    let ca_ok = i64.checked_add(a, b) ?? -1i64
+    let ca_ov = i64.checked_add(9223372036854775807i64, 1i64) ?? -11i64
+    let cs_ov = u64.checked_sub(2u64, 5u64) ?? 99u64
+    let cm_ok = i64.checked_mul(a, b) ?? -1i64
+    let cm_ov = i64.checked_mul(9223372036854775807i64, 2i64) ?? -13i64
+    let cd_z = i64.checked_div(a, 0i64) ?? -17i64
+    let cd_min = i64.checked_div(-9223372036854775807i64 -% 1i64, -1i64) ?? -19i64
+    let cr_ok = i32.checked_rem(-17, 5) ?? 0
+    let c8_ov = u8.checked_add(250u8, 10u8) ?? 77u8
+    let c8_ok = i8.checked_sub(10i8, 25i8) ?? 0i8
+
+    let dc1 = i64.div_ceil(7i64, 3i64)
+    let dc2 = i64.div_ceil(-7i64, 3i64)
+    let dc3 = i64.div_ceil(-7i64, -3i64)
+    let de1 = i64.div_euclid(-7i64, 3i64)
+    let re1 = i64.rem_euclid(-7i64, 3i64)
+    let de2 = i64.div_euclid(-7i64, -3i64)
+    let re2 = i64.rem_euclid(-7i64, -3i64)
+    let udc = u64.div_ceil(10u64, 3u64)
+
+    let mw32 = i32.mul_wide(-100000, 100000)
+    let mwu32 = u32.mul_wide(100000u32, 100000u32)
+    let mw16 = i64.from(i16.mul_wide(-300i16, 400i16))
+
+    let tf_ok = i64.from(i8.try_from(127i64) ?? 0i8)
+    let tf_no = i64.from(i8.try_from(128i64) ?? -5i8)
+    let tf_u = i64.from(u32.try_from(-1i64) ?? 42u32)
+
+    let fl_sum = f64.floor(f) + f64.ceil(f) + f64.trunc(f) + f64.round(f)
+    let fl32 = f32.floor(f32v) + f32.ceil(f32v) + f32.trunc(f32v) + f32.round(f32v)
+    let zero_d: f64 = 0.0
+    let nan_v = zero_d / zero_d
+    let inf_v = 1.0 / zero_d
+    let cls: i64 = (if f64.is_nan(nan_v) { 1i64 } else { 0i64 }) +%
+        (if f64.is_infinite(inf_v) { 2i64 } else { 0i64 }) +%
+        (if f64.is_finite(fl_sum) { 4i64 } else { 0i64 }) +%
+        (if f32.is_finite(fl32) { 8i64 } else { 0i64 })
+
+    ca_ok +% ca_ov +% bitcast.[i64](cs_ov) +% cm_ok +% cm_ov +% cd_z +% cd_min +% i64.from(cr_ok) +%
+        i64.from(c8_ov) +% i64.from(c8_ok) +% dc1 +% dc2 +% dc3 +% de1 +% re1 +% de2 +% re2 +%
+        bitcast.[i64](udc) +% (mw32 / 1000000i64) +% bitcast.[i64](mwu32 / 1000000u64) +% mw16 +%
+        tf_ok +% tf_no +% tf_u +% i64.trunc(fl_sum) +% i64.trunc(fl32) +% cls
+}
+
+pub fn slice_cont_mem_ops() -> i64 needs Alloc {
+    var src: [i32; 6] = [1, 2, 3, 4, 5, 6]
+    var dst: [i32; 6] = [0, 0, 0, 0, 0, 0]
+    var dst_sl = Slice.as_mut(inout dst)
+    let n_cp = Slice.copy(inout dst_sl, Slice.as_view(src))
+    Slice.copy_at(inout dst_sl, 1usize, Slice.as_view(src), 3usize, 3usize)
+    Slice.copy_within(inout dst_sl, 0usize, 3usize, 2usize)
+    var bfill: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    var bfill_sl = Slice.as_mut(inout bfill)
+    Slice.fill(inout bfill_sl, 7u8)
+    var hfill: [u16; 3] = [0u16, 0u16, 0u16]
+    var hfill_sl = Slice.as_mut(inout hfill)
+    Slice.fill(inout hfill_sl, 9u16)
+    var wfill: [Wide3; 3] = [
+        Wide3.{ a: 11u64, b: 22u64, c: 33u64 },
+        Wide3.{ a: 0u64, b: 0u64, c: 0u64 },
+        Wide3.{ a: 0u64, b: 0u64, c: 0u64 },
+    ]
+    let alias_elem = wfill[0usize]
+    var wfill_sl = Slice.as_mut(inout wfill)
+    Slice.fill(inout wfill_sl, alias_elem)
+    let (left, right) = Slice.split_at(Slice.as_view(dst), 2usize)
+    let sf = Slice.first(left) ?? -1
+    let sl = Slice.last(right) ?? -1
+    let sg_ok = Slice.get(right, 1usize) ?? -1
+    let sg_oob = Slice.get(right, 99usize) ?? -7
+
+    var x: i32 = 10
+    var y: i32 = 20
+    core.swap(inout x, inout y)
+    let old_x = core.replace(inout x, 30)
+    var opt: Option[i32] = Option.[i32].Some(42)
+    let taken = Option.take(inout opt) ?? -1
+    let taken2 = Option.take(inout opt) ?? -2
+    let rep_old = Option.replace(inout opt, 55) ?? -3
+    let rep_now = Option.take(inout opt) ?? -4
+
+    var v = Vec.[i32].new()
+    for i in 0..12 {
+        assert(Vec.try_push(inout v, i * 3))
+    }
+    let vf = Vec.first(v) ?? -1
+    let vl = Vec.last(v) ?? -1
+    let vg = Vec.get(v, 5usize) ?? -1
+    Vec.shrink_to_fit(inout v)
+    Vec.clear(inout v)
+    Vec.shrink_to_fit(inout v)
+
+    var ub = Vec.[u8].new()
+    let _ = Vec.try_push(inout ub, 65u8)
+    let _ = Vec.try_push(inout ub, 0xC3u8)
+    let _ = Vec.try_push(inout ub, 0xA9u8)
+    let _ = Vec.try_push(inout ub, 0xF0u8)
+    let _ = Vec.try_push(inout ub, 0x9Fu8)
+    let _ = Vec.try_push(inout ub, 0x98u8)
+    let _ = Vec.try_push(inout ub, 0x80u8)
+    var s = String.from_utf8(move ub) ?? String.from_str("")
+    let cp4 = String.pop(inout s) ?? 0u32
+    let cp2 = String.pop(inout s) ?? 0u32
+    String.truncate(inout s, 1usize)
+    String.shrink_to_fit(inout s)
+    let slen = String.len(s)
+
+    var bad_ub = Vec.[u8].new()
+    let _ = Vec.try_push(inout bad_ub, 0xFFu8)
+    let bad_is_none: i64 = match String.from_utf8(move bad_ub) {
+        .Some(_) => 0i64,
+        .None => 1i64,
+    }
+
+    i64.from(n_cp) +% i64.from(bfill[3usize]) +% i64.from(hfill[2usize]) +%
+        bitcast.[i64](wfill[2usize].a +% wfill[2usize].c) +%
+        i64.from(sf +% sl +% sg_ok +% sg_oob +% x +% y +% old_x +% taken +% taken2 +% rep_old +% rep_now) +%
+        i64.from(vf +% vl +% vg) +% i64.from(cp4 +% cp2) +% i64.from(slen) +% bad_is_none
+}
+
+pub fn io_sys_and_rodata() -> i64 {
+    let emb = @embed_str("asset.txt")
+    let spv = Shader.spirv(noop_kernel)
+    let spv_magic_ok: i64 = if (Slice.len(spv) >= 5usize) and (spv[0usize] == 0x07230203u32) { 1i64 } else { 0i64 }
+
+    var src_b: [u8; 8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+    var dst_b: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let sp_u = u64.trunc(Sys.slice_ptr(Slice.as_view(src_b)))
+    let dp_u = u64.trunc(Sys.mut_slice_ptr(Slice.as_mut(inout dst_b)))
+    var dst_b_sl = Slice.as_mut(inout dst_b)
+    let rc1 = Sys.raw_copy_from(inout dst_b_sl, sp_u, 8usize)
+    let rc2 = Sys.raw_copy_to(dp_u, Slice.as_view(src_b), 8usize)
+    let rc_oob = Sys.raw_copy_from(inout dst_b_sl, sp_u, 16usize)
+
+    var ent: [u8; 32] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    var ent_sl = Slice.as_mut(inout ent)
+    let ent_n = Sys.os_entropy(inout ent_sl)
+    var bt: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    var bt_sl = Slice.as_mut(inout bt)
+    let bt_n = Sys.capture_backtrace(inout bt_sl)
+
+    // Use platform getpid syscall number (Linux x86-64=39, Linux AArch64=172, FreeBSD/macOS=20).
+    let pid_nr: i64 = if target.os == TargetOs.Linux {
+        if target.arch == TargetArch.Aarch64 { 172i64 } else { 39i64 }
+    } else {
+        20i64
+    }
+    let pid = Sys.syscall0(pid_nr)
+    let pid_ok: i64 = if pid > 0i64 { 1i64 } else { 0i64 }
+
+    var sig_ok: i64 = 1i64
+    if target.os == TargetOs.Linux {
+        let ins_r = Sys.signal_flag_install(10)
+        let chk0 = Sys.signal_flag_check(10)
+        let tak0 = Sys.signal_flag_take(10)
+        let rst_r = Sys.signal_flag_restore(10)
+        if (ins_r != 0) or chk0 or tak0 or (rst_r != 0) {
+            sig_ok = 0i64
+        }
+    }
+
+    io.println(emb)
+    io.println(spv_magic_ok)
+    io.println(true)
+    io.println(false)
+    i64.from(Slice.len(emb)) +% spv_magic_ok +% i64.from(rc1 +% rc2 +% rc_oob) +%
+        (if ent_n == 32i64 { 32i64 } else { 0i64 }) +% (if bt_n >= 0usize { 1i64 } else { 0i64 }) +% pid_ok +% sig_ok
+}
+
+fn main() -> i32 needs Alloc {
+    let t1 = tail_sum(100000i64, 0i64)
+    let t2 = ping(50000i64, 0i64)
+    let n1 = numeric_and_bitops(0x123456789ABCDEF0u64, 5u32)
+    let n2 = checked_div_mul_float_cast(-17i64, 6i64, -2.5, 3.25f32)
+    let n3 = slice_cont_mem_ops()
+    let n4 = io_sys_and_rodata()
+    io.println(t1)
+    io.println(t2)
+    io.println(n1)
+    io.println(n2)
+    io.println(n3)
+    io.println(n4)
+    0
+}
+)";
+
+constexpr std::string_view kReflectElf64Program = R"(module a64_lir_reflect_elf
+
+@attr
+struct Tag {
+    label: Str,
+    weight: u32,
+}
+
+@Tag(label = "pair_tag", weight = 7u32)
+struct Pair {
+    x: i32,
+    y: i64,
+}
+
+pub fn reflect_summary() -> usize {
+    let fs = fields_of.[Pair]()
+    let ats = attrs_of.[Pair, Tag]()
+    Slice.len(fs) +% Slice.len(ats) +% Slice.len(fs[0usize].name) +% Slice.len(ats[0usize].label) +% usize.from(ats[0usize].weight)
+}
+
+fn main() -> i32 {
+    let r = reflect_summary()
+    io.println(r)
+    0
+}
+)";
+
 #endif // defined(__linux__) && defined(__x86_64__)
 
 } // namespace NativeAarch64LirDetail
@@ -1338,6 +1611,141 @@ TEST(NativeAarch64LirTest, TableFmtScratchVecContainerAssertAndStrEqAcrossAarch6
 
     ASSERT_NO_FATAL_FAILURE(
         NativeAarch64LirDetail::verifyGuardedQemuParity(srcPath, linuxBin, guard.path(), "a64_lir_tbl_fmt_scr"));
+}
+
+TEST(NativeAarch64LirTest, SysBuiltinsNumericSliceMemIoAndTailcallAcrossAarch64Targets)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_a64_lir_sys_builtins");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto projDir = guard.path() / "proj";
+    std::filesystem::create_directories(projDir / "src");
+    ASSERT_TRUE(StriaTest::writeTextFile(projDir / "stria.toml", R"([package]
+name = "a64_lir_sys_builtins"
+version = "0.1.0"
+edition = "2026"
+entry = "src/main.stria"
+ffi_modules = ["a64_lir_sys_builtins"]
+)"));
+    ASSERT_TRUE(StriaTest::writeTextFile(projDir / "asset.txt", "a64_embed_ok"));
+    const auto srcPath = projDir / "src" / "main.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, NativeAarch64LirDetail::kSysBuiltinsAndTailcallProgram));
+
+    // Verify object emission and disassembly across Linux ELF64, FreeBSD ELF64, and Apple Silicon Mach-O64.
+    std::string linuxObjDisasm;
+    std::string macObjDisasm;
+    for (const std::string_view target : {"aarch64-linux-elf", "aarch64-freebsd-elf", "aarch64-macos-macho"}) {
+        const auto objPath = guard.path() / ("a64_lir_sys_builtins_" + std::string(target) + ".o");
+        ASSERT_NO_FATAL_FAILURE(
+            NativeAarch64LirDetail::compileAarch64(selfHost->native, projDir, target, objPath, true));
+        std::string objBytes;
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyAarch64Container(objPath, target, true, objBytes));
+        std::string dis;
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyDisasmClean(objPath, std::string(target) + " obj", dis));
+        if (target == "aarch64-linux-elf") {
+            linuxObjDisasm = dis;
+        } else if (target == "aarch64-macos-macho") {
+            macObjDisasm = dis;
+        }
+    }
+
+    if (!linuxObjDisasm.empty()) {
+        // Prove LIR lowers every function without AST patchable-frame fallback.
+        const std::string_view tailWin = NativeAarch64LirDetail::extractFunctionDisasm(linuxObjDisasm, "tail_sum");
+        ASSERT_FALSE(tailWin.empty()) << linuxObjDisasm;
+        EXPECT_EQ(tailWin.find("sub\tsp, sp, x17"), std::string_view::npos) << tailWin;
+        EXPECT_EQ(tailWin.find("bl\t"), std::string_view::npos) << tailWin;
+        EXPECT_NE(tailWin.find("b\t"), std::string_view::npos) << tailWin;
+
+        const std::string_view bitWin =
+            NativeAarch64LirDetail::extractFunctionDisasm(linuxObjDisasm, "numeric_and_bitops");
+        ASSERT_FALSE(bitWin.empty()) << linuxObjDisasm;
+        EXPECT_EQ(bitWin.find("sub\tsp, sp, x17"), std::string_view::npos) << bitWin;
+        EXPECT_NE(bitWin.find("rev\t"), std::string_view::npos) << bitWin;
+        EXPECT_NE(bitWin.find("ror\t"), std::string_view::npos) << bitWin;
+
+        const std::string_view chkWin =
+            NativeAarch64LirDetail::extractFunctionDisasm(linuxObjDisasm, "checked_div_mul_float_cast");
+        ASSERT_FALSE(chkWin.empty()) << linuxObjDisasm;
+        EXPECT_EQ(chkWin.find("sub\tsp, sp, x17"), std::string_view::npos) << chkWin;
+        EXPECT_NE(chkWin.find("smulh\t"), std::string_view::npos) << chkWin;
+        EXPECT_NE(chkWin.find("frintm\t"), std::string_view::npos) << chkWin;
+        EXPECT_NE(chkWin.find("frintp\t"), std::string_view::npos) << chkWin;
+        EXPECT_NE(chkWin.find("frintz\t"), std::string_view::npos) << chkWin;
+        EXPECT_NE(chkWin.find("frinta\t"), std::string_view::npos) << chkWin;
+
+        const std::string_view scmWin =
+            NativeAarch64LirDetail::extractFunctionDisasm(linuxObjDisasm, "slice_cont_mem_ops");
+        ASSERT_FALSE(scmWin.empty()) << linuxObjDisasm;
+        EXPECT_EQ(scmWin.find("sub\tsp, sp, x17"), std::string_view::npos) << scmWin;
+        EXPECT_NE(scmWin.find("bl\t"), std::string_view::npos) << scmWin;
+
+        const std::string_view sysWin =
+            NativeAarch64LirDetail::extractFunctionDisasm(linuxObjDisasm, "io_sys_and_rodata");
+        ASSERT_FALSE(sysWin.empty()) << linuxObjDisasm;
+        EXPECT_EQ(sysWin.find("sub\tsp, sp, x17"), std::string_view::npos) << sysWin;
+        EXPECT_NE(sysWin.find("svc\t#0"), std::string_view::npos) << sysWin;
+    }
+    if (!macObjDisasm.empty()) {
+        EXPECT_NE(macObjDisasm.find("svc\t#0x80"), std::string_view::npos) << macObjDisasm;
+    }
+
+    // Verify executable emission, clean disassembly, and byte-for-byte determinism across all three AArch64 targets.
+    std::filesystem::path linuxBin;
+    for (const std::string_view target : {"aarch64-linux-elf", "aarch64-freebsd-elf", "aarch64-macos-macho"}) {
+        const auto bin1 = guard.path() / ("a64_lir_sys_builtins_" + std::string(target));
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::compileAarch64(selfHost->native, projDir, target, bin1, false));
+        std::string bytes1;
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyAarch64Container(bin1, target, false, bytes1));
+        std::string binDis;
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyDisasmClean(bin1, target, binDis));
+
+        const auto bin2 = guard.path() / ("a64_lir_sys_builtins_" + std::string(target) + "_2");
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::compileAarch64(selfHost->native, projDir, target, bin2, false));
+        std::string bytes2;
+        ASSERT_TRUE(NativeAarch64LirDetail::readBinaryFile(bin2, bytes2));
+        EXPECT_EQ(bytes1, bytes2) << target;
+        if (target == "aarch64-linux-elf") {
+            linuxBin = bin1;
+        }
+    }
+
+    ASSERT_NO_FATAL_FAILURE(
+        NativeAarch64LirDetail::verifyGuardedQemuParity(projDir, linuxBin, guard.path(), "a64_lir_sys_builtins"));
+
+    // Verify compile-time reflection tables (ROSLICE_REFLECT + rodata_ptr_relocs) on Linux and FreeBSD ELF64.
+    const auto reflPath = guard.path() / "a64_lir_reflect_elf.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(reflPath, NativeAarch64LirDetail::kReflectElf64Program));
+    std::filesystem::path reflLinuxBin;
+    for (const std::string_view target : {"aarch64-linux-elf", "aarch64-freebsd-elf"}) {
+        const auto bin = guard.path() / ("a64_lir_reflect_" + std::string(target));
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::compileAarch64(selfHost->native, reflPath, target, bin, false));
+        std::string bytes;
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyAarch64Container(bin, target, false, bytes));
+        std::string dis;
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyDisasmClean(bin, target, dis));
+        if (target == "aarch64-linux-elf") {
+            reflLinuxBin = bin;
+        }
+    }
+    ASSERT_NO_FATAL_FAILURE(
+        NativeAarch64LirDetail::verifyGuardedQemuParity(reflPath, reflLinuxBin, guard.path(), "a64_lir_reflect_elf"));
+
+    // Verify AArch64 object output fails closed when rodata_ptr_relocs are present.
+    const auto reflObj = guard.path() / "a64_lir_reflect_linux.o";
+    const StriaTest::ProcResult reflObjRes = StriaTest::runCommandWithEnv(
+        {selfHost->native.string(), "build-native", "--no-cache", "--target", "aarch64-linux-elf", "--emit-obj",
+         reflPath.string(), "-o", reflObj.string()},
+        {{"PATH", std::string("")}, {"STRIA_STD_DIR", NativeAarch64LirDetail::stdDirString()}});
+    EXPECT_NE(reflObjRes.exitCode, 0);
+    EXPECT_NE(reflObjRes.stderrText.find("reflection tables are not supported in AArch64 object output"),
+              std::string::npos)
+        << reflObjRes.stderrText;
 }
 
 #endif // defined(__linux__) && defined(__x86_64__)
