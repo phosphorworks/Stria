@@ -27253,6 +27253,7 @@ test "emit_native lowers eligible function through SSA LIR and tracks lir_lowere
         allow_simd: false,
         allow_sync_ops: false,
         allow_closures_and_ffi: false,
+        allow_final_ops: false,
         target_os: emit_native_model.TARGET_OS_LINUX,
         has_with_alloc: false,
         with_alloc_tramp_count: 0usize,
@@ -27276,6 +27277,7 @@ test "emit_native lowers eligible function through SSA LIR and tracks lir_lowere
         allow_simd: false,
         allow_sync_ops: false,
         allow_closures_and_ffi: false,
+        allow_final_ops: false,
         target_os: emit_native_model.TARGET_OS_LINUX,
         has_with_alloc: false,
         with_alloc_tramp_count: 0usize,
@@ -27369,6 +27371,7 @@ test "emit_native gates sys, builtins, indexed place-refs, contracts, and tailca
         allow_simd: false,
         allow_sync_ops: false,
         allow_closures_and_ffi: false,
+        allow_final_ops: false,
         target_os: emit_native_model.TARGET_OS_LINUX,
         has_with_alloc: false,
         with_alloc_tramp_count: 0usize,
@@ -27447,6 +27450,7 @@ test "emit_native gates 128-bit and 256-bit SIMD ops per target" {
         allow_simd: false,
         allow_sync_ops: false,
         allow_closures_and_ffi: false,
+        allow_final_ops: false,
         target_os: emit_native_model.TARGET_OS_LINUX,
         has_with_alloc: false,
         with_alloc_tramp_count: 0usize,
@@ -27525,6 +27529,7 @@ test "lir gate accepts atomic arc weak and error trace ops and fails closed when
         allow_simd: true,
         allow_sync_ops: false,
         allow_closures_and_ffi: false,
+        allow_final_ops: false,
         target_os: emit_native_model.TARGET_OS_LINUX,
         has_with_alloc: false,
         with_alloc_tramp_count: 0usize,
@@ -27548,6 +27553,7 @@ test "lir gate accepts atomic arc weak and error trace ops and fails closed when
         allow_simd: true,
         allow_sync_ops: true,
         allow_closures_and_ffi: true,
+        allow_final_ops: false,
         target_os: emit_native_model.TARGET_OS_FREEBSD,
         has_with_alloc: false,
         with_alloc_tramp_count: 0usize,
@@ -27637,6 +27643,7 @@ test "lir gate accepts closures capabilities ffi and int128 and fails closed whe
         allow_simd: true,
         allow_sync_ops: true,
         allow_closures_and_ffi: false,
+        allow_final_ops: false,
         target_os: emit_native_model.TARGET_OS_LINUX,
         has_with_alloc: false,
         with_alloc_tramp_count: 0usize,
@@ -27658,6 +27665,146 @@ test "lir gate accepts closures capabilities ffi and int128 and fails closed whe
         }
     }
     assert(gated_fns == 4u32)
+}
+
+test "lir gate accepts concurrency matrices cpu dispatch autovec and debug info and fails closed when disabled" {
+    var sm = source.new()
+    var strings = intern.new()
+    var diags = diag.new()
+    var pool = ast.new()
+
+    let src = "module lir_final_gate\n\ntable Cell { x: f32, y: f32 }\n\n@flat\n@layout(std430)\nstruct AddPush { scale: f32, pad0: u32, pad1: u32, pad2: u32 }\n\n@compute(wg = (2, 1, 1), fp = .exact)\npub fn add_k(gid: u32, push: AddPush, out: view mut [f32]) {\n    if usize.from(gid) < Slice.len(out) {\n        out[usize.from(gid)] = f32.from(gid) * push.scale\n    }\n}\n\nfn scope_fn(base: i64) -> i64 needs Alloc, Tasks {\n    var acc: i64 = 0i64\n    scope |s| {\n        let t = Scope.spawn(inout s, par || -> i64 { base +% 5i64 })\n        Scope.cancel(s)\n        let c = Scope.cancelled(s)\n        acc = Task.join(move t) +% (if c { 1i64 } else { 0i64 })\n    }\n    acc\n}\n\nfn thread_fn(x: i64) -> i64 needs Alloc, Threads {\n    let h = Thread.spawn(own || -> i64 { x *% 3i64 })\n    let _ = JoinHandle.is_finished(in h)\n    JoinHandle.join(move h)\n}\n\nfn table_each_fn(n: usize) -> f32 needs Alloc, Tasks {\n    var tbl = Cell.new(n)\n    for i in 0usize..n {\n        let _ = Table.insert(inout tbl, Cell.{ x: f32.from(i32.trunc(i)), y: 2.0f32 })\n    }\n    Table.par_each(inout tbl.col.x, in tbl.col.y, par |_idx, inout x, y| { x = x + y })\n    var sum: f32 = 0.0f32\n    Table.each(in tbl.col.x, |_idx, x| { sum = sum + x })\n    sum\n}\n\nfn mat_fn(s: f32) -> f32 {\n    let m = mat2.diag(s)\n    let mt = gpu.transpose(m)\n    let mi = gpu.inverse(mt)\n    let v = f32x2.new(1.0f32, 2.0f32)\n    let r = mi * v\n    gpu.determinant(m) + r.x\n}\n\nfn dispatch_fn(buf: view mut [f32]) {\n    let push = AddPush.{ scale: 3.0f32, pad0: 0u32, pad1: 0u32, pad2: 0u32 }\n    Shader.dispatch_cpu(add_k, (2u32, 1u32, 1u32), push, buf)\n}\n\nfn autovec_fn(inout dst: view mut [f32], a: view [f32], b: view [f32]) {\n    for i in 0usize..Slice.len(dst) {\n        dst[i] = a[i] + b[i]\n    }\n}\n\nfn main() -> i32 needs Alloc, Tasks, Threads {\n    var buf: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]\n    let a: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]\n    let b: [f32; 4] = [5.0f32, 6.0f32, 7.0f32, 8.0f32]\n    dispatch_fn(Slice.as_mut(inout buf))\n    var sl = Slice.as_mut(inout buf)\n    autovec_fn(inout sl, Slice.as_view(a), Slice.as_view(b))\n    let r0 = scope_fn(10i64)\n    let r1 = thread_fn(7i64)\n    let r2 = table_each_fn(8usize)\n    let r3 = mat_fn(2.0f32)\n    i32.trunc(r0 +% r1) +% i32.trunc(r2 + r3)\n}\n"
+    let prog = modules.program_from_single_source("lir_final_gate.stria", src, false, inout sm, inout strings, inout pool, inout diags)
+    assert(!diag.has_errors(diags))
+    let sr = sema.check_program(inout pool, prog, inout strings, inout diags)
+    assert(!diag.has_errors(diags))
+    let rm = rvsdg.build_and_optimize(pool, strings, sr)
+    let dce = emit_native_dce.compute_dce_reachability(pool, sr, emit_native_dce.DCE_MODE_EXECUTABLE)
+    let inline_info = emit_native_inline.compute_combined_inline_analysis(pool, sr, strings, dce)
+    var em = emit_native_model.new_native_emitter_for_os(sr, inline_info, emit_native_model.TARGET_OS_LINUX)
+    let fn_count = Vec.len(sr.fns)
+    for fi in 0usize..fn_count {
+        em.fn_ret_abi[fi] = emit_native_model.classify_fn_ret_abi(sr, fi, false)
+    }
+    for ri in 0usize..Vec.len(rm.functions) {
+        let rfi = usize.from(rm.functions[ri].fn_idx)
+        if rfi < fn_count {
+            em.fn_to_rvsdg_idx[rfi] = u32.trunc(ri)
+        }
+    }
+    var checked_fns: u32 = 0u32
+    for fi in 0usize..fn_count {
+        if (!sr.fns[fi].has_body) or sr.fns[fi].is_kernel { continue }
+        let nm = intern.get(strings, sr.fns[fi].name)
+        if (nm == "scope_fn") or (nm == "thread_fn") or (nm == "table_each_fn") or
+            (nm == "mat_fn") or (nm == "dispatch_fn") or (nm == "autovec_fn") {
+            assert(rvsdg_to_lir.try_emit_function_via_lir(inout em, pool, sr, rm, strings, fi))
+            checked_fns = checked_fns + 1u32
+        }
+    }
+    assert(checked_fns == 6u32)
+
+    let a64_final_off = rvsdg_to_lir.LirTargetContext.{
+        fn_to_rvsdg_idx: Vec.as_slice(em.fn_to_rvsdg_idx),
+        fn_ret_abi: Vec.as_slice(em.fn_ret_abi),
+        const_rodata_offs: Vec.as_slice(em.const_rodata_offs),
+        rodata: Vec.as_slice(em.rodata),
+        inline_candidates: Vec.as_slice(em.inline_candidates),
+        emit_debug_info: false,
+        sret_in_gp0: false,
+        max_gp_arg_regs: 8u32,
+        allow_vec_push: true,
+        allow_drop_and_rt_ops: true,
+        allow_table_fmt_scratch: true,
+        allow_sys_and_builtins: true,
+        allow_simd: true,
+        allow_sync_ops: true,
+        allow_closures_and_ffi: true,
+        allow_final_ops: false,
+        target_os: emit_native_model.TARGET_OS_LINUX,
+        has_with_alloc: false,
+        with_alloc_tramp_count: 0usize,
+        is_dynamic_elf: false,
+        need_mt_tls: false,
+        extern_got_index: Vec.as_slice(em.extern_got_index),
+    }
+    let dbg_final_off = rvsdg_to_lir.LirTargetContext.{
+        fn_to_rvsdg_idx: Vec.as_slice(em.fn_to_rvsdg_idx),
+        fn_ret_abi: Vec.as_slice(em.fn_ret_abi),
+        const_rodata_offs: Vec.as_slice(em.const_rodata_offs),
+        rodata: Vec.as_slice(em.rodata),
+        inline_candidates: Vec.as_slice(em.inline_candidates),
+        emit_debug_info: true,
+        sret_in_gp0: false,
+        max_gp_arg_regs: 8u32,
+        allow_vec_push: true,
+        allow_drop_and_rt_ops: true,
+        allow_table_fmt_scratch: true,
+        allow_sys_and_builtins: true,
+        allow_simd: true,
+        allow_sync_ops: true,
+        allow_closures_and_ffi: true,
+        allow_final_ops: false,
+        target_os: emit_native_model.TARGET_OS_LINUX,
+        has_with_alloc: false,
+        with_alloc_tramp_count: 0usize,
+        is_dynamic_elf: false,
+        need_mt_tls: false,
+        extern_got_index: Vec.as_slice(em.extern_got_index),
+    }
+    let dbg_final_on = rvsdg_to_lir.LirTargetContext.{
+        fn_to_rvsdg_idx: Vec.as_slice(em.fn_to_rvsdg_idx),
+        fn_ret_abi: Vec.as_slice(em.fn_ret_abi),
+        const_rodata_offs: Vec.as_slice(em.const_rodata_offs),
+        rodata: Vec.as_slice(em.rodata),
+        inline_candidates: Vec.as_slice(em.inline_candidates),
+        emit_debug_info: true,
+        sret_in_gp0: true,
+        max_gp_arg_regs: 6u32,
+        allow_vec_push: true,
+        allow_drop_and_rt_ops: true,
+        allow_table_fmt_scratch: true,
+        allow_sys_and_builtins: true,
+        allow_simd: true,
+        allow_sync_ops: true,
+        allow_closures_and_ffi: true,
+        allow_final_ops: true,
+        target_os: emit_native_model.TARGET_OS_LINUX,
+        has_with_alloc: false,
+        with_alloc_tramp_count: 0usize,
+        is_dynamic_elf: false,
+        need_mt_tls: false,
+        extern_got_index: Vec.as_slice(em.extern_got_index),
+    }
+    var gated_fns: u32 = 0u32
+    var dbg_gated = false
+    var dbg_accepted = false
+    for fi in 0usize..fn_count {
+        if (!sr.fns[fi].has_body) or sr.fns[fi].is_kernel { continue }
+        let nm = intern.get(strings, sr.fns[fi].name)
+        if (nm == "scope_fn") or (nm == "thread_fn") or (nm == "table_each_fn") or
+            (nm == "mat_fn") or (nm == "dispatch_fn") {
+            let is_none = match rvsdg_to_lir.build_optimized_lir_for_target(a64_final_off, pool, sr, rm, strings, fi) {
+                .None => true,
+                .Some(_) => false,
+            }
+            assert(is_none)
+            gated_fns = gated_fns + 1u32
+        }
+        if nm == "autovec_fn" {
+            dbg_gated = match rvsdg_to_lir.build_optimized_lir_for_target(dbg_final_off, pool, sr, rm, strings, fi) {
+                .None => true,
+                .Some(_) => false,
+            }
+            dbg_accepted = match rvsdg_to_lir.build_optimized_lir_for_target(dbg_final_on, pool, sr, rm, strings, fi) {
+                .Some(_) => true,
+                .None => false,
+            }
+        }
+    }
+    assert(gated_fns == 5u32)
+    assert(dbg_gated)
+    assert(dbg_accepted)
 }
 
 fn elf_contains_ascii(in bytes: view [u8], needle: Str) -> bool {

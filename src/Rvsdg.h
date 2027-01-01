@@ -37,6 +37,7 @@ enum class RvsdgRegionKind : uint8_t {
     ArcWith,
     WeakLock,
     WithCap,
+    ParScope,
 };
 
 enum class RvsdgOp : uint16_t {
@@ -244,6 +245,10 @@ enum class RvsdgOp : uint16_t {
     CFnOp,
     CStrOp,
     CAbiCall,
+    ParScope,
+    ConcOp,
+    TableEach,
+    KernelDispatchCpu,
     Return,
     Break,
     Continue,
