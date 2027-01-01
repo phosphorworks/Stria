@@ -2013,7 +2013,7 @@ fn vreg_is_nonneg(in f: lir.LirFunc, in rfacts: Vec[RangeFact], v: u32, depth: u
     if range_facts_have(rfacts, v, RF_NONNEG | RF_GT_ZERO) { return true }
     let vi = usize.from(v)
     if vi >= Vec.len(f.vreg_def_inst) { return false }
-    if f.vreg_signed[vi] == 0u8 { return true }
+    if (f.vreg_signed[vi] == 0u8) and (f.vreg_width[vi] < 64u8) { return true }
     let di = f.vreg_def_inst[vi]
     if (di == lir.INVALID_INST) or (f.inst_dead[usize.from(di)] != 0u8) { return false }
     let d = usize.from(di)
@@ -7633,6 +7633,8 @@ test "lir_opt vreg_is_nonneg handles signed extend, copy, div, and select bounds
     let empty_rf = Vec.[RangeFact].new()
     var pos_rf = Vec.[RangeFact].new()
     Vec.push(inout pos_rf, RangeFact.{ vreg: p_i64, mask: RF_GT_ZERO })
+    assert(!vreg_is_nonneg(f, empty_rf, p_u64, 0u32))
+    assert(vreg_is_nonneg(f, empty_rf, p_u32, 0u32))
     assert(!vreg_is_nonneg(f, empty_rf, ext_sgn, 0u32))
     assert(vreg_is_nonneg(f, empty_rf, ext_uns, 0u32))
     assert(!vreg_is_nonneg(f, empty_rf, copy_cross, 0u32))
@@ -7643,6 +7645,52 @@ test "lir_opt vreg_is_nonneg handles signed extend, copy, div, and select bounds
     assert(vreg_is_nonneg(f, empty_rf, sel_ok, 0u32))
     assert(!vreg_is_nonneg(f, empty_rf, sel_r_bad, 0u32))
     assert(vreg_is_nonneg(f, empty_rf, sel_r_ok, 0u32))
+
+    // Verify a signed >= 0 check on an unsigned 64-bit vreg across a triangle does not fold to constant 1.
+    var fu = lir.new_func(9003u32, 0u8)
+    let ub0 = lir.new_block(inout fu, 0u32)
+    let ub_some = lir.new_block(inout fu, 0u32)
+    let ub_done = lir.new_block(inout fu, 0u32)
+    let u_hi = lir.new_vreg(inout fu, lir.VCLASS_GP, 64u8, false)
+    let u_z64 = lir.new_vreg(inout fu, lir.VCLASS_GP, 64u8, false)
+    let u_z8 = lir.new_vreg(inout fu, lir.VCLASS_GP, 8u8, false)
+    let u_o8 = lir.new_vreg(inout fu, lir.VCLASS_GP, 8u8, false)
+    let u_cmp = lir.new_vreg(inout fu, lir.VCLASS_GP, 8u8, false)
+    let u_tag = lir.new_vreg(inout fu, lir.VCLASS_GP, 8u8, false)
+    var uparams: [u32; 1] = [u_tag]
+    lir.set_block_params(inout fu, ub_done, Slice.as_view(uparams))
+    let _ = lir.append_inst(inout fu, ub0, lir.LI_PARAM_GP, u_hi, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout fu, ub0, lir.LI_CONST_I, u_z64, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout fu, ub0, lir.LI_CONST_I, u_z8, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout fu, ub0, lir.LI_CMP, u_cmp, u_hi, u_z64, lir.INVALID_VREG, 0u64, u32.from(lir.CMP_GE), lir.IFLAG_SIGNED)
+    let u_empty = Vec.[u32].new()
+    var u_none_args: [u32; 1] = [u_z8]
+    let ue_some = lir.add_edge(inout fu, ub_some, Vec.as_slice(u_empty))
+    let ue_none = lir.add_edge(inout fu, ub_done, Slice.as_view(u_none_args))
+    let _ = lir.append_inst(inout fu, ub0, lir.LI_BR_COND, lir.INVALID_VREG, u_cmp, lir.INVALID_VREG, lir.INVALID_VREG, u64.from(ue_none), ue_some, 0u8)
+    let _ = lir.append_inst(inout fu, ub_some, lir.LI_CONST_I, u_o8, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 1u64, 0u32, 0u8)
+    var u_some_args: [u32; 1] = [u_o8]
+    let ue_join = lir.add_edge(inout fu, ub_done, Slice.as_view(u_some_args))
+    let _ = lir.append_inst(inout fu, ub_some, lir.LI_JMP, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, ue_join, 0u8)
+    let _ = lir.append_inst(inout fu, ub_done, lir.LI_RET, lir.INVALID_VREG, u_tag, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+
+    assert(lir.verify_lir(fu))
+    optimize_func(inout fu)
+    assert(lir.verify_lir(fu))
+    var found_signed_cmp = false
+    for ri in 0usize..Vec.len(fu.rpo_order) {
+        let b = fu.rpo_order[ri]
+        var cur = fu.blk_first_inst[usize.from(b)]
+        loop {
+            if cur == lir.INVALID_INST { break }
+            let op = fu.inst_op[usize.from(cur)]
+            if ((op == lir.LI_CMP) or (op == lir.LI_BR_CMP)) and ((fu.inst_flags[usize.from(cur)] & lir.IFLAG_SIGNED) != 0u8) {
+                found_signed_cmp = true
+            }
+            cur = fu.inst_next[usize.from(cur)]
+        }
+    }
+    assert(found_signed_cmp)
 }
 
 test "lir_opt sinks entry stack memzero past early-return guard without entering loops" {
