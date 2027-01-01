@@ -1325,8 +1325,12 @@ private:
                   << "#endif\n";
         }
         if (!m_sema.types.allSimdVecTypes().empty() || !m_sema.kernels.empty()) {
-            m_out << "#if defined(__SSE2__)\n"
+            m_out << "#if defined(__FMA__)\n"
+                  << "#include <immintrin.h>\n"
+                  << "#elif defined(__SSE2__)\n"
                   << "#include <emmintrin.h>\n"
+                  << "#elif defined(__ARM_NEON) && defined(__ARM_FEATURE_FMA)\n"
+                  << "#include <arm_neon.h>\n"
                   << "#endif\n";
         }
         for (const auto& hdr : m_sema.cIncludeHeaders) {
@@ -1880,6 +1884,20 @@ private:
               << "    if (isnan(b)) return a;\n"
               << "    if (a == 0.0 && b == 0.0) return signbit(a) ? b : a;\n"
               << "    return a > b ? a : b;\n"
+              << "}\n\n"
+              << "STRIA_MAYBE_UNUSED static inline float stria_fmaf(float a, float b, float c) {\n"
+              << "#if (defined(__GNUC__) || defined(__clang__)) && (defined(__FMA__) || defined(__ARM_FEATURE_FMA))\n"
+              << "    return __builtin_fmaf(a, b, c);\n"
+              << "#else\n"
+              << "    return fmaf(a, b, c);\n"
+              << "#endif\n"
+              << "}\n\n"
+              << "STRIA_MAYBE_UNUSED static inline double stria_fma(double a, double b, double c) {\n"
+              << "#if (defined(__GNUC__) || defined(__clang__)) && (defined(__FMA__) || defined(__ARM_FEATURE_FMA))\n"
+              << "    return __builtin_fma(a, b, c);\n"
+              << "#else\n"
+              << "    return fma(a, b, c);\n"
+              << "#endif\n"
               << "}\n\n"
               << "STRIA_MAYBE_UNUSED static inline void stria_assert(bool cond) {\n"
               << "    if (STRIA_UNLIKELY(!cond)) { stria_trap(\"assertion failed\"); }\n"
@@ -3660,7 +3678,7 @@ private:
             const char* fminFn = isF32 ? "stria_fminf" : "stria_fmin";
             const char* fmaxFn = isF32 ? "stria_fmaxf" : "stria_fmax";
             const char* fabsFn = isF32 ? "fabsf" : "fabs";
-            const char* fmaFn = isF32 ? "fmaf" : "fma";
+            const char* fmaFn = isF32 ? "stria_fmaf" : "stria_fma";
             m_out << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_add(" << vt << " a, " << vt << " b) { "
                   << vt << " r; for (size_t i = 0; i < " << n << "u; ++i) r.v[i] = a.v[i] + b.v[i]; return r; }\n"
                   << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_sub(" << vt << " a, " << vt << " b) { "
@@ -3681,11 +3699,69 @@ private:
                   << vt << " r; for (size_t i = 0; i < " << n << "u; ++i) r.v[i] = " << fmaxFn
                   << "(a.v[i], b.v[i]); return r; }\n"
                   << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_abs(" << vt << " a) { " << vt
-                  << " r; for (size_t i = 0; i < " << n << "u; ++i) r.v[i] = " << fabsFn << "(a.v[i]); return r; }\n"
-                  << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_fma(" << vt << " a, " << vt << " b, "
-                  << vt << " c) { " << vt << " r; for (size_t i = 0; i < " << n << "u; ++i) r.v[i] = " << fmaFn
-                  << "(a.v[i], b.v[i], c.v[i]); return r; }\n"
-                  << "STRIA_MAYBE_UNUSED static inline " << et << " " << vt << "_dot(" << vt << " a, " << vt << " b) { "
+                  << " r; for (size_t i = 0; i < " << n << "u; ++i) r.v[i] = " << fabsFn << "(a.v[i]); return r; }\n";
+            if (isF32 && (n == 8U || n == 4U)) {
+                m_out << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_fma(" << vt << " a, " << vt
+                      << " b, " << vt << " c) {\n"
+                      << "    " << vt << " r;\n";
+                if (n == 8U) {
+                    m_out << "#if defined(__FMA__) && defined(__AVX__)\n"
+                          << "    _mm256_storeu_ps(r.v, _mm256_fmadd_ps(_mm256_loadu_ps(a.v), _mm256_loadu_ps(b.v), "
+                             "_mm256_loadu_ps(c.v)));\n"
+                          << "#elif defined(__FMA__)\n"
+                          << "    for (size_t i = 0u; i < 8u; i += 4u) { _mm_storeu_ps(r.v + i, "
+                             "_mm_fmadd_ps(_mm_loadu_ps(a.v + i), _mm_loadu_ps(b.v + i), _mm_loadu_ps(c.v + i))); }\n"
+                          << "#elif defined(__ARM_NEON) && defined(__ARM_FEATURE_FMA)\n"
+                          << "    for (size_t i = 0u; i < 8u; i += 4u) { vst1q_f32(r.v + i, vfmaq_f32(vld1q_f32(c.v + "
+                             "i), vld1q_f32(a.v + i), vld1q_f32(b.v + i))); }\n"
+                          << "#else\n"
+                          << "    for (size_t i = 0u; i < 8u; ++i) r.v[i] = stria_fmaf(a.v[i], b.v[i], c.v[i]);\n"
+                          << "#endif\n";
+                } else {
+                    m_out << "#if defined(__FMA__)\n"
+                          << "    _mm_storeu_ps(r.v, _mm_fmadd_ps(_mm_loadu_ps(a.v), _mm_loadu_ps(b.v), "
+                             "_mm_loadu_ps(c.v)));\n"
+                          << "#elif defined(__ARM_NEON) && defined(__ARM_FEATURE_FMA)\n"
+                          << "    vst1q_f32(r.v, vfmaq_f32(vld1q_f32(c.v), vld1q_f32(a.v), vld1q_f32(b.v)));\n"
+                          << "#else\n"
+                          << "    for (size_t i = 0u; i < 4u; ++i) r.v[i] = stria_fmaf(a.v[i], b.v[i], c.v[i]);\n"
+                          << "#endif\n";
+                }
+                m_out << "    return r;\n}\n";
+            } else if (!isF32 && (n == 4U || n == 2U)) {
+                m_out << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_fma(" << vt << " a, " << vt
+                      << " b, " << vt << " c) {\n"
+                      << "    " << vt << " r;\n";
+                if (n == 4U) {
+                    m_out << "#if defined(__FMA__) && defined(__AVX__)\n"
+                          << "    _mm256_storeu_pd(r.v, _mm256_fmadd_pd(_mm256_loadu_pd(a.v), _mm256_loadu_pd(b.v), "
+                             "_mm256_loadu_pd(c.v)));\n"
+                          << "#elif defined(__FMA__)\n"
+                          << "    for (size_t i = 0u; i < 4u; i += 2u) { _mm_storeu_pd(r.v + i, "
+                             "_mm_fmadd_pd(_mm_loadu_pd(a.v + i), _mm_loadu_pd(b.v + i), _mm_loadu_pd(c.v + i))); }\n"
+                          << "#elif defined(__ARM_NEON) && defined(__ARM_FEATURE_FMA) && defined(__aarch64__)\n"
+                          << "    for (size_t i = 0u; i < 4u; i += 2u) { vst1q_f64(r.v + i, vfmaq_f64(vld1q_f64(c.v + "
+                             "i), vld1q_f64(a.v + i), vld1q_f64(b.v + i))); }\n"
+                          << "#else\n"
+                          << "    for (size_t i = 0u; i < 4u; ++i) r.v[i] = stria_fma(a.v[i], b.v[i], c.v[i]);\n"
+                          << "#endif\n";
+                } else {
+                    m_out << "#if defined(__FMA__)\n"
+                          << "    _mm_storeu_pd(r.v, _mm_fmadd_pd(_mm_loadu_pd(a.v), _mm_loadu_pd(b.v), "
+                             "_mm_loadu_pd(c.v)));\n"
+                          << "#elif defined(__ARM_NEON) && defined(__ARM_FEATURE_FMA) && defined(__aarch64__)\n"
+                          << "    vst1q_f64(r.v, vfmaq_f64(vld1q_f64(c.v), vld1q_f64(a.v), vld1q_f64(b.v)));\n"
+                          << "#else\n"
+                          << "    for (size_t i = 0u; i < 2u; ++i) r.v[i] = stria_fma(a.v[i], b.v[i], c.v[i]);\n"
+                          << "#endif\n";
+                }
+                m_out << "    return r;\n}\n";
+            } else {
+                m_out << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_fma(" << vt << " a, " << vt
+                      << " b, " << vt << " c) { " << vt << " r; for (size_t i = 0; i < " << n
+                      << "u; ++i) r.v[i] = " << fmaFn << "(a.v[i], b.v[i], c.v[i]); return r; }\n";
+            }
+            m_out << "STRIA_MAYBE_UNUSED static inline " << et << " " << vt << "_dot(" << vt << " a, " << vt << " b) { "
                   << et << " acc = " << (isF32 ? "0.0f" : "0.0") << "; for (size_t i = 0; i < " << n
                   << "u; ++i) acc += a.v[i] * b.v[i]; return acc; }\n"
                   << "STRIA_MAYBE_UNUSED static inline " << et << " " << vt << "_sum(" << vt << " a) { " << et
@@ -16149,7 +16225,7 @@ private:
                 return {};
             }
             const bool isF32 = (static_cast<TypeId>(target) == kF32Type);
-            return std::string(isF32 ? "fmaf(" : "fma(") + av + ", " + bv + ", " + cv + ")";
+            return std::string(isF32 ? "stria_fmaf(" : "stria_fma(") + av + ", " + bv + ", " + cv + ")";
         }
         if (tk == TargetKind::FloatMin || tk == TargetKind::FloatMax) {
             const NodeId aExpr = m_ast.a[listItem(s, 0)];
@@ -16703,7 +16779,7 @@ private:
                     break;
                 }
                 case GpuMathOp::Fma:
-                    out << "fmaf(" << x << ", " << laneRef(1U, l) << ", " << laneRef(2U, l) << ")";
+                    out << "stria_fmaf(" << x << ", " << laneRef(1U, l) << ", " << laneRef(2U, l) << ")";
                     break;
                 case GpuMathOp::Clz:
                     out << "(" << cType(resElemTy) << ")stria_clz_u32((uint32_t)(" << x << "))";

@@ -3950,4 +3950,118 @@ fn main() -> i32 needs Alloc {
         NativeAarch64LirDetail::verifyGuardedQemuParity(srcPath, linuxBin, guard.path(), "a64_match_branch_heap"));
 }
 
+TEST(NativeAarch64LirTest, LirAarch64NeonSimd256MinMaxReduceFmaDecodeAndParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const auto tmpDir = StriaTest::makeUniqueTempDir("stria_a64_simd256_");
+    ASSERT_FALSE(tmpDir.empty());
+    const StriaTest::TempDirGuard guard(tmpDir);
+    const auto srcPath = guard.path() / "a64_simd256.stria";
+
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, R"stria(module a64_simd256
+import std/io as io
+
+pub fn exercise_simd256_neon(left: view [f32], right: view [f32], out_buf: view mut [f32], n8: usize) -> u32 {
+    let abs_m = u32x8.splat(0x7FFF_FFFFu32)
+    let scale = f32x8.splat(0.5f32)
+    var vpl = f32x8.splat(0.0f32)
+    var vmn = f32x8.splat(100.0f32)
+    var max_u: u32 = 0u32
+    var k: usize = 0usize
+    loop {
+        if k >= n8 { break }
+        let vl = f32x8.load(left, k)
+        let vr = f32x8.load(right, k)
+        let ab = bitcast.[u32x8](vl) & abs_m
+        let rm = vec.reduce_max(ab)
+        if rm > max_u { max_u = rm }
+        let mixed = vec.fma(vl, scale, vr)
+        f32x8.store(inout out_buf, k, mixed)
+        vpl = vec.max(vpl, vec.abs(mixed))
+        vmn = vec.min(vmn, mixed)
+        k = k +% 8usize
+    }
+    let pk = vec.reduce_max(vpl)
+    let mn = vec.reduce_min(vmn)
+    max_u +% bitcast.[u32](pk) +% bitcast.[u32](mn)
+}
+
+pub fn main() -> i32 needs Alloc {
+    var l = Vec.[f32].new()
+    var r = Vec.[f32].new()
+    var o = Vec.[f32].new()
+    for i in 0usize..16usize {
+        Vec.push(inout l, f32.from(i) - 4.0f32)
+        Vec.push(inout r, f32.from(16usize - i) * 0.25f32)
+        Vec.push(inout o, 0.0f32)
+    }
+    let h = exercise_simd256_neon(Vec.as_slice(l), Vec.as_slice(r), Vec.as_mut_slice(inout o), 16usize)
+    let u8v = u32x8.new(10u32, 0xFFFF_FFF0u32, 3u32, 0x8000_0001u32, 7u32, 0x7FFF_FFFFu32, 0u32, 42u32)
+    let i8v = i32x8.new(-5, 100, -2147483647 - 1, 7, 2147483647, -1, 0, 42)
+    let d4a = f64x4.new(0.0, -0.0, 3.5, -2.0)
+    let d4b = f64x4.new(-0.0, 0.0, 1.5, 4.0)
+    assert(vec.reduce_min(u8v) == 0u32)
+    assert(vec.reduce_max(u8v) == 0xFFFF_FFF0u32)
+    assert(vec.reduce_min(i8v) == (-2147483647 - 1))
+    assert(vec.reduce_max(i8v) == 2147483647)
+    assert(vec.reduce_max(vec.max(d4a, d4b)) == 4.0)
+    assert(vec.reduce_min(vec.min(d4a, d4b)) == -2.0)
+    var arena = BumpArena.new(4096usize)
+    with Scratch = inout arena {
+        var tv = TempVec.[f32x8].new()
+        let v0 = f32x8.new(1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32)
+        let v1 = f32x8.new(-1.5f32, 2.5f32, -3.5f32, 4.5f32, -5.5f32, 6.5f32, -7.5f32, 8.5f32)
+        TempVec.push(inout tv, v0)
+        TempVec.push(inout tv, v1)
+        assert(TempVec.len(tv) == 2usize)
+        assert(vec.extract(tv[0usize], 7usize) == 8.0f32)
+        assert(vec.extract(tv[1usize], 4usize) == -5.5f32)
+        assert(vec.extract(tv[1usize], 7usize) == 8.5f32)
+    }
+    let msg = String.fmt("a64_simd256_ok {} {}", h, bitcast.[u32](o[15usize]))
+    io.println(String.as_str(msg))
+    0
+}
+)stria"));
+
+    const auto objPath = guard.path() / "a64_simd256.o";
+    ASSERT_NO_FATAL_FAILURE(
+        NativeAarch64LirDetail::compileAarch64(selfHost->native, srcPath, "aarch64-linux-elf", objPath, true));
+    std::string objBytes;
+    ASSERT_NO_FATAL_FAILURE(
+        NativeAarch64LirDetail::verifyAarch64Container(objPath, "aarch64-linux-elf", true, objBytes));
+    std::string objDis;
+    ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyDisasmClean(objPath, "aarch64-linux-elf", objDis));
+    if (!objDis.empty()) {
+        const std::string_view fnWin = NativeAarch64LirDetail::extractFunctionDisasm(objDis, "exercise_simd256_neon");
+        ASSERT_FALSE(fnWin.empty()) << objDis;
+        EXPECT_NE(fnWin.find("fmla\t"), std::string_view::npos) << fnWin;
+        EXPECT_NE(fnWin.find("fmaxnm\t"), std::string_view::npos) << fnWin;
+        EXPECT_NE(fnWin.find("fminnm\t"), std::string_view::npos) << fnWin;
+        EXPECT_NE(fnWin.find("fmaxnmv\t"), std::string_view::npos) << fnWin;
+        EXPECT_NE(fnWin.find("fminnmv\t"), std::string_view::npos) << fnWin;
+        EXPECT_NE(fnWin.find("umax\t"), std::string_view::npos) << fnWin;
+        EXPECT_NE(fnWin.find("umaxv\t"), std::string_view::npos) << fnWin;
+        EXPECT_NE(fnWin.find("\tq"), std::string_view::npos) << fnWin;
+    }
+
+    std::filesystem::path linuxBin;
+    for (const std::string_view target : {"aarch64-linux-elf", "aarch64-freebsd-elf", "aarch64-macos-macho"}) {
+        const auto binPath = guard.path() / ("a64_simd256_" + std::string(target));
+        ASSERT_NO_FATAL_FAILURE(
+            NativeAarch64LirDetail::compileAarch64(selfHost->native, srcPath, target, binPath, false));
+        std::string binBytes;
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyAarch64Container(binPath, target, false, binBytes));
+        std::string binDis;
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyDisasmClean(binPath, target, binDis));
+        if (target == "aarch64-linux-elf") {
+            linuxBin = binPath;
+        }
+    }
+    ASSERT_NO_FATAL_FAILURE(
+        NativeAarch64LirDetail::verifyGuardedQemuParity(srcPath, linuxBin, guard.path(), "a64_simd256"));
+}
+
 #endif // defined(__linux__) && defined(__x86_64__)

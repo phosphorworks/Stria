@@ -2050,6 +2050,38 @@ fn emit_edge_moves(inout cb: A64CodeBuf, in f: lir.LirFunc, edge_id: u32, saved_
         let (sk, sr_r, ss, simm) = vreg_to_src_loc(f, av, saved_bytes)
         let is_fp = f.vreg_class[pvi] == lir.VCLASS_XMM
         let fp_w: u8 = if is_fp { f.vreg_width[pvi] } else { 0u8 }
+        if is_fp and (fp_w == lir.VWIDTH_256) {
+            let dsl = vreg_slot(f, pv, saved_bytes)
+            Vec.push(
+                inout moves,
+                GenMove.{
+                    is_fp: true,
+                    fp_width: 128u8,
+                    dst_kind: LOC_SLOT,
+                    dst_reg: lir.PHYS_NONE,
+                    dst_slot: dsl,
+                    src_kind: LOC_SLOT,
+                    src_reg: lir.PHYS_NONE,
+                    src_slot: ss,
+                    src_imm: 0u64,
+                },
+            )
+            Vec.push(
+                inout moves,
+                GenMove.{
+                    is_fp: true,
+                    fp_width: 128u8,
+                    dst_kind: LOC_SLOT,
+                    dst_reg: lir.PHYS_NONE,
+                    dst_slot: dsl + 16,
+                    src_kind: LOC_SLOT,
+                    src_reg: lir.PHYS_NONE,
+                    src_slot: ss + 16,
+                    src_imm: 0u64,
+                },
+            )
+            continue
+        }
         Vec.push(
             inout moves,
             GenMove.{
@@ -5091,7 +5123,570 @@ fn simd_swizzle_lane_bytes4(lane: u32) -> u64 {
     b | ((b + 1u64) << 8u64) | ((b + 2u64) << 16u64) | ((b + 3u64) << 24u64)
 }
 
-// Emits register-resident ARMv8.0-A NEON instructions for all 13 128-bit LI_SIMD_* opcodes.
+// Emits a single 128-bit NEON bitmask reduction from lx into out_r.
+fn emit_neon_bitmask_128(inout cb: A64CodeBuf, out_r: u8, lx: u8, sb: u32) needs Alloc {
+    if sb == 3u32 {
+        emit_neon_umov(inout cb, SCR0, lx, 0u32, 8u32)
+        emit_neon_umov(inout cb, SCR1, lx, 1u32, 8u32)
+        emit_lsr_imm63(inout cb, SCR0, SCR0)
+        emit_lsr_imm63(inout cb, SCR1, SCR1)
+        emit_orr_reg_lsl(inout cb, out_r, SCR0, SCR1, 1u8)
+    } else if sb == 2u32 {
+        emit_neon_int_un(inout cb, 0x4E20A800u32, VSCR2, lx, 2u32)
+        emit_mov_imm64(inout cb, SCR0, 0x00000002_00000001u64)
+        emit_neon_ins_gp(inout cb, VSCR1, SCR0, 0u32, 8u32)
+        emit_mov_imm64(inout cb, SCR0, 0x00000008_00000004u64)
+        emit_neon_ins_gp(inout cb, VSCR1, SCR0, 1u32, 8u32)
+        emit_neon_bit_bin(inout cb, 0x4E201C00u32, VSCR2, VSCR2, VSCR1)
+        emit_neon_addv(inout cb, VSCR2, VSCR2, 2u32, true)
+        emit_neon_umov(inout cb, out_r, VSCR2, 0u32, 4u32)
+    } else if sb == 1u32 {
+        emit_neon_int_un(inout cb, 0x4E20A800u32, VSCR2, lx, 1u32)
+        emit_mov_imm64(inout cb, SCR0, 0x0008_0004_0002_0001u64)
+        emit_neon_ins_gp(inout cb, VSCR1, SCR0, 0u32, 8u32)
+        emit_mov_imm64(inout cb, SCR0, 0x0080_0040_0020_0010u64)
+        emit_neon_ins_gp(inout cb, VSCR1, SCR0, 1u32, 8u32)
+        emit_neon_bit_bin(inout cb, 0x4E201C00u32, VSCR2, VSCR2, VSCR1)
+        emit_neon_addv(inout cb, VSCR2, VSCR2, 1u32, true)
+        emit_neon_umov(inout cb, out_r, VSCR2, 0u32, 2u32)
+    } else {
+        emit_neon_int_un(inout cb, 0x4E20A800u32, VSCR2, lx, 0u32)
+        emit_mov_imm64(inout cb, SCR0, 0x8040_2010_0804_0201u64)
+        emit_neon_dup_gp(inout cb, VSCR1, SCR0, 8u32)
+        emit_neon_bit_bin(inout cb, 0x4E201C00u32, VSCR2, VSCR2, VSCR1)
+        emit_neon_addv(inout cb, VSCR1, VSCR2, 0u32, false)
+        emit_neon_ext(inout cb, VSCR2, VSCR2, VSCR2, 8u8)
+        emit_neon_addv(inout cb, VSCR2, VSCR2, 0u32, false)
+        emit_neon_umov(inout cb, SCR0, VSCR1, 0u32, 1u32)
+        emit_neon_umov(inout cb, SCR1, VSCR2, 0u32, 1u32)
+        emit_orr_reg_lsl(inout cb, out_r, SCR0, SCR1, 8u8)
+    }
+}
+
+// Emits 2x128-bit ARMv8.0-A NEON instructions for all 256-bit LI_SIMD_* opcodes.
+fn emit_lir_a64_simd256_inst(
+    inout cb: A64CodeBuf,
+    in f: lir.LirFunc,
+    ci: usize,
+    trap_lbl: u32,
+    inout used_trap: bool,
+    saved_bytes: i32,
+    simd_tmp_slot: i32,
+) needs Alloc {
+    let op = f.inst_op[ci]
+    let dst = f.inst_dst[ci]
+    let s0 = f.inst_src0[ci]
+    let s1 = f.inst_src1[ci]
+    let s2 = f.inst_src2[ci]
+    let imm = f.inst_imm[ci]
+    let aux = f.inst_aux[ci]
+
+    if op == lir.LI_SIMD_SPLAT {
+        let d_sl = vreg_slot(f, dst, saved_bytes)
+        if s0 == lir.INVALID_VREG {
+            emit_neon_movi_zero(inout cb, VSCR2)
+        } else {
+            let ec = aux
+            if ec == lir.SELEM_F32 {
+                let sx = load_fp_operand_w(inout cb, f, s0, 32u8, VSCR0, saved_bytes)
+                emit_neon_dup_elem(inout cb, VSCR2, sx, 0u32, 4u32)
+            } else if ec == lir.SELEM_F64 {
+                let sx = load_fp_operand_w(inout cb, f, s0, 64u8, VSCR0, saved_bytes)
+                emit_neon_dup_elem(inout cb, VSCR2, sx, 0u32, 8u32)
+            } else {
+                let sr_r = load_gp_operand(inout cb, f, s0, SCR0, saved_bytes)
+                emit_neon_dup_gp(inout cb, VSCR2, sr_r, simd_ec_elem_bytes(ec))
+            }
+        }
+        emit_store_fp_w_off_with(inout cb, VSCR2, FP, d_sl, 128u8, SCR0)
+        emit_store_fp_w_off_with(inout cb, VSCR2, FP, d_sl + 16, 128u8, SCR0)
+        return
+    }
+
+    if op == lir.LI_SIMD_CONSTRUCT {
+        let cdi = usize.from(aux)
+        let ec = f.call_callee_fi[cdi]
+        let as_ = usize.from(f.call_arg_start[cdi])
+        let half = lir.simd_elem_lanes(ec)
+        let eb = simd_ec_elem_bytes(ec)
+        let d_sl = vreg_slot(f, dst, saved_bytes)
+        for h in 0u32..2u32 {
+            let base_l = h * half
+            if ec == lir.SELEM_F32 {
+                for li in 0u32..half {
+                    let lx = load_fp_operand_w(inout cb, f, f.call_arg_vreg_pool[as_ + usize.from(base_l + li)], 32u8, VSCR0, saved_bytes)
+                    emit_neon_ins_elem(inout cb, VSCR2, lx, li, 0u32, 4u32)
+                }
+            } else if ec == lir.SELEM_F64 {
+                for li in 0u32..half {
+                    let lx = load_fp_operand_w(inout cb, f, f.call_arg_vreg_pool[as_ + usize.from(base_l + li)], 64u8, VSCR0, saved_bytes)
+                    emit_neon_ins_elem(inout cb, VSCR2, lx, li, 0u32, 8u32)
+                }
+            } else {
+                for li in 0u32..half {
+                    let lr = load_gp_operand(inout cb, f, f.call_arg_vreg_pool[as_ + usize.from(base_l + li)], SCR0, saved_bytes)
+                    emit_neon_ins_gp(inout cb, VSCR2, lr, li, eb)
+                }
+            }
+            emit_store_fp_w_off_with(inout cb, VSCR2, FP, d_sl + i32.trunc(h * 16u32), 128u8, SCR0)
+        }
+        return
+    }
+
+    if op == lir.LI_SIMD_LANE {
+        let ec = aux
+        let lanes = lir.simd_lanes_for_width(ec, lir.VWIDTH_256)
+        if imm >= u64.from(lanes) {
+            cb.has_encode_error = true
+            return
+        }
+        let eb = simd_ec_elem_bytes(ec)
+        let s_sl = vreg_slot(f, s0, saved_bytes)
+        let off = s_sl + i32.trunc(u32.trunc(imm) * eb)
+        let dr = f.vreg_phys[usize.from(dst)]
+        if (ec == lir.SELEM_F32) or (ec == lir.SELEM_F64) {
+            let fw: u8 = if ec == lir.SELEM_F32 { 32u8 } else { 64u8 }
+            let out_v = if dr != lir.PHYS_NONE { dr } else { VSCR2 }
+            emit_load_fp_w_off_with(inout cb, out_v, FP, off, fw, SCR0)
+            store_fp_dst_w(inout cb, f, dst, fw, out_v, saved_bytes)
+            return
+        }
+        let out_r = if dr != lir.PHYS_NONE { dr } else { SCR2 }
+        emit_load_gp_off_with(inout cb, out_r, FP, off, eb, simd_ec_is_signed_int(ec), SCR0)
+        store_gp_dst(inout cb, f, dst, out_r, saved_bytes)
+        return
+    }
+
+    if op == lir.LI_SIMD_EXTRACT_DYN {
+        let ec = aux
+        let lanes = lir.simd_lanes_for_width(ec, lir.VWIDTH_256)
+        let eb = simd_ec_elem_bytes(ec)
+        let s_sl = vreg_slot(f, s0, saved_bytes)
+        let ir = load_gp_operand_with(inout cb, f, s1, SCR0, SCR2, saved_bytes)
+        emit_cmp_imm12(inout cb, ir, u16.trunc(lanes), true)
+        emit_bcond(inout cb, COND_CS, trap_lbl)
+        used_trap = true
+        emit_add_signed_off(inout cb, SCR1, FP, s_sl)
+        emit_add_reg_lsl(inout cb, SCR2, SCR1, ir, simd_ec_elem_shift(ec))
+        let dr = f.vreg_phys[usize.from(dst)]
+        if (ec == lir.SELEM_F32) or (ec == lir.SELEM_F64) {
+            let fw: u8 = if ec == lir.SELEM_F32 { 32u8 } else { 64u8 }
+            let out_v = if dr != lir.PHYS_NONE { dr } else { VSCR2 }
+            emit_load_fp_w_off_with(inout cb, out_v, SCR2, 0, fw, SCR0)
+            store_fp_dst_w(inout cb, f, dst, fw, out_v, saved_bytes)
+            return
+        }
+        let out_r = if dr != lir.PHYS_NONE { dr } else { SCR0 }
+        emit_load_gp_off_with(inout cb, out_r, SCR2, 0, eb, simd_ec_is_signed_int(ec), SCR1)
+        store_gp_dst(inout cb, f, dst, out_r, saved_bytes)
+        return
+    }
+
+    if op == lir.LI_SIMD_INSERT {
+        let ec = aux
+        let lanes = lir.simd_lanes_for_width(ec, lir.VWIDTH_256)
+        let eb = simd_ec_elem_bytes(ec)
+        let s_sl = vreg_slot(f, s0, saved_bytes)
+        let d_sl = vreg_slot(f, dst, saved_bytes)
+        emit_load_fp_w_off_with(inout cb, VSCR0, FP, s_sl, 128u8, SCR0)
+        emit_store_fp_w_off_with(inout cb, VSCR0, FP, simd_tmp_slot, 128u8, SCR0)
+        emit_load_fp_w_off_with(inout cb, VSCR0, FP, s_sl + 16, 128u8, SCR0)
+        emit_store_fp_w_off_with(inout cb, VSCR0, FP, simd_tmp_slot + 16, 128u8, SCR0)
+        if s2 == lir.INVALID_VREG {
+            if imm >= u64.from(lanes) {
+                cb.has_encode_error = true
+                return
+            }
+            let off = simd_tmp_slot + i32.trunc(u32.trunc(imm) * eb)
+            if (ec == lir.SELEM_F32) or (ec == lir.SELEM_F64) {
+                let fw: u8 = if ec == lir.SELEM_F32 { 32u8 } else { 64u8 }
+                let sx = load_fp_operand_w(inout cb, f, s1, fw, VSCR1, saved_bytes)
+                emit_store_fp_w_off_with(inout cb, sx, FP, off, fw, SCR0)
+            } else {
+                let vr = load_gp_operand_with(inout cb, f, s1, SCR0, SCR1, saved_bytes)
+                emit_store_gp_off_with(inout cb, vr, FP, off, eb, SCR1)
+            }
+        } else {
+            let ir = load_gp_operand_with(inout cb, f, s2, SCR0, SCR2, saved_bytes)
+            emit_cmp_imm12(inout cb, ir, u16.trunc(lanes), true)
+            emit_bcond(inout cb, COND_CS, trap_lbl)
+            used_trap = true
+            emit_add_signed_off(inout cb, SCR1, FP, simd_tmp_slot)
+            emit_add_reg_lsl(inout cb, SCR2, SCR1, ir, simd_ec_elem_shift(ec))
+            if (ec == lir.SELEM_F32) or (ec == lir.SELEM_F64) {
+                let fw: u8 = if ec == lir.SELEM_F32 { 32u8 } else { 64u8 }
+                let sx = load_fp_operand_w(inout cb, f, s1, fw, VSCR1, saved_bytes)
+                emit_store_fp_w_off_with(inout cb, sx, SCR2, 0, fw, SCR0)
+            } else {
+                let vr = load_gp_operand_with(inout cb, f, s1, SCR0, SCR1, saved_bytes)
+                emit_store_gp_off_with(inout cb, vr, SCR2, 0, eb, SCR1)
+            }
+        }
+        emit_load_fp_w_off_with(inout cb, VSCR0, FP, simd_tmp_slot, 128u8, SCR0)
+        emit_store_fp_w_off_with(inout cb, VSCR0, FP, d_sl, 128u8, SCR0)
+        emit_load_fp_w_off_with(inout cb, VSCR0, FP, simd_tmp_slot + 16, 128u8, SCR0)
+        emit_store_fp_w_off_with(inout cb, VSCR0, FP, d_sl + 16, 128u8, SCR0)
+        return
+    }
+
+    if op == lir.LI_SIMD_SWIZZLE {
+        let mask = u32.trunc(imm)
+        let s_sl = vreg_slot(f, s0, saved_bytes)
+        let d_sl = vreg_slot(f, dst, saved_bytes)
+        for li in 0u32..4u32 {
+            let src_l = (mask >> (li * 2u32)) & 3u32
+            emit_load_gp_off_with(inout cb, SCR0, FP, s_sl + i32.trunc(src_l * 8u32), 8u32, false, SCR1)
+            emit_store_gp_off_with(inout cb, SCR0, FP, simd_tmp_slot + i32.trunc(li * 8u32), 8u32, SCR1)
+        }
+        emit_load_fp_w_off_with(inout cb, VSCR0, FP, simd_tmp_slot, 128u8, SCR0)
+        emit_store_fp_w_off_with(inout cb, VSCR0, FP, d_sl, 128u8, SCR0)
+        emit_load_fp_w_off_with(inout cb, VSCR0, FP, simd_tmp_slot + 16, 128u8, SCR0)
+        emit_store_fp_w_off_with(inout cb, VSCR0, FP, d_sl + 16, 128u8, SCR0)
+        return
+    }
+
+    if op == lir.LI_SIMD_BINOP {
+        let sub = aux
+        let ec = u32.trunc(imm)
+        let a_sl = vreg_slot(f, s0, saved_bytes)
+        let b_sl = vreg_slot(f, s1, saved_bytes)
+        let d_sl = vreg_slot(f, dst, saved_bytes)
+        let is_flt = lir.simd_elem_is_float(ec)
+        let is_f64 = ec == lir.SELEM_F64
+        let sb = simd_ec_size_bits(ec)
+        let is_sgn = simd_ec_is_signed_int(ec)
+        for h in 0i32..2i32 {
+            let off = h * 16
+            emit_load_fp_w_off_with(inout cb, VSCR0, FP, a_sl + off, 128u8, SCR0)
+            emit_load_fp_w_off_with(inout cb, VSCR1, FP, b_sl + off, 128u8, SCR0)
+            if sub == lir.SBOP_ADD {
+                if is_flt { emit_neon_fp_bin(inout cb, 0x4E20D400u32, VSCR2, VSCR0, VSCR1, is_f64) }
+                else { emit_neon_int_bin(inout cb, 0x4E208400u32, VSCR2, VSCR0, VSCR1, sb) }
+            } else if sub == lir.SBOP_SUB {
+                if is_flt { emit_neon_fp_bin(inout cb, 0x4EA0D400u32, VSCR2, VSCR0, VSCR1, is_f64) }
+                else { emit_neon_int_bin(inout cb, 0x6E208400u32, VSCR2, VSCR0, VSCR1, sb) }
+            } else if sub == lir.SBOP_MUL {
+                if is_flt {
+                    emit_neon_fp_bin(inout cb, 0x6E20DC00u32, VSCR2, VSCR0, VSCR1, is_f64)
+                } else if sb <= 2u32 {
+                    emit_neon_int_bin(inout cb, 0x4E209C00u32, VSCR2, VSCR0, VSCR1, sb)
+                } else {
+                    emit_neon_umov(inout cb, SCR0, VSCR0, 0u32, 8u32)
+                    emit_neon_umov(inout cb, SCR1, VSCR1, 0u32, 8u32)
+                    emit_mul_reg(inout cb, SCR0, SCR0, SCR1, true)
+                    emit_neon_ins_gp(inout cb, VSCR2, SCR0, 0u32, 8u32)
+                    emit_neon_umov(inout cb, SCR0, VSCR0, 1u32, 8u32)
+                    emit_neon_umov(inout cb, SCR1, VSCR1, 1u32, 8u32)
+                    emit_mul_reg(inout cb, SCR0, SCR0, SCR1, true)
+                    emit_neon_ins_gp(inout cb, VSCR2, SCR0, 1u32, 8u32)
+                }
+            } else if sub == lir.SBOP_DIV {
+                emit_neon_fp_bin(inout cb, 0x6E20FC00u32, VSCR2, VSCR0, VSCR1, is_f64)
+            } else if sub == lir.SBOP_SAT_ADD {
+                emit_neon_int_bin(inout cb, if is_sgn { 0x4E200C00u32 } else { 0x6E200C00u32 }, VSCR2, VSCR0, VSCR1, sb)
+            } else if sub == lir.SBOP_SAT_SUB {
+                emit_neon_int_bin(inout cb, if is_sgn { 0x4E202C00u32 } else { 0x6E202C00u32 }, VSCR2, VSCR0, VSCR1, sb)
+            } else if sub == lir.SBOP_AND {
+                emit_neon_bit_bin(inout cb, 0x4E201C00u32, VSCR2, VSCR0, VSCR1)
+            } else if sub == lir.SBOP_OR {
+                emit_neon_bit_bin(inout cb, 0x4EA01C00u32, VSCR2, VSCR0, VSCR1)
+            } else if sub == lir.SBOP_XOR {
+                emit_neon_bit_bin(inout cb, 0x6E201C00u32, VSCR2, VSCR0, VSCR1)
+            } else if (sub == lir.SBOP_MIN) or (sub == lir.SBOP_MAX) {
+                let is_min = sub == lir.SBOP_MIN
+                if is_flt {
+                    emit_neon_fp_bin(inout cb, if is_min { 0x4EA0C400u32 } else { 0x4E20C400u32 }, VSCR2, VSCR0, VSCR1, is_f64)
+                } else if sb <= 2u32 {
+                    let base: u32 = if is_sgn {
+                        if is_min { 0x4E206C00u32 } else { 0x4E206400u32 }
+                    } else if is_min {
+                        0x6E206C00u32
+                    } else {
+                        0x6E206400u32
+                    }
+                    emit_neon_int_bin(inout cb, base, VSCR2, VSCR0, VSCR1, sb)
+                } else {
+                    let cmp_base: u32 = if is_sgn { 0x4E203400u32 } else { 0x6E203400u32 }
+                    if is_min {
+                        emit_neon_int_bin(inout cb, cmp_base, VSCR2, VSCR1, VSCR0, 3u32)
+                    } else {
+                        emit_neon_int_bin(inout cb, cmp_base, VSCR2, VSCR0, VSCR1, 3u32)
+                    }
+                    emit_neon_bsl(inout cb, VSCR2, VSCR0, VSCR1)
+                }
+            } else {
+                cb.has_encode_error = true
+                return
+            }
+            emit_store_fp_w_off_with(inout cb, VSCR2, FP, d_sl + off, 128u8, SCR0)
+        }
+        return
+    }
+
+    if op == lir.LI_SIMD_UNOP {
+        let sub = aux
+        let ec = u32.trunc(imm)
+        let s_sl = vreg_slot(f, s0, saved_bytes)
+        let d_sl = vreg_slot(f, dst, saved_bytes)
+        let is_flt = lir.simd_elem_is_float(ec)
+        let is_f64 = ec == lir.SELEM_F64
+        let sb = simd_ec_size_bits(ec)
+        for h in 0i32..2i32 {
+            let off = h * 16
+            emit_load_fp_w_off_with(inout cb, VSCR0, FP, s_sl + off, 128u8, SCR0)
+            if sub == lir.SUOP_NEG {
+                if is_flt { emit_neon_fp_un(inout cb, 0x6EA0F800u32, VSCR2, VSCR0, is_f64) }
+                else { emit_neon_int_un(inout cb, 0x6E20B800u32, VSCR2, VSCR0, sb) }
+            } else if sub == lir.SUOP_ABS {
+                if is_flt { emit_neon_fp_un(inout cb, 0x4EA0F800u32, VSCR2, VSCR0, is_f64) }
+                else { emit_neon_int_un(inout cb, 0x4E207800u32, VSCR2, VSCR0, sb) }
+            } else if sub == lir.SUOP_SQRT {
+                emit_neon_fp_un(inout cb, 0x6EA1F800u32, VSCR2, VSCR0, is_f64)
+            } else if sub == lir.SUOP_BIT_NOT {
+                emit_neon_not(inout cb, VSCR2, VSCR0)
+            } else {
+                cb.has_encode_error = true
+                return
+            }
+            emit_store_fp_w_off_with(inout cb, VSCR2, FP, d_sl + off, 128u8, SCR0)
+        }
+        return
+    }
+
+    if op == lir.LI_SIMD_CMP_EQ {
+        let ec = u32.trunc(imm)
+        let a_sl = vreg_slot(f, s0, saved_bytes)
+        let b_sl = vreg_slot(f, s1, saved_bytes)
+        let is_flt = lir.simd_elem_is_float(ec)
+        let is_f64 = ec == lir.SELEM_F64
+        emit_load_fp_w_off_with(inout cb, VSCR0, FP, a_sl, 128u8, SCR0)
+        emit_load_fp_w_off_with(inout cb, VSCR1, FP, b_sl, 128u8, SCR0)
+        if is_flt { emit_neon_fp_bin(inout cb, 0x4E20E400u32, VSCR2, VSCR0, VSCR1, is_f64) }
+        else { emit_neon_int_bin(inout cb, 0x6E208C00u32, VSCR2, VSCR0, VSCR1, 0u32) }
+        emit_load_fp_w_off_with(inout cb, VSCR0, FP, a_sl + 16, 128u8, SCR0)
+        emit_load_fp_w_off_with(inout cb, VSCR1, FP, b_sl + 16, 128u8, SCR0)
+        if is_flt { emit_neon_fp_bin(inout cb, 0x4E20E400u32, VSCR0, VSCR0, VSCR1, is_f64) }
+        else { emit_neon_int_bin(inout cb, 0x6E208C00u32, VSCR0, VSCR0, VSCR1, 0u32) }
+        emit_neon_bit_bin(inout cb, 0x4E201C00u32, VSCR2, VSCR2, VSCR0)
+        emit_neon_across_minmax(inout cb, 0x6E31A800u32, VSCR2, VSCR2, 0u32)
+        emit_neon_umov(inout cb, SCR0, VSCR2, 0u32, 1u32)
+        emit_cmp_imm12(inout cb, SCR0, 0u16, false)
+        let dr = f.vreg_phys[usize.from(dst)]
+        let out_r = if dr != lir.PHYS_NONE { dr } else { SCR2 }
+        emit_cset(inout cb, out_r, if u8.trunc(aux) == lir.CMP_EQ { COND_NE } else { COND_EQ })
+        store_gp_dst(inout cb, f, dst, out_r, saved_bytes)
+        return
+    }
+
+    if op == lir.LI_SIMD_REDUCE {
+        let sub = aux
+        let ec = u32.trunc(imm)
+        let s_sl = vreg_slot(f, s0, saved_bytes)
+        let dr = f.vreg_phys[usize.from(dst)]
+        let sb = simd_ec_size_bits(ec)
+        let eb = simd_ec_elem_bytes(ec)
+        let is_sgn = simd_ec_is_signed_int(ec)
+
+        if (sub == lir.SRED_SUM) or (sub == lir.SRED_DOT) {
+            if (ec == lir.SELEM_F32) or (ec == lir.SELEM_F64) {
+                let is_f64 = ec == lir.SELEM_F64
+                let fw: u8 = if is_f64 { 64u8 } else { 32u8 }
+                let half: u32 = if is_f64 { 2u32 } else { 4u32 }
+                if is_f64 { emit_fmov_to_d(inout cb, VSCR2, XZR) } else { emit_fmov_to_s(inout cb, VSCR2, XZR) }
+                for h in 0i32..2i32 {
+                    let off = h * 16
+                    emit_load_fp_w_off_with(inout cb, VSCR0, FP, s_sl + off, 128u8, SCR0)
+                    if sub == lir.SRED_DOT {
+                        let b_sl = vreg_slot(f, s1, saved_bytes)
+                        emit_load_fp_w_off_with(inout cb, VSCR1, FP, b_sl + off, 128u8, SCR0)
+                        emit_neon_fp_bin(inout cb, 0x6E20DC00u32, VSCR0, VSCR0, VSCR1, is_f64)
+                    }
+                    for li in 0u32..half {
+                        emit_neon_dup_scalar(inout cb, VSCR1, VSCR0, li, eb)
+                        emit_fp_bin(inout cb, 0x1E202800u32, VSCR2, VSCR2, VSCR1, is_f64)
+                    }
+                }
+                store_fp_dst_w(inout cb, f, dst, fw, VSCR2, saved_bytes)
+                return
+            }
+            emit_load_fp_w_off_with(inout cb, VSCR0, FP, s_sl, 128u8, SCR0)
+            emit_load_fp_w_off_with(inout cb, VSCR1, FP, s_sl + 16, 128u8, SCR0)
+            emit_neon_int_bin(inout cb, 0x4E208400u32, VSCR0, VSCR0, VSCR1, sb)
+            let out_r = if dr != lir.PHYS_NONE { dr } else { SCR2 }
+            if sb <= 2u32 {
+                emit_neon_addv(inout cb, VSCR2, VSCR0, sb, true)
+                if is_sgn { emit_neon_smov(inout cb, out_r, VSCR2, 0u32, eb) }
+                else { emit_neon_umov(inout cb, out_r, VSCR2, 0u32, eb) }
+            } else {
+                emit_neon_addp_2d(inout cb, VSCR2, VSCR0)
+                emit_neon_umov(inout cb, out_r, VSCR2, 0u32, 8u32)
+            }
+            store_gp_dst(inout cb, f, dst, out_r, saved_bytes)
+            return
+        }
+
+        if (sub == lir.SRED_MIN) or (sub == lir.SRED_MAX) {
+            let is_min = sub == lir.SRED_MIN
+            emit_load_fp_w_off_with(inout cb, VSCR0, FP, s_sl, 128u8, SCR0)
+            emit_load_fp_w_off_with(inout cb, VSCR1, FP, s_sl + 16, 128u8, SCR0)
+            if (ec == lir.SELEM_F32) or (ec == lir.SELEM_F64) {
+                let is_f64 = ec == lir.SELEM_F64
+                let fw: u8 = if is_f64 { 64u8 } else { 32u8 }
+                emit_neon_fp_bin(inout cb, if is_min { 0x4EA0C400u32 } else { 0x4E20C400u32 }, VSCR0, VSCR0, VSCR1, is_f64)
+                let out_v = if dr != lir.PHYS_NONE { dr } else { VSCR2 }
+                emit_neon_fp_minmax_reduce(inout cb, out_v, VSCR0, is_f64, is_min)
+                store_fp_dst_w(inout cb, f, dst, fw, out_v, saved_bytes)
+                return
+            }
+            let out_r = if dr != lir.PHYS_NONE { dr } else { SCR2 }
+            if sb <= 2u32 {
+                let bin_base: u32 = if is_sgn {
+                    if is_min { 0x4E206C00u32 } else { 0x4E206400u32 }
+                } else if is_min {
+                    0x6E206C00u32
+                } else {
+                    0x6E206400u32
+                }
+                emit_neon_int_bin(inout cb, bin_base, VSCR0, VSCR0, VSCR1, sb)
+                let red_base: u32 = if is_sgn {
+                    if is_min { 0x4E31A800u32 } else { 0x4E30A800u32 }
+                } else if is_min {
+                    0x6E31A800u32
+                } else {
+                    0x6E30A800u32
+                }
+                emit_neon_across_minmax(inout cb, red_base, VSCR2, VSCR0, sb)
+                if is_sgn { emit_neon_smov(inout cb, out_r, VSCR2, 0u32, eb) }
+                else { emit_neon_umov(inout cb, out_r, VSCR2, 0u32, eb) }
+            } else {
+                let cmp_base: u32 = if is_sgn { 0x4E203400u32 } else { 0x6E203400u32 }
+                if is_min { emit_neon_int_bin(inout cb, cmp_base, VSCR2, VSCR1, VSCR0, 3u32) }
+                else { emit_neon_int_bin(inout cb, cmp_base, VSCR2, VSCR0, VSCR1, 3u32) }
+                emit_neon_bsl(inout cb, VSCR2, VSCR0, VSCR1)
+                emit_neon_umov(inout cb, SCR0, VSCR2, 0u32, 8u32)
+                emit_neon_umov(inout cb, SCR1, VSCR2, 1u32, 8u32)
+                emit_cmp_reg(inout cb, SCR0, SCR1, true)
+                let cond: u8 = if is_sgn {
+                    if is_min { COND_LT } else { COND_GT }
+                } else if is_min {
+                    COND_CC
+                } else {
+                    COND_HI
+                }
+                emit_csel(inout cb, out_r, SCR0, SCR1, cond, true)
+            }
+            store_gp_dst(inout cb, f, dst, out_r, saved_bytes)
+            return
+        }
+
+        if sub == lir.SRED_BITMASK {
+            let out_r = if dr != lir.PHYS_NONE { dr } else { SCR2 }
+            let half_sh: u8 = u8.trunc(lir.simd_elem_lanes(ec))
+            emit_load_fp_w_off_with(inout cb, VSCR0, FP, s_sl, 128u8, SCR0)
+            emit_neon_bitmask_128(inout cb, SCR2, VSCR0, sb)
+            emit_store_gp_off_with(inout cb, SCR2, FP, simd_tmp_slot, 8u32, SCR0)
+            emit_load_fp_w_off_with(inout cb, VSCR0, FP, s_sl + 16, 128u8, SCR0)
+            emit_neon_bitmask_128(inout cb, SCR2, VSCR0, sb)
+            emit_load_gp_off_with(inout cb, SCR0, FP, simd_tmp_slot, 8u32, false, SCR1)
+            emit_orr_reg_lsl(inout cb, out_r, SCR0, SCR2, half_sh)
+            store_gp_dst(inout cb, f, dst, out_r, saved_bytes)
+            return
+        }
+
+        if sub == lir.SRED_ANY {
+            let out_r = if dr != lir.PHYS_NONE { dr } else { SCR2 }
+            emit_load_fp_w_off_with(inout cb, VSCR0, FP, s_sl, 128u8, SCR0)
+            emit_load_fp_w_off_with(inout cb, VSCR1, FP, s_sl + 16, 128u8, SCR0)
+            emit_neon_bit_bin(inout cb, 0x4EA01C00u32, VSCR2, VSCR0, VSCR1)
+            emit_neon_across_minmax(inout cb, 0x6E30A800u32, VSCR2, VSCR2, 0u32)
+            emit_neon_umov(inout cb, SCR0, VSCR2, 0u32, 1u32)
+            emit_cmp_imm12(inout cb, SCR0, 0u16, false)
+            emit_cset(inout cb, out_r, COND_NE)
+            store_gp_dst(inout cb, f, dst, out_r, saved_bytes)
+            return
+        }
+
+        if sub == lir.SRED_ALL {
+            let out_r = if dr != lir.PHYS_NONE { dr } else { SCR2 }
+            emit_load_fp_w_off_with(inout cb, VSCR0, FP, s_sl, 128u8, SCR0)
+            emit_neon_int_bin(inout cb, 0x4E208C00u32, VSCR2, VSCR0, VSCR0, sb)
+            emit_load_fp_w_off_with(inout cb, VSCR1, FP, s_sl + 16, 128u8, SCR0)
+            emit_neon_int_bin(inout cb, 0x4E208C00u32, VSCR1, VSCR1, VSCR1, sb)
+            emit_neon_bit_bin(inout cb, 0x4E201C00u32, VSCR2, VSCR2, VSCR1)
+            emit_neon_across_minmax(inout cb, 0x6E31A800u32, VSCR2, VSCR2, 0u32)
+            emit_neon_umov(inout cb, SCR0, VSCR2, 0u32, 1u32)
+            emit_cmp_imm12(inout cb, SCR0, 0u16, false)
+            emit_cset(inout cb, out_r, COND_NE)
+            store_gp_dst(inout cb, f, dst, out_r, saved_bytes)
+            return
+        }
+
+        cb.has_encode_error = true
+        return
+    }
+
+    if op == lir.LI_SIMD_SELECT {
+        let mec = u32.trunc(imm)
+        let sb = simd_ec_size_bits(mec)
+        let m_sl = vreg_slot(f, s0, saved_bytes)
+        let a_sl = vreg_slot(f, s1, saved_bytes)
+        let b_sl = vreg_slot(f, s2, saved_bytes)
+        let d_sl = vreg_slot(f, dst, saved_bytes)
+        for h in 0i32..2i32 {
+            let off = h * 16
+            emit_load_fp_w_off_with(inout cb, VSCR2, FP, m_sl + off, 128u8, SCR0)
+            emit_neon_int_bin(inout cb, 0x4E208C00u32, VSCR2, VSCR2, VSCR2, sb)
+            emit_load_fp_w_off_with(inout cb, VSCR0, FP, a_sl + off, 128u8, SCR0)
+            emit_load_fp_w_off_with(inout cb, VSCR1, FP, b_sl + off, 128u8, SCR0)
+            emit_neon_bsl(inout cb, VSCR2, VSCR0, VSCR1)
+            emit_store_fp_w_off_with(inout cb, VSCR2, FP, d_sl + off, 128u8, SCR0)
+        }
+        return
+    }
+
+    if op == lir.LI_SIMD_FMA {
+        let is_f64 = u32.trunc(imm) == lir.SELEM_F64
+        let a_sl = vreg_slot(f, s0, saved_bytes)
+        let b_sl = vreg_slot(f, s1, saved_bytes)
+        let c_sl = vreg_slot(f, s2, saved_bytes)
+        let d_sl = vreg_slot(f, dst, saved_bytes)
+        for h in 0i32..2i32 {
+            let off = h * 16
+            emit_load_fp_w_off_with(inout cb, VSCR0, FP, a_sl + off, 128u8, SCR0)
+            emit_load_fp_w_off_with(inout cb, VSCR1, FP, b_sl + off, 128u8, SCR0)
+            emit_load_fp_w_off_with(inout cb, VSCR2, FP, c_sl + off, 128u8, SCR0)
+            emit_neon_fp_bin(inout cb, 0x4E20CC00u32, VSCR2, VSCR0, VSCR1, is_f64)
+            emit_store_fp_w_off_with(inout cb, VSCR2, FP, d_sl + off, 128u8, SCR0)
+        }
+        return
+    }
+
+    if op == lir.LI_SIMD_ROUND {
+        let is_f64 = u32.trunc(imm) == lir.SELEM_F64
+        let s_sl = vreg_slot(f, s0, saved_bytes)
+        let d_sl = vreg_slot(f, dst, saved_bytes)
+        let base: u32 = if aux == lir.FRND_TRUNC {
+            0x4EA19800u32
+        } else if aux == lir.FRND_FLOOR {
+            0x4E219800u32
+        } else if aux == lir.FRND_CEIL {
+            0x4EA18800u32
+        } else {
+            0x6E218800u32
+        }
+        for h in 0i32..2i32 {
+            let off = h * 16
+            emit_load_fp_w_off_with(inout cb, VSCR0, FP, s_sl + off, 128u8, SCR0)
+            emit_neon_fp_un(inout cb, base, VSCR2, VSCR0, is_f64)
+            emit_store_fp_w_off_with(inout cb, VSCR2, FP, d_sl + off, 128u8, SCR0)
+        }
+        return
+    }
+
+    cb.has_encode_error = true
+}
+
+// Emits register-resident ARMv8.0-A NEON instructions for all 13 128-bit and 256-bit LI_SIMD_* opcodes.
 fn emit_lir_a64_simd_inst(
     inout cb: A64CodeBuf,
     in f: lir.LirFunc,
@@ -5108,6 +5703,13 @@ fn emit_lir_a64_simd_inst(
     let s2 = f.inst_src2[ci]
     let imm = f.inst_imm[ci]
     let aux = f.inst_aux[ci]
+
+    let is_256 = ((dst != lir.INVALID_VREG) and (f.vreg_width[usize.from(dst)] == lir.VWIDTH_256)) or
+        ((s0 != lir.INVALID_VREG) and (f.vreg_width[usize.from(s0)] == lir.VWIDTH_256))
+    if is_256 {
+        emit_lir_a64_simd256_inst(inout cb, f, ci, trap_lbl, inout used_trap, saved_bytes, simd_tmp_slot)
+        return
+    }
 
     if op == lir.LI_SIMD_SPLAT {
         let dr = f.vreg_phys[usize.from(dst)]
@@ -9650,6 +10252,14 @@ fn emit_a64_vec_or_temp_push(
         }
     } else if is_fp {
         let esz32 = u32.trunc(esz)
+        if (esz32 == 32u32) or (f.vreg_width[usize.from(s1)] == lir.VWIDTH_256) {
+            let s_sl = vreg_slot(f, s1, saved_bytes)
+            emit_load_fp_w_off_with(inout cb, VSCR0, FP, s_sl, 128u8, SCR0)
+            emit_store_fp_w_off_with(inout cb, VSCR0, SCR2, 0, 128u8, SCR0)
+            emit_load_fp_w_off_with(inout cb, VSCR0, FP, s_sl + 16, 128u8, SCR0)
+            emit_store_fp_w_off_with(inout cb, VSCR0, SCR2, 16, 128u8, SCR0)
+            return
+        }
         let fw: u8 = if esz32 == 16u32 { 128u8 } else if esz32 == 4u32 { 32u8 } else { 64u8 }
         let vx = load_fp_operand_w(inout cb, f, s1, fw, VSCR0, saved_bytes)
         emit_store_fp_w_off_with(inout cb, vx, SCR2, 0, fw, SCR0)
@@ -9769,6 +10379,17 @@ fn emit_lir_inst(
         if dst == lir.INVALID_VREG { return }
         if f.vreg_class[usize.from(dst)] == lir.VCLASS_XMM {
             let w = f.vreg_width[usize.from(dst)]
+            if w == lir.VWIDTH_256 {
+                let s_sl = vreg_slot(f, s0, saved_bytes)
+                let d_sl = vreg_slot(f, dst, saved_bytes)
+                if s_sl != d_sl {
+                    emit_load_fp_w_off_with(inout cb, VSCR0, FP, s_sl, 128u8, SCR0)
+                    emit_store_fp_w_off_with(inout cb, VSCR0, FP, d_sl, 128u8, SCR0)
+                    emit_load_fp_w_off_with(inout cb, VSCR0, FP, s_sl + 16, 128u8, SCR0)
+                    emit_store_fp_w_off_with(inout cb, VSCR0, FP, d_sl + 16, 128u8, SCR0)
+                }
+                return
+            }
             let sx = load_fp_operand_w(inout cb, f, s0, w, VSCR0, saved_bytes)
             store_fp_dst_w(inout cb, f, dst, w, sx, saved_bytes)
         } else {
@@ -10381,7 +11002,20 @@ fn emit_lir_inst(
         emit_cmp_imm12(inout cb, cr, 0u16, false)
         if f.vreg_class[usize.from(dst)] == lir.VCLASS_XMM {
             let w = f.vreg_width[usize.from(dst)]
-            if w == 128u8 {
+            if w == lir.VWIDTH_256 {
+                emit_csetm(inout cb, SCR1, COND_NE)
+                let t_sl = vreg_slot(f, s1, saved_bytes)
+                let f_sl = vreg_slot(f, s2, saved_bytes)
+                let d_sl = vreg_slot(f, dst, saved_bytes)
+                for h in 0i32..2i32 {
+                    let off = h * 16
+                    emit_neon_dup_gp(inout cb, VSCR2, SCR1, 8u32)
+                    emit_load_fp_w_off_with(inout cb, VSCR0, FP, t_sl + off, 128u8, SCR0)
+                    emit_load_fp_w_off_with(inout cb, VSCR1, FP, f_sl + off, 128u8, SCR0)
+                    emit_neon_bsl(inout cb, VSCR2, VSCR0, VSCR1)
+                    emit_store_fp_w_off_with(inout cb, VSCR2, FP, d_sl + off, 128u8, SCR0)
+                }
+            } else if w == 128u8 {
                 emit_csetm(inout cb, SCR0, COND_NE)
                 emit_neon_dup_gp(inout cb, VSCR2, SCR0, 8u32)
                 let tx = load_fp_operand_w(inout cb, f, s1, 128u8, VSCR0, saved_bytes)
@@ -10547,9 +11181,18 @@ fn emit_lir_inst(
 
     // Memory loads, stores, scaled addressing, bounds checks, rodata, memcpy, and memzero.
     if op == lir.LI_LOAD {
-        let base_r = load_gp_operand(inout cb, f, s0, SCR0, saved_bytes)
         let off = bitcast.[i32](u32.trunc(imm))
         let ew = aux & 0xFFu32
+        if (f.vreg_class[usize.from(dst)] == lir.VCLASS_XMM) and ((ew == 32u32) or (f.vreg_width[usize.from(dst)] == lir.VWIDTH_256)) {
+            let base_r = load_gp_operand_with(inout cb, f, s0, SCR2, SCR0, saved_bytes)
+            let d_sl = vreg_slot(f, dst, saved_bytes)
+            emit_load_fp_w_off_with(inout cb, VSCR0, base_r, off, 128u8, SCR0)
+            emit_store_fp_w_off_with(inout cb, VSCR0, FP, d_sl, 128u8, SCR0)
+            emit_load_fp_w_off_with(inout cb, VSCR0, base_r, off + 16, 128u8, SCR0)
+            emit_store_fp_w_off_with(inout cb, VSCR0, FP, d_sl + 16, 128u8, SCR0)
+            return
+        }
+        let base_r = load_gp_operand(inout cb, f, s0, SCR0, saved_bytes)
         if f.vreg_class[usize.from(dst)] == lir.VCLASS_XMM {
             let fw: u8 = if ew == 16u32 { 128u8 } else if ew == 4u32 { 32u8 } else { 64u8 }
             let dr = f.vreg_phys[usize.from(dst)]
@@ -10566,9 +11209,18 @@ fn emit_lir_inst(
         return
     }
     if op == lir.LI_STORE {
-        let base_r = load_gp_operand(inout cb, f, s0, SCR0, saved_bytes)
         let off = bitcast.[i32](u32.trunc(imm))
         let ew = aux & 0xFFu32
+        if (f.vreg_class[usize.from(s1)] == lir.VCLASS_XMM) and ((ew == 32u32) or (f.vreg_width[usize.from(s1)] == lir.VWIDTH_256)) {
+            let base_r = load_gp_operand_with(inout cb, f, s0, SCR2, SCR0, saved_bytes)
+            let s_sl = vreg_slot(f, s1, saved_bytes)
+            emit_load_fp_w_off_with(inout cb, VSCR0, FP, s_sl, 128u8, SCR0)
+            emit_store_fp_w_off_with(inout cb, VSCR0, base_r, off, 128u8, SCR0)
+            emit_load_fp_w_off_with(inout cb, VSCR0, FP, s_sl + 16, 128u8, SCR0)
+            emit_store_fp_w_off_with(inout cb, VSCR0, base_r, off + 16, 128u8, SCR0)
+            return
+        }
+        let base_r = load_gp_operand(inout cb, f, s0, SCR0, saved_bytes)
         if f.vreg_class[usize.from(s1)] == lir.VCLASS_XMM {
             let fw: u8 = if ew == 16u32 { 128u8 } else if ew == 4u32 { 32u8 } else { 64u8 }
             let vx = load_fp_operand_w(inout cb, f, s1, fw, VSCR0, saved_bytes)
@@ -10582,10 +11234,24 @@ fn emit_lir_inst(
     if (op == lir.LI_LOAD_SIB) or (op == lir.LI_STORE_SIB) or (op == lir.LI_LEA_SIB) {
         let scale = aux & 0xFFu32
         let elem_bytes = (aux >> 8u32) & 0xFFu32
-        let sh: u8 = if scale == 16u32 { 4u8 } else if scale == 8u32 { 3u8 } else if scale == 4u32 { 2u8 } else if scale == 2u32 { 1u8 } else { 0u8 }
+        let sh: u8 = if scale == 32u32 { 5u8 } else if scale == 16u32 { 4u8 } else if scale == 8u32 { 3u8 } else if scale == 4u32 { 2u8 } else if scale == 2u32 { 1u8 } else { 0u8 }
         let disp = bitcast.[i32](u32.trunc(imm))
         // For FP LI_STORE_SIB, load the stored value first so base/idx and SCR2 address math cannot collide with it.
         if (op == lir.LI_STORE_SIB) and (f.vreg_class[usize.from(s2)] == lir.VCLASS_XMM) {
+            if (elem_bytes == 32u32) or (f.vreg_width[usize.from(s2)] == lir.VWIDTH_256) {
+                let base_r = load_gp_operand(inout cb, f, s0, SCR0, saved_bytes)
+                let idx_r = load_gp_operand(inout cb, f, s1, SCR1, saved_bytes)
+                emit_add_reg_lsl(inout cb, SCR2, base_r, idx_r, sh)
+                if disp != 0 {
+                    emit_add_signed_off(inout cb, SCR2, SCR2, disp)
+                }
+                let s_sl = vreg_slot(f, s2, saved_bytes)
+                emit_load_fp_w_off_with(inout cb, VSCR0, FP, s_sl, 128u8, SCR0)
+                emit_store_fp_w_off_with(inout cb, VSCR0, SCR2, 0, 128u8, SCR0)
+                emit_load_fp_w_off_with(inout cb, VSCR0, FP, s_sl + 16, 128u8, SCR0)
+                emit_store_fp_w_off_with(inout cb, VSCR0, SCR2, 16, 128u8, SCR0)
+                return
+            }
             let fw: u8 = if elem_bytes == 16u32 { 128u8 } else if elem_bytes == 4u32 { 32u8 } else { 64u8 }
             let vx = load_fp_operand_w(inout cb, f, s2, fw, VSCR0, saved_bytes)
             let base_r = load_gp_operand(inout cb, f, s0, SCR0, saved_bytes)
@@ -10612,6 +11278,14 @@ fn emit_lir_inst(
         emit_add_reg_lsl(inout cb, SCR2, base_r, idx_r, sh)
         if op == lir.LI_LOAD_SIB {
             if f.vreg_class[usize.from(dst)] == lir.VCLASS_XMM {
+                if (elem_bytes == 32u32) or (f.vreg_width[usize.from(dst)] == lir.VWIDTH_256) {
+                    let d_sl = vreg_slot(f, dst, saved_bytes)
+                    emit_load_fp_w_off_with(inout cb, VSCR0, SCR2, disp, 128u8, SCR0)
+                    emit_store_fp_w_off_with(inout cb, VSCR0, FP, d_sl, 128u8, SCR0)
+                    emit_load_fp_w_off_with(inout cb, VSCR0, SCR2, disp + 16, 128u8, SCR0)
+                    emit_store_fp_w_off_with(inout cb, VSCR0, FP, d_sl + 16, 128u8, SCR0)
+                    return
+                }
                 let fw: u8 = if elem_bytes == 16u32 { 128u8 } else if elem_bytes == 4u32 { 32u8 } else { 64u8 }
                 let dr = f.vreg_phys[usize.from(dst)]
                 let out_v = if dr != lir.PHYS_NONE { dr } else { VSCR0 }
@@ -11748,6 +12422,7 @@ pub fn emit_lir_function(
     var const_mat_insts = Vec.[usize].new()
     var const_mat_sizes = Vec.[u32].new()
     var const_mat_aligns = Vec.[u32].new()
+    let has_v256 = lir.func_has_simd_256(f)
     for ri in 0usize..rpo_len {
         let b = f.rpo_order[ri]
         var cur = f.blk_first_inst[usize.from(b)]
@@ -11775,7 +12450,9 @@ pub fn emit_lir_function(
                 }
             }
             if (op == lir.LI_STRING_PUSH_CHAR) or (op == lir.LI_TEMP_PUSH_CHAR) { has_utf8_push = true }
-            if (op == lir.LI_SIMD_EXTRACT_DYN) or ((op == lir.LI_SIMD_INSERT) and (f.inst_src2[ci] != lir.INVALID_VREG)) {
+            if (op == lir.LI_SIMD_EXTRACT_DYN) or
+                ((op == lir.LI_SIMD_INSERT) and ((f.inst_src2[ci] != lir.INVALID_VREG) or has_v256)) or
+                (has_v256 and ((op == lir.LI_SIMD_SWIZZLE) or ((op == lir.LI_SIMD_REDUCE) and (f.inst_aux[ci] == lir.SRED_BITMASK)))) {
                 has_simd_tmp = true
             }
             if op == lir.LI_CALL_INDIRECT {
@@ -11849,7 +12526,8 @@ pub fn emit_lir_function(
     }
     var simd_tmp_slot: i32 = 0
     if has_simd_tmp {
-        cur_frame = align_up_u32(cur_frame, 16u32) + 16u32
+        let tmp_sz: u32 = if has_v256 { 32u32 } else { 16u32 }
+        cur_frame = align_up_u32(cur_frame, 16u32) + tmp_sz
         simd_tmp_slot = 0 - i32.trunc(cur_frame) - saved_bytes
     }
     var q_call_save_base_slot: i32 = 0
