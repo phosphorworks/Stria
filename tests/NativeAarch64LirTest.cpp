@@ -2944,4 +2944,397 @@ ffi_modules = ["main"]
     ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyDisasmClean(macFfiBin, "aarch64-macos-macho ffi", macDis));
 }
 
+namespace NativeAarch64LirDetail {
+
+constexpr std::string_view kFinalOpsAarch64Program = R"(module a64_lir_final_ops
+import std/io as io
+
+table Cell {
+    a: f32,
+    b: f32,
+    tag: u64,
+}
+
+struct TaskErr {
+    code: i32,
+}
+
+@flat
+@layout(std430)
+struct ScalePush {
+    factor: f32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+}
+
+@compute(wg = (4, 1, 1), fp = .exact)
+pub fn exact_scale_kernel(gid: u32, push: ScalePush, out: view mut [f32]) {
+    let idx = usize.from(gid)
+    if idx < Slice.len(out) {
+        out[idx] = (f32.from(gid) + 1.0f32) * push.factor
+    }
+}
+
+@compute(wg = (2, 2, 1), fp = .fast_gpu)
+pub fn vec3_grid_kernel(gid: u32x3, out: view mut [u32]) {
+    let idx = usize.from((gid.y *% 4u32) +% gid.x)
+    if idx < Slice.len(out) {
+        out[idx] = (gid.x *% 10u32) +% gid.y +% (gid.z *% 100u32) +% 1u32
+    }
+}
+
+@flat
+@layout(std430)
+struct BiasPush {
+    bias: f32x3,
+    pad0: f32,
+}
+
+@compute(wg = (2, 1, 1), fp = .exact)
+pub fn simd96_bias_kernel(gid: u32, push: BiasPush, out: view mut [f32]) {
+    let idx = usize.from(gid)
+    if idx < Slice.len(out) {
+        out[idx] = f32.from(gid) + push.bias.x + push.bias.y + push.bias.z
+    }
+}
+
+fn fallible_task_work(v: i64, should_fail: bool) -> i64 fails TaskErr {
+    if should_fail {
+        fail TaskErr.{ code: i32.trunc(v) }
+    }
+    v *% 7i64
+}
+
+fn sum_vec_u32(v: Vec[u32]) -> i64 {
+    i64.from(v[0usize] +% v[1usize])
+}
+
+fn make_owned_str(s: Str) -> String needs Alloc {
+    String.from_str(s)
+}
+
+fn str_len_i64(in s: String) -> i64 {
+    i64.trunc(String.len(s))
+}
+
+pub fn make_sret_str(flag: bool) -> Str {
+    if flag { "phosphor_a64_sret" } else { "fallback_str" }
+}
+
+pub fn exercise_sret_str_ops(flag: bool) -> u64 needs Alloc {
+    let eq_ok: u64 = if make_sret_str(flag) == "phosphor_a64_sret" { 1u64 } else { 0u64 }
+    let ne_ok: u64 = if make_sret_str(!flag) != "phosphor_a64_sret" { 2u64 } else { 0u64 }
+    let slen = u64.from(Slice.len(make_sret_str(flag)))
+    let sub = Slice.sub(make_sret_str(flag), 0usize, 8usize)
+    let sub_ok: u64 = if sub == "phosphor" { 4u64 } else { 0u64 }
+    let formatted = String.fmt("[{}]", make_sret_str(flag))
+    eq_ok +% ne_ok +% slen +% sub_ok +% u64.from(String.len(formatted))
+}
+
+pub fn exercise_autovec_and_table(n: usize) -> u64 needs Alloc, Tasks {
+    var a = Vec.[f32].with_capacity(n)
+    var b = Vec.[f32].with_capacity(n)
+    var dst = Vec.[f32].with_capacity(n)
+    var u1 = Vec.[u8].with_capacity(n)
+    var u2 = Vec.[u8].with_capacity(n)
+    var usat = Vec.[u8].with_capacity(n)
+    var usub = Vec.[u8].with_capacity(n)
+    for i in 0usize..n {
+        Vec.push(inout a, f32.from(i32.trunc((i % 13usize) +% 1usize)))
+        Vec.push(inout b, 1.5f32)
+        Vec.push(inout dst, 0.0f32)
+        Vec.push(inout u1, u8.trunc((i *% 11usize) & 255usize))
+        Vec.push(inout u2, u8.trunc((i *% 7usize +% 50usize) & 255usize))
+        Vec.push(inout usat, 0u8)
+        Vec.push(inout usub, 0u8)
+    }
+    var dst_m = Vec.as_mut_slice(inout dst)
+    let a_v = Vec.as_slice(a)
+    let b_v = Vec.as_slice(b)
+    for i in 0usize..n {
+        dst_m[i] = (a_v[i] * 2.0f32) + b_v[i]
+    }
+    var usat_m = Vec.as_mut_slice(inout usat)
+    var usub_m = Vec.as_mut_slice(inout usub)
+    let u1_v = Vec.as_slice(u1)
+    let u2_v = Vec.as_slice(u2)
+    for i in 0usize..n {
+        usat_m[i] = u1_v[i] +| u2_v[i]
+    }
+    for i in 0usize..n {
+        usub_m[i] = u1_v[i] -| u2_v[i]
+    }
+    var u8_sum: u64 = 0u64
+    for i in 0usize..n {
+        u8_sum = u8_sum +% u64.from(usat_m[i])
+    }
+    var ov = Vec.[u32].with_capacity(40usize)
+    for i in 0usize..40usize { Vec.push(inout ov, u32.trunc(i +% 1usize)) }
+    var ov_m = Vec.as_mut_slice(inout ov)
+    for i in 0usize..32usize {
+        ov_m[i +% 1usize] = ov_m[i] +% 1u32
+    }
+    var arr: [u64; 4] = [3u64, 5u64, 7u64, 11u64]
+    independent for inout x in arr {
+        x = x *% 2u64 +% 1u64
+    }
+    var tbl = Cell.new(n)
+    var ids = Vec.[Id[Cell]].with_capacity(n)
+    for i in 0usize..n {
+        let id = Table.insert(inout tbl, Cell.{
+            a: f32.from(i32.trunc(i % 17usize)),
+            b: 2.25f32,
+            tag: u64.from(i +% 1usize),
+        })
+        Vec.push(inout ids, id)
+    }
+    Table.each(inout tbl.col.a, in tbl.col.b, |_idx, inout x, y| {
+        x = x + y
+    })
+    for i in 0usize..n {
+        if (i % 5usize) == 0usize {
+            let _ = Table.remove(inout tbl, ids[i])
+        }
+    }
+    let scale: f32 = 1.5f32
+    Table.par_each(inout tbl.col.a, inout tbl.col.tag, par |idx, inout x, inout t| {
+        if (idx % 7usize) == 0usize { return }
+        x = x * scale
+        t = t ^ u64.from(idx)
+    })
+    var acc: u64 = u8_sum +% arr[0usize] +% arr[3usize]
+    for i in 0usize..n {
+        acc = acc +% u64.from(bitcast.[u32](dst[i])) +% u64.from(usub[i])
+    }
+    for i in 0usize..33usize {
+        acc = acc +% u64.from(ov[i])
+    }
+    Table.each(in tbl.col.a, in tbl.col.tag, |idx, x, t| {
+        acc = (acc ^ (u64.from(idx) +% u64.from(bitcast.[u32](x)) +% t)) *% 1099511628211u64
+    })
+    acc
+}
+
+pub fn exercise_scope_and_threads(seed: i64) -> i64 needs Alloc, Tasks, Threads {
+    var out: i64 = 0i64
+    var moved_vec = Vec.[u32].with_capacity(4usize)
+    Vec.push(inout moved_vec, 10u32)
+    Vec.push(inout moved_vec, 20u32)
+    let indir: fn() -> i64 = || -> i64 { seed +% 19i64 }
+    scope |s| {
+        let t1 = Scope.spawn(inout s, par || -> i64 { seed +% 11i64 })
+        let t2 = Scope.spawn(inout s, indir)
+        let t3 = Scope.spawn(inout s, par || -> i64 {
+            sum_vec_u32(move moved_vec)
+        })
+        let t4 = Scope.spawn(inout s, par || -> i64 fails TaskErr { fallible_task_work(seed, false)? })
+        let t5 = Scope.spawn(inout s, par || -> i64 fails TaskErr { fallible_task_work(seed +% 2i64, true)? })
+        let _unjoined = Scope.spawn(inout s, par || -> String needs Alloc { make_owned_str("drop_unjoined") })
+        let t_v2 = Scope.spawn(inout s, par || -> f32x2 { f32x2.new(1.5f32, 2.5f32) })
+        let t_v3 = Scope.spawn(inout s, par || -> f32x3 { f32x3.new(3.0f32, 4.0f32, 5.0f32) })
+        let v1 = Task.join(move t1)
+        let v2 = Task.join(move t2)
+        let v3 = Task.join(move t3)
+        let v4 = Task.join(move t4) catch |_| { -1i64 }
+        let v5 = Task.join(move t5) catch |e| { i64.from(e.code) *% 100i64 }
+        let sv2 = Task.join(move t_v2)
+        let sv3 = Task.join(move t_v3)
+        let c_before = Scope.cancelled(s)
+        Scope.cancel(s)
+        let c_after = Scope.cancelled(s)
+        let cbits: i64 = (if c_before { 1000i64 } else { 0i64 }) +% (if c_after { 1i64 } else { 0i64 })
+        out = v1 +% v2 +% v3 +% v4 +% v5 +% cbits +% i64.trunc(sv2.x + sv2.y + sv3.x + sv3.y + sv3.z)
+    }
+    let owned_msg = String.from_str("thread_payload")
+    let h1 = Thread.spawn(own || -> i64 { seed *% 5i64 +% str_len_i64(in owned_msg) })
+    let h2 = Thread.spawn(own || -> String needs Alloc { make_owned_str("returned_str") })
+    let h3 = Thread.spawn(own || -> f32x2 { f32x2.new(6.0f32, 7.0f32) })
+    let h4 = Thread.spawn(own || -> f32x3 { f32x3.new(8.0f32, 9.0f32, 10.0f32) })
+    let fin_flag: i64 = if JoinHandle.is_finished(in h1) { 1i64 } else { 0i64 }
+    let j1 = JoinHandle.join(move h1)
+    let j2 = JoinHandle.join(move h2)
+    let jv2 = JoinHandle.join(move h3)
+    let jv3 = JoinHandle.join(move h4)
+    out +% j1 +% i64.trunc(String.len(j2)) +% fin_flag +% i64.trunc(jv2.x + jv2.y + jv3.x + jv3.y + jv3.z)
+}
+
+pub fn exercise_matrices_and_subsimd() -> u64 {
+    let m2 = mat2.new(f32x2.new(2.0f32, 0.0f32), f32x2.new(1.0f32, 4.0f32))
+    let m2_t = gpu.transpose(m2)
+    let m2_inv = gpu.inverse(m2)
+    let m2_id = m2 * m2_inv
+    let m2_s = (m2 + m2_t) - (m2 * 0.5f32)
+    let m2_neg = -m2
+    let eq2 = m2 == m2
+    let ne2 = m2 != m2_neg
+    let v2 = f32x2.new(3.0f32, -2.0f32)
+    let mv2 = m2 * v2
+    let vm2 = v2 * m2
+
+    let m3 = mat3.new(
+        f32x3.new(2.0f32, 0.0f32, 0.0f32),
+        f32x3.new(0.0f32, 3.0f32, 0.0f32),
+        f32x3.new(0.0f32, 0.0f32, 4.0f32),
+    )
+    let d3 = gpu.determinant(m3)
+    let i3 = gpu.inverse(m3)
+    let v3 = f32x3.new(2.0f32, 6.0f32, 8.0f32)
+    let r3 = i3 * v3
+
+    let m4 = mat4.diag(2.0f32)
+    let d4 = gpu.determinant(m4)
+    let i4 = gpu.inverse(m4)
+    let v4 = f32x4.new(4.0f32, 6.0f32, 8.0f32, 10.0f32)
+    let r4 = i4 * v4
+
+    let c2 = m2_s[1usize]
+    let iv2 = i32x2.new(10, 20)
+    let sum_f: f32 = gpu.determinant(m2) + m2_id[0usize].x + mv2.x + vm2.y + c2.y + d3 + r3.z + d4 + r4.w
+    let bits: u64 = u64.from(bitcast.[u32](sum_f)) +% u64.from(iv2.x +% iv2.y)
+    let flags: u64 = (if eq2 { 1u64 } else { 0u64 }) +% (if ne2 { 2u64 } else { 0u64 })
+    bits ^ flags
+}
+
+pub fn exercise_shader_dispatch_cpu(factor: f32) -> u64 {
+    var fbuf: [f32; 8] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let fsl = Slice.as_mut(inout fbuf)
+    let push = ScalePush.{ factor: factor, pad0: 0u32, pad1: 0u32, pad2: 0u32 }
+    Shader.dispatch_cpu(exact_scale_kernel, (2u32, 1u32, 1u32), push, fsl)
+    var facc: f32 = 0.0f32
+    for i in 0usize..8usize {
+        facc = facc + fbuf[i]
+    }
+    var gbuf: [u32; 8] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    let gsl = Slice.as_mut(inout gbuf)
+    Shader.dispatch_cpu(vec3_grid_kernel, (2u32, 1u32, 1u32), gsl)
+    var gacc: u64 = 0u64
+    for i in 0usize..8usize {
+        gacc = gacc +% u64.from(gbuf[i])
+    }
+    u64.from(bitcast.[u32](facc)) +% gacc
+}
+
+pub fn exercise_kernel_simd96_param(bias: f32x3) -> u64 {
+    var out: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let osl = Slice.as_mut(inout out)
+    let push = BiasPush.{ bias: bias, pad0: 0.0f32 }
+    Shader.dispatch_cpu(simd96_bias_kernel, (2u32, 1u32, 1u32), push, osl)
+    var acc: f32 = 0.0f32
+    for i in 0usize..4usize {
+        acc = acc + out[i]
+    }
+    u64.from(bitcast.[u32](acc))
+}
+
+pub fn main() -> i32 needs Alloc, Tasks, Threads {
+    io.println(exercise_sret_str_ops(true))
+    io.println(exercise_autovec_and_table(48usize))
+    io.println(exercise_scope_and_threads(10i64))
+    io.println(exercise_matrices_and_subsimd())
+    io.println(exercise_shader_dispatch_cpu(2.5f32))
+    io.println(exercise_kernel_simd96_param(f32x3.new(1.25f32, 2.5f32, 3.75f32)))
+    0
+}
+)";
+
+} // namespace NativeAarch64LirDetail
+
+TEST(NativeAarch64LirTest, ConcurrencyMatricesAutoVecShaderDispatchAndSretStrEqAcrossAarch64Targets)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_a64_lir_final_ops");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+    const auto srcPath = guard.path() / "a64_lir_final_ops.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, NativeAarch64LirDetail::kFinalOpsAarch64Program));
+
+    // Verify ET_REL object disassembly proves LIR lowering without AST fallback across all non-kernel functions.
+    std::string linuxObjDisasm;
+    for (const std::string_view target : {"aarch64-linux-elf", "aarch64-freebsd-elf"}) {
+        const auto objPath = guard.path() / ("a64_lir_final_" + std::string(target) + ".o");
+        ASSERT_NO_FATAL_FAILURE(
+            NativeAarch64LirDetail::compileAarch64(selfHost->native, srcPath, target, objPath, true));
+        std::string objBytes;
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyAarch64Container(objPath, target, true, objBytes));
+        std::string objDis;
+        ASSERT_NO_FATAL_FAILURE(
+            NativeAarch64LirDetail::verifyDisasmClean(objPath, std::string(target) + " obj", objDis));
+        if (target == "aarch64-linux-elf") {
+            linuxObjDisasm = objDis;
+        }
+    }
+
+    if (!linuxObjDisasm.empty()) {
+        for (const std::string_view fnName : {
+                 "make_sret_str",
+                 "exercise_sret_str_ops",
+                 "exercise_autovec_and_table",
+                 "exercise_scope_and_threads",
+                 "exercise_matrices_and_subsimd",
+                 "exercise_shader_dispatch_cpu",
+                 "exercise_kernel_simd96_param",
+             }) {
+            const std::string_view win = NativeAarch64LirDetail::extractFunctionDisasm(linuxObjDisasm, fnName);
+            ASSERT_FALSE(win.empty()) << fnName << "\n" << linuxObjDisasm;
+            EXPECT_EQ(win.find("sub\tsp, sp, x17"), std::string_view::npos) << fnName << " fell back to AST:\n" << win;
+        }
+
+        const std::string_view vecWin =
+            NativeAarch64LirDetail::extractFunctionDisasm(linuxObjDisasm, "exercise_autovec_and_table");
+        EXPECT_NE(vecWin.find("uaddlv\t"), std::string_view::npos) << vecWin;
+        EXPECT_NE(vecWin.find("uqadd\t"), std::string_view::npos) << vecWin;
+        EXPECT_NE(vecWin.find("uqsub\t"), std::string_view::npos) << vecWin;
+
+        const std::string_view concWin =
+            NativeAarch64LirDetail::extractFunctionDisasm(linuxObjDisasm, "exercise_scope_and_threads");
+        EXPECT_NE(concWin.find("stlr\t"), std::string_view::npos) << concWin;
+        EXPECT_NE(concWin.find("ldar\t"), std::string_view::npos) << concWin;
+        // Verify direct lambda f32x2 (STUR D0) and f32x3 (3x32-bit lane store from V0) return handling.
+        EXPECT_NE(concWin.find("stur\td0,"), std::string_view::npos) << concWin;
+        EXPECT_NE(concWin.find("v0.s[1]"), std::string_view::npos) << concWin;
+
+        const std::string_view matWin =
+            NativeAarch64LirDetail::extractFunctionDisasm(linuxObjDisasm, "exercise_matrices_and_subsimd");
+        EXPECT_NE(matWin.find("fcmp\t"), std::string_view::npos) << matWin;
+        EXPECT_NE(matWin.find("fdiv\t"), std::string_view::npos) << matWin;
+
+        const std::string_view kWin =
+            NativeAarch64LirDetail::extractFunctionDisasm(linuxObjDisasm, "exercise_shader_dispatch_cpu");
+        EXPECT_NE(kWin.find("mrs\t"), std::string_view::npos) << kWin;
+        EXPECT_NE(kWin.find("msr\t"), std::string_view::npos) << kWin;
+
+        const std::string_view s96Win =
+            NativeAarch64LirDetail::extractFunctionDisasm(linuxObjDisasm, "exercise_kernel_simd96_param");
+        EXPECT_NE(s96Win.find("mrs\t"), std::string_view::npos) << s96Win;
+        EXPECT_EQ(s96Win.find("ldr\tq"), std::string_view::npos) << s96Win;
+    }
+
+    // Verify executable emission, clean disassembly, and determinism across Linux, FreeBSD, and macOS.
+    std::filesystem::path linuxBin;
+    for (const std::string_view target : {"aarch64-linux-elf", "aarch64-freebsd-elf", "aarch64-macos-macho"}) {
+        const auto bin1 = guard.path() / ("a64_lir_final_" + std::string(target));
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::compileAarch64(selfHost->native, srcPath, target, bin1, false));
+        std::string bytes1;
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyAarch64Container(bin1, target, false, bytes1));
+        std::string binDis;
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyDisasmClean(bin1, target, binDis));
+
+        const auto bin2 = guard.path() / ("a64_lir_final_" + std::string(target) + "_2");
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::compileAarch64(selfHost->native, srcPath, target, bin2, false));
+        std::string bytes2;
+        ASSERT_TRUE(NativeAarch64LirDetail::readBinaryFile(bin2, bytes2));
+        EXPECT_EQ(bytes1, bytes2) << target;
+        if (target == "aarch64-linux-elf") {
+            linuxBin = bin1;
+        }
+    }
+
+    ASSERT_NO_FATAL_FAILURE(
+        NativeAarch64LirDetail::verifyGuardedQemuParity(srcPath, linuxBin, guard.path(), "a64_lir_final_ops"));
+}
+
 #endif // defined(__linux__) && defined(__x86_64__)
