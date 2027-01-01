@@ -2054,6 +2054,31 @@ fn call_check(in f: fn() -> bool) -> bool {
     f()
 }
 
+enum PairEnum {
+    Empty,
+    PairNum(i64, i64),
+}
+
+// Multi-payload Copy-only MatchBorrow inside a capturing-closure function tests GP register preservation (R10) across payload bindings.
+fn ast_multi_payload_borrow(x: i64, y: i64) -> i64 {
+    let keep0: i64 = x + 1i64
+    let keep1: i64 = x + 2i64
+    let keep2: i64 = x + 3i64
+    let keep3: i64 = x + 4i64
+    let keep4: i64 = x + 5i64
+    let keep5: i64 = x + 6i64
+    let tv = PairEnum.PairNum(x, y)
+    var acc: i64 = match tv {
+        .Empty => 0i64,
+        .PairNum(a, b) => (a * 10i64) + b,
+    }
+    let keep_sum = keep0 + keep1 + keep2 + keep3 + keep4 + keep5
+    if call_check(|| acc > 0i64) {
+        acc = acc + keep_sum
+    }
+    acc
+}
+
 // Capturing closure forces the native AST emitter path in addition to SSA LIR.
 fn is_live_ast(in self: System) -> bool {
     call_check(|| {
@@ -2228,6 +2253,9 @@ fn main() needs Alloc {
     assert(a10.alloc_calls == 1usize)
     assert(a10.free_calls == 1usize)
     assert(a10.cur_live == 0usize)
+
+    // 11. Multi-payload Copy-only MatchBorrow in native AST preserves call-free GP registers across bindings.
+    assert(ast_multi_payload_borrow(17i64, 25i64) == 318i64)
 
     io.println("match-borrow-ok")
 }
