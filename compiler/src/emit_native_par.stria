@@ -807,16 +807,16 @@ fn scan_par_node(
     st.eligible = false
 }
 
-fn finalize_par_plan(
-    in em: emit_native_model.NativeEmitter,
+fn finalize_par_plan_inner(
     in sr: sema.SemaResult,
     in st: ParScanState,
+    check_sroa: bool,
+    in em_sroa: view [u8],
 ) -> ParPlan needs Alloc {
     if !st.eligible {
         return empty_par_plan()
     }
     var caps = Vec.[emit_native_model.ParCapture].with_capacity(Vec.len(st.cap_order))
-    // Offset 0 holds the 8-byte primary loop payload (range base, slice ptr, or table ptr).
     var off: u32 = 8u32
     for i in 0usize..Vec.len(st.cap_order) {
         let lid = st.cap_order[i]
@@ -843,7 +843,7 @@ fn finalize_par_plan(
             cap_align = 8u32
         } else {
             // Pass aggregates by pointer into the caller frame. Reject SROA-split aggregates.
-            if emit_native_model.sroa_kind_of(em, lid) != rvsdg_native.SROA_NONE {
+            if check_sroa and (usize.from(lid) < Slice.len(em_sroa)) and (em_sroa[usize.from(lid)] != rvsdg_native.SROA_NONE) {
                 return empty_par_plan()
             }
             cap_kind = emit_native_model.PAR_CAP_PTR
@@ -867,6 +867,126 @@ fn finalize_par_plan(
         ctx_size: ctx_sz,
         caps: move caps,
     }
+}
+
+fn finalize_par_plan(
+    in em: emit_native_model.NativeEmitter,
+    in sr: sema.SemaResult,
+    in st: ParScanState,
+) -> ParPlan needs Alloc {
+    finalize_par_plan_inner(sr, st, true, Vec.as_slice(em.sroa_kind))
+}
+
+// Checks whether an `independent for` statement is eligible for work-stealing parallel lowering without AST SROA state.
+pub fn plan_independent_for_for_target(
+    target_os: u8,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    st_node: u32,
+) -> ParPlan needs Alloc {
+    if target_os != emit_native_model.TARGET_OS_LINUX {
+        return empty_par_plan()
+    }
+    let si = usize.from(st_node)
+    let pat = pool.a[si]
+    let iter = pool.b[si]
+    let body = pool.c[si]
+    if (iter == ast.INVALID_NODE) or (body == ast.INVALID_NODE) {
+        return empty_par_plan()
+    }
+    if (pat != ast.INVALID_NODE) and (pool.kinds[usize.from(pat)] != ast.NODE_PATTERN_WILD) and
+        (emit_native_model.node_tk(sr, pat) != sema.TGT_LOCAL) {
+        return empty_par_plan()
+    }
+    let is_range = pool.kinds[usize.from(iter)] == ast.NODE_RANGE_EXPR
+    if is_range {
+        let ety = emit_native_model.unwrap_distinct(sr.types, emit_native_model.node_ty(sr, iter))
+        if !emit_native_model.is_scalar_gp(sr.types, ety) {
+            return empty_par_plan()
+        }
+    } else {
+        if emit_native_model.node_tk(sr, iter) == sema.TGT_TABLE_COL_FIELD {
+            return empty_par_plan()
+        }
+        let ity = emit_native_model.unwrap_distinct(sr.types, emit_native_model.node_ty(sr, iter))
+        let ik = types.kind_of(sr.types, ity)
+        if (ik != types.TK_VIEW_SLICE) and (ik != types.TK_ARRAY) and (ik != types.TK_VEC) and (ik != types.TK_STR) {
+            return empty_par_plan()
+        }
+        let elem_ty = emit_native_model.slice_elem_type(sr.types, ity)
+        let is_inout = (pool.flags[si] & ast.FLAG_INOUT) != 0u32
+        if (!is_inout) and types.needs_drop(sr.types, elem_ty) {
+            return empty_par_plan()
+        }
+    }
+    let lcount = sema.local_count(sr)
+    var defined = Vec.[u8].with_capacity(lcount)
+    Vec.resize(inout defined, lcount, 0u8)
+    var cap_seen = Vec.[u8].with_capacity(lcount)
+    Vec.resize(inout cap_seen, lcount, 0u8)
+    var callee_state = Vec.[u8].with_capacity(Vec.len(sr.fns))
+    Vec.resize(inout callee_state, Vec.len(sr.fns), CALLEE_UNVISITED)
+    var scan = ParScanState.{
+        eligible: true,
+        has_heavy_body: false,
+        is_table_lambda: false,
+        inner_loop_depth: 0u32,
+        defined: move defined,
+        cap_seen: move cap_seen,
+        cap_order: Vec.[u32].with_capacity(8usize),
+        callee_state: move callee_state,
+    }
+    if (pat != ast.INVALID_NODE) and (emit_native_model.node_tk(sr, pat) == sema.TGT_LOCAL) {
+        mark_defined_local(inout scan, emit_native_model.node_tgt(sr, pat))
+    }
+    scan_par_node(inout scan, pool, sr, strings, body)
+    let empty_u8 = Vec.[u8].new()
+    finalize_par_plan_inner(sr, scan, false, Vec.as_slice(empty_u8))
+}
+
+// Checks whether a `Table.par_each` call is eligible for work-stealing parallel lowering without AST SROA state.
+pub fn plan_table_par_each_for_target(
+    target_os: u8,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    te_idx: usize,
+    lam_idx: usize,
+) -> ParPlan needs Alloc {
+    if target_os != emit_native_model.TARGET_OS_LINUX {
+        return empty_par_plan()
+    }
+    if (te_idx >= Vec.len(sr.table_eaches)) or (lam_idx >= Vec.len(sr.lambdas)) {
+        return empty_par_plan()
+    }
+    let lam_body = pool.extra[usize.from(sr.lambdas[lam_idx].expr_node)]
+    if lam_body == ast.INVALID_NODE {
+        return empty_par_plan()
+    }
+    let lcount = sema.local_count(sr)
+    var defined = Vec.[u8].with_capacity(lcount)
+    Vec.resize(inout defined, lcount, 0u8)
+    var cap_seen = Vec.[u8].with_capacity(lcount)
+    Vec.resize(inout cap_seen, lcount, 0u8)
+    var callee_state = Vec.[u8].with_capacity(Vec.len(sr.fns))
+    Vec.resize(inout callee_state, Vec.len(sr.fns), CALLEE_UNVISITED)
+    var scan = ParScanState.{
+        eligible: true,
+        has_heavy_body: false,
+        is_table_lambda: true,
+        inner_loop_depth: 0u32,
+        defined: move defined,
+        cap_seen: move cap_seen,
+        cap_order: Vec.[u32].with_capacity(8usize),
+        callee_state: move callee_state,
+    }
+    for pi in 0usize..Vec.len(sr.lambdas[lam_idx].params) {
+        mark_defined_local(inout scan, sr.lambdas[lam_idx].params[pi].local_id)
+    }
+    scan_par_node(inout scan, pool, sr, strings, lam_body)
+    let empty_u8 = Vec.[u8].new()
+    finalize_par_plan_inner(sr, scan, false, Vec.as_slice(empty_u8))
 }
 
 // Checks whether an `independent for` statement is eligible for work-stealing parallel lowering.

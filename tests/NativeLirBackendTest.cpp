@@ -8463,6 +8463,508 @@ ffi_modules = ["main"]
     }
 }
 
+TEST(NativeLirBackendTest, LirFinalConcurrencyAutoVecAndQueryIrParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const std::string stdDir = selfHost->stdDir.string();
+
+    const auto tmpDir = StriaTest::makeUniqueTempDir("stria_lir_final_conc_");
+    ASSERT_FALSE(tmpDir.empty());
+    const StriaTest::TempDirGuard guard(tmpDir);
+
+    constexpr std::string_view kSrc = R"(module lir_final_conc_parity
+import std/io as io
+
+table Item {
+    a: f32,
+    b: f32,
+    tag: u64,
+}
+
+struct TaskErr {
+    code: i32,
+}
+
+fn fallible_work(v: i64, do_fail: bool) -> i64 fails TaskErr {
+    if do_fail {
+        fail TaskErr.{ code: i32.trunc(v) }
+    }
+    v *% 7i64
+}
+
+fn run_scope_and_cancel(seed: i64, mode: u64) -> i64 needs Alloc, Tasks {
+    if mode == 0x5151_5151u64 { return 0i64 }
+    var p: u32 = 0x1020_3040u32
+    let q: u32 = p ^ 0x0102_0304u32
+    var out: i64 = 0i64
+    scope |s| {
+        let t1 = Scope.spawn(inout s, par || -> i64 { seed +% 11i64 })
+        let t2 = Scope.spawn(inout s, par || -> i64 { seed *% 3i64 })
+        let t3 = Scope.spawn(inout s, par || -> i64 fails TaskErr { fallible_work(seed, false)? })
+        let t4 = Scope.spawn(inout s, par || -> i64 fails TaskErr { fallible_work(seed +% 2i64, true)? })
+        let _unjoined = Scope.spawn(inout s, par || -> String needs Alloc { String.from_str("dropped_unjoined") })
+        let v1 = Task.join(move t1)
+        let v2 = Task.join(move t2)
+        let v3 = Task.join(move t3) catch |_| { -1i64 }
+        let v4 = Task.join(move t4) catch |e| { i64.from(e.code) *% 100i64 }
+        let before_c = Scope.cancelled(s)
+        Scope.cancel(s)
+        let after_c = Scope.cancelled(s)
+        let cb: i64 = (if before_c { 1000i64 } else { 0i64 }) +% (if after_c { 1i64 } else { 0i64 })
+        out = v1 +% v2 +% v3 +% v4 +% cb +% i64.from(q)
+    }
+    if mode == 0x5252_5252u64 { return 1i64 }
+    out
+}
+
+fn run_thread_join(seed: i64, mode: u64) -> i64 needs Alloc, Threads {
+    if mode == 0x5353_5353u64 { return 0i64 }
+    var p: u32 = 0x1020_3040u32
+    let q: u32 = p ^ 0x0102_0304u32
+    let h1 = Thread.spawn(own || -> i64 { seed *% 5i64 +% 3i64 })
+    let h2 = Thread.spawn(own || -> String needs Alloc { String.from_str("thread_str_ok") })
+    let _fin = JoinHandle.is_finished(in h1)
+    let v1 = JoinHandle.join(move h1)
+    let s2 = JoinHandle.join(move h2)
+    let res = v1 +% i64.from(String.len(s2)) +% i64.from(q)
+    if mode == 0x5454_5454u64 { return 1i64 }
+    res
+}
+
+fn run_table_each_and_par(n: usize, mode: u64) -> u64 needs Alloc, Tasks {
+    if mode == 0x5555_5555u64 { return 0u64 }
+    var p: u32 = 0x1020_3040u32
+    let q: u32 = p ^ 0x0102_0304u32
+    var tbl = Item.new(n)
+    var ids = Vec.[Id[Item]].with_capacity(n)
+    for i in 0usize..n {
+        let id = Table.insert(inout tbl, Item.{
+            a: f32.from(i32.trunc(i % 19usize)),
+            b: 2.5f32,
+            tag: u64.from(i +% 1usize),
+        })
+        Vec.push(inout ids, id)
+    }
+    // Dense Table.each triggers auto-vectorized core before scalar remainder.
+    Table.each(inout tbl.col.a, in tbl.col.b, |_idx, inout a, b| {
+        a = a + b
+    })
+    // Remove every 5th row to test sparse tombstone skipping and early return.
+    for i in 0usize..n {
+        if (i % 5usize) == 0usize {
+            let _ = Table.remove(inout tbl, ids[i])
+        }
+    }
+    let k: f32 = 1.5f32
+    Table.par_each(inout tbl.col.a, inout tbl.col.tag, par |idx, inout a, inout t| {
+        if (idx % 7usize) == 0usize { return }
+        a = a * k
+        t = t ^ u64.from(idx)
+    })
+    var h: u64 = u64.from(q)
+    Table.each(in tbl.col.a, in tbl.col.tag, |idx, a, t| {
+        h = (h ^ (u64.from(idx) +% u64.from(bitcast.[u32](a)) +% t)) *% 1099511628211u64
+    })
+    if mode == 0x5656_5656u64 { return 1u64 }
+    h
+}
+
+fn run_autovec_and_inout_for(mode: u64) -> u64 needs Alloc, Tasks {
+    if mode == 0x5757_5757u64 { return 0u64 }
+    var p: u32 = 0x1020_3040u32
+    let q: u32 = p ^ 0x0102_0304u32
+    let n: usize = 64usize
+    var a = Vec.[u32].with_capacity(n)
+    var b = Vec.[u32].with_capacity(n)
+    var dst = Vec.[u32].with_capacity(n)
+    for i in 0usize..n {
+        Vec.push(inout a, u32.trunc(i *% 3usize +% 1usize))
+        Vec.push(inout b, u32.trunc(i *% 5usize +% 2usize))
+        Vec.push(inout dst, 0u32)
+    }
+    var dst_m = Vec.as_mut_slice(inout dst)
+    let a_v = Vec.as_slice(a)
+    let b_v = Vec.as_slice(b)
+    for i in 0usize..n {
+        dst_m[i] = a_v[i] +% b_v[i]
+    }
+    // Overlapping destination and source offsets fall back safely to the scalar loop.
+    var ov = Vec.[u32].with_capacity(40usize)
+    for i in 0usize..40usize { Vec.push(inout ov, u32.trunc(i +% 1usize)) }
+    var ov_m = Vec.as_mut_slice(inout ov)
+    for i in 0usize..32usize {
+        ov_m[i +% 1usize] = ov_m[i] +% 1u32
+    }
+    // Mutable fixed-size array in both serial and independent inout for loops.
+    var arr: [u64; 4] = [3u64, 5u64, 7u64, 11u64]
+    for inout x in arr {
+        x = x *% 2u64
+    }
+    independent for inout x in arr {
+        x = x +% 1u64
+    }
+    var acc: u64 = u64.from(q)
+    for i in 0usize..n { acc = acc +% u64.from(dst[i]) }
+    for i in 0usize..33usize { acc = acc +% u64.from(ov[i]) }
+    acc = acc +% arr[0usize] +% arr[1usize] +% arr[2usize] +% arr[3usize]
+    if mode == 0x5858_5858u64 { return 1u64 }
+    acc
+}
+
+fn run_captured_for_loop_vars(mode: u64) -> i64 needs Alloc, Tasks, Threads {
+    if mode == 0x5959_5959u64 { return 0i64 }
+    var p: u32 = 0x1020_3040u32
+    let q: u32 = p ^ 0x0102_0304u32
+    var acc: i64 = i64.from(q)
+    for i in 0usize..4usize {
+        var r_sc: i64 = 0i64
+        scope |s| {
+            let t = Scope.spawn(inout s, par || -> i64 { i64.trunc(i) *% 10i64 +% 1i64 })
+            r_sc = Task.join(move t)
+        }
+        let h = Thread.spawn(own || -> i64 { i64.trunc(i) *% 3i64 })
+        acc = acc +% r_sc +% JoinHandle.join(move h) +% i64.trunc(i)
+    }
+    let vals: [i64; 3] = [10i64, 20i64, 30i64]
+    for v in vals {
+        var r_sc: i64 = 0i64
+        scope |s| {
+            let t = Scope.spawn(inout s, par || -> i64 { v *% 2i64 })
+            r_sc = Task.join(move t)
+        }
+        let h = Thread.spawn(own || -> i64 { v +% 5i64 })
+        acc = acc +% r_sc +% JoinHandle.join(move h) +% v
+    }
+    var strs = Vec.[String].with_capacity(2usize)
+    Vec.push(inout strs, String.from_str("alpha"))
+    Vec.push(inout strs, String.from_str("beta"))
+    for inout s_el in Vec.as_mut_slice(inout strs) {
+        String.push_str(inout s_el, "!")
+        acc = acc +% i64.trunc(String.len(s_el))
+    }
+    if mode == 0x5a5a_5a5au64 { return 1i64 }
+    acc
+}
+
+fn query_conc_ir(seed: i64) -> i64 needs Alloc, Tasks, Threads {
+    var acc: i64 = 0i64
+    scope |s| {
+        let t = Scope.spawn(inout s, par || -> i64 { seed +% 1i64 })
+        Scope.cancel(s)
+        let c = Scope.cancelled(s)
+        acc = Task.join(move t) +% (if c { 1i64 } else { 0i64 })
+    }
+    let h = Thread.spawn(own || -> i64 { seed *% 2i64 })
+    let _f = JoinHandle.is_finished(in h)
+    acc +% JoinHandle.join(move h)
+}
+
+pub fn main() -> i32 needs Alloc, Tasks, Threads {
+    io.println(run_scope_and_cancel(10i64, 0u64))
+    io.println(run_thread_join(12i64, 0u64))
+    io.println(run_table_each_and_par(48usize, 0u64))
+    io.println(run_autovec_and_inout_for(0u64))
+    io.println(run_captured_for_loop_vars(0u64))
+    io.println(query_conc_ir(4i64))
+    0
+}
+)";
+
+    const auto srcPath = tmpDir / "lir_final_conc.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kSrc));
+
+    const auto natBin = tmpDir / "lir_final_conc_nat";
+    const auto cBin = tmpDir / "lir_final_conc_c11";
+
+    const ProcResult bNat = runCommandWithEnv(
+        {selfHost->native.string(), "build-native", "--no-cache", srcPath.string(), "-o", natBin.string()},
+        {{"STRIA_STD_DIR", stdDir}, {"PATH", std::string("")}});
+    ASSERT_EQ(bNat.exitCode, 0) << bNat.stderrText;
+    EXPECT_TRUE(bNat.stderrText.empty()) << bNat.stderrText;
+
+    const ProcResult bC = runCommandWithEnv({STRIA_BIN_PATH, "build", srcPath.string(), "-o", cBin.string()},
+                                            {{"STRIA_STD_DIR", stdDir}});
+    ASSERT_EQ(bC.exitCode, 0) << bC.stderrText;
+
+    const ProcResult rC = runCommand({cBin.string()});
+    const ProcResult rNat = runCommand({natBin.string()});
+    ASSERT_EQ(rC.exitCode, 0) << rC.stderrText;
+    ASSERT_EQ(rNat.exitCode, 0) << rNat.stderrText;
+    EXPECT_TRUE(rC.stderrText.empty()) << rC.stderrText;
+    EXPECT_TRUE(rNat.stderrText.empty()) << rNat.stderrText;
+    EXPECT_FALSE(rC.stdoutText.empty());
+    EXPECT_EQ(rNat.stdoutText, rC.stdoutText);
+
+    // Prove every concurrency and auto-vec function lowers through LIR Mem2Reg and constant folding.
+    if (StriaTest::hasExecutableInPath("objdump")) {
+        const std::string dis = disassembleNativeBinary(natBin);
+        ASSERT_FALSE(dis.empty());
+        expectLirMem2RegConstFold(extractWindowBetweenSentinels(dis, "0x51515151", "0x52525252"),
+                                  "run_scope_and_cancel");
+        expectLirMem2RegConstFold(extractWindowBetweenSentinels(dis, "0x53535353", "0x54545454"), "run_thread_join");
+        expectLirMem2RegConstFold(extractWindowBetweenSentinels(dis, "0x55555555", "0x56565656"),
+                                  "run_table_each_and_par");
+        const std::string_view avWin = extractWindowBetweenSentinels(dis, "0x57575757", "0x58585858");
+        expectLirMem2RegConstFold(avWin, "run_autovec_and_inout_for");
+        EXPECT_TRUE(avWin.find("vmovdqu") != std::string::npos || avWin.find("movdqu") != std::string::npos) << avWin;
+        expectLirMem2RegConstFold(extractWindowBetweenSentinels(dis, "0x59595959", "0x5a5a5a5a"),
+                                  "run_captured_for_loop_vars");
+    }
+
+    // Verify exact byte-for-byte C++ vs self-hosted query ir JSON parity on ParScope and ConcOp.
+    const ProcResult qBootConc = runCommandWithEnv(
+        {STRIA_BIN_PATH, "query", "ir", srcPath.string(), "query_conc_ir", "--json"}, {{"STRIA_STD_DIR", stdDir}});
+    const ProcResult qSelfConc =
+        runCommandWithEnv({selfHost->native.string(), "query", "ir", srcPath.string(), "query_conc_ir", "--json"},
+                          {{"STRIA_STD_DIR", stdDir}, {"PATH", std::string("")}});
+    ASSERT_EQ(qBootConc.exitCode, 0) << qBootConc.stderrText;
+    ASSERT_EQ(qSelfConc.exitCode, 0) << qSelfConc.stderrText;
+    EXPECT_EQ(qSelfConc.stdoutText, qBootConc.stdoutText);
+    EXPECT_NE(qSelfConc.stdoutText.find("\"ParScope\""), std::string::npos);
+    EXPECT_NE(qSelfConc.stdoutText.find("\"ConcOp\""), std::string::npos);
+    EXPECT_EQ(qSelfConc.stdoutText.find("\"OpaqueExpr\""), std::string::npos);
+    EXPECT_EQ(qSelfConc.stdoutText.find("\"OpaqueStmt\""), std::string::npos);
+
+    // Verify RVSDG parity on TableEach across both compilers using narrow type-spelling normalization.
+    const auto normalizeKnownBootTypeSpellings = [](std::string json) {
+        const auto replaceAll = [](std::string& text, std::string_view from, std::string_view to) {
+            std::size_t pos = 0;
+            while ((pos = text.find(from, pos)) != std::string::npos) {
+                text.replace(pos, from.size(), to);
+                pos += to.size();
+            }
+        };
+        replaceAll(json, "\"type\":\"Item\"", "\"type\":\"Table[Item]\"");
+        replaceAll(json, "\"type\":\"Item.Row\"", "\"type\":\"Item\"");
+        replaceAll(json, "\"type\":\"!\"", "\"type\":\"Never\"");
+        return json;
+    };
+    const ProcResult qBootTbl =
+        runCommandWithEnv({STRIA_BIN_PATH, "query", "ir", srcPath.string(), "run_table_each_and_par", "--json"},
+                          {{"STRIA_STD_DIR", stdDir}});
+    const ProcResult qSelfTbl = runCommandWithEnv(
+        {selfHost->native.string(), "query", "ir", srcPath.string(), "run_table_each_and_par", "--json"},
+        {{"STRIA_STD_DIR", stdDir}, {"PATH", std::string("")}});
+    ASSERT_EQ(qBootTbl.exitCode, 0) << qBootTbl.stderrText;
+    ASSERT_EQ(qSelfTbl.exitCode, 0) << qSelfTbl.stderrText;
+    EXPECT_EQ(normalizeKnownBootTypeSpellings(qBootTbl.stdoutText), qSelfTbl.stdoutText);
+    EXPECT_NE(qSelfTbl.stdoutText.find("\"TableEach\""), std::string::npos);
+    EXPECT_EQ(qSelfTbl.stdoutText.find("\"OpaqueExpr\""), std::string::npos);
+    EXPECT_EQ(qSelfTbl.stdoutText.find("\"OpaqueStmt\""), std::string::npos);
+}
+
+TEST(NativeLirBackendTest, LirFinalMatricesSubSimdShaderDispatchAndDwarfParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const std::string stdDir = selfHost->stdDir.string();
+
+    const auto tmpDir = StriaTest::makeUniqueTempDir("stria_lir_final_mat_dbg_");
+    ASSERT_FALSE(tmpDir.empty());
+    const StriaTest::TempDirGuard guard(tmpDir);
+
+    constexpr std::string_view kSrc = R"(module lir_final_mat_dbg
+import std/io as io
+
+@flat
+@layout(std430)
+struct ScalePush {
+    factor: f32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+}
+
+@compute(wg = (4, 1, 1), fp = .exact)
+pub fn scale_buf(gid: u32, push: ScalePush, out: view mut [f32]) {
+    let idx = usize.from(gid)
+    if idx < Slice.len(out) {
+        out[idx] = (f32.from(gid) + 1.0f32) * push.factor
+    }
+}
+
+fn mat_and_subsimd(mode: u64) -> u64 {
+    if mode == 0x6161_6161u64 { return 0u64 }
+    var p: u32 = 0x1020_3040u32
+    let q: u32 = p ^ 0x0102_0304u32
+
+    let m2 = mat2.new(f32x2.new(2.0f32, 0.0f32), f32x2.new(1.0f32, 4.0f32))
+    let m2_t = gpu.transpose(m2)
+    let m2_inv = gpu.inverse(m2)
+    let m2_id = m2 * m2_inv
+    let m2_s = (m2 + m2_t) - (m2 * 0.5f32)
+    let m2_neg = -m2
+    let eq2 = m2 == m2
+    let ne2 = m2 != m2_neg
+    let v2 = f32x2.new(3.0f32, -2.0f32)
+    let mv2 = m2 * v2
+    let vm2 = v2 * m2
+
+    let m3 = mat3.new(f32x3.new(2.0f32, 0.0f32, 0.0f32), f32x3.new(0.0f32, 3.0f32, 0.0f32), f32x3.new(0.0f32, 0.0f32, 4.0f32))
+    let d3 = gpu.determinant(m3)
+    let i3 = gpu.inverse(m3)
+    let v3 = f32x3.new(2.0f32, 6.0f32, 8.0f32)
+    let r3 = i3 * v3
+
+    let m4 = mat4.diag(2.0f32)
+    let d4 = gpu.determinant(m4)
+    let i4 = gpu.inverse(m4)
+    let v4 = f32x4.new(4.0f32, 6.0f32, 8.0f32, 10.0f32)
+    let r4 = i4 * v4
+
+    let c2 = m2_s[1usize]
+    let iv2 = i32x2.new(10, 20)
+    let sum_f: f32 = gpu.determinant(m2) + m2_id[0usize].x + mv2.x + vm2.y + c2.y + d3 + r3.z + d4 + r4.w
+    let bits: u64 = u64.from(bitcast.[u32](sum_f)) +% u64.from(q) +% u64.from(iv2.x +% iv2.y)
+    let flags: u64 = (if eq2 { 1u64 } else { 0u64 }) +% (if ne2 { 2u64 } else { 0u64 })
+    if mode == 0x6262_6262u64 { return 1u64 }
+    bits ^ flags
+}
+
+fn dispatch_helper(factor: f32, mode: u64) -> u64 {
+    if mode == 0x6363_6363u64 { return 0u64 }
+    var p: u32 = 0x1020_3040u32
+    let q: u32 = p ^ 0x0102_0304u32
+    var buf: [f32; 8] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let sl = Slice.as_mut(inout buf)
+    let push = ScalePush.{ factor: factor, pad0: 0u32, pad1: 0u32, pad2: 0u32 }
+    Shader.dispatch_cpu(scale_buf, (2u32, 1u32, 1u32), push, sl)
+    var acc: f32 = 0.0f32
+    for i in 0usize..8usize {
+        acc = acc + buf[i]
+    }
+    let out_val: u64 = u64.from(bitcast.[u32](acc)) +% u64.from(q)
+    if mode == 0x6464_6464u64 { return 1u64 }
+    out_val
+}
+
+fn query_dispatch_ir(factor: f32) -> f32 {
+    var buf: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let sl = Slice.as_mut(inout buf)
+    let push = ScalePush.{ factor: factor, pad0: 0u32, pad1: 0u32, pad2: 0u32 }
+    Shader.dispatch_cpu(scale_buf, (1u32, 1u32, 1u32), push, sl)
+    buf[0usize] + buf[3usize]
+}
+
+fn dbg_tail_sum(a: i32, b: i64) -> i64 {
+    let doubled: i64 = i64.from(a) *% 2i64
+    let total: i64 = doubled +% b
+    total
+}
+
+pub fn main() -> i32 {
+    io.println(mat_and_subsimd(0u64))
+    io.println(dispatch_helper(2.5f32, 0u64))
+    io.println(bitcast.[u32](query_dispatch_ir(2.0f32)))
+    io.println(dbg_tail_sum(15, 12i64))
+    0
+}
+)";
+
+    const auto srcPath = tmpDir / "lir_final_mat_dbg.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kSrc));
+
+    const auto natBin = tmpDir / "lir_final_mat_nat";
+    const auto dbgBin = tmpDir / "lir_final_mat_dbg_bin";
+    const auto cBin = tmpDir / "lir_final_mat_c11";
+
+    const ProcResult bNat = runCommandWithEnv(
+        {selfHost->native.string(), "build-native", "--no-cache", srcPath.string(), "-o", natBin.string()},
+        {{"STRIA_STD_DIR", stdDir}, {"PATH", std::string("")}});
+    ASSERT_EQ(bNat.exitCode, 0) << bNat.stderrText;
+    EXPECT_TRUE(bNat.stderrText.empty()) << bNat.stderrText;
+
+    const ProcResult bDbg = runCommandWithEnv(
+        {selfHost->native.string(), "build-native", "-g", "--no-cache", srcPath.string(), "-o", dbgBin.string()},
+        {{"STRIA_STD_DIR", stdDir}, {"PATH", std::string("")}});
+    ASSERT_EQ(bDbg.exitCode, 0) << bDbg.stderrText;
+    EXPECT_TRUE(bDbg.stderrText.empty()) << bDbg.stderrText;
+
+    const ProcResult bC = runCommandWithEnv({STRIA_BIN_PATH, "build", srcPath.string(), "-o", cBin.string()},
+                                            {{"STRIA_STD_DIR", stdDir}});
+    ASSERT_EQ(bC.exitCode, 0) << bC.stderrText;
+
+    const ProcResult rC = runCommand({cBin.string()});
+    const ProcResult rNat = runCommand({natBin.string()});
+    const ProcResult rDbg = runCommand({dbgBin.string()});
+    ASSERT_EQ(rC.exitCode, 0) << rC.stderrText;
+    ASSERT_EQ(rNat.exitCode, 0) << rNat.stderrText;
+    ASSERT_EQ(rDbg.exitCode, 0) << rDbg.stderrText;
+    EXPECT_TRUE(rC.stderrText.empty()) << rC.stderrText;
+    EXPECT_TRUE(rNat.stderrText.empty()) << rNat.stderrText;
+    EXPECT_TRUE(rDbg.stderrText.empty()) << rDbg.stderrText;
+    EXPECT_FALSE(rC.stdoutText.empty());
+    EXPECT_EQ(rNat.stdoutText, rC.stdoutText);
+    EXPECT_EQ(rDbg.stdoutText, rC.stdoutText);
+
+    // Prove matrix, sub-128-bit SIMD, and Shader.dispatch_cpu lower through LIR Mem2Reg and constant folding.
+    if (StriaTest::hasExecutableInPath("objdump")) {
+        const std::string dis = disassembleNativeBinary(natBin);
+        ASSERT_FALSE(dis.empty());
+        expectLirMem2RegConstFold(extractWindowBetweenSentinels(dis, "0x61616161", "0x62626262"), "mat_and_subsimd");
+        expectLirMem2RegConstFold(extractWindowBetweenSentinels(dis, "0x63636363", "0x64646464"), "dispatch_helper");
+    }
+
+    // Verify DWARF5 sections with llvm-dwarfdump when available.
+    if (StriaTest::hasExecutableInPath("llvm-dwarfdump")) {
+        const ProcResult dwRes = runCommand({"llvm-dwarfdump", "--verify", dbgBin.string()});
+        EXPECT_EQ(dwRes.exitCode, 0) << dwRes.stdoutText << "\n" << dwRes.stderrText;
+    }
+
+    // Verify DWARF5 -g lowering on a 256-bit f32x8 parameter (pk == 5u8 pointer ABI).
+    constexpr std::string_view kSimd256DbgSrc = R"(module lir_final_dbg256
+import std/io as io
+
+fn dbg_f32x8_param(v: f32x8, bias: f32) -> f32 {
+    let summed: f32 = vec.sum(v)
+    summed + bias
+}
+
+pub fn main() -> i32 {
+    let v8 = f32x8.new(1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32)
+    io.println(bitcast.[u32](dbg_f32x8_param(v8, 0.5f32)))
+    0
+}
+)";
+    const auto dbg256Src = tmpDir / "lir_final_dbg256.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(dbg256Src, kSimd256DbgSrc));
+    const auto dbg256Bin = tmpDir / "lir_final_dbg256_bin";
+    const auto dbg256C = tmpDir / "lir_final_dbg256_c11";
+    const ProcResult bDbg256 = runCommandWithEnv(
+        {selfHost->native.string(), "build-native", "-g", "--no-cache", dbg256Src.string(), "-o", dbg256Bin.string()},
+        {{"STRIA_STD_DIR", stdDir}, {"PATH", std::string("")}});
+    ASSERT_EQ(bDbg256.exitCode, 0) << bDbg256.stderrText;
+    EXPECT_TRUE(bDbg256.stderrText.empty()) << bDbg256.stderrText;
+    const ProcResult bDbg256C = runCommandWithEnv(
+        {selfHost->native.string(), "build", dbg256Src.string(), "-o", dbg256C.string()}, {{"STRIA_STD_DIR", stdDir}});
+    ASSERT_EQ(bDbg256C.exitCode, 0) << bDbg256C.stderrText;
+    const ProcResult rDbg256N = runCommand({dbg256Bin.string()});
+    const ProcResult rDbg256C = runCommand({dbg256C.string()});
+    ASSERT_EQ(rDbg256N.exitCode, 0) << rDbg256N.stderrText;
+    ASSERT_EQ(rDbg256C.exitCode, 0) << rDbg256C.stderrText;
+    EXPECT_EQ(rDbg256N.stdoutText, rDbg256C.stdoutText);
+    if (StriaTest::hasExecutableInPath("llvm-dwarfdump")) {
+        const ProcResult dw256 = runCommand({"llvm-dwarfdump", "--verify", dbg256Bin.string()});
+        EXPECT_EQ(dw256.exitCode, 0) << dw256.stdoutText << "\n" << dw256.stderrText;
+    }
+
+    // Verify exact byte-for-byte C++ vs self-hosted query ir JSON parity on KernelDispatchCpu.
+    const ProcResult qBoot = runCommandWithEnv(
+        {STRIA_BIN_PATH, "query", "ir", srcPath.string(), "query_dispatch_ir", "--json"}, {{"STRIA_STD_DIR", stdDir}});
+    const ProcResult qSelf =
+        runCommandWithEnv({selfHost->native.string(), "query", "ir", srcPath.string(), "query_dispatch_ir", "--json"},
+                          {{"STRIA_STD_DIR", stdDir}, {"PATH", std::string("")}});
+    ASSERT_EQ(qBoot.exitCode, 0) << qBoot.stderrText;
+    ASSERT_EQ(qSelf.exitCode, 0) << qSelf.stderrText;
+    EXPECT_EQ(qSelf.stdoutText, qBoot.stdoutText);
+    EXPECT_NE(qSelf.stdoutText.find("\"KernelDispatchCpu\""), std::string::npos);
+    EXPECT_EQ(qSelf.stdoutText.find("\"OpaqueExpr\""), std::string::npos);
+    EXPECT_EQ(qSelf.stdoutText.find("\"OpaqueStmt\""), std::string::npos);
+}
+
 #endif // defined(__linux__) && defined(__x86_64__)
 
 } // namespace NativeLirBackendDetail

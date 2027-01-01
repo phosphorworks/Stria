@@ -1798,24 +1798,29 @@ fn main() -> i32 needs Alloc, Tasks, Threads {
             return cnt;
         };
 
-        // Verify direct and indirect Scope.spawn calls (4 rt.alloc, 2 submit, 2 wait) save and restore all 3 XMM
-        // accumulators.
+        // Verify direct and indirect Scope.spawn calls preserve the live f64 accumulators across runtime calls.
         const size_t scStart = disRes.stdoutText.find("0x71717171");
         const size_t scEnd = disRes.stdoutText.find("0x72727272", scStart == std::string::npos ? 0U : scStart);
         ASSERT_NE(scStart, std::string::npos);
         ASSERT_NE(scEnd, std::string::npos);
         const std::string_view scWin(disRes.stdoutText.data() + scStart, scEnd - scStart);
-        EXPECT_GE(countOccurrences(scWin, "movdqu XMMWORD PTR [rbp-"), 24U) << scWin;
-        EXPECT_GE(countOccurrences(scWin, "movdqu xmm"), 24U) << scWin;
+        const size_t scSaves =
+            countOccurrences(scWin, "movdqu XMMWORD PTR [rbp-") + countOccurrences(scWin, "movsd  QWORD PTR [rbp-");
+        const size_t scLoads = countOccurrences(scWin, "movdqu xmm") + countOccurrences(scWin, "movsd  xmm");
+        EXPECT_GE(scSaves, 3U) << scWin;
+        EXPECT_GE(scLoads, 3U) << scWin;
 
-        // Verify Thread.spawn and JoinHandle.join (5 runtime calls) save and restore all 3 XMM accumulators.
+        // Verify Thread.spawn and JoinHandle.join preserve the live f64 accumulators across runtime calls.
         const size_t thStart = disRes.stdoutText.find("0x73737373");
         const size_t thEnd = disRes.stdoutText.find("0x74747474", thStart == std::string::npos ? 0U : thStart);
         ASSERT_NE(thStart, std::string::npos);
         ASSERT_NE(thEnd, std::string::npos);
         const std::string_view thWin(disRes.stdoutText.data() + thStart, thEnd - thStart);
-        EXPECT_GE(countOccurrences(thWin, "movdqu XMMWORD PTR [rbp-"), 15U) << thWin;
-        EXPECT_GE(countOccurrences(thWin, "movdqu xmm"), 15U) << thWin;
+        const size_t thSaves =
+            countOccurrences(thWin, "movdqu XMMWORD PTR [rbp-") + countOccurrences(thWin, "movsd  QWORD PTR [rbp-");
+        const size_t thLoads = countOccurrences(thWin, "movdqu xmm") + countOccurrences(thWin, "movsd  xmm");
+        EXPECT_GE(thSaves, 6U) << thWin;
+        EXPECT_GE(thLoads, 6U) << thWin;
     }
 }
 #endif // defined(__linux__)

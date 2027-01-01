@@ -239,6 +239,40 @@ pub const I128_BINOP: u32 = 2u32
 pub const I128_CMP: u32 = 3u32
 pub const I128_UNARY: u32 = 4u32
 
+// Sub-opcodes stored in inst_aux for LI_CONC_OP.
+pub const CONCOP_SCOPE_ENTER: u32 = 0u32
+pub const CONCOP_SCOPE_EXIT: u32 = 1u32
+pub const CONCOP_SCOPE_CANCEL: u32 = 2u32
+pub const CONCOP_SCOPE_CANCELLED: u32 = 3u32
+pub const CONCOP_TASK_JOIN: u32 = 4u32
+pub const CONCOP_JOIN_HANDLE_JOIN: u32 = 5u32
+pub const CONCOP_JOIN_HANDLE_IS_FINISHED: u32 = 6u32
+
+// Sub-opcodes stored in inst_flags for LI_CONC_CALL.
+pub const CONCCALL_SCOPE_SPAWN: u8 = 0u8
+pub const CONCCALL_THREAD_SPAWN: u8 = 1u8
+pub const CONCCALL_PAR_TABLE_EACH: u8 = 2u8
+pub const CONCCALL_PAR_FOR_INDEP: u8 = 3u8
+
+// Sub-opcodes stored in inst_aux for LI_MAT_OP.
+pub const MATOP_DIAG: u32 = 0u32
+pub const MATOP_ADD: u32 = 1u32
+pub const MATOP_SUB: u32 = 2u32
+pub const MATOP_NEG: u32 = 3u32
+pub const MATOP_MUL: u32 = 4u32
+pub const MATOP_VEC_MUL: u32 = 5u32
+pub const MATOP_VEC_LEFT_MUL: u32 = 6u32
+pub const MATOP_SCALE: u32 = 7u32
+pub const MATOP_EQ: u32 = 8u32
+pub const MATOP_NE: u32 = 9u32
+pub const MATOP_TRANSPOSE: u32 = 10u32
+pub const MATOP_DETERMINANT: u32 = 11u32
+pub const MATOP_INVERSE: u32 = 12u32
+
+// Sub-opcodes stored in inst_flags for LI_MAT_CTOR.
+pub const MATCTOR_COLS: u8 = 0u8
+pub const MATCTOR_SCALARS: u8 = 1u8
+
 // Instruction flags stored in inst_flags.
 // Low 3 bits (0x07) hold CMP_* on LI_BR_CMP and non-branch flags elsewhere.
 pub const CMP_MASK: u8 = 0x07u8
@@ -435,6 +469,36 @@ pub const LI_FFI_OP: u16 = 134u16
 pub const LI_CABI_CALL: u16 = 135u16
 pub const LI_CONST_MATERIALIZE: u16 = 136u16
 pub const LI_INT128_OP: u16 = 137u16
+pub const LI_DBG_LINE: u16 = 138u16
+pub const LI_VEC_FOR_CORE: u16 = 139u16
+pub const LI_CONC_OP: u16 = 140u16
+pub const LI_CONC_CALL: u16 = 141u16
+pub const LI_MAT_OP: u16 = 142u16
+pub const LI_MAT_CTOR: u16 = 143u16
+pub const LI_KERNEL_DISPATCH_CPU: u16 = 144u16
+
+// Metadata for LI_VEC_FOR_CORE auto-vectorized counted loops and dense Table.each loops.
+@flat
+pub struct LirVecForInfo {
+    kind: u8,
+    op: u8,
+    op2: u8,
+    elem_ty: u32,
+    elem_size: u8,
+    is_float: bool,
+    is_signed: bool,
+    scalar_on_left: bool,
+    is_signed_ind: bool,
+    is_table_each: bool,
+    dst_off: u64,
+    src1_off: u64,
+    src2_off: u64,
+    dst_col_idx: u32,
+    src1_col_idx: u32,
+    src2_col_idx: u32,
+    acc_ty: u32,
+    tbl_ty: u32,
+}
 
 pub fn simd_elem_lanes(elem_code: u32) -> u32 {
     if (elem_code == SELEM_I8) or (elem_code == SELEM_U8) { return 16u32 }
@@ -521,6 +585,15 @@ pub struct LirFunc {
     // Decoded string literal pool for LI_RODATA_ADDR with IFLAG_RODATA_STR.
     str_lit_pool: Vec[String],
 
+    // Auto-vectorized loop metadata table indexed by LI_VEC_FOR_CORE inst_imm.
+    vec_for_infos: Vec[LirVecForInfo],
+
+    // Debug variable metadata for DWARF5 emission under -g.
+    dbg_var_lids: Vec[u32],
+    dbg_var_slots: Vec[u32],
+    dbg_var_is_param: Vec[u8],
+    dbg_var_is_ptr: Vec[u8],
+
     // Computed RPO order and register allocator outputs.
     rpo_order: Vec[u32],
     used_callee_gp_mask: u32,
@@ -585,6 +658,11 @@ pub fn new_func(fn_idx: u32, ret_abi: u8) -> LirFunc needs Alloc {
         stack_alloc_aligns: Vec.[u32].new(),
         stack_alloc_offsets: Vec.[i32].new(),
         str_lit_pool: Vec.[String].new(),
+        vec_for_infos: Vec.[LirVecForInfo].new(),
+        dbg_var_lids: Vec.[u32].new(),
+        dbg_var_slots: Vec.[u32].new(),
+        dbg_var_is_param: Vec.[u8].new(),
+        dbg_var_is_ptr: Vec.[u8].new(),
         rpo_order: Vec.[u32].with_capacity(16usize),
         used_callee_gp_mask: 0u32,
         used_callee_fp_mask: 0u32,
@@ -758,7 +836,8 @@ pub fn is_terminator_op(op: u16) -> bool {
 
 pub fn uses_call_desc(op: u16) -> bool {
     (op == LI_CALL_DIRECT) or (op == LI_TAILCALL) or (op == LI_SLICE_OP) or (op == LI_SYSCALL) or (op == LI_SYS_OP) or
-        (op == LI_SIMD_CONSTRUCT) or (op == LI_CLOSURE_MAKE) or (op == LI_CALL_INDIRECT) or (op == LI_CABI_CALL)
+        (op == LI_SIMD_CONSTRUCT) or (op == LI_CLOSURE_MAKE) or (op == LI_CALL_INDIRECT) or (op == LI_CABI_CALL) or
+        (op == LI_VEC_FOR_CORE) or (op == LI_CONC_CALL) or (op == LI_MAT_CTOR) or (op == LI_KERNEL_DISPATCH_CPU)
 }
 
 pub fn append_inst(
@@ -1308,6 +1387,13 @@ pub fn op_name(op: u16) -> Str {
     if op == LI_CABI_CALL { return "cabi_call" }
     if op == LI_CONST_MATERIALIZE { return "const_materialize" }
     if op == LI_INT128_OP { return "int128_op" }
+    if op == LI_DBG_LINE { return "dbg_line" }
+    if op == LI_VEC_FOR_CORE { return "vec_for_core" }
+    if op == LI_CONC_OP { return "conc_op" }
+    if op == LI_CONC_CALL { return "conc_call" }
+    if op == LI_MAT_OP { return "mat_op" }
+    if op == LI_MAT_CTOR { return "mat_ctor" }
+    if op == LI_KERNEL_DISPATCH_CPU { return "kernel_dispatch_cpu" }
     "invalid"
 }
 
@@ -2033,6 +2119,48 @@ fn verify_regclass_inst(in f: LirFunc, ii: usize) -> bool {
         return (dst == INVALID_VREG) and (s1 != INVALID_VREG) and (s2 != INVALID_VREG) and
             (f.vreg_class[usize.from(s1)] == VCLASS_GP) and (f.vreg_class[usize.from(s2)] == VCLASS_GP)
     }
+    if op == LI_DBG_LINE {
+        return (dst == INVALID_VREG) and (s0 == INVALID_VREG) and (s1 == INVALID_VREG) and (s2 == INVALID_VREG)
+    }
+    if op == LI_VEC_FOR_CORE {
+        let cdi = usize.from(f.inst_aux[ii])
+        if (cdi >= Vec.len(f.call_callee_fi)) or (usize.from(f.call_callee_fi[cdi]) >= Vec.len(f.vec_for_infos)) {
+            return false
+        }
+        if (dst != INVALID_VREG) and (f.vreg_class[usize.from(dst)] != VCLASS_GP) {
+            return false
+        }
+        return true
+    }
+    if op == LI_CONC_OP {
+        let sub = f.inst_aux[ii]
+        if sub > CONCOP_JOIN_HANDLE_IS_FINISHED { return false }
+        if (s0 == INVALID_VREG) or (f.vreg_class[usize.from(s0)] != VCLASS_GP) { return false }
+        if (s1 != INVALID_VREG) and (f.vreg_class[usize.from(s1)] != VCLASS_GP) { return false }
+        return true
+    }
+    if (op == LI_CONC_CALL) or (op == LI_MAT_CTOR) or (op == LI_KERNEL_DISPATCH_CPU) {
+        let cdi = usize.from(f.inst_aux[ii])
+        if cdi >= Vec.len(f.call_callee_fi) { return false }
+        if (s0 != INVALID_VREG) and (f.vreg_class[usize.from(s0)] != VCLASS_GP) { return false }
+        return true
+    }
+    if op == LI_MAT_OP {
+        let sub = f.inst_aux[ii]
+        if sub > MATOP_INVERSE { return false }
+        if sub == MATOP_DIAG {
+            if (s0 != INVALID_VREG) and (f.vreg_class[usize.from(s0)] != VCLASS_XMM) { return false }
+            return (s1 != INVALID_VREG) and (f.vreg_class[usize.from(s1)] == VCLASS_GP)
+        }
+        if (s0 == INVALID_VREG) or (f.vreg_class[usize.from(s0)] != VCLASS_GP) { return false }
+        if sub == MATOP_SCALE {
+            return (s1 != INVALID_VREG) and (f.vreg_class[usize.from(s1)] == VCLASS_XMM) and
+                (s2 != INVALID_VREG) and (f.vreg_class[usize.from(s2)] == VCLASS_GP)
+        }
+        if (s1 != INVALID_VREG) and (f.vreg_class[usize.from(s1)] != VCLASS_GP) { return false }
+        if (s2 != INVALID_VREG) and (f.vreg_class[usize.from(s2)] != VCLASS_GP) { return false }
+        return true
+    }
     if op == LI_CALL_RET3 {
         let prev = f.inst_prev[ii]
         if (dst == INVALID_VREG) or (f.vreg_class[usize.from(dst)] != VCLASS_GP) { return false }
@@ -2267,6 +2395,9 @@ pub fn verify_lir(in f: LirFunc) -> bool needs Alloc {
                 let ac = usize.from(f.call_arg_count[cdi])
                 for ai in 0usize..ac {
                     let av = f.call_arg_vreg_pool[as_ + ai]
+                    if av == INVALID_VREG {
+                        return false
+                    }
                     if !verify_use_dom(f, b, ord, av, inst_ord, idom, rpo_idx) {
                         return false
                     }

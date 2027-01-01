@@ -4145,7 +4145,8 @@ QueryResult queryIr(const IrQueryOptions& opts)
                            || g.nodeOps[n] == RvsdgOp::Scope || g.nodeOps[n] == RvsdgOp::Defer
                            || g.nodeOps[n] == RvsdgOp::ErrDefer || g.nodeOps[n] == RvsdgOp::WithAlloc
                            || g.nodeOps[n] == RvsdgOp::WithScratch || g.nodeOps[n] == RvsdgOp::ArcWith
-                           || g.nodeOps[n] == RvsdgOp::WithCap) {
+                           || g.nodeOps[n] == RvsdgOp::WithCap || g.nodeOps[n] == RvsdgOp::ParScope
+                           || g.nodeOps[n] == RvsdgOp::TableEach) {
                     self(self, g.nodeAux[n]);
                 }
             }
