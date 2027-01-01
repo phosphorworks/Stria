@@ -8979,7 +8979,7 @@ TEST(NativeLirBackendTest, GuardedDropMatchInoutAndTailcallAggParity)
     const std::filesystem::path cBin = tmpDir / "guard_drop_tco_c";
     const std::filesystem::path natBin = tmpDir / "guard_drop_tco_nat";
 
-    StriaTest::writeTextFile(srcPath, R"stria(module main
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, R"stria(module main
 
 import std/core as core
 import std/io as io
@@ -9120,10 +9120,11 @@ fn main() -> i32 needs Alloc {
     io.println(String.as_str(line))
     0
 }
-)stria");
+)stria"));
 
-    const ProcResult bC = runCommandWithEnv({selfHost->native.string(), "build", srcPath.string(), "-o", cBin.string()},
-                                            {{"STRIA_STD_DIR", stdDir}});
+    const ProcResult bC =
+        runCommandWithEnv({selfHost->native.string(), "build", "--backend=c", srcPath.string(), "-o", cBin.string()},
+                          {{"STRIA_STD_DIR", stdDir}});
     ASSERT_EQ(bC.exitCode, 0) << bC.stderrText;
     const ProcResult bNat = runCommandWithEnv(
         {selfHost->native.string(), "build-native", "--no-cache", srcPath.string(), "-o", natBin.string()},
@@ -9793,6 +9794,271 @@ pub fn main() -> i32 needs Alloc {
     const ProcResult rOom = runCommand({oomNat.string()});
     EXPECT_NE(rOom.exitCode, 0);
     EXPECT_NE(rOom.stderrText.find("allocation failed"), std::string::npos) << rOom.stderrText;
+}
+
+TEST(NativeLirBackendTest, LirDeepNestedCyclicAndLargeAggTypeGraphParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const std::string stdDir = selfHost->stdDir.string();
+
+    const auto tmpDir = StriaTest::makeUniqueTempDir("stria_lir_deep_cyclic_agg_");
+    ASSERT_FALSE(tmpDir.empty());
+    const StriaTest::TempDirGuard guard(tmpDir);
+    const std::filesystem::path srcPath = tmpDir / "deep_cyclic_agg.stria";
+    const std::filesystem::path bootCBin = tmpDir / "deep_cyclic_agg_boot_c";
+    const std::filesystem::path cBin = tmpDir / "deep_cyclic_agg_c";
+    const std::filesystem::path natBin = tmpDir / "deep_cyclic_agg_nat";
+    const std::filesystem::path dbgBin = tmpDir / "deep_cyclic_agg_dbg";
+
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, R"stria(module main
+
+import std/core as core
+import std/io as io
+import std/mem as mem
+
+struct CountingAlloc {
+    inner: mem.FixedBufferAllocator,
+    alloc_calls: usize,
+    free_calls: usize,
+    cur_live: usize,
+}
+
+impl CountingAlloc {
+    pub fn new(byte_cap: usize) -> CountingAlloc needs Alloc {
+        CountingAlloc.{
+            inner: mem.FixedBufferAllocator.new(byte_cap),
+            alloc_calls: 0usize,
+            free_calls: 0usize,
+            cur_live: 0usize,
+        }
+    }
+}
+
+impl mem.Allocator for CountingAlloc {
+    pub fn alloc(inout self: Self, size: usize, align: usize) -> mem.AllocBlock fails mem.AllocError {
+        self.alloc_calls = self.alloc_calls + 1usize
+        self.cur_live = self.cur_live + 1usize
+        mem.FixedBufferAllocator.alloc(inout self.inner, size, align)?
+    }
+
+    pub fn realloc(
+        inout self: Self,
+        block: mem.AllocBlock,
+        new_size: usize,
+        new_align: usize,
+    ) -> mem.AllocBlock fails mem.AllocError {
+        mem.FixedBufferAllocator.realloc(inout self.inner, block, new_size, new_align)?
+    }
+
+    pub fn free(inout self: Self, block: mem.AllocBlock) fails mem.AllocError {
+        self.free_calls = self.free_calls + 1usize
+        self.cur_live = self.cur_live - 1usize
+        mem.FixedBufferAllocator.free(inout self.inner, block)?
+    }
+
+    pub fn read_bytes(in self: Self, block: mem.AllocBlock, offset: usize, inout dst: view mut [u8]) fails mem.AllocError {
+        mem.FixedBufferAllocator.read_bytes(in self.inner, block, offset, inout dst)?
+    }
+
+    pub fn write_bytes(inout self: Self, block: mem.AllocBlock, offset: usize, src: view [u8]) fails mem.AllocError {
+        mem.FixedBufferAllocator.write_bytes(inout self.inner, block, offset, src)?
+    }
+}
+
+// Type graph with nesting depth 20 across structs, arrays, Vecs, Options, and tuples.
+struct D01 { leaf: u32 }
+struct D02 { arr: [D01; 2] }
+struct D04 { pair: (D02, u32) }
+struct D06 { opt: Option[D04] }
+struct D08 { items: Vec[D06] }
+struct D10 { label: String, inner: D08 }
+struct D11 { elems: [D10; 1] }
+struct D13 { group: Vec[D11] }
+struct D15 { holder: D13, tick: u32 }
+struct D16 { world: D15 }
+struct D17 { session: D16, paused: bool }
+
+enum ProcState {
+    Menu,
+    Sleep,
+    Starve,
+    Active,
+}
+
+struct DeepManager {
+    game: Option[D17],
+    state: ProcState,
+}
+
+impl DeepManager {
+    pub fn wake_from_sleep(inout self: Self) {
+        match self.state {
+            .Sleep | .Starve => {
+                match core.replace(inout self.game, Option.[D17].None) {
+                    .Some(g_val) => {
+                        var g = move g_val
+                        g.session.world.tick = g.session.world.tick + 10u32
+                        self.state = ProcState.Active
+                        self.game = Option.[D17].Some(move g)
+                    }
+                    .None => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// Cyclic value graph via Vec[Self].
+struct TreeNode {
+    val: i64,
+    children: Vec[TreeNode],
+}
+
+fn sum_tree(in node: TreeNode) -> i64 {
+    var acc = node.val
+    let n = Vec.len(node.children)
+    for i in 0usize..n {
+        acc = acc + sum_tree(in node.children[i])
+    }
+    acc
+}
+
+// Aggregate larger than 128 KiB (160,008 bytes).
+struct LargeBuf {
+    words: [u64; 20000],
+    tag: u64,
+}
+
+fn touch_large_buf(inout b: LargeBuf, seed: u64) -> u64 {
+    b.words[0usize] = seed + 1u64
+    b.words[19999usize] = seed + 2u64
+    b.tag = seed + 3u64
+    b.words[0usize] + b.words[19999usize] + b.tag
+}
+
+fn main() -> i32 needs Alloc {
+    var ca = CountingAlloc.new(131072usize)
+    var mgr_tick: u32 = 0u32
+    var tree_sum: i64 = 0i64
+    with Alloc = ca {
+        var d08_items = Vec.[D06].new()
+        Vec.push(inout d08_items, D06.{ opt: Option.[D04].Some(D04.{ pair: (D02.{ arr: [D01.{ leaf: 5u32 }, D01.{ leaf: 7u32 }] }, 3u32) }) })
+        var d13_group = Vec.[D11].new()
+        Vec.push(inout d13_group, D11.{ elems: [D10.{ label: String.from_str("rw"), inner: D08.{ items: move d08_items } }] })
+        var mgr = DeepManager.{
+            game: Option.[D17].Some(D17.{
+                session: D16.{ world: D15.{ holder: D13.{ group: move d13_group }, tick: 32u32 } },
+                paused: false,
+            }),
+            state: ProcState.Sleep,
+        }
+        DeepManager.wake_from_sleep(inout mgr)
+        match core.replace(inout mgr.game, Option.[D17].None) {
+            .Some(g) => { mgr_tick = g.session.world.tick }
+            .None => {}
+        }
+
+        var c0 = Vec.[TreeNode].new()
+        Vec.push(inout c0, TreeNode.{ val: 11i64, children: Vec.[TreeNode].new() })
+        Vec.push(inout c0, TreeNode.{ val: 19i64, children: Vec.[TreeNode].new() })
+        var root = TreeNode.{ val: 7i64, children: move c0 }
+        tree_sum = sum_tree(in root)
+    }
+    assert(ca.alloc_calls > 0usize)
+    assert(ca.cur_live == 0usize)
+
+    var big = LargeBuf.{ ..zeroed }
+    let big_sum = touch_large_buf(inout big, 100u64)
+
+    let out = String.fmt("ok {} {} {}", mgr_tick, tree_sum, big_sum)
+    io.println(String.as_str(out))
+    0
+}
+)stria"));
+
+    const ProcResult bBootC =
+        runCommandWithEnv({STRIA_BIN_PATH, "build", "--backend=c", srcPath.string(), "-o", bootCBin.string()},
+                          {{"STRIA_STD_DIR", stdDir}});
+    ASSERT_EQ(bBootC.exitCode, 0) << bBootC.stderrText;
+    const ProcResult bC =
+        runCommandWithEnv({selfHost->native.string(), "build", "--backend=c", srcPath.string(), "-o", cBin.string()},
+                          {{"STRIA_STD_DIR", stdDir}});
+    ASSERT_EQ(bC.exitCode, 0) << bC.stderrText;
+    const ProcResult bNat = runCommandWithEnv(
+        {selfHost->native.string(), "build-native", "--no-cache", srcPath.string(), "-o", natBin.string()},
+        {{"STRIA_STD_DIR", stdDir}, {"PATH", std::string("")}});
+    ASSERT_EQ(bNat.exitCode, 0) << bNat.stderrText;
+    EXPECT_TRUE(bNat.stderrText.empty()) << bNat.stderrText;
+
+    const ProcResult bDbg = runCommandWithEnv(
+        {selfHost->native.string(), "build-native", "--no-cache", "-g", srcPath.string(), "-o", dbgBin.string()},
+        {{"STRIA_STD_DIR", stdDir}, {"PATH", std::string("")}});
+    ASSERT_EQ(bDbg.exitCode, 0) << bDbg.stderrText;
+    EXPECT_TRUE(bDbg.stderrText.empty()) << bDbg.stderrText;
+
+    const ProcResult rBootC = runCommand({bootCBin.string()});
+    const ProcResult rC = runCommand({cBin.string()});
+    const ProcResult rNat = runCommand({natBin.string()});
+    const ProcResult rDbg = runCommand({dbgBin.string()});
+    ASSERT_EQ(rBootC.exitCode, 0) << rBootC.stderrText;
+    ASSERT_EQ(rC.exitCode, 0) << rC.stderrText;
+    ASSERT_EQ(rNat.exitCode, 0) << rNat.stderrText;
+    ASSERT_EQ(rDbg.exitCode, 0) << rDbg.stderrText;
+    EXPECT_TRUE(rBootC.stderrText.empty()) << rBootC.stderrText;
+    EXPECT_TRUE(rC.stderrText.empty()) << rC.stderrText;
+    EXPECT_TRUE(rNat.stderrText.empty()) << rNat.stderrText;
+    EXPECT_TRUE(rDbg.stderrText.empty()) << rDbg.stderrText;
+    EXPECT_EQ(rBootC.stdoutText, rC.stdoutText);
+    EXPECT_EQ(rNat.stdoutText, rC.stdoutText);
+    EXPECT_EQ(rDbg.stdoutText, rC.stdoutText);
+    EXPECT_EQ(rNat.stdoutText, "ok 42 37 306\n");
+
+    if (StriaTest::hasExecutableInPath("llvm-dwarfdump")) {
+        const ProcResult dwRes = runCommand({"llvm-dwarfdump", "--verify", dbgBin.string()});
+        EXPECT_EQ(dwRes.exitCode, 0) << dwRes.stdoutText << "\n" << dwRes.stderrText;
+    }
+
+    // Verify unsupported layouts nested past depth 16 still fail closed cleanly.
+    const std::filesystem::path badPackedSrc = tmpDir / "deep_packed_reject.stria";
+    const std::filesystem::path badPackedBin = tmpDir / "deep_packed_reject_bin";
+    ASSERT_TRUE(StriaTest::writeTextFile(badPackedSrc, R"stria(module main
+
+@packed
+struct BadLeaf { a: u8, b: u32 }
+struct N01 { x: BadLeaf }
+struct N02 { x: N01 }
+struct N03 { x: N02 }
+struct N04 { x: N03 }
+struct N05 { x: N04 }
+struct N06 { x: N05 }
+struct N07 { x: N06 }
+struct N08 { x: N07 }
+struct N09 { x: N08 }
+struct N10 { x: N09 }
+struct N11 { x: N10 }
+struct N12 { x: N11 }
+struct N13 { x: N12 }
+struct N14 { x: N13 }
+struct N15 { x: N14 }
+struct N16 { x: N15 }
+struct N17 { x: N16 }
+struct N18 { x: N17 }
+
+fn touch(inout w: N18) -> u8 { w.x.x.x.x.x.x.x.x.x.x.x.x.x.x.x.x.x.x.a }
+
+fn main() -> i32 {
+    var w = N18.{ ..zeroed }
+    i32.from(touch(inout w))
+}
+)stria"));
+    const ProcResult bBad = runCommandWithEnv(
+        {selfHost->native.string(), "build-native", "--no-cache", badPackedSrc.string(), "-o", badPackedBin.string()},
+        {{"STRIA_STD_DIR", stdDir}, {"PATH", std::string("")}});
+    EXPECT_NE(bBad.exitCode, 0);
+    EXPECT_NE(bBad.stderrText.find("E_EMIT_NATIVE"), std::string::npos) << bBad.stderrText;
 }
 
 #endif // defined(__linux__) && defined(__x86_64__)

@@ -1391,19 +1391,21 @@ pub fn byptr_temp_root(in pool: ast.AstPool, in sr: sema.SemaResult, id: u32) ->
     ast.INVALID_NODE
 }
 
-fn check_native_type_depth(
+fn native_type_visited_has(in visited: Vec[u32], ty: u32) -> bool {
+    for i in 0usize..Vec.len(visited) {
+        if visited[i] == ty { return true }
+    }
+    false
+}
+
+fn check_native_type_visited(
     inout em: NativeEmitter,
     in tpool: types.TypePool,
     ty: u32,
     sp: source.Span,
-    depth: u32,
-    inout hit_depth_cap: bool,
+    inout visited: Vec[u32],
     inout diags: diag.DiagBag,
 ) -> bool needs Alloc {
-    if depth >= 16u32 {
-        hit_depth_cap = true
-        return true
-    }
     let u = unwrap_distinct(tpool, ty)
     let ui = usize.from(u)
     if (ui < Vec.len(em.native_type_ok)) and (em.native_type_ok[ui] != 0u8) {
@@ -1414,7 +1416,10 @@ fn check_native_type_depth(
         fail_native(inout em, sp, "native backend does not support bit-width unsigned integers", inout diags)
         return false
     }
-    var sub_hit_cap = false
+    if native_type_visited_has(visited, u) {
+        return true
+    }
+    Vec.push(inout visited, u)
     if k == types.TK_STRUCT {
         let sp_idx = usize.from(types.payload_of(tpool, u))
         if tpool.structs[sp_idx].layout_kind == types.LAYOUT_PACKED {
@@ -1431,41 +1436,41 @@ fn check_native_type_depth(
         }
         let nfields = Vec.len(tpool.structs[sp_idx].fields)
         for fi in 0usize..nfields {
-            if !check_native_type_depth(inout em, tpool, tpool.structs[sp_idx].fields[fi].ty, sp, depth + 1u32, inout sub_hit_cap, inout diags) {
+            if !check_native_type_visited(inout em, tpool, tpool.structs[sp_idx].fields[fi].ty, sp, inout visited, inout diags) {
                 return false
             }
         }
     } else if k == types.TK_ARRAY {
         let et = tpool.arrays[usize.from(types.payload_of(tpool, u))].elem
-        if !check_native_type_depth(inout em, tpool, et, sp, depth + 1u32, inout sub_hit_cap, inout diags) {
+        if !check_native_type_visited(inout em, tpool, et, sp, inout visited, inout diags) {
             return false
         }
     } else if k == types.TK_TUPLE {
         let tp = usize.from(types.payload_of(tpool, u))
         let n = Vec.len(tpool.tuples[tp].elems)
         for i in 0usize..n {
-            if !check_native_type_depth(inout em, tpool, tpool.tuples[tp].elems[i], sp, depth + 1u32, inout sub_hit_cap, inout diags) {
+            if !check_native_type_visited(inout em, tpool, tpool.tuples[tp].elems[i], sp, inout visited, inout diags) {
                 return false
             }
         }
     } else if k == types.TK_OPTION {
         let inner = tpool.options[usize.from(types.payload_of(tpool, u))]
-        if !check_native_type_depth(inout em, tpool, inner, sp, depth + 1u32, inout sub_hit_cap, inout diags) {
+        if !check_native_type_visited(inout em, tpool, inner, sp, inout visited, inout diags) {
             return false
         }
     } else if k == types.TK_VIEW_SLICE {
         let et = tpool.view_slices[usize.from(types.payload_of(tpool, u))].elem
-        if !check_native_type_depth(inout em, tpool, et, sp, depth + 1u32, inout sub_hit_cap, inout diags) {
+        if !check_native_type_visited(inout em, tpool, et, sp, inout visited, inout diags) {
             return false
         }
     } else if k == types.TK_VEC {
         let et = tpool.vecs[usize.from(types.payload_of(tpool, u))]
-        if !check_native_type_depth(inout em, tpool, et, sp, depth + 1u32, inout sub_hit_cap, inout diags) {
+        if !check_native_type_visited(inout em, tpool, et, sp, inout visited, inout diags) {
             return false
         }
     } else if k == types.TK_TEMP_VEC {
         let et = tpool.temp_vecs[usize.from(types.payload_of(tpool, u))]
-        if !check_native_type_depth(inout em, tpool, et, sp, depth + 1u32, inout sub_hit_cap, inout diags) {
+        if !check_native_type_visited(inout em, tpool, et, sp, inout visited, inout diags) {
             return false
         }
     } else if k == types.TK_ENUM {
@@ -1474,29 +1479,52 @@ fn check_native_type_depth(
         for vi in 0usize..vn {
             let pn = Vec.len(tpool.enums[ep].variants[vi].payloads)
             for pi in 0usize..pn {
-                if !check_native_type_depth(inout em, tpool, tpool.enums[ep].variants[vi].payloads[pi], sp, depth + 1u32, inout sub_hit_cap, inout diags) {
+                if !check_native_type_visited(inout em, tpool, tpool.enums[ep].variants[vi].payloads[pi], sp, inout visited, inout diags) {
                     return false
                 }
+            }
+        }
+    } else if k == types.TK_ERROR_UNION {
+        let eup = usize.from(types.payload_of(tpool, u))
+        let vn = Vec.len(tpool.error_unions[eup].variants)
+        for vi in 0usize..vn {
+            if !check_native_type_visited(inout em, tpool, tpool.error_unions[eup].variants[vi], sp, inout visited, inout diags) {
+                return false
             }
         }
     } else if k == types.TK_TABLE {
         let tp = usize.from(types.payload_of(tpool, u))
         let cn = Vec.len(tpool.tables[tp].cols)
         for ci in 0usize..cn {
-            if !check_native_type_depth(inout em, tpool, tpool.tables[tp].cols[ci].ty, sp, depth + 1u32, inout sub_hit_cap, inout diags) {
+            if !check_native_type_visited(inout em, tpool, tpool.tables[tp].cols[ci].ty, sp, inout visited, inout diags) {
                 return false
             }
         }
     } else if k == types.TK_TABLE_ROW {
         let tbl_ty = tpool.table_row_targets[usize.from(types.payload_of(tpool, u))]
-        if !check_native_type_depth(inout em, tpool, tbl_ty, sp, depth + 1u32, inout sub_hit_cap, inout diags) {
+        if !check_native_type_visited(inout em, tpool, tbl_ty, sp, inout visited, inout diags) {
             return false
         }
-    }
-    if sub_hit_cap {
-        hit_depth_cap = true
-    } else if ui < Vec.len(em.native_type_ok) {
-        em.native_type_ok[ui] = 1u8
+    } else if k == types.TK_ATOMIC {
+        let ety = tpool.atomics[usize.from(types.payload_of(tpool, u))]
+        if !check_native_type_visited(inout em, tpool, ety, sp, inout visited, inout diags) {
+            return false
+        }
+    } else if k == types.TK_ARC_BOX {
+        let inner = tpool.arc_boxes[usize.from(types.payload_of(tpool, u))]
+        if !check_native_type_visited(inout em, tpool, inner, sp, inout visited, inout diags) {
+            return false
+        }
+    } else if k == types.TK_WEAK_BOX {
+        let inner = tpool.weak_boxes[usize.from(types.payload_of(tpool, u))]
+        if !check_native_type_visited(inout em, tpool, inner, sp, inout visited, inout diags) {
+            return false
+        }
+    } else if k == types.TK_WEAK_LOCK {
+        let inner = tpool.weak_locks[usize.from(types.payload_of(tpool, u))]
+        if !check_native_type_visited(inout em, tpool, inner, sp, inout visited, inout diags) {
+            return false
+        }
     }
     true
 }
@@ -1512,10 +1540,18 @@ pub fn check_native_type(
     if (ti < Vec.len(em.native_type_ok)) and (em.native_type_ok[ti] != 0u8) {
         return true
     }
-    var hit_depth_cap = false
-    let ok = check_native_type_depth(inout em, tpool, ty, sp, 0u32, inout hit_depth_cap, inout diags)
-    if ok and (!hit_depth_cap) and (ti < Vec.len(em.native_type_ok)) {
-        em.native_type_ok[ti] = 1u8
+    var visited = Vec.[u32].new()
+    let ok = check_native_type_visited(inout em, tpool, ty, sp, inout visited, inout diags)
+    if ok {
+        for i in 0usize..Vec.len(visited) {
+            let vi = usize.from(visited[i])
+            if vi < Vec.len(em.native_type_ok) {
+                em.native_type_ok[vi] = 1u8
+            }
+        }
+        if ti < Vec.len(em.native_type_ok) {
+            em.native_type_ok[ti] = 1u8
+        }
     }
     ok
 }
