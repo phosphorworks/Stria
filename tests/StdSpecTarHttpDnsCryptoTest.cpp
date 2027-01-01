@@ -23,7 +23,7 @@ std::string stdDirStr()
 
 constexpr const char* kSpecModules[] = {
     "crypto/sha3.stria", "crypto/blake2.stria", "crypto/hmac.stria", "crypto/hkdf.stria",
-    "hash/crc32.stria",  "archive/tar.stria",   "http.stria",        "dns.stria",
+    "hash/crc32.stria",  "archive/tar.stria",   "http.stria",        "net/dns.stria",
 };
 
 constexpr const char* kAllSixTargetTriples[] = {
@@ -39,11 +39,11 @@ import std/crypto/hkdf as hkdf
 import std/crypto/hmac as hmac
 import std/crypto/sha3 as sha3
 import std/crypto/sha512 as sha512
-import std/dns as dns
 import std/hash/crc32 as crc32
 import std/http as http
 import std/io/stream as stream
 import std/mem as mem
+import std/net/dns as dns
 import std/time/civil as civil
 
 @flat
@@ -1412,8 +1412,8 @@ fn main() needs Alloc {
 constexpr std::string_view kLinuxDnsTcpFallbackProgram = R"stria(
 module main
 
-import std/dns as dns
 import std/net/addr as addr
+import std/net/dns as dns
 import std/net/tcp as tcp
 import std/net/udp as udp
 import std/os/linux as linux
