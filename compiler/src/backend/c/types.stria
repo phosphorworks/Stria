@@ -626,6 +626,55 @@ fn emit_simd_helpers(inout em: emit_c_model.Emitter, in tp: types.TypePool, in s
     String.push_str(inout em.out, "\n")
 }
 
+fn can_emit_value_eq(in tp: types.TypePool, tid: u32, depth: u32) -> bool {
+    if depth >= 32u32 { return false }
+    let k = types.kind_of(tp, tid)
+    if (k == types.TK_UNIT) or (k == types.TK_ERROR) or (k == types.TK_NEVER) or (k == types.TK_BOOL) or
+        types.is_numeric(tp, tid) or types.is_bit_uint(tp, tid) or types.is_endian_int(tp, tid) or
+        (k == types.TK_SIMD_VEC) or types.is_matrix(tp, tid) or (k == types.TK_ID) or (k == types.TK_CPTR) or
+        (k == types.TK_CFN) or (k == types.TK_CSTR) or (tid == types.TY_STR) or (tid == types.TY_STRING) or
+        (tid == types.TY_TEMP_STR) {
+        return true
+    }
+    let p = usize.from(types.payload_of(tp, tid))
+    if k == types.TK_DISTINCT {
+        return can_emit_value_eq(tp, tp.distincts[p].underlying, depth + 1u32)
+    }
+    if k == types.TK_OPTION {
+        return can_emit_value_eq(tp, tp.options[p], depth + 1u32)
+    }
+    if k == types.TK_ENUM {
+        if tp.enums[p].is_open_extern_c { return true }
+        for vi in 0usize..Vec.len(tp.enums[p].variants) {
+            for pi in 0usize..Vec.len(tp.enums[p].variants[vi].payloads) {
+                if !can_emit_value_eq(tp, tp.enums[p].variants[vi].payloads[pi], depth + 1u32) {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+    if k == types.TK_ARRAY {
+        return can_emit_value_eq(tp, tp.arrays[p].elem, depth + 1u32)
+    }
+    if k == types.TK_TUPLE {
+        for i in 0usize..Vec.len(tp.tuples[p].elems) {
+            if !can_emit_value_eq(tp, tp.tuples[p].elems[i], depth + 1u32) { return false }
+        }
+        return true
+    }
+    if k == types.TK_STRUCT {
+        if tp.structs[p].is_union or tp.structs[p].is_extern_c or tp.structs[p].is_opaque {
+            return false
+        }
+        for i in 0usize..Vec.len(tp.structs[p].fields) {
+            if !can_emit_value_eq(tp, tp.structs[p].fields[i].ty, depth + 1u32) { return false }
+        }
+        return true
+    }
+    false
+}
+
 fn emit_value_eq_check(
     inout out: String,
     in tp: types.TypePool,
@@ -638,6 +687,21 @@ fn emit_value_eq_check(
 ) needs Alloc {
     let k = types.kind_of(tp, tid)
     if (k == types.TK_UNIT) or (k == types.TK_ERROR) or (k == types.TK_NEVER) { return }
+    if tid == types.TY_STR {
+        emit_c_model.push_indent(inout out, ind)
+        emit_c_model.push_owned(inout out, String.fmt("if (!stria_str_eq({}, {})) return false;\n", a_expr, b_expr))
+        return
+    }
+    if tid == types.TY_STRING {
+        emit_c_model.push_indent(inout out, ind)
+        emit_c_model.push_owned(inout out, String.fmt("if (!stria_string_eq({}, {})) return false;\n", a_expr, b_expr))
+        return
+    }
+    if tid == types.TY_TEMP_STR {
+        emit_c_model.push_indent(inout out, ind)
+        emit_c_model.push_owned(inout out, String.fmt("if (!stria_temp_str_eq({}, {})) return false;\n", a_expr, b_expr))
+        return
+    }
     let p = usize.from(types.payload_of(tp, tid))
     if k == types.TK_DISTINCT {
         let na = String.fmt("({}).v", a_expr)
@@ -1212,6 +1276,11 @@ fn emit_type_def_recursive(
         let ct = emit_c_model.c_type(tp, strings, tid)
         let ic = emit_c_model.c_type(tp, strings, inner)
         emit_c_model.push_owned(inout em.out, String.fmt("struct {} {{\n    bool has_value;\n    {} value;\n}};\n\n", String.as_str(ct), String.as_str(ic)))
+        if can_emit_value_eq(tp, inner, 0u32) {
+            emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline bool {}_eq({} a, {} b) {{\n    (void)a; (void)b;\n    if (a.has_value != b.has_value) return false;\n    if (a.has_value) {{\n", String.as_str(ct), String.as_str(ct), String.as_str(ct)))
+            emit_value_eq_check(inout em.out, tp, strings, "a.value", "b.value", inner, 2u32, 0u32)
+            String.push_str(inout em.out, "    }\n    return true;\n}\n\n")
+        }
         return
     }
     if k == types.TK_ARRAY {
