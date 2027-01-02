@@ -3,12 +3,16 @@
 
 #include "Ast.h"
 #include "Diag.h"
+#include "Formatter.h"
 #include "Lexer.h"
 #include "Parser.h"
 #include "Source.h"
+#include "TestHelpers.h"
 
 #include <gtest/gtest.h>
 
+#include <cstdint>
+#include <filesystem>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -607,6 +611,196 @@ TEST(ParserTest, MultiFileReserveScratchReuseAndSubtreeClone)
     ASSERT_NE(cloned, kInvalidNode);
     ASSERT_NE(cloned, roots.back());
     EXPECT_EQ(dumpAst(ast, cloned, strings), beforeDump);
+}
+
+TEST(ParserTest, ParsesFnTypeNeedsClausesInCommaSeparatedListsAndFmtRoundTrip)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const std::string parseCode = R"stria(module fn_needs_param
+
+pub view struct Hooks {
+    cb: fn() needs Alloc,
+    count: usize,
+}
+
+pub struct OwnHooks {
+    cb: own fn() needs Alloc,
+    count: usize,
+}
+
+pub struct TrailingHook {
+    cb: fn() needs Alloc, Clock,
+}
+
+pub fn run_tail(
+    body: fn(inout slab.DeclSlab, in tokens.ThemeTokens) needs Alloc,
+) -> i32 {
+    0
+}
+
+pub fn run_mid(
+    body: fn(in i32) needs Alloc,
+    other: i32,
+) -> i32 {
+    other
+}
+
+pub fn run_multi_and_mods(
+    body: fn() needs Alloc, Clock,
+    other: i32,
+    inout out_val: i32,
+    in in_val: i32,
+    move moved_val: String,
+) -> i32 {
+    other + out_val + in_val
+}
+
+pub fn run_qualified_and_rest(
+    body: fn() needs Alloc, pkg.Cap, ..,
+    other: i32,
+) -> i32 {
+    other
+}
+
+pub fn run_rest_trailing(
+    body: fn() needs ..,
+) -> i32 {
+    0
+}
+
+pub type OptCb = Option[fn() needs Alloc,]
+pub type PairCb = Pair[fn() needs Alloc, Vec[u8]]
+pub type SliceCb = Pair[fn() needs Alloc, view [u8]]
+)stria";
+
+    const auto res = parseSource(parseCode);
+    ASSERT_FALSE(res.diags.hasErrors()) << res.diags.renderHuman(res.sources);
+
+    uint32_t typeFnCount = 0;
+    uint32_t needsCount = 0;
+    for (NodeId id = 1; id <= res.ast.nodeCount(); ++id) {
+        if (res.ast.kinds[id] == NodeKind::TypeFn) {
+            ++typeFnCount;
+        } else if (res.ast.kinds[id] == NodeKind::NeedsItem) {
+            ++needsCount;
+        }
+    }
+    EXPECT_EQ(typeFnCount, 11U);
+    EXPECT_EQ(needsCount, 15U);
+
+    // Invalid trailing commas outside comma-separated type lists must remain errors.
+    const char* badCases[] = {
+        "module bad\nfn f() needs Alloc, {}\n",
+        "module bad\nfn f() { let cb: fn() needs Alloc, = g }\n",
+        "module bad\nfn f(cb: fn() needs Alloc, ,) {}\n",
+    };
+    for (const char* bad : badCases) {
+        SCOPED_TRACE(bad);
+        const auto badRes = parseSource(bad);
+        EXPECT_TRUE(badRes.diags.hasErrors());
+    }
+
+    // Verify full typecheck and fmt round-trip across bootstrap and self-hosted compilers.
+    const std::string checkSrc = R"stria(module fn_needs_roundtrip
+
+pub struct DeclSlab {
+    count: usize,
+}
+
+pub struct ThemeTokens {
+    accent: u32,
+}
+
+pub view struct Hooks {
+    cb: fn() needs Alloc,
+    count: usize,
+}
+
+pub fn run_tail(
+    inout s: DeclSlab,
+    in t: ThemeTokens,
+    body: fn(inout DeclSlab, in ThemeTokens) needs Alloc,
+) -> i32 needs Alloc {
+    body(inout s, in t)
+    i32.trunc(s.count)
+}
+
+pub fn run_mid(
+    body: fn(i32) -> i32 needs Alloc, Clock,
+    other: i32,
+    inout extra: i32,
+) -> i32 needs Alloc, Clock {
+    extra = extra + 1
+    body(other) + extra
+}
+
+pub fn run_inout_next(
+    body: fn() needs Alloc,
+    inout extra: i32,
+) -> i32 needs Alloc {
+    body()
+    extra = extra + 1
+    extra
+}
+
+pub fn run_opt(
+    opt_cb: Option[fn() needs Alloc,],
+) -> i32 {
+    match opt_cb {
+        .Some(_) => 1,
+        .None => 0,
+    }
+}
+
+pub fn main() -> i32 needs Alloc, Clock {
+    var s = DeclSlab.{ count: 0usize }
+    let t = ThemeTokens.{ accent: 7u32 }
+    let a = run_tail(inout s, in t, |inout sl, in th| needs Alloc {
+        var v = Vec.[u32].new()
+        Vec.push(inout v, th.accent)
+        sl.count = Vec.len(v)
+    })
+    var ex = 2
+    let b = run_mid(|x| -> i32 needs Alloc, Clock {
+        var v = Vec.[i32].new()
+        Vec.push(inout v, x)
+        v[0]
+    }, 3, inout ex)
+    let c = run_opt(Option.[fn() needs Alloc].None)
+    a + b + c
+}
+)stria";
+
+    std::string formatted;
+    std::string fmtErr;
+    ASSERT_TRUE(Stria::formatStriaSource(checkSrc, formatted, fmtErr)) << fmtErr;
+    std::string formattedAgain;
+    ASSERT_TRUE(Stria::formatStriaSource(formatted, formattedAgain, fmtErr)) << fmtErr;
+    EXPECT_EQ(formattedAgain, formatted);
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_fn_needs_fmt");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    auto verifyBin = [&](const std::string& bin, const std::string& tag) {
+        const auto filePath = guard.path() / (tag + ".stria");
+        ASSERT_TRUE(StriaTest::writeTextFile(filePath, checkSrc));
+        const auto fmtRes = StriaTest::runCommand({bin, "fmt", filePath.string()});
+        ASSERT_EQ(fmtRes.exitCode, 0) << tag << " fmt:\n" << fmtRes.stderrText;
+        const auto checkRes = StriaTest::runCommand({bin, "check", filePath.string()});
+        ASSERT_EQ(checkRes.exitCode, 0) << tag << " check:\n" << checkRes.stderrText;
+        const auto fmtCheckRes = StriaTest::runCommand({bin, "fmt", "--check", filePath.string()});
+        ASSERT_EQ(fmtCheckRes.exitCode, 0) << tag << " fmt --check:\n" << fmtCheckRes.stderrText;
+    };
+
+    ASSERT_NO_FATAL_FAILURE(verifyBin(STRIA_BIN_PATH, "bootstrap"));
+
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
+    ASSERT_NO_FATAL_FAILURE(verifyBin(selfHost->native.string(), "selfhost"));
+#endif
 }
 
 } // namespace ParserTestDetail
