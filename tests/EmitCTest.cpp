@@ -2808,4 +2808,277 @@ fn main() -> i32 needs Alloc {
 #endif
 }
 
+TEST(EmitCTest, HardwareSimdBitmaskAndReductionsParity)
+{
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty());
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_c11_simd_bitmask");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto srcPath = guard.path() / "simd_bitmask.stria";
+    const auto noSimdPath = guard.path() / "no_simd.stria";
+    const auto stdDir = (std::filesystem::path(STRIA_SOURCE_DIR) / "std").string();
+
+    ASSERT_TRUE(StriaTest::writeTextFile(noSimdPath, R"stria(module no_simd
+fn main() -> i32 {
+    0
+}
+)stria"));
+
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, R"stria(module simd_bitmask
+import std/io as io
+
+pub fn bm_u8x16(v: u8x16) -> u32 { vec.bitmask(v) }
+pub fn bm_i8x16(v: i8x16) -> u32 { vec.bitmask(v) }
+pub fn bm_u8x32(v: vec[u8, 32]) -> u32 { vec.bitmask(v) }
+pub fn bm_i8x32(v: vec[i8, 32]) -> u32 { vec.bitmask(v) }
+pub fn bm_u16x8(v: u16x8) -> u32 { vec.bitmask(v) }
+pub fn bm_i16x8(v: i16x8) -> u32 { vec.bitmask(v) }
+pub fn bm_u16x16(v: vec[u16, 16]) -> u32 { vec.bitmask(v) }
+pub fn bm_i16x16(v: vec[i16, 16]) -> u32 { vec.bitmask(v) }
+pub fn bm_u32x4(v: u32x4) -> u32 { vec.bitmask(v) }
+pub fn bm_i32x4(v: i32x4) -> u32 { vec.bitmask(v) }
+pub fn bm_u32x8(v: vec[u32, 8]) -> u32 { vec.bitmask(v) }
+pub fn bm_i32x8(v: vec[i32, 8]) -> u32 { vec.bitmask(v) }
+pub fn bm_u64x2(v: vec[u64, 2]) -> u32 { vec.bitmask(v) }
+pub fn bm_i64x2(v: vec[i64, 2]) -> u32 { vec.bitmask(v) }
+pub fn bm_u64x4(v: vec[u64, 4]) -> u32 { vec.bitmask(v) }
+pub fn bm_i64x4(v: vec[i64, 4]) -> u32 { vec.bitmask(v) }
+pub fn sat_u8x32(a: vec[u8, 32], b: vec[u8, 32]) -> vec[u8, 32] { a +| b }
+
+fn main(args: view [Str]) -> i32 needs Alloc {
+    let z_rt: u8 = if Slice.len(args) == 999999usize { 1u8 } else { 0u8 }
+    var chk: u64 = 0u64
+
+    // Test u8x16 and i8x16 masks, boundaries, reductions, and equality.
+    let z8 = u8x16.splat(z_rt)
+    let f8 = u8x16.splat(0xFFu8 ^ z_rt)
+    let b7f = u8x16.splat(0x7Fu8 ^ z_rt)
+    let b80 = u8x16.splat(0x80u8 ^ z_rt)
+    assert(bm_u8x16(z8) == 0u32)
+    assert(bm_u8x16(f8) == 0xFFFFu32)
+    assert(bm_u8x16(b7f) == 0u32)
+    assert(bm_u8x16(b80) == 0xFFFFu32)
+    assert((!vec.any(z8)) and (!vec.all(z8)))
+    assert(vec.any(f8) and vec.all(f8))
+    assert(vec.any(b7f) and vec.all(b7f))
+    assert(z8 == u8x16.splat(0u8))
+    assert(z8 != b7f)
+    for i in 0usize..16usize {
+        let single_hi = vec.insert(b7f, i, 0x80u8)
+        assert(bm_u8x16(single_hi) == (1u32 << u32.trunc(i)))
+        let single_nz = vec.insert(z8, i, 1u8)
+        assert((bm_u8x16(single_nz) == 0u32) and vec.any(single_nz) and (!vec.all(single_nz)))
+        let single_z = vec.insert(b7f, i, 0u8)
+        assert(vec.any(single_z) and (!vec.all(single_z)))
+        assert(single_z != b7f)
+        chk = chk ^ u64.from(bm_u8x16(single_hi))
+    }
+    let si8_pos = i8x16.splat(127i8)
+    let si8_neg = i8x16.splat(-128i8)
+    assert((bm_i8x16(si8_pos) == 0u32) and (bm_i8x16(si8_neg) == 0xFFFFu32))
+    assert(vec.all(si8_neg) and (!vec.all(vec.insert(si8_neg, 9usize, 0i8))))
+
+    // Test u8x32 and i8x32 masks, saturating add, reductions, and equality.
+    let z8w = vec.[u8, 32].splat(z_rt)
+    let p8w = vec.[u8, 32].splat(0x7Fu8 ^ z_rt)
+    let n8w = vec.[u8, 32].splat(0x80u8 ^ z_rt)
+    assert((bm_u8x32(z8w) == 0u32) and (bm_u8x32(p8w) == 0u32) and (bm_u8x32(n8w) == 0xFFFF_FFFFu32))
+    assert((!vec.any(z8w)) and vec.any(vec.insert(z8w, 31usize, 1u8)))
+    assert(vec.all(p8w) and (!vec.all(vec.insert(p8w, 29usize, 0u8))))
+    assert(vec.insert(p8w, 17usize, 0x80u8) != p8w)
+    for i in 0usize..32usize {
+        let m = bm_u8x32(vec.insert(p8w, i, 0x80u8))
+        assert(m == (1u32 << u32.trunc(i)))
+        chk = chk ^ u64.from(m)
+    }
+    let sat32 = sat_u8x32(vec.[u8, 32].splat(200u8 ^ z_rt), vec.[u8, 32].splat(100u8 ^ z_rt))
+    assert(sat32 == vec.[u8, 32].splat(255u8))
+    let si8w = vec.insert(vec.[i8, 32].splat(1i8), 24usize, -1i8)
+    assert((bm_i8x32(si8w) == (1u32 << 24u32)) and vec.all(si8w))
+
+    // Test u16x8, i16x8, u16x16, and i16x16 around signed saturation boundaries.
+    let u16_edge = u16x8.new(0x0000u16, 0x007Fu16, 0x0080u16, 0x7FFFu16, 0x8000u16, 0xFF7Fu16, 0xFF80u16, 0xFFFFu16)
+    assert(bm_u16x8(u16_edge) == 0xF0u32)
+    assert(vec.any(u16_edge) and (!vec.all(u16_edge)))
+    let u16_one = u16x8.splat(0x0001u16)
+    assert((bm_u16x8(u16_one) == 0u32) and vec.all(u16_one))
+    assert(!vec.all(vec.insert(u16_one, 5usize, 0u16)))
+    let i16_edge = i16x8.new(0i16, 127i16, 128i16, 32767i16, -32768i16, -129i16, -128i16, -1i16)
+    assert(bm_i16x8(i16_edge) == 0xF0u32)
+
+    var u16w = vec.[u16, 16].splat(0x0080u16)
+    assert((bm_u16x16(u16w) == 0u32) and vec.all(u16w))
+    u16w = vec.insert(u16w, 0usize, 0x8000u16)
+    u16w = vec.insert(u16w, 7usize, 0xFF7Fu16)
+    u16w = vec.insert(u16w, 8usize, 0x8001u16)
+    u16w = vec.insert(u16w, 15usize, 0xFFFFu16)
+    assert(bm_u16x16(u16w) == 0x8181u32)
+    let i16w = vec.insert(vec.[i16, 16].splat(32767i16), 11usize, -129i16)
+    assert((bm_i16x16(i16w) == (1u32 << 11u32)) and vec.all(i16w))
+    chk = chk ^ u64.from(bm_u16x16(u16w))
+
+    // Test u32x4, i32x4, u32x8, and i32x8 lane-width zero checks and sign masks.
+    let u32_edge = u32x4.new(0x0000_0001u32, 0x7FFF_FFFFu32, 0x8000_0000u32, 0xFFFF_FFFFu32)
+    assert((bm_u32x4(u32_edge) == 0x0Cu32) and vec.all(u32_edge) and vec.any(u32_edge))
+    assert(!vec.all(vec.insert(u32_edge, 2usize, 0u32)))
+    let i32_edge = i32x4.new(-1i32, 0i32, 2147483647i32, -2147483648i32)
+    assert(bm_i32x4(i32_edge) == 0x09u32)
+
+    var u32w = vec.[u32, 8].splat(0x0000_0001u32)
+    assert((bm_u32x8(u32w) == 0u32) and vec.all(u32w))
+    u32w = vec.insert(u32w, 1usize, 0x8000_0000u32)
+    u32w = vec.insert(u32w, 4usize, 0xFFFF_FFFFu32)
+    u32w = vec.insert(u32w, 7usize, 0x8000_0001u32)
+    assert(bm_u32x8(u32w) == 0x92u32)
+    assert(!vec.all(vec.insert(u32w, 6usize, 0u32)))
+    let i32w = vec.insert(vec.[i32, 8].splat(1i32), 5usize, -2147483648i32)
+    assert((bm_i32x8(i32w) == (1u32 << 5u32)) and vec.all(i32w))
+    chk = chk ^ u64.from(bm_u32x8(u32w))
+
+    // Test u64x2, i64x2, u64x4, and i64x4.
+    let u64_a = vec.[u64, 2].new(0x7FFF_FFFF_FFFF_FFFFu64, 0x8000_0000_0000_0000u64)
+    let u64_b = vec.[u64, 2].new(0x8000_0000_0000_0001u64, 0x0000_0000_0000_0001u64)
+    assert((bm_u64x2(u64_a) == 2u32) and (bm_u64x2(u64_b) == 1u32))
+    assert(vec.all(u64_a) and (u64_a != u64_b))
+    let i64_a = vec.[i64, 2].new(-1i64, -9223372036854775807i64 - 1i64)
+    assert(bm_i64x2(i64_a) == 3u32)
+
+    let u64w = vec.[u64, 4].new(1u64, 0x8000_0000_0000_0000u64, 0x7FFF_FFFF_FFFF_FFFFu64, 0xFFFF_FFFF_FFFF_FFFFu64)
+    assert((bm_u64x4(u64w) == 0x0Au32) and vec.all(u64w) and vec.any(u64w))
+    assert(!vec.all(vec.insert(u64w, 3usize, 0u64)))
+    let i64w = vec.[i64, 4].new(-1i64, 1i64, -2i64, 3i64)
+    assert((bm_i64x4(i64w) == 0x05u32) and vec.all(i64w))
+    chk = chk ^ u64.from(bm_u64x4(u64w))
+
+    // Test non-128/256-bit fallback integer vector.
+    let small = vec.[u8, 4].new(0x7Fu8, 0x80u8, 0x00u8, 0xFFu8)
+    assert((vec.bitmask(small) == 0x0Au32) and vec.any(small) and (!vec.all(small)))
+
+    let msg = String.fmt("bitmask_ok {}", chk)
+    io.println(String.as_str(msg))
+    0
+}
+)stria"));
+
+    const std::string kExpectedStdout = "bitmask_ok 4294934809\n";
+
+#if defined(__x86_64__)
+    const auto avx2ProbeC = guard.path() / "avx2_probe.c";
+    ASSERT_TRUE(StriaTest::writeTextFile(avx2ProbeC,
+                                         "#include <immintrin.h>\n"
+                                         "#include <signal.h>\n"
+                                         "#include <stdlib.h>\n"
+                                         "static void on_ill(int s) { (void)s; _Exit(2); }\n"
+                                         "int main(void) {\n"
+                                         "    signal(SIGILL, on_ill);\n"
+                                         "    volatile signed char x = -1;\n"
+                                         "    __m256i v = _mm256_set1_epi8((char)x);\n"
+                                         "    return (unsigned)_mm256_movemask_epi8(v) == 0xFFFFFFFFu ? 0 : 1;\n"
+                                         "}\n"));
+#endif
+
+    auto verifyCompiler = [&](const std::string& striaBin, const std::string& tag) {
+        // Non-SIMD programs must not pull in SIMD intrinsic headers.
+        const auto noSimdC = guard.path() / (tag + "_nosimd.c");
+        const ProcResult noSimdEmit = StriaTest::runCommandWithEnv(
+            {striaBin, "emit-c", noSimdPath.string(), "-o", noSimdC.string()}, {{"STRIA_STD_DIR", stdDir}});
+        ASSERT_EQ(noSimdEmit.exitCode, 0) << tag << " nosimd emit-c:\n" << noSimdEmit.stderrText;
+        const std::string noSimdText = readWholeTextFile(noSimdC);
+        EXPECT_EQ(noSimdText.find("<immintrin.h>"), std::string::npos) << tag;
+        EXPECT_EQ(noSimdText.find("<emmintrin.h>"), std::string::npos) << tag;
+        EXPECT_EQ(noSimdText.find("<arm_neon.h>"), std::string::npos) << tag;
+
+        const auto cPath = guard.path() / (tag + ".c");
+        const ProcResult emitRes = StriaTest::runCommandWithEnv(
+            {striaBin, "emit-c", srcPath.string(), "-o", cPath.string()}, {{"STRIA_STD_DIR", stdDir}});
+        ASSERT_EQ(emitRes.exitCode, 0) << tag << " emit-c:\n" << emitRes.stderrText;
+        const std::string cText = readWholeTextFile(cPath);
+
+        EXPECT_NE(cText.find("_mm_movemask_epi8"), std::string::npos) << tag;
+        EXPECT_NE(cText.find("_mm256_movemask_epi8"), std::string::npos) << tag;
+        EXPECT_NE(cText.find("_mm_packs_epi16"), std::string::npos) << tag;
+        EXPECT_NE(cText.find("_mm_movemask_ps"), std::string::npos) << tag;
+        EXPECT_NE(cText.find("_mm256_movemask_ps"), std::string::npos) << tag;
+        EXPECT_NE(cText.find("_mm_movemask_pd"), std::string::npos) << tag;
+        EXPECT_NE(cText.find("_mm256_movemask_pd"), std::string::npos) << tag;
+        EXPECT_NE(cText.find("vaddv_u8"), std::string::npos) << tag;
+        EXPECT_NE(cText.find("vaddvq_u16"), std::string::npos) << tag;
+        EXPECT_NE(cText.find("vaddvq_u32"), std::string::npos) << tag;
+        EXPECT_NE(cText.find("vmaxvq_u8"), std::string::npos) << tag;
+        EXPECT_NE(cText.find("vminvq_u8"), std::string::npos) << tag;
+        EXPECT_NE(cText.find("_mm256_adds_epu8"), std::string::npos) << tag;
+        EXPECT_NE(cText.find("vqaddq_u8"), std::string::npos) << tag;
+
+        for (size_t ci = 0; ci < compilers.size(); ++ci) {
+            const std::string& cc = compilers[ci];
+            const auto sseBin = guard.path() / (tag + "_" + std::to_string(ci) + "_sse2.out");
+            const ProcResult sseCc =
+                runCommand({cc, "-std=c11", "-O3", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+                            "-Wno-overlength-strings", cPath.string(), "-o", sseBin.string(), "-lm", "-pthread"});
+            ASSERT_EQ(sseCc.exitCode, 0) << tag << " " << cc << " -O3:\n" << sseCc.stderrText;
+            const ProcResult sseRun = runCommand({sseBin.string()});
+            ASSERT_EQ(sseRun.exitCode, 0) << tag << " " << cc << " -O3 run:\n" << sseRun.stderrText;
+            EXPECT_EQ(sseRun.stdoutText, kExpectedStdout) << tag << " " << cc;
+
+#if defined(__x86_64__)
+            // Verify SSE2 and AVX2 assembly emit hardware movemask instructions.
+            const auto sseAsmPath = guard.path() / (tag + "_" + std::to_string(ci) + "_sse2.s");
+            const ProcResult sseAsmCc =
+                runCommand({cc, "-std=c11", "-O3", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+                            "-Wno-overlength-strings", "-S", cPath.string(), "-o", sseAsmPath.string()});
+            ASSERT_EQ(sseAsmCc.exitCode, 0) << tag << " " << cc << " -S:\n" << sseAsmCc.stderrText;
+            const std::string sseAsm = readWholeTextFile(sseAsmPath);
+            EXPECT_NE(sseAsm.find("pmovmskb"), std::string::npos) << tag << " " << cc;
+
+            const auto avxAsmPath = guard.path() / (tag + "_" + std::to_string(ci) + "_avx2.s");
+            const ProcResult avxAsmCc =
+                runCommand({cc, "-std=c11", "-O3", "-mavx2", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+                            "-Wno-overlength-strings", "-S", cPath.string(), "-o", avxAsmPath.string()});
+            ASSERT_EQ(avxAsmCc.exitCode, 0) << tag << " " << cc << " -mavx2 -S:\n" << avxAsmCc.stderrText;
+            const std::string avxAsm = readWholeTextFile(avxAsmPath);
+            EXPECT_NE(avxAsm.find("vpmovmskb"), std::string::npos) << tag << " " << cc;
+
+            const auto probeBin = guard.path() / (tag + "_" + std::to_string(ci) + "_avx2_probe");
+            const ProcResult probeCc =
+                runCommand({cc, "-std=c11", "-O2", "-mavx2", avx2ProbeC.string(), "-o", probeBin.string()});
+            if (probeCc.exitCode == 0 && runCommand({probeBin.string()}).exitCode == 0) {
+                const auto avxBin = guard.path() / (tag + "_" + std::to_string(ci) + "_avx2.out");
+                const ProcResult avxCc =
+                    runCommand({cc, "-std=c11", "-O3", "-mavx2", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+                                "-Wno-overlength-strings", cPath.string(), "-o", avxBin.string(), "-lm", "-pthread"});
+                ASSERT_EQ(avxCc.exitCode, 0) << tag << " " << cc << " -mavx2:\n" << avxCc.stderrText;
+                const ProcResult avxRun = runCommand({avxBin.string()});
+                ASSERT_EQ(avxRun.exitCode, 0) << tag << " " << cc << " -mavx2 run:\n" << avxRun.stderrText;
+                EXPECT_EQ(avxRun.stdoutText, kExpectedStdout) << tag << " " << cc << " -mavx2";
+            }
+#endif
+        }
+    };
+
+    ASSERT_NO_FATAL_FAILURE(verifyCompiler(STRIA_BIN_PATH, "bootstrap"));
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    ASSERT_NO_FATAL_FAILURE(verifyCompiler(selfHost->native.string(), "selfhost"));
+
+    // Verify native ELF64 execution matches C11 output byte-for-byte.
+    const auto natBin = guard.path() / "simd_bitmask_nat";
+#if defined(__FreeBSD__)
+    const char* kHostTarget = "x86_64-freebsd-elf";
+#else
+    const char* kHostTarget = "x86_64-linux-elf";
+#endif
+    const ProcResult natBuild = StriaTest::runCommandWithEnv(
+        {selfHost->native.string(), "build-native", "--target", kHostTarget, srcPath.string(), "-o", natBin.string()},
+        {{"PATH", ""}, {"STRIA_STD_DIR", stdDir}});
+    ASSERT_EQ(natBuild.exitCode, 0) << "native build:\n" << natBuild.stderrText;
+    const ProcResult natRun = runCommand({natBin.string()});
+    ASSERT_EQ(natRun.exitCode, 0) << "native run:\n" << natRun.stderrText;
+    EXPECT_EQ(natRun.stdoutText, kExpectedStdout);
+#endif
+}
+
 } // namespace
