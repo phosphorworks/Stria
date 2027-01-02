@@ -3667,56 +3667,7 @@ fn lower_expr(
     }
 
     if nk == ast.NODE_IF_EXPR {
-        let cond_val = lower_expr(inout b, inout g, pool, strings, sr, region, pool.a[ni])
-        if cond_val == INVALID_NODE { return INVALID_NODE }
-        let gamma_reg = add_region(inout g, REG_GAMMA, region, INVALID_NODE)
-        g.region_pred_node[usize.from(gamma_reg)] = cond_val
-        let then_reg = add_region(inout g, REG_GAMMA, gamma_reg, INVALID_NODE)
-        let else_reg = add_region(inout g, REG_GAMMA, gamma_reg, INVALID_NODE)
-        var subs: [u32; 2] = [then_reg, else_reg]
-        set_region_subregions(inout g, gamma_reg, Slice.as_view(subs))
-
-        let saved_state = b.state
-        let ssa_mark = Vec.len(b.ssa_trail_lid)
-        let want_val = (ty != types.TY_UNIT) and (ty != types.TY_NEVER)
-
-        let then_st = add_node_0(inout g, then_reg, OP_STATE_TOKEN, types.TY_UNIT, sp, id, 0u64, 0u32, 0u32, 0u8)
-        var t_args: [u32; 1] = [then_st]
-        set_region_args(inout g, then_reg, Slice.as_view(t_args))
-        b.state = then_st
-        let then_val = lower_value_expr(inout b, inout g, pool, strings, sr, then_reg, pool.b[ni], want_val)
-        var then_res = Vec.[u32].with_capacity(2usize)
-        Vec.push(inout then_res, b.state)
-        if want_val and (then_val != INVALID_NODE) {
-            Vec.push(inout then_res, then_val)
-        }
-        set_region_results(inout g, then_reg, Vec.as_slice(then_res))
-
-        unwind_local_ssa(inout b, ssa_mark)
-        let else_st = add_node_0(inout g, else_reg, OP_STATE_TOKEN, types.TY_UNIT, sp, id, 0u64, 0u32, 0u32, 0u8)
-        var e_args: [u32; 1] = [else_st]
-        set_region_args(inout g, else_reg, Slice.as_view(e_args))
-        b.state = else_st
-        var else_val = INVALID_NODE
-        let else_node = pool.c[ni]
-        if else_node != ast.INVALID_NODE {
-            else_val = lower_value_expr(inout b, inout g, pool, strings, sr, else_reg, else_node, want_val)
-        }
-        var else_res = Vec.[u32].with_capacity(2usize)
-        Vec.push(inout else_res, b.state)
-        if want_val and (else_val != INVALID_NODE) {
-            Vec.push(inout else_res, else_val)
-        }
-        set_region_results(inout g, else_reg, Vec.as_slice(else_res))
-
-        unwind_local_ssa(inout b, ssa_mark)
-        let gamma_node = add_node_2(inout g, region, OP_GAMMA, ty, sp, id, cond_val, saved_state, 0u64, gamma_reg, 0u32, 0u8)
-        g.region_owner_nodes[usize.from(gamma_reg)] = gamma_node
-        b.state = gamma_node
-        if (g.region_terminates[usize.from(then_reg)] != 0u8) and (g.region_terminates[usize.from(else_reg)] != 0u8) {
-            g.region_terminates[usize.from(region)] = 1u8
-        }
-        return gamma_node
+        return lower_if_chain(inout b, inout g, pool, strings, sr, region, id)
     }
 
     if nk == ast.NODE_COALESCE_EXPR {
@@ -3938,7 +3889,25 @@ fn lower_const_target(
         if cv.kind == sema.CV_EMBED {
             return add_node_0(inout g, region, OP_CONST_EMBED, ty, sp, id, 0u64, cid_u32, 1u32, FLAG_PURE)
         }
-        if (cv.kind == sema.CV_ARRAY) or (cv.kind == sema.CV_STRUCT) or (cv.kind == sema.CV_CAP_HANDLER) {
+        if cv.kind == sema.CV_ENUM {
+            let u = types.unwrap_distinct(sr.types, ty)
+            if types.kind_of(sr.types, u) == types.TK_ENUM {
+                if !types.enum_has_payload(sr.types, u) {
+                    let ep = usize.from(types.payload_of(sr.types, u))
+                    let vi = usize.from(cv.unsigned_val)
+                    let ev = if sr.types.enums[ep].is_open_extern_c and (vi < Vec.len(sr.types.enums[ep].variants)) {
+                        bitcast.[u64](sr.types.enums[ep].variants[vi].value)
+                    } else {
+                        cv.unsigned_val
+                    }
+                    return add_node_0(inout g, region, OP_CONST_INT, ty, sp, id, ev, 0u32, 0u32, FLAG_PURE)
+                }
+                if cv.elem_count == 0u32 {
+                    return add_node_0(inout g, region, OP_ENUM_CONSTRUCT, ty, sp, id, 0u64, u32.trunc(cv.unsigned_val), 0u32, FLAG_PURE)
+                }
+            }
+        }
+        if (cv.kind == sema.CV_ARRAY) or (cv.kind == sema.CV_STRUCT) or (cv.kind == sema.CV_TUPLE) or (cv.kind == sema.CV_CAP_HANDLER) {
             return add_node_0(inout g, region, OP_CONST_ADDR, ty, sp, id, 0u64, cid_u32, 0u32, FLAG_PURE)
         }
     }
@@ -4309,181 +4278,150 @@ fn build_pattern_cond(
     fail_res
 }
 
-fn lower_match_arm_pat(
+@flat
+struct IfChainFrame {
+    region: u32,
+    id: u32,
+    ty: u32,
+    sp: source.Span,
+    cond_val: u32,
+    saved_state: u32,
+    ssa_mark: usize,
+    gamma_reg: u32,
+    then_reg: u32,
+    else_reg: u32,
+    want_val: bool,
+}
+
+// Lowers an if-else chain iteratively so deep branch chains use O(1) call stack.
+fn lower_if_chain(
     inout b: Builder,
     inout g: RvsdgGraph,
     in pool: ast.AstPool,
     in strings: intern.StringInterner,
     in sr: sema.SemaResult,
-    region: u32,
-    match_id: u32,
-    arm: u32,
-    pat: u32,
-    guard: u32,
-    body: u32,
-    scrut_val: u32,
-    scrut_ty: u32,
-    arm_idx: u32,
-    arm_count: u32,
-    or_pat: u32,
-    or_alt_idx: u32,
-    is_borrow: bool,
+    start_region: u32,
+    start_id: u32,
 ) -> u32 needs Alloc {
-    let mi = usize.from(match_id)
-    let match_ty = sr.node_types[mi]
-    let sp = ast.span_of(pool, match_id)
-
-    let pc = build_pattern_cond(inout g, pool, strings, sr, region, pat, scrut_val, scrut_ty)
-    if !pc.ok {
-        return add_node_1(inout g, region, OP_OPAQUE_EXPR, match_ty, sp, match_id, b.state, 0u64, 0u32, 0u32, 0u8)
-    }
-
-    let is_last_alt = (or_pat == ast.INVALID_NODE) or ((or_alt_idx + 1u32) >= pool.b[usize.from(or_pat)])
-    let match_want_val = (match_ty != types.TY_UNIT) and (match_ty != types.TY_NEVER)
-    if (guard == ast.INVALID_NODE) and ((pc.cond_node == INVALID_NODE) or (((arm_idx + 1u32) == arm_count) and is_last_alt)) {
-        if (!b.is_kernel) and (!is_borrow) and pattern_has_drop_binding(pool, sr, pat) {
-            let s_reg = add_region(inout g, REG_SCOPE, region, INVALID_NODE)
-            let s_st = add_node_0(inout g, s_reg, OP_STATE_TOKEN, types.TY_UNIT, sp, arm, 0u64, 0u32, 0u32, 0u8)
-            var sa: [u32; 1] = [s_st]
-            set_region_args(inout g, s_reg, Slice.as_view(sa))
-            let saved_state = b.state
-            let ssa_mark = Vec.len(b.ssa_trail_lid)
-            b.state = s_st
-            bind_pattern(inout b, inout g, pool, strings, sr, s_reg, pat, scrut_val, is_borrow)
-            let s_val = lower_value_expr(inout b, inout g, pool, strings, sr, s_reg, body, match_want_val)
-            var sres = Vec.[u32].with_capacity(2usize)
-            Vec.push(inout sres, b.state)
-            if match_want_val and (s_val != INVALID_NODE) {
-                Vec.push(inout sres, s_val)
-            }
-            set_region_results(inout g, s_reg, Vec.as_slice(sres))
-            unwind_local_ssa(inout b, ssa_mark)
-            let s_node = add_node_1(inout g, region, OP_SCOPE, if match_want_val { match_ty } else { types.TY_UNIT }, sp, arm, saved_state, 0u64, s_reg, 0u32, 0u8)
-            g.region_owner_nodes[usize.from(s_reg)] = s_node
-            b.state = s_node
-            if g.region_terminates[usize.from(s_reg)] != 0u8 {
-                g.region_terminates[usize.from(region)] = 1u8
-            }
-            return if match_want_val { s_node } else { INVALID_NODE }
+    var frames = Vec.[IfChainFrame].new()
+    var cur_reg = start_region
+    var cur_id = start_id
+    var leaf_val = INVALID_NODE
+    loop {
+        let ni = usize.from(cur_id)
+        let ty = sr.node_types[ni]
+        let sp = ast.span_of(pool, cur_id)
+        let cond_val = lower_expr(inout b, inout g, pool, strings, sr, cur_reg, pool.a[ni])
+        if cond_val == INVALID_NODE {
+            leaf_val = INVALID_NODE
+            break
         }
+        let gamma_reg = add_region(inout g, REG_GAMMA, cur_reg, INVALID_NODE)
+        g.region_pred_node[usize.from(gamma_reg)] = cond_val
+        let then_reg = add_region(inout g, REG_GAMMA, gamma_reg, INVALID_NODE)
+        let else_reg = add_region(inout g, REG_GAMMA, gamma_reg, INVALID_NODE)
+        var subs: [u32; 2] = [then_reg, else_reg]
+        set_region_subregions(inout g, gamma_reg, Slice.as_view(subs))
+
+        let saved_state = b.state
         let ssa_mark = Vec.len(b.ssa_trail_lid)
-        bind_pattern(inout b, inout g, pool, strings, sr, region, pat, scrut_val, is_borrow)
-        let res = lower_value_expr(inout b, inout g, pool, strings, sr, region, body, match_want_val)
-        unwind_local_ssa(inout b, ssa_mark)
-        return res
-    }
+        let want_val = (ty != types.TY_UNIT) and (ty != types.TY_NEVER)
 
-    var cond_val = pc.cond_node
-    if guard != ast.INVALID_NODE {
-        if pc.cond_node == INVALID_NODE {
-            let g_mark = Vec.len(b.ssa_trail_lid)
-            bind_pattern(inout b, inout g, pool, strings, sr, region, pat, scrut_val, true)
-            cond_val = lower_expr(inout b, inout g, pool, strings, sr, region, guard)
-            unwind_local_ssa(inout b, g_mark)
-        } else {
-            let g_reg = add_region(inout g, REG_GAMMA, region, INVALID_NODE)
-            g.region_pred_node[usize.from(g_reg)] = pc.cond_node
-            let g_then = add_region(inout g, REG_GAMMA, g_reg, INVALID_NODE)
-            let g_else = add_region(inout g, REG_GAMMA, g_reg, INVALID_NODE)
-            var gsub: [u32; 2] = [g_then, g_else]
-            set_region_subregions(inout g, g_reg, Slice.as_view(gsub))
-
-            let saved_st = b.state
-            let ssa_mark = Vec.len(b.ssa_trail_lid)
-
-            let t_st = add_node_0(inout g, g_then, OP_STATE_TOKEN, types.TY_UNIT, sp, guard, 0u64, 0u32, 0u32, 0u8)
-            var t_a: [u32; 1] = [t_st]
-            set_region_args(inout g, g_then, Slice.as_view(t_a))
-            b.state = t_st
-            bind_pattern(inout b, inout g, pool, strings, sr, g_then, pat, scrut_val, true)
-            let gv = lower_expr(inout b, inout g, pool, strings, sr, g_then, guard)
-            var t_res = Vec.[u32].with_capacity(2usize)
-            Vec.push(inout t_res, b.state)
-            if gv != INVALID_NODE { Vec.push(inout t_res, gv) }
-            set_region_results(inout g, g_then, Vec.as_slice(t_res))
-
-            unwind_local_ssa(inout b, ssa_mark)
-            let e_st = add_node_0(inout g, g_else, OP_STATE_TOKEN, types.TY_UNIT, sp, guard, 0u64, 0u32, 0u32, 0u8)
-            var e_a: [u32; 1] = [e_st]
-            set_region_args(inout g, g_else, Slice.as_view(e_a))
-            b.state = e_st
-            let fv = add_node_0(inout g, g_else, OP_CONST_BOOL, types.TY_BOOL, sp, guard, 0u64, 0u32, 0u32, FLAG_PURE)
-            var e_res: [u32; 2] = [b.state, fv]
-            set_region_results(inout g, g_else, Slice.as_view(e_res))
-
-            unwind_local_ssa(inout b, ssa_mark)
-            cond_val = add_node_2(inout g, region, OP_GAMMA, types.TY_BOOL, sp, guard, pc.cond_node, saved_st, 0u64, g_reg, 0u32, 0u8)
-            g.region_owner_nodes[usize.from(g_reg)] = cond_val
-            b.state = cond_val
+        let then_st = add_node_0(inout g, then_reg, OP_STATE_TOKEN, types.TY_UNIT, sp, cur_id, 0u64, 0u32, 0u32, 0u8)
+        var t_args: [u32; 1] = [then_st]
+        set_region_args(inout g, then_reg, Slice.as_view(t_args))
+        b.state = then_st
+        let then_val = lower_value_expr(inout b, inout g, pool, strings, sr, then_reg, pool.b[ni], want_val)
+        var then_res = Vec.[u32].with_capacity(2usize)
+        Vec.push(inout then_res, b.state)
+        if want_val and (then_val != INVALID_NODE) {
+            Vec.push(inout then_res, then_val)
         }
-    }
-    if cond_val == INVALID_NODE {
-        return add_node_1(inout g, region, OP_OPAQUE_EXPR, match_ty, sp, match_id, b.state, 0u64, 0u32, 0u32, 0u8)
+        set_region_results(inout g, then_reg, Vec.as_slice(then_res))
+
+        unwind_local_ssa(inout b, ssa_mark)
+        let else_st = add_node_0(inout g, else_reg, OP_STATE_TOKEN, types.TY_UNIT, sp, cur_id, 0u64, 0u32, 0u32, 0u8)
+        var e_args: [u32; 1] = [else_st]
+        set_region_args(inout g, else_reg, Slice.as_view(e_args))
+        b.state = else_st
+
+        Vec.push(
+            inout frames,
+            IfChainFrame.{
+                region: cur_reg,
+                id: cur_id,
+                ty: ty,
+                sp: sp,
+                cond_val: cond_val,
+                saved_state: saved_state,
+                ssa_mark: ssa_mark,
+                gamma_reg: gamma_reg,
+                then_reg: then_reg,
+                else_reg: else_reg,
+                want_val: want_val,
+            },
+        )
+
+        let else_node = pool.c[ni]
+        if (else_node != ast.INVALID_NODE) and (pool.kinds[usize.from(else_node)] == ast.NODE_IF_EXPR) {
+            cur_reg = else_reg
+            cur_id = else_node
+            continue
+        }
+        if else_node != ast.INVALID_NODE {
+            leaf_val = lower_value_expr(inout b, inout g, pool, strings, sr, else_reg, else_node, want_val)
+        } else {
+            leaf_val = INVALID_NODE
+        }
+        break
     }
 
-    let gamma_reg = add_region(inout g, REG_GAMMA, region, INVALID_NODE)
-    g.region_pred_node[usize.from(gamma_reg)] = cond_val
-    let then_reg = add_region(inout g, REG_GAMMA, gamma_reg, INVALID_NODE)
-    let else_reg = add_region(inout g, REG_GAMMA, gamma_reg, INVALID_NODE)
-    var subs: [u32; 2] = [then_reg, else_reg]
-    set_region_subregions(inout g, gamma_reg, Slice.as_view(subs))
-
-    let saved_state = b.state
-    let ssa_mark = Vec.len(b.ssa_trail_lid)
-
-    let then_st = add_node_0(inout g, then_reg, OP_STATE_TOKEN, types.TY_UNIT, sp, arm, 0u64, 0u32, 0u32, 0u8)
-    var ta: [u32; 1] = [then_st]
-    set_region_args(inout g, then_reg, Slice.as_view(ta))
-    b.state = then_st
-    bind_pattern(inout b, inout g, pool, strings, sr, then_reg, pat, scrut_val, is_borrow)
-    let then_val = lower_value_expr(inout b, inout g, pool, strings, sr, then_reg, body, match_want_val)
-    var then_res = Vec.[u32].with_capacity(2usize)
-    Vec.push(inout then_res, b.state)
-    if (match_ty != types.TY_UNIT) and (match_ty != types.TY_NEVER) and (then_val != INVALID_NODE) {
-        Vec.push(inout then_res, then_val)
+    var res_val = leaf_val
+    loop {
+        if Vec.len(frames) == 0usize { break }
+        let fr = frames[Vec.len(frames) - 1usize]
+        let _ = Vec.pop(inout frames)
+        var else_res = Vec.[u32].with_capacity(2usize)
+        Vec.push(inout else_res, b.state)
+        if fr.want_val and (res_val != INVALID_NODE) {
+            Vec.push(inout else_res, res_val)
+        }
+        set_region_results(inout g, fr.else_reg, Vec.as_slice(else_res))
+        unwind_local_ssa(inout b, fr.ssa_mark)
+        let gamma_node = add_node_2(inout g, fr.region, OP_GAMMA, fr.ty, fr.sp, fr.id, fr.cond_val, fr.saved_state, 0u64, fr.gamma_reg, 0u32, 0u8)
+        g.region_owner_nodes[usize.from(fr.gamma_reg)] = gamma_node
+        b.state = gamma_node
+        if (g.region_terminates[usize.from(fr.then_reg)] != 0u8) and (g.region_terminates[usize.from(fr.else_reg)] != 0u8) {
+            g.region_terminates[usize.from(fr.region)] = 1u8
+        }
+        res_val = gamma_node
     }
-    set_region_results(inout g, then_reg, Vec.as_slice(then_res))
-
-    unwind_local_ssa(inout b, ssa_mark)
-    let else_st = add_node_0(inout g, else_reg, OP_STATE_TOKEN, types.TY_UNIT, sp, match_id, 0u64, 0u32, 0u32, 0u8)
-    var ea: [u32; 1] = [else_st]
-    set_region_args(inout g, else_reg, Slice.as_view(ea))
-    b.state = else_st
-    var else_val = INVALID_NODE
-    if !is_last_alt {
-        let next_alt = list_item(pool, pool.a[usize.from(or_pat)], or_alt_idx + 1u32)
-        else_val = lower_match_arm_pat(inout b, inout g, pool, strings, sr, else_reg, match_id, arm, next_alt, guard, body, scrut_val, scrut_ty, arm_idx, arm_count, or_pat, or_alt_idx + 1u32, is_borrow)
-    } else {
-        else_val = lower_match_gamma_chain(inout b, inout g, pool, strings, sr, else_reg, match_id, scrut_val, scrut_ty, arm_idx + 1u32, arm_count, is_borrow)
-    }
-    var else_res = Vec.[u32].with_capacity(2usize)
-    Vec.push(inout else_res, b.state)
-    if (match_ty != types.TY_UNIT) and (match_ty != types.TY_NEVER) and (else_val != INVALID_NODE) {
-        Vec.push(inout else_res, else_val)
-    }
-    set_region_results(inout g, else_reg, Vec.as_slice(else_res))
-
-    unwind_local_ssa(inout b, ssa_mark)
-    let gamma_node = add_node_2(inout g, region, OP_GAMMA, match_ty, sp, match_id, cond_val, saved_state, 0u64, gamma_reg, 0u32, 0u8)
-    g.region_owner_nodes[usize.from(gamma_reg)] = gamma_node
-    b.state = gamma_node
-    if (g.region_terminates[usize.from(then_reg)] != 0u8) and (g.region_terminates[usize.from(else_reg)] != 0u8) {
-        g.region_terminates[usize.from(region)] = 1u8
-    }
-    gamma_node
+    res_val
 }
 
+@flat
+struct MatchGammaFrame {
+    region: u32,
+    cond_val: u32,
+    saved_state: u32,
+    ssa_mark: usize,
+    gamma_reg: u32,
+    then_reg: u32,
+    else_reg: u32,
+}
+
+// Lowers match arms into a nested OP_GAMMA chain iteratively so large matches use O(1) call stack.
 fn lower_match_gamma_chain(
     inout b: Builder,
     inout g: RvsdgGraph,
     in pool: ast.AstPool,
     in strings: intern.StringInterner,
     in sr: sema.SemaResult,
-    region: u32,
+    start_region: u32,
     match_id: u32,
     scrut_val: u32,
     scrut_ty: u32,
-    arm_idx: u32,
+    start_arm_idx: u32,
     arm_count: u32,
     is_borrow: bool,
 ) -> u32 needs Alloc {
@@ -4491,21 +4429,202 @@ fn lower_match_gamma_chain(
     let match_ty = sr.node_types[mi]
     let sp = ast.span_of(pool, match_id)
     let s = pool.a[mi]
-    if arm_idx >= arm_count {
-        if (match_ty != types.TY_UNIT) and (match_ty != types.TY_NEVER) {
-            return add_node_0(inout g, region, OP_CONST_ZERO, match_ty, sp, match_id, 0u64, 0u32, 0u32, FLAG_PURE)
+    let match_want_val = (match_ty != types.TY_UNIT) and (match_ty != types.TY_NEVER)
+
+    var frames = Vec.[MatchGammaFrame].new()
+    var cur_reg = start_region
+    var arm_idx = start_arm_idx
+    var or_pat = ast.INVALID_NODE
+    var or_alt_idx: u32 = 0u32
+    var leaf_val = INVALID_NODE
+
+    loop {
+        if arm_idx >= arm_count {
+            if match_want_val {
+                leaf_val = add_node_0(inout g, cur_reg, OP_CONST_ZERO, match_ty, sp, match_id, 0u64, 0u32, 0u32, FLAG_PURE)
+            } else {
+                leaf_val = INVALID_NODE
+            }
+            break
         }
-        return INVALID_NODE
+        let arm = list_item(pool, s, arm_idx)
+        let arm_pat = pool.a[usize.from(arm)]
+        let guard = pool.b[usize.from(arm)]
+        let body = pool.c[usize.from(arm)]
+
+        var pat = arm_pat
+        if or_pat != ast.INVALID_NODE {
+            pat = list_item(pool, pool.a[usize.from(or_pat)], or_alt_idx)
+        } else if (arm_pat != ast.INVALID_NODE) and (pool.kinds[usize.from(arm_pat)] == ast.NODE_PATTERN_OR) and
+            (pool.b[usize.from(arm_pat)] >= 2u32) and pattern_has_binding(pool, sr, arm_pat) {
+            or_pat = arm_pat
+            or_alt_idx = 0u32
+            pat = list_item(pool, pool.a[usize.from(or_pat)], 0u32)
+        }
+
+        let pc = build_pattern_cond(inout g, pool, strings, sr, cur_reg, pat, scrut_val, scrut_ty)
+        if !pc.ok {
+            leaf_val = add_node_1(inout g, cur_reg, OP_OPAQUE_EXPR, match_ty, sp, match_id, b.state, 0u64, 0u32, 0u32, 0u8)
+            break
+        }
+
+        let is_last_alt = (or_pat == ast.INVALID_NODE) or ((or_alt_idx + 1u32) >= pool.b[usize.from(or_pat)])
+        if (guard == ast.INVALID_NODE) and ((pc.cond_node == INVALID_NODE) or (((arm_idx + 1u32) == arm_count) and is_last_alt)) {
+            if (!b.is_kernel) and (!is_borrow) and pattern_has_drop_binding(pool, sr, pat) {
+                let s_reg = add_region(inout g, REG_SCOPE, cur_reg, INVALID_NODE)
+                let s_st = add_node_0(inout g, s_reg, OP_STATE_TOKEN, types.TY_UNIT, sp, arm, 0u64, 0u32, 0u32, 0u8)
+                var sa: [u32; 1] = [s_st]
+                set_region_args(inout g, s_reg, Slice.as_view(sa))
+                let saved_state = b.state
+                let ssa_mark = Vec.len(b.ssa_trail_lid)
+                b.state = s_st
+                bind_pattern(inout b, inout g, pool, strings, sr, s_reg, pat, scrut_val, is_borrow)
+                let s_val = lower_value_expr(inout b, inout g, pool, strings, sr, s_reg, body, match_want_val)
+                var sres = Vec.[u32].with_capacity(2usize)
+                Vec.push(inout sres, b.state)
+                if match_want_val and (s_val != INVALID_NODE) {
+                    Vec.push(inout sres, s_val)
+                }
+                set_region_results(inout g, s_reg, Vec.as_slice(sres))
+                unwind_local_ssa(inout b, ssa_mark)
+                let s_node = add_node_1(inout g, cur_reg, OP_SCOPE, if match_want_val { match_ty } else { types.TY_UNIT }, sp, arm, saved_state, 0u64, s_reg, 0u32, 0u8)
+                g.region_owner_nodes[usize.from(s_reg)] = s_node
+                b.state = s_node
+                if g.region_terminates[usize.from(s_reg)] != 0u8 {
+                    g.region_terminates[usize.from(cur_reg)] = 1u8
+                }
+                leaf_val = if match_want_val { s_node } else { INVALID_NODE }
+                break
+            }
+            let ssa_mark = Vec.len(b.ssa_trail_lid)
+            bind_pattern(inout b, inout g, pool, strings, sr, cur_reg, pat, scrut_val, is_borrow)
+            leaf_val = lower_value_expr(inout b, inout g, pool, strings, sr, cur_reg, body, match_want_val)
+            unwind_local_ssa(inout b, ssa_mark)
+            break
+        }
+
+        var cond_val = pc.cond_node
+        if guard != ast.INVALID_NODE {
+            if pc.cond_node == INVALID_NODE {
+                let g_mark = Vec.len(b.ssa_trail_lid)
+                bind_pattern(inout b, inout g, pool, strings, sr, cur_reg, pat, scrut_val, true)
+                cond_val = lower_expr(inout b, inout g, pool, strings, sr, cur_reg, guard)
+                unwind_local_ssa(inout b, g_mark)
+            } else {
+                let g_reg = add_region(inout g, REG_GAMMA, cur_reg, INVALID_NODE)
+                g.region_pred_node[usize.from(g_reg)] = pc.cond_node
+                let g_then = add_region(inout g, REG_GAMMA, g_reg, INVALID_NODE)
+                let g_else = add_region(inout g, REG_GAMMA, g_reg, INVALID_NODE)
+                var gsub: [u32; 2] = [g_then, g_else]
+                set_region_subregions(inout g, g_reg, Slice.as_view(gsub))
+
+                let saved_st = b.state
+                let ssa_mark = Vec.len(b.ssa_trail_lid)
+
+                let t_st = add_node_0(inout g, g_then, OP_STATE_TOKEN, types.TY_UNIT, sp, guard, 0u64, 0u32, 0u32, 0u8)
+                var t_a: [u32; 1] = [t_st]
+                set_region_args(inout g, g_then, Slice.as_view(t_a))
+                b.state = t_st
+                bind_pattern(inout b, inout g, pool, strings, sr, g_then, pat, scrut_val, true)
+                let gv = lower_expr(inout b, inout g, pool, strings, sr, g_then, guard)
+                var t_res = Vec.[u32].with_capacity(2usize)
+                Vec.push(inout t_res, b.state)
+                if gv != INVALID_NODE { Vec.push(inout t_res, gv) }
+                set_region_results(inout g, g_then, Vec.as_slice(t_res))
+
+                unwind_local_ssa(inout b, ssa_mark)
+                let e_st = add_node_0(inout g, g_else, OP_STATE_TOKEN, types.TY_UNIT, sp, guard, 0u64, 0u32, 0u32, 0u8)
+                var e_a: [u32; 1] = [e_st]
+                set_region_args(inout g, g_else, Slice.as_view(e_a))
+                b.state = e_st
+                let fv = add_node_0(inout g, g_else, OP_CONST_BOOL, types.TY_BOOL, sp, guard, 0u64, 0u32, 0u32, FLAG_PURE)
+                var e_res: [u32; 2] = [b.state, fv]
+                set_region_results(inout g, g_else, Slice.as_view(e_res))
+
+                unwind_local_ssa(inout b, ssa_mark)
+                cond_val = add_node_2(inout g, cur_reg, OP_GAMMA, types.TY_BOOL, sp, guard, pc.cond_node, saved_st, 0u64, g_reg, 0u32, 0u8)
+                g.region_owner_nodes[usize.from(g_reg)] = cond_val
+                b.state = cond_val
+            }
+        }
+        if cond_val == INVALID_NODE {
+            leaf_val = add_node_1(inout g, cur_reg, OP_OPAQUE_EXPR, match_ty, sp, match_id, b.state, 0u64, 0u32, 0u32, 0u8)
+            break
+        }
+
+        let gamma_reg = add_region(inout g, REG_GAMMA, cur_reg, INVALID_NODE)
+        g.region_pred_node[usize.from(gamma_reg)] = cond_val
+        let then_reg = add_region(inout g, REG_GAMMA, gamma_reg, INVALID_NODE)
+        let else_reg = add_region(inout g, REG_GAMMA, gamma_reg, INVALID_NODE)
+        var subs: [u32; 2] = [then_reg, else_reg]
+        set_region_subregions(inout g, gamma_reg, Slice.as_view(subs))
+
+        let saved_state = b.state
+        let ssa_mark = Vec.len(b.ssa_trail_lid)
+
+        let then_st = add_node_0(inout g, then_reg, OP_STATE_TOKEN, types.TY_UNIT, sp, arm, 0u64, 0u32, 0u32, 0u8)
+        var ta: [u32; 1] = [then_st]
+        set_region_args(inout g, then_reg, Slice.as_view(ta))
+        b.state = then_st
+        bind_pattern(inout b, inout g, pool, strings, sr, then_reg, pat, scrut_val, is_borrow)
+        let then_val = lower_value_expr(inout b, inout g, pool, strings, sr, then_reg, body, match_want_val)
+        var then_res = Vec.[u32].with_capacity(2usize)
+        Vec.push(inout then_res, b.state)
+        if match_want_val and (then_val != INVALID_NODE) {
+            Vec.push(inout then_res, then_val)
+        }
+        set_region_results(inout g, then_reg, Vec.as_slice(then_res))
+
+        unwind_local_ssa(inout b, ssa_mark)
+        let else_st = add_node_0(inout g, else_reg, OP_STATE_TOKEN, types.TY_UNIT, sp, match_id, 0u64, 0u32, 0u32, 0u8)
+        var ea: [u32; 1] = [else_st]
+        set_region_args(inout g, else_reg, Slice.as_view(ea))
+        b.state = else_st
+
+        Vec.push(
+            inout frames,
+            MatchGammaFrame.{
+                region: cur_reg,
+                cond_val: cond_val,
+                saved_state: saved_state,
+                ssa_mark: ssa_mark,
+                gamma_reg: gamma_reg,
+                then_reg: then_reg,
+                else_reg: else_reg,
+            },
+        )
+
+        cur_reg = else_reg
+        if !is_last_alt {
+            or_alt_idx = or_alt_idx + 1u32
+        } else {
+            or_pat = ast.INVALID_NODE
+            or_alt_idx = 0u32
+            arm_idx = arm_idx + 1u32
+        }
     }
-    let arm = list_item(pool, s, arm_idx)
-    let pat = pool.a[usize.from(arm)]
-    let guard = pool.b[usize.from(arm)]
-    let body = pool.c[usize.from(arm)]
-    if (pat != ast.INVALID_NODE) and (pool.kinds[usize.from(pat)] == ast.NODE_PATTERN_OR) and (pool.b[usize.from(pat)] >= 2u32) and pattern_has_binding(pool, sr, pat) {
-        let first_alt = list_item(pool, pool.a[usize.from(pat)], 0u32)
-        return lower_match_arm_pat(inout b, inout g, pool, strings, sr, region, match_id, arm, first_alt, guard, body, scrut_val, scrut_ty, arm_idx, arm_count, pat, 0u32, is_borrow)
+
+    var res_val = leaf_val
+    loop {
+        if Vec.len(frames) == 0usize { break }
+        let fr = frames[Vec.len(frames) - 1usize]
+        let _ = Vec.pop(inout frames)
+        var else_res = Vec.[u32].with_capacity(2usize)
+        Vec.push(inout else_res, b.state)
+        if match_want_val and (res_val != INVALID_NODE) {
+            Vec.push(inout else_res, res_val)
+        }
+        set_region_results(inout g, fr.else_reg, Vec.as_slice(else_res))
+        unwind_local_ssa(inout b, fr.ssa_mark)
+        let gamma_node = add_node_2(inout g, fr.region, OP_GAMMA, match_ty, sp, match_id, fr.cond_val, fr.saved_state, 0u64, fr.gamma_reg, 0u32, 0u8)
+        g.region_owner_nodes[usize.from(fr.gamma_reg)] = gamma_node
+        b.state = gamma_node
+        if (g.region_terminates[usize.from(fr.then_reg)] != 0u8) and (g.region_terminates[usize.from(fr.else_reg)] != 0u8) {
+            g.region_terminates[usize.from(fr.region)] = 1u8
+        }
+        res_val = gamma_node
     }
-    lower_match_arm_pat(inout b, inout g, pool, strings, sr, region, match_id, arm, pat, guard, body, scrut_val, scrut_ty, arm_idx, arm_count, ast.INVALID_NODE, 0u32, is_borrow)
+    res_val
 }
 
 struct SwitchArmPlan {

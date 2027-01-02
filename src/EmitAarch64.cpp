@@ -1694,6 +1694,7 @@ private:
     std::vector<uint32_t> m_withAllocTrampFree;
     std::unordered_set<uint32_t> m_usedWithAllocBinds;
     std::unordered_map<uint32_t, uint32_t> m_embedRodataOffs;
+    std::unordered_map<uint32_t, uint32_t> m_constRodataOffs;
     std::optional<RvsdgModule> m_rvsdg;
     std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> m_spirvRodata;
     std::vector<uint32_t> m_fnLabels;
@@ -2097,6 +2098,170 @@ private:
         m_rodata.push_back(0U);
         m_embedRodataOffs[embedId] = off;
         return off;
+    }
+
+    static void appendLeBytes(std::vector<uint8_t>& out, uint64_t val, uint32_t nbytes)
+    {
+        for (uint32_t i = 0U; i < nbytes; ++i) {
+            out.push_back(static_cast<uint8_t>((val >> (i * 8U)) & 0xFFU));
+        }
+    }
+
+    bool serializeConstBytes(const ConstValue& cv, TypeId ty, std::vector<uint8_t>& out) const
+    {
+        const TypeId u = unwrapDistinct(ty);
+        const uint32_t sz = typeSize(u);
+        const TypeKind k = m_sema.types.kindOf(u);
+        if (cv.kind == ConstValue::Kind::Distinct) {
+            if (cv.elements.size() != 1U) {
+                return false;
+            }
+            return serializeConstBytes(cv.elements[0], u, out);
+        }
+        if (cv.kind == ConstValue::Kind::Zeroed || cv.kind == ConstValue::Kind::IdNull) {
+            out.insert(out.end(), sz, 0U);
+            return true;
+        }
+        if (cv.kind == ConstValue::Kind::Bool) {
+            out.push_back(cv.boolVal ? 1U : 0U);
+            return true;
+        }
+        if (cv.kind == ConstValue::Kind::Signed) {
+            const uint64_t lo = static_cast<uint64_t>(cv.signedVal);
+            if (sz == 16U) {
+                appendLeBytes(out, lo, 8U);
+                appendLeBytes(out, (cv.signedVal < 0) ? ~0ULL : 0ULL, 8U);
+                return true;
+            }
+            if (sz <= 8U) {
+                appendLeBytes(out, lo, sz);
+                return true;
+            }
+            return false;
+        }
+        if (cv.kind == ConstValue::Kind::Unsigned) {
+            if (sz == 16U) {
+                appendLeBytes(out, cv.unsignedVal, 8U);
+                appendLeBytes(out, 0ULL, 8U);
+                return true;
+            }
+            if (sz <= 8U) {
+                appendLeBytes(out, cv.unsignedVal, sz);
+                return true;
+            }
+            return false;
+        }
+        if (cv.kind == ConstValue::Kind::Float) {
+            if (k == TypeKind::F32) {
+                appendLeBytes(out, std::bit_cast<uint32_t>(static_cast<float>(cv.floatVal)), 4U);
+                return true;
+            }
+            if (k == TypeKind::F64) {
+                appendLeBytes(out, std::bit_cast<uint64_t>(cv.floatVal), 8U);
+                return true;
+            }
+            return false;
+        }
+        if (cv.kind == ConstValue::Kind::Enum && k == TypeKind::Enum) {
+            if (!isScalarGp(u)) {
+                if (!cv.elements.empty() || sz < 4U) {
+                    return false;
+                }
+                appendLeBytes(out, cv.unsignedVal, 4U);
+                out.insert(out.end(), sz - 4U, 0U);
+                return true;
+            }
+            if (sz <= 8U) {
+                const auto& ei = m_sema.types.enumInfo(u);
+                uint64_t ev = cv.unsignedVal;
+                if (ei.isOpenExternC && cv.unsignedVal < ei.variants.size()) {
+                    ev = static_cast<uint64_t>(ei.variants[cv.unsignedVal].value);
+                }
+                appendLeBytes(out, ev, sz);
+                return true;
+            }
+            return false;
+        }
+        if (cv.kind == ConstValue::Kind::Array && k == TypeKind::Array) {
+            const auto& ai = m_sema.types.arrayInfo(u);
+            if (cv.elements.size() != ai.length) {
+                return false;
+            }
+            for (const auto& elem : cv.elements) {
+                if (!serializeConstBytes(elem, ai.elem, out)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (cv.kind == ConstValue::Kind::Tuple && k == TypeKind::Tuple) {
+            const auto& elems = m_sema.types.tupleInfo(u).elems;
+            if (cv.elements.size() != elems.size()) {
+                return false;
+            }
+            const size_t base = out.size();
+            for (size_t i = 0; i < elems.size(); ++i) {
+                const uint32_t off = tupleElemOffset(u, i);
+                while (out.size() < base + off) {
+                    out.push_back(0U);
+                }
+                if (!serializeConstBytes(cv.elements[i], elems[i], out)) {
+                    return false;
+                }
+            }
+            while (out.size() < base + sz) {
+                out.push_back(0U);
+            }
+            return true;
+        }
+        if (cv.kind == ConstValue::Kind::Struct && k == TypeKind::Struct) {
+            const auto& si = m_sema.types.structInfo(u);
+            const auto sl = m_sema.types.structLayoutOf(u);
+            if (!sl.valid || si.isUnion || si.layoutKind == StructLayoutKind::Packed
+                || si.layoutKind == StructLayoutKind::Std140 || cv.elements.size() != si.fields.size()
+                || sl.fields.size() != si.fields.size()) {
+                return false;
+            }
+            const bool hasOrder = sl.physicalOrder.size() == si.fields.size();
+            const size_t base = out.size();
+            for (size_t pi = 0; pi < si.fields.size(); ++pi) {
+                const size_t idx = hasOrder ? static_cast<size_t>(sl.physicalOrder[pi]) : pi;
+                const uint64_t off = sl.fields[idx].byteOffset;
+                while (out.size() < base + off) {
+                    out.push_back(0U);
+                }
+                if (!serializeConstBytes(cv.elements[idx], si.fields[idx].type, out)) {
+                    return false;
+                }
+            }
+            while (out.size() < base + sz) {
+                out.push_back(0U);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    bool addRodataConst(uint32_t constIdx, TypeId ty, uint32_t& outOff)
+    {
+        if (const auto it = m_constRodataOffs.find(constIdx); it != m_constRodataOffs.end()) {
+            outOff = it->second;
+            return true;
+        }
+        std::vector<uint8_t> raw;
+        if (!serializeConstBytes(m_sema.consts[constIdx].foldedValue, ty, raw)) {
+            return false;
+        }
+        const uint32_t al = typeAlign(ty);
+        if (al > 1U) {
+            while ((m_rodata.size() % al) != 0U) {
+                m_rodata.push_back(0U);
+            }
+        }
+        outOff = static_cast<uint32_t>(m_rodata.size());
+        m_rodata.insert(m_rodata.end(), raw.begin(), raw.end());
+        m_constRodataOffs[constIdx] = outOff;
+        return true;
     }
 
     bool addRodataSpirv(Span sp, uint32_t kernelIdx, uint32_t& outOff, uint32_t& outWords)
@@ -4669,6 +4834,41 @@ private:
             if (ci.foldedValue.kind == ConstValue::Kind::IdNull) {
                 m_cb.movz(kX0, 0U, 0U, true);
                 return true;
+            }
+            if (ci.foldedValue.kind == ConstValue::Kind::Enum) {
+                const TypeId u = unwrapDistinct(ty);
+                if (m_sema.types.kindOf(u) == TypeKind::Enum && !isScalarGp(u)) {
+                    if (!ci.foldedValue.elements.empty()) {
+                        fail(m_ast.spans[id], "unsupported payload enum constant in AArch64 lowering");
+                        return false;
+                    }
+                    const uint32_t sz = typeSize(u);
+                    const uint32_t slot = allocStackSlot(sz, typeAlign(u));
+                    m_cb.computeFpAddr(kX15, slot);
+                    emitMemzeroConst(kX15, sz);
+                    m_cb.movImm64(kX9, static_cast<uint32_t>(ci.foldedValue.unsignedVal));
+                    m_cb.str32(kX9, kX15, 0U);
+                    m_cb.movReg(kX0, kX15, true);
+                    return true;
+                }
+                uint64_t ev = ci.foldedValue.unsignedVal;
+                if (m_sema.types.kindOf(u) == TypeKind::Enum) {
+                    const auto& ei = m_sema.types.enumInfo(u);
+                    if (ei.isOpenExternC && ev < ei.variants.size()) {
+                        ev = static_cast<uint64_t>(ei.variants[ev].value);
+                    }
+                }
+                m_cb.movImm64(kX0, ev);
+                return true;
+            }
+            if (ci.foldedValue.kind == ConstValue::Kind::Array || ci.foldedValue.kind == ConstValue::Kind::Tuple
+                || ci.foldedValue.kind == ConstValue::Kind::Struct
+                || (ci.foldedValue.kind == ConstValue::Kind::Zeroed && isAggregate(ty))) {
+                uint32_t roOff = 0U;
+                if (addRodataConst(target, ty, roOff)) {
+                    m_cb.adrpAddRodata(kX0, roOff);
+                    return true;
+                }
             }
         }
         if (tk == TargetKind::ConstParam) {
