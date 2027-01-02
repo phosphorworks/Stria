@@ -27,6 +27,7 @@ import ir/rvsdg/native as rvsdg_native
 import ir/rvsdg/rvsdg
 import sema/model as sema_model
 import sema/sema
+import std/collections/stable_vec as stable_vec
 
 // Abstract location kinds for the cycle-safe parallel-move solver.
 const LOC_REG: u8 = 0u8
@@ -280,6 +281,363 @@ fn store_gp_dst(
     if f.vreg_spill_slot[vi] != 0 {
         x86_64.mov_mr64(inout em.cb, x86_64.RBP, vreg_slot(f, v, saved_bytes), reg)
     }
+}
+
+fn load_gp_operand_preserve_flags(
+    inout em: emit_native_model.NativeEmitter,
+    in f: lir.LirFunc,
+    v: u32,
+    scratch: u8,
+    saved_bytes: i32,
+) -> u8 needs Alloc {
+    let vi = usize.from(v)
+    let r = f.vreg_phys[vi]
+    if r != lir.PHYS_NONE {
+        return r
+    }
+    if f.vreg_is_remat[vi] != 0u8 {
+        x86_64.mov_ri64_preserve_flags(inout em.cb, scratch, f.vreg_remat_imm[vi])
+        return scratch
+    }
+    x86_64.mov_rm64(inout em.cb, scratch, x86_64.RBP, vreg_slot(f, v, saved_bytes))
+    scratch
+}
+
+@flat struct XmmConstCache {
+    valid: [u8; 16],
+    is_f32: [u8; 16],
+    bits: [u64; 16],
+}
+
+fn xmm_cache_new() -> XmmConstCache {
+    XmmConstCache.{
+        valid: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        is_f32: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        bits: [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+    }
+}
+
+fn xmm_cache_clear(inout c: XmmConstCache) {
+    for i in 0usize..16usize {
+        c.valid[i] = 0u8
+    }
+}
+
+fn xmm_cache_inv(inout c: XmmConstCache, reg: u8) {
+    if reg < 16u8 {
+        c.valid[usize.from(reg)] = 0u8
+    }
+}
+
+fn xmm_cache_matches(in c: XmmConstCache, reg: u8, is_f32: bool, bits: u64) -> bool {
+    if reg >= 16u8 { return false }
+    let ri = usize.from(reg)
+    let f32_u8: u8 = if is_f32 { 1u8 } else { 0u8 }
+    (c.valid[ri] != 0u8) and (c.is_f32[ri] == f32_u8) and (c.bits[ri] == bits)
+}
+
+fn xmm_cache_set(inout c: XmmConstCache, reg: u8, is_f32: bool, bits: u64) {
+    if reg < 16u8 {
+        let ri = usize.from(reg)
+        c.valid[ri] = 1u8
+        c.is_f32[ri] = if is_f32 { 1u8 } else { 0u8 }
+        c.bits[ri] = bits
+    }
+}
+
+fn xmm_cache_find(in c: XmmConstCache, is_f32: bool, bits: u64, preferred: u8, allow_any_scratch: bool) -> u8 {
+    if xmm_cache_matches(c, preferred, is_f32, bits) {
+        return preferred
+    }
+    let limit: u8 = if allow_any_scratch { 16u8 } else { 14u8 }
+    for r in 0u8..limit {
+        if xmm_cache_matches(c, r, is_f32, bits) {
+            return r
+        }
+    }
+    lir.PHYS_NONE
+}
+
+fn load_xmm_operand_cached(
+    inout em: emit_native_model.NativeEmitter,
+    in f: lir.LirFunc,
+    inout xcache: XmmConstCache,
+    v: u32,
+    is_f32: bool,
+    scratch: u8,
+    saved_bytes: i32,
+) -> u8 needs Alloc {
+    let vi = usize.from(v)
+    let r = f.vreg_phys[vi]
+    if r != lir.PHYS_NONE {
+        return r
+    }
+    if f.vreg_is_remat[vi] != 0u8 {
+        let bits = f.vreg_remat_imm[vi]
+        let hit = xmm_cache_find(xcache, is_f32, bits, scratch, false)
+        if hit != lir.PHYS_NONE {
+            return hit
+        }
+        emit_native_model.emit_load_const_float_xmm(inout em, is_f32, bits, scratch)
+        xmm_cache_set(inout xcache, scratch, is_f32, bits)
+        return scratch
+    }
+    let sl = vreg_slot(f, v, saved_bytes)
+    if f.vreg_width[vi] == lir.VWIDTH_256 {
+        x86_64.vmovdqu_ym(inout em.cb, scratch, x86_64.RBP, sl)
+    } else if f.vreg_width[vi] == 128u8 {
+        x86_64.movdqu_xm(inout em.cb, scratch, x86_64.RBP, sl)
+    } else if is_f32 {
+        x86_64.movss_xm(inout em.cb, scratch, x86_64.RBP, sl)
+    } else {
+        x86_64.movsd_xm(inout em.cb, scratch, x86_64.RBP, sl)
+    }
+    xmm_cache_inv(inout xcache, scratch)
+    scratch
+}
+
+fn emit_ucomis_vregs(
+    inout em: emit_native_model.NativeEmitter,
+    in f: lir.LirFunc,
+    inout xcache: XmmConstCache,
+    is_f32: bool,
+    lhs_v: u32,
+    rhs_v: u32,
+    saved_bytes: i32,
+    use_avx2_fma: bool,
+) needs Alloc {
+    let lx = load_xmm_operand_cached(inout em, f, inout xcache, lhs_v, is_f32, x86_64.XMM14, saved_bytes)
+    if rhs_v == lhs_v {
+        if use_avx2_fma {
+            if is_f32 { x86_64.vucomiss(inout em.cb, lx, lx) } else { x86_64.vucomisd(inout em.cb, lx, lx) }
+        } else {
+            if is_f32 { x86_64.ucomiss(inout em.cb, lx, lx) } else { x86_64.ucomisd(inout em.cb, lx, lx) }
+        }
+        return
+    }
+    let rvi = usize.from(rhs_v)
+    let rp = f.vreg_phys[rvi]
+    if rp != lir.PHYS_NONE {
+        if use_avx2_fma {
+            if is_f32 { x86_64.vucomiss(inout em.cb, lx, rp) } else { x86_64.vucomisd(inout em.cb, lx, rp) }
+        } else {
+            if is_f32 { x86_64.ucomiss(inout em.cb, lx, rp) } else { x86_64.ucomisd(inout em.cb, lx, rp) }
+        }
+        return
+    }
+    if f.vreg_is_remat[rvi] != 0u8 {
+        let bits = f.vreg_remat_imm[rvi]
+        let hit = xmm_cache_find(xcache, is_f32, bits, x86_64.XMM15, false)
+        if hit != lir.PHYS_NONE {
+            if use_avx2_fma {
+                if is_f32 { x86_64.vucomiss(inout em.cb, lx, hit) } else { x86_64.vucomisd(inout em.cb, lx, hit) }
+            } else {
+                if is_f32 { x86_64.ucomiss(inout em.cb, lx, hit) } else { x86_64.ucomisd(inout em.cb, lx, hit) }
+            }
+            return
+        }
+        if bits != 0u64 {
+            if is_f32 {
+                let ro = emit_native_model.add_rodata_f32_dedup(inout em, u32.trunc(bits))
+                if use_avx2_fma { x86_64.vucomiss_rip_rodata(inout em.cb, lx, ro) } else { x86_64.ucomiss_rip_rodata(inout em.cb, lx, ro) }
+            } else {
+                let ro = emit_native_model.add_rodata_f64_dedup(inout em, bits)
+                if use_avx2_fma { x86_64.vucomisd_rip_rodata(inout em.cb, lx, ro) } else { x86_64.ucomisd_rip_rodata(inout em.cb, lx, ro) }
+            }
+            return
+        }
+        let rx = load_xmm_operand_cached(inout em, f, inout xcache, rhs_v, is_f32, x86_64.XMM15, saved_bytes)
+        if use_avx2_fma {
+            if is_f32 { x86_64.vucomiss(inout em.cb, lx, rx) } else { x86_64.vucomisd(inout em.cb, lx, rx) }
+        } else {
+            if is_f32 { x86_64.ucomiss(inout em.cb, lx, rx) } else { x86_64.ucomisd(inout em.cb, lx, rx) }
+        }
+        return
+    }
+    let r_sl = vreg_slot(f, rhs_v, saved_bytes)
+    if use_avx2_fma {
+        if is_f32 { x86_64.vucomiss_xm(inout em.cb, lx, x86_64.RBP, r_sl) } else { x86_64.vucomisd_xm(inout em.cb, lx, x86_64.RBP, r_sl) }
+    } else {
+        if is_f32 { x86_64.ucomiss_xm(inout em.cb, lx, x86_64.RBP, r_sl) } else { x86_64.ucomisd_xm(inout em.cb, lx, x86_64.RBP, r_sl) }
+    }
+}
+
+fn emit_fcmp_vregs_jcc(
+    inout em: emit_native_model.NativeEmitter,
+    in f: lir.LirFunc,
+    inout xcache: XmmConstCache,
+    tok_op: u8,
+    is_f32: bool,
+    lhs_v: u32,
+    rhs_v: u32,
+    target_lbl: u32,
+    branch_on_true: bool,
+    saved_bytes: i32,
+    use_avx2_fma: bool,
+) needs Alloc {
+    if (tok_op == token.TOK_LT) or (tok_op == token.TOK_LT_EQ) {
+        emit_ucomis_vregs(inout em, f, inout xcache, is_f32, rhs_v, lhs_v, saved_bytes, use_avx2_fma)
+        let swapped = if tok_op == token.TOK_LT { token.TOK_GT } else { token.TOK_GT_EQ }
+        emit_native_simd.emit_float_cmp_jcc_flags(inout em, swapped, target_lbl, branch_on_true)
+        return
+    }
+    emit_ucomis_vregs(inout em, f, inout xcache, is_f32, lhs_v, rhs_v, saved_bytes, use_avx2_fma)
+    emit_native_simd.emit_float_cmp_jcc_flags(inout em, tok_op, target_lbl, branch_on_true)
+}
+
+fn compute_x64_vreg_use_counts(in f: lir.LirFunc) -> Vec[u32] needs Alloc {
+    let nv = lir.vreg_count(f)
+    var counts = Vec.[u32].with_capacity(nv)
+    Vec.resize(inout counts, nv, 0u32)
+    let rpo_len = Vec.len(f.rpo_order)
+    for ri in 0usize..rpo_len {
+        var cur = f.blk_first_inst[usize.from(f.rpo_order[ri])]
+        loop {
+            if cur == lir.INVALID_INST { break }
+            let ci = usize.from(cur)
+            if f.inst_dead[ci] == 0u8 {
+                let s0 = f.inst_src0[ci]
+                let s1 = f.inst_src1[ci]
+                let s2 = f.inst_src2[ci]
+                if (s0 != lir.INVALID_VREG) and (usize.from(s0) < nv) {
+                    counts[usize.from(s0)] = counts[usize.from(s0)] + 1u32
+                }
+                if (s1 != lir.INVALID_VREG) and (usize.from(s1) < nv) {
+                    counts[usize.from(s1)] = counts[usize.from(s1)] + 1u32
+                }
+                if (s2 != lir.INVALID_VREG) and (usize.from(s2) < nv) {
+                    counts[usize.from(s2)] = counts[usize.from(s2)] + 1u32
+                }
+            }
+            cur = f.inst_next[ci]
+        }
+    }
+    for ei in 0usize..Vec.len(f.edge_arg_vregs) {
+        let av = f.edge_arg_vregs[ei]
+        if (av != lir.INVALID_VREG) and (usize.from(av) < nv) {
+            counts[usize.from(av)] = counts[usize.from(av)] + 1u32
+        }
+    }
+    for ai in 0usize..Vec.len(f.call_arg_vreg_pool) {
+        let av = f.call_arg_vreg_pool[ai]
+        if (av != lir.INVALID_VREG) and (usize.from(av) < nv) {
+            counts[usize.from(av)] = counts[usize.from(av)] + 1u32
+        }
+    }
+    counts
+}
+
+// Finds an immediately following LI_SELECT that consumes a single-use LI_CMP or LI_FCMP without flag clobbers.
+fn find_x64_fused_select_for_cmp(in f: lir.LirFunc, in use_counts: Vec[u32], cmp_inst: u32) -> u32 {
+    let ci = usize.from(cmp_inst)
+    if f.inst_dead[ci] != 0u8 { return lir.INVALID_INST }
+    let op = f.inst_op[ci]
+    if (op != lir.LI_CMP) and (op != lir.LI_FCMP) { return lir.INVALID_INST }
+    let c_vreg = f.inst_dst[ci]
+    if (c_vreg == lir.INVALID_VREG) or (usize.from(c_vreg) >= Vec.len(use_counts)) { return lir.INVALID_INST }
+    if use_counts[usize.from(c_vreg)] != 1u32 { return lir.INVALID_INST }
+    var cur = f.inst_next[ci]
+    loop {
+        if cur == lir.INVALID_INST { return lir.INVALID_INST }
+        let ni = usize.from(cur)
+        if f.inst_dead[ni] != 0u8 {
+            cur = f.inst_next[ni]
+            continue
+        }
+        let nop = f.inst_op[ni]
+        if (nop == lir.LI_CONST_I) or (nop == lir.LI_CONST_F32) or (nop == lir.LI_CONST_F64) {
+            let nd = f.inst_dst[ni]
+            if (nd == lir.INVALID_VREG) or (f.vreg_is_remat[usize.from(nd)] != 0u8) {
+                cur = f.inst_next[ni]
+                continue
+            }
+            return lir.INVALID_INST
+        }
+        if (nop == lir.LI_SELECT) and (f.inst_src0[ni] == c_vreg) and
+            (f.inst_src1[ni] != c_vreg) and (f.inst_src2[ni] != c_vreg) {
+            return cur
+        }
+        return lir.INVALID_INST
+    }
+}
+
+fn update_xmm_cache_after_inst(
+    inout xcache: XmmConstCache,
+    in f: lir.LirFunc,
+    ci: usize,
+    fused_cmp_inst: u32,
+    use_avx2_fma: bool,
+) {
+    let op = f.inst_op[ci]
+    if (op == lir.LI_PARAM_GP) or (op == lir.LI_PARAM_XMM) or
+        (op == lir.LI_CALL_RET2) or (op == lir.LI_CALL_RET3) or
+        (op == lir.LI_CONST_F32) or (op == lir.LI_CONST_F64) or
+        (op == lir.LI_FADD) or (op == lir.LI_FSUB) or (op == lir.LI_FMUL) or (op == lir.LI_FDIV) or
+        (op == lir.LI_FCMP) or (op == lir.LI_FNEG) or (op == lir.LI_FABS) or
+        (op == lir.LI_FSQRT) or (op == lir.LI_FLOAT_TO_FLOAT) or (op == lir.LI_INT_TO_FLOAT) {
+        return
+    }
+    if (op == lir.LI_CONST_I) or (op == lir.LI_STACK_ADDR) or
+        (op == lir.LI_ADD) or (op == lir.LI_SUB) or (op == lir.LI_WRAP_ADD) or (op == lir.LI_WRAP_SUB) or
+        (op == lir.LI_BIT_AND) or (op == lir.LI_BIT_OR) or (op == lir.LI_BIT_XOR) or
+        (op == lir.LI_MUL) or (op == lir.LI_WRAP_MUL) or (op == lir.LI_SAT_ADD) or (op == lir.LI_SAT_SUB) or
+        (op == lir.LI_SHL) or (op == lir.LI_SHR) or (op == lir.LI_NEG) or (op == lir.LI_BIT_NOT) or
+        (op == lir.LI_NOT) or (op == lir.LI_EXTEND) or (op == lir.LI_TRUNC) or (op == lir.LI_CMP) or
+        (op == lir.LI_RODATA_ADDR) or (op == lir.LI_BOUNDS_CHECK) or (op == lir.LI_LEA_SIB) or
+        (op == lir.LI_DBG_LINE) {
+        return
+    }
+    if (op == lir.LI_LOAD) or (op == lir.LI_LOAD_SIB) {
+        let dst = f.inst_dst[ci]
+        if (dst != lir.INVALID_VREG) and (f.vreg_class[usize.from(dst)] == lir.VCLASS_XMM) {
+            let dr = f.vreg_phys[usize.from(dst)]
+            if dr != lir.PHYS_NONE {
+                xmm_cache_inv(inout xcache, dr)
+            } else {
+                xmm_cache_inv(inout xcache, x86_64.XMM14)
+            }
+        }
+        return
+    }
+    if (op == lir.LI_STORE) or (op == lir.LI_STORE_SIB) {
+        let sv = if op == lir.LI_STORE { f.inst_src1[ci] } else { f.inst_src2[ci] }
+        if (sv != lir.INVALID_VREG) and (f.vreg_class[usize.from(sv)] == lir.VCLASS_XMM) {
+            let ew = if op == lir.LI_STORE { f.inst_aux[ci] & 0xFFu32 } else { (f.inst_aux[ci] >> 8u32) & 0xFFu32 }
+            if ew > 8u32 {
+                xmm_cache_inv(inout xcache, x86_64.XMM14)
+            }
+        }
+        return
+    }
+    if (op == lir.LI_FFMA) and use_avx2_fma {
+        let dst = f.inst_dst[ci]
+        if dst != lir.INVALID_VREG {
+            let dr = f.vreg_phys[usize.from(dst)]
+            if dr != lir.PHYS_NONE { xmm_cache_inv(inout xcache, dr) }
+        }
+        xmm_cache_inv(inout xcache, x86_64.XMM14)
+        xmm_cache_inv(inout xcache, x86_64.XMM15)
+        return
+    }
+    if op == lir.LI_SELECT {
+        let dst = f.inst_dst[ci]
+        if (dst != lir.INVALID_VREG) and (f.vreg_class[usize.from(dst)] == lir.VCLASS_GP) {
+            if fused_cmp_inst == lir.INVALID_INST {
+                return
+            }
+            let cmp_op = f.inst_op[usize.from(fused_cmp_inst)]
+            if cmp_op == lir.LI_CMP {
+                return
+            }
+            let cmp_cc = u8.trunc(f.inst_aux[usize.from(fused_cmp_inst)])
+            if (cmp_cc != lir.CMP_EQ) and (cmp_cc != lir.CMP_NE) {
+                return
+            }
+        }
+        xmm_cache_clear(inout xcache)
+        return
+    }
+    xmm_cache_clear(inout xcache)
 }
 
 fn load_xmm_operand(
@@ -6524,6 +6882,8 @@ fn emit_lir_inst(
     utf8_buf_slot: i32,
     has_simd256: bool,
     use_avx2_fma: bool,
+    inout xcache: XmmConstCache,
+    fused_cmp_inst: u32,
 ) needs Alloc {
     let ci = usize.from(inst)
     let op = f.inst_op[ci]
@@ -6584,7 +6944,32 @@ fn emit_lir_inst(
         let is_f32 = op == lir.LI_CONST_F32
         let dr = f.vreg_phys[usize.from(dst)]
         let x = if dr != lir.PHYS_NONE { dr } else { x86_64.XMM14 }
+        if imm == 0u64 {
+            if !xmm_cache_matches(xcache, x, is_f32, 0u64) {
+                emit_native_model.emit_load_const_float_xmm(inout em, is_f32, 0u64, x)
+                xmm_cache_set(inout xcache, x, is_f32, 0u64)
+            }
+            store_xmm_dst(inout em, f, dst, is_f32, x, saved_bytes)
+            return
+        }
+        let hit = xmm_cache_find(xcache, is_f32, imm, x, true)
+        if hit != lir.PHYS_NONE {
+            if dr == lir.PHYS_NONE {
+                store_xmm_dst(inout em, f, dst, is_f32, hit, saved_bytes)
+                return
+            }
+            if hit != dr {
+                if use_avx2_fma {
+                    x86_64.vmovaps_128(inout em.cb, dr, hit)
+                } else {
+                    x86_64.movaps_xx(inout em.cb, dr, hit)
+                }
+                xmm_cache_set(inout xcache, dr, is_f32, imm)
+            }
+            return
+        }
         emit_native_model.emit_load_const_float_xmm(inout em, is_f32, imm, x)
+        xmm_cache_set(inout xcache, x, is_f32, imm)
         store_xmm_dst(inout em, f, dst, is_f32, x, saved_bytes)
         return
     }
@@ -6630,6 +7015,30 @@ fn emit_lir_inst(
         var a_v = s0
         var b_v = s1
         let dr = f.vreg_phys[usize.from(dst)]
+        // Lower masking by 0xFFFFFFFF, 0xFFFF, or 0xFF to a single zero-extending register instruction.
+        if op == lir.LI_BIT_AND {
+            let (s1_c, s1_val) = try_const_i_vreg(f, s1)
+            let (s0_c, s0_val) = if s1_c { (false, 0u64) } else { try_const_i_vreg(f, s0) }
+            if s1_c or s0_c {
+                let mask_val = if s1_c { s1_val } else { s0_val }
+                let src_v = if s1_c { s0 } else { s1 }
+                if ((mask_val == 0xFFFF_FFFFu64) and (w == 64u8)) or
+                    ((mask_val == 0xFFu64) and (w >= 16u8)) or
+                    ((mask_val == 0xFFFFu64) and (w >= 32u8)) {
+                    let ar = load_gp_operand(inout em, f, src_v, x86_64.R10, saved_bytes)
+                    let out_r = if dr != lir.PHYS_NONE { dr } else { x86_64.R10 }
+                    if mask_val == 0xFFFF_FFFFu64 {
+                        x86_64.mov_rr32(inout em.cb, out_r, ar)
+                    } else if mask_val == 0xFFu64 {
+                        x86_64.movzx_r64_r8(inout em.cb, out_r, ar)
+                    } else {
+                        x86_64.movzx_r64_r16(inout em.cb, out_r, ar)
+                    }
+                    store_gp_dst(inout em, f, dst, out_r, saved_bytes)
+                    return
+                }
+            }
+        }
         // Use immediate encoding when b_v is a signed 32-bit constant.
         let (b_is_c, b_cval) = try_const_i_vreg(f, b_v)
         let b_i32_opt = if b_is_c { emit_native_model.try_const_alu_i32(b_cval) } else { Option.[i32].None }
@@ -7302,8 +7711,108 @@ fn emit_lir_inst(
         return
     }
 
-    // Select (GP or XMM).
+    // Select (GP or XMM), with direct LI_CMP / LI_FCMP fusion into cmp/ucomis + cmovcc.
     if op == lir.LI_SELECT {
+        if fused_cmp_inst != lir.INVALID_INST {
+            let fci = usize.from(fused_cmp_inst)
+            let cmp_op = f.inst_op[fci]
+            let cmp_s0 = f.inst_src0[fci]
+            let cmp_s1 = f.inst_src1[fci]
+            let cmp_cc = u8.trunc(f.inst_aux[fci])
+            let cmp_flags = f.inst_flags[fci]
+
+            if f.vreg_class[usize.from(dst)] == lir.VCLASS_GP {
+                let dr = f.vreg_phys[usize.from(dst)]
+                let out_r = if dr != lir.PHYS_NONE { dr } else { x86_64.R10 }
+                if cmp_op == lir.LI_CMP {
+                    let sgn = (cmp_flags & lir.IFLAG_SIGNED) != 0u8
+                    let cc = cmp_to_x64_cc(cmp_cc, sgn)
+                    let ar = load_gp_operand(inout em, f, cmp_s0, x86_64.R10, saved_bytes)
+                    let (b_is_c, b_cval) = try_const_i_vreg(f, cmp_s1)
+                    let b_i32 = if b_is_c { emit_native_model.try_const_alu_i32(b_cval) } else { Option.[i32].None }
+                    match b_i32 {
+                        .Some(iv) => { x86_64.cmp_ri64(inout em.cb, ar, iv) }
+                        .None => {
+                            let br = load_gp_operand(inout em, f, cmp_s1, x86_64.R11, saved_bytes)
+                            x86_64.cmp_rr64(inout em.cb, ar, br)
+                        }
+                    }
+                    let tr = load_gp_operand_preserve_flags(inout em, f, s1, x86_64.R11, saved_bytes)
+                    let fr = load_gp_operand_preserve_flags(inout em, f, s2, x86_64.R10, saved_bytes)
+                    if out_r == tr {
+                        if out_r != fr {
+                            x86_64.cmovcc64(inout em.cb, emit_native_model.invert_cc(cc), out_r, fr)
+                        }
+                    } else {
+                        if out_r != fr { x86_64.mov_rr64(inout em.cb, out_r, fr) }
+                        x86_64.cmovcc64(inout em.cb, cc, out_r, tr)
+                    }
+                    store_gp_dst(inout em, f, dst, out_r, saved_bytes)
+                    return
+                }
+                let is_f32 = f.vreg_width[usize.from(cmp_s0)] == 32u8
+                if (cmp_cc != lir.CMP_EQ) and (cmp_cc != lir.CMP_NE) {
+                    let swap_f = (cmp_cc == lir.CMP_LT) or (cmp_cc == lir.CMP_LE)
+                    let fl = if swap_f { cmp_s1 } else { cmp_s0 }
+                    let fr_v = if swap_f { cmp_s0 } else { cmp_s1 }
+                    emit_ucomis_vregs(inout em, f, inout xcache, is_f32, fl, fr_v, saved_bytes, use_avx2_fma)
+                    let cc = if (cmp_cc == lir.CMP_GT) or (cmp_cc == lir.CMP_LT) { x86_64.CC_A } else { x86_64.CC_AE }
+                    let tr = load_gp_operand_preserve_flags(inout em, f, s1, x86_64.R11, saved_bytes)
+                    let fr = load_gp_operand_preserve_flags(inout em, f, s2, x86_64.R10, saved_bytes)
+                    if out_r == tr {
+                        if out_r != fr {
+                            x86_64.cmovcc64(inout em.cb, emit_native_model.invert_cc(cc), out_r, fr)
+                        }
+                    } else {
+                        if out_r != fr { x86_64.mov_rr64(inout em.cb, out_r, fr) }
+                        x86_64.cmovcc64(inout em.cb, cc, out_r, tr)
+                    }
+                    store_gp_dst(inout em, f, dst, out_r, saved_bytes)
+                    return
+                }
+                let use_f = x86_64.new_label(inout em.cb)
+                let done = x86_64.new_label(inout em.cb)
+                emit_fcmp_vregs_jcc(inout em, f, inout xcache, cmp_to_token_op(cmp_cc), is_f32, cmp_s0, cmp_s1, use_f, false, saved_bytes, use_avx2_fma)
+                let tv = load_gp_operand(inout em, f, s1, x86_64.R10, saved_bytes)
+                store_gp_dst(inout em, f, dst, tv, saved_bytes)
+                x86_64.jmp_label(inout em.cb, done)
+                x86_64.bind_label(inout em.cb, use_f)
+                let fv = load_gp_operand(inout em, f, s2, x86_64.R10, saved_bytes)
+                store_gp_dst(inout em, f, dst, fv, saved_bytes)
+                x86_64.bind_label(inout em.cb, done)
+                return
+            }
+
+            let is_f32 = f.vreg_width[usize.from(dst)] == 32u8
+            let use_f = x86_64.new_label(inout em.cb)
+            let done = x86_64.new_label(inout em.cb)
+            if cmp_op == lir.LI_CMP {
+                let sgn = (cmp_flags & lir.IFLAG_SIGNED) != 0u8
+                let cc_false = emit_native_model.invert_cc(cmp_to_x64_cc(cmp_cc, sgn))
+                let ar = load_gp_operand(inout em, f, cmp_s0, x86_64.R10, saved_bytes)
+                let (b_is_c, b_cval) = try_const_i_vreg(f, cmp_s1)
+                let b_i32 = if b_is_c { emit_native_model.try_const_alu_i32(b_cval) } else { Option.[i32].None }
+                match b_i32 {
+                    .Some(iv) => { x86_64.cmp_ri64(inout em.cb, ar, iv) }
+                    .None => {
+                        let br = load_gp_operand(inout em, f, cmp_s1, x86_64.R11, saved_bytes)
+                        x86_64.cmp_rr64(inout em.cb, ar, br)
+                    }
+                }
+                x86_64.jcc_label(inout em.cb, cc_false, use_f)
+            } else {
+                let cmp_f32 = f.vreg_width[usize.from(cmp_s0)] == 32u8
+                emit_fcmp_vregs_jcc(inout em, f, inout xcache, cmp_to_token_op(cmp_cc), cmp_f32, cmp_s0, cmp_s1, use_f, false, saved_bytes, use_avx2_fma)
+            }
+            let tx = load_xmm_operand(inout em, f, s1, is_f32, x86_64.XMM14, saved_bytes)
+            store_xmm_dst(inout em, f, dst, is_f32, tx, saved_bytes)
+            x86_64.jmp_label(inout em.cb, done)
+            x86_64.bind_label(inout em.cb, use_f)
+            let fx = load_xmm_operand(inout em, f, s2, is_f32, x86_64.XMM14, saved_bytes)
+            store_xmm_dst(inout em, f, dst, is_f32, fx, saved_bytes)
+            x86_64.bind_label(inout em.cb, done)
+            return
+        }
         let cr = load_gp_operand(inout em, f, s0, x86_64.R10, saved_bytes)
         if f.vreg_class[usize.from(dst)] == lir.VCLASS_GP {
             let tr = load_gp_operand(inout em, f, s1, x86_64.R11, saved_bytes)
@@ -7357,7 +7866,7 @@ fn emit_lir_inst(
         return
     }
 
-    // Float binary arithmetic: fadd, fsub, fmul, fdiv.
+    // Float binary arithmetic with memory-operand folding and VEX 3-address encoding under AVX2.
     if (op == lir.LI_FADD) or (op == lir.LI_FSUB) or (op == lir.LI_FMUL) or (op == lir.LI_FDIV) {
         let is_f32 = f.vreg_width[usize.from(dst)] == 32u8
         let is_comm = (op == lir.LI_FADD) or (op == lir.LI_FMUL)
@@ -7365,58 +7874,128 @@ fn emit_lir_inst(
         var a_v = s0
         var b_v = s1
 
-        // Fold non-loop float constants directly into RIP-relative memory operands.
-        let inst_blk = f.inst_blk[ci]
-        if (inst_blk != lir.INVALID_BLK) and (f.blk_loop_depth[usize.from(inst_blk)] == 0u32) {
-            let b_def = f.vreg_def_inst[usize.from(b_v)]
-            let a_def = f.vreg_def_inst[usize.from(a_v)]
-            let expect_op = if is_f32 { lir.LI_CONST_F32 } else { lir.LI_CONST_F64 }
-            var fold_imm: u64 = 0u64
-            var fold_ok = false
-            if (b_def != lir.INVALID_INST) and (f.inst_dead[usize.from(b_def)] == 0u8) and
-                (f.inst_op[usize.from(b_def)] == expect_op) and (f.inst_imm[usize.from(b_def)] != 0u64) {
-                fold_imm = f.inst_imm[usize.from(b_def)]
-                fold_ok = true
-            } else if is_comm and (a_def != lir.INVALID_INST) and (f.inst_dead[usize.from(a_def)] == 0u8) and
-                (f.inst_op[usize.from(a_def)] == expect_op) and (f.inst_imm[usize.from(a_def)] != 0u64) {
-                fold_imm = f.inst_imm[usize.from(a_def)]
+        if is_comm {
+            if (!use_avx2_fma) and (dr != lir.PHYS_NONE) and
+                (f.vreg_phys[usize.from(b_v)] == dr) and (f.vreg_phys[usize.from(a_v)] != dr) {
+                let tmp = a_v
                 a_v = b_v
-                fold_ok = true
-            }
-            if fold_ok {
-                let ax = load_xmm_operand(inout em, f, a_v, is_f32, x86_64.XMM14, saved_bytes)
-                let out_x = if dr != lir.PHYS_NONE { dr } else { x86_64.XMM14 }
-                if out_x != ax {
-                    x86_64.movaps_xx(inout em.cb, out_x, ax)
-                }
-                if is_f32 {
-                    let ro = emit_native_model.add_rodata_f32_dedup(inout em, u32.trunc(fold_imm))
-                    if op == lir.LI_FADD { x86_64.addss_rip_rodata(inout em.cb, out_x, ro) }
-                    else if op == lir.LI_FSUB { x86_64.subss_rip_rodata(inout em.cb, out_x, ro) }
-                    else if op == lir.LI_FMUL { x86_64.mulss_rip_rodata(inout em.cb, out_x, ro) }
-                    else { x86_64.divss_rip_rodata(inout em.cb, out_x, ro) }
-                } else {
-                    let ro = emit_native_model.add_rodata_f64_dedup(inout em, fold_imm)
-                    if op == lir.LI_FADD { x86_64.addsd_rip_rodata(inout em.cb, out_x, ro) }
-                    else if op == lir.LI_FSUB { x86_64.subsd_rip_rodata(inout em.cb, out_x, ro) }
-                    else if op == lir.LI_FMUL { x86_64.mulsd_rip_rodata(inout em.cb, out_x, ro) }
-                    else { x86_64.divsd_rip_rodata(inout em.cb, out_x, ro) }
-                }
-                store_xmm_dst(inout em, f, dst, is_f32, out_x, saved_bytes)
-                return
+                b_v = tmp
+            } else if (f.vreg_phys[usize.from(a_v)] == lir.PHYS_NONE) and (f.vreg_phys[usize.from(b_v)] != lir.PHYS_NONE) {
+                let tmp = a_v
+                a_v = b_v
+                b_v = tmp
             }
         }
 
-        if is_comm and (dr != lir.PHYS_NONE) and (f.vreg_phys[usize.from(b_v)] == dr) and (f.vreg_phys[usize.from(a_v)] != dr) {
-            let tmp = a_v
-            a_v = b_v
-            b_v = tmp
+        let b_vi = usize.from(b_v)
+        let b_phys = f.vreg_phys[b_vi]
+        let expect_cop = if is_f32 { lir.LI_CONST_F32 } else { lir.LI_CONST_F64 }
+        let b_is_remat_fp = (b_phys == lir.PHYS_NONE) and (f.vreg_is_remat[b_vi] != 0u8) and
+            (f.vreg_remat_op[b_vi] == expect_cop)
+        let b_remat_bits = if b_is_remat_fp { f.vreg_remat_imm[b_vi] } else { 0u64 }
+        let b_cache_hit = if b_is_remat_fp {
+            xmm_cache_find(xcache, is_f32, b_remat_bits, x86_64.XMM15, false)
+        } else {
+            lir.PHYS_NONE
         }
-        let ax = load_xmm_operand(inout em, f, a_v, is_f32, x86_64.XMM14, saved_bytes)
-        var bx = load_xmm_operand(inout em, f, b_v, is_f32, x86_64.XMM15, saved_bytes)
+        let fold_rodata = b_is_remat_fp and (b_remat_bits != 0u64) and (b_cache_hit == lir.PHYS_NONE)
+        let fold_spill = (a_v != b_v) and (b_phys == lir.PHYS_NONE) and (f.vreg_is_remat[b_vi] == 0u8) and
+            (f.vreg_spill_slot[b_vi] != 0) and (f.vreg_width[b_vi] <= 64u8)
+
+        if fold_rodata or fold_spill {
+            let ax = load_xmm_operand_cached(inout em, f, inout xcache, a_v, is_f32, x86_64.XMM14, saved_bytes)
+            let out_x = if dr != lir.PHYS_NONE { dr } else { x86_64.XMM14 }
+            if fold_rodata {
+                if use_avx2_fma {
+                    if is_f32 {
+                        let ro = emit_native_model.add_rodata_f32_dedup(inout em, u32.trunc(b_remat_bits))
+                        if op == lir.LI_FADD { x86_64.vaddss_rip_rodata(inout em.cb, out_x, ax, ro) }
+                        else if op == lir.LI_FSUB { x86_64.vsubss_rip_rodata(inout em.cb, out_x, ax, ro) }
+                        else if op == lir.LI_FMUL { x86_64.vmulss_rip_rodata(inout em.cb, out_x, ax, ro) }
+                        else { x86_64.vdivss_rip_rodata(inout em.cb, out_x, ax, ro) }
+                    } else {
+                        let ro = emit_native_model.add_rodata_f64_dedup(inout em, b_remat_bits)
+                        if op == lir.LI_FADD { x86_64.vaddsd_rip_rodata(inout em.cb, out_x, ax, ro) }
+                        else if op == lir.LI_FSUB { x86_64.vsubsd_rip_rodata(inout em.cb, out_x, ax, ro) }
+                        else if op == lir.LI_FMUL { x86_64.vmulsd_rip_rodata(inout em.cb, out_x, ax, ro) }
+                        else { x86_64.vdivsd_rip_rodata(inout em.cb, out_x, ax, ro) }
+                    }
+                } else {
+                    if out_x != ax {
+                        x86_64.movaps_xx(inout em.cb, out_x, ax)
+                    }
+                    if is_f32 {
+                        let ro = emit_native_model.add_rodata_f32_dedup(inout em, u32.trunc(b_remat_bits))
+                        if op == lir.LI_FADD { x86_64.addss_rip_rodata(inout em.cb, out_x, ro) }
+                        else if op == lir.LI_FSUB { x86_64.subss_rip_rodata(inout em.cb, out_x, ro) }
+                        else if op == lir.LI_FMUL { x86_64.mulss_rip_rodata(inout em.cb, out_x, ro) }
+                        else { x86_64.divss_rip_rodata(inout em.cb, out_x, ro) }
+                    } else {
+                        let ro = emit_native_model.add_rodata_f64_dedup(inout em, b_remat_bits)
+                        if op == lir.LI_FADD { x86_64.addsd_rip_rodata(inout em.cb, out_x, ro) }
+                        else if op == lir.LI_FSUB { x86_64.subsd_rip_rodata(inout em.cb, out_x, ro) }
+                        else if op == lir.LI_FMUL { x86_64.mulsd_rip_rodata(inout em.cb, out_x, ro) }
+                        else { x86_64.divsd_rip_rodata(inout em.cb, out_x, ro) }
+                    }
+                }
+            } else {
+                let b_sl = vreg_slot(f, b_v, saved_bytes)
+                if use_avx2_fma {
+                    if is_f32 {
+                        if op == lir.LI_FADD { x86_64.vaddss_xxm(inout em.cb, out_x, ax, x86_64.RBP, b_sl) }
+                        else if op == lir.LI_FSUB { x86_64.vsubss_xxm(inout em.cb, out_x, ax, x86_64.RBP, b_sl) }
+                        else if op == lir.LI_FMUL { x86_64.vmulss_xxm(inout em.cb, out_x, ax, x86_64.RBP, b_sl) }
+                        else { x86_64.vdivss_xxm(inout em.cb, out_x, ax, x86_64.RBP, b_sl) }
+                    } else {
+                        if op == lir.LI_FADD { x86_64.vaddsd_xxm(inout em.cb, out_x, ax, x86_64.RBP, b_sl) }
+                        else if op == lir.LI_FSUB { x86_64.vsubsd_xxm(inout em.cb, out_x, ax, x86_64.RBP, b_sl) }
+                        else if op == lir.LI_FMUL { x86_64.vmulsd_xxm(inout em.cb, out_x, ax, x86_64.RBP, b_sl) }
+                        else { x86_64.vdivsd_xxm(inout em.cb, out_x, ax, x86_64.RBP, b_sl) }
+                    }
+                } else {
+                    if out_x != ax {
+                        x86_64.movaps_xx(inout em.cb, out_x, ax)
+                    }
+                    if is_f32 {
+                        if op == lir.LI_FADD { x86_64.addss_xm(inout em.cb, out_x, x86_64.RBP, b_sl) }
+                        else if op == lir.LI_FSUB { x86_64.subss_xm(inout em.cb, out_x, x86_64.RBP, b_sl) }
+                        else if op == lir.LI_FMUL { x86_64.mulss_xm(inout em.cb, out_x, x86_64.RBP, b_sl) }
+                        else { x86_64.divss_xm(inout em.cb, out_x, x86_64.RBP, b_sl) }
+                    } else {
+                        if op == lir.LI_FADD { x86_64.addsd_xm(inout em.cb, out_x, x86_64.RBP, b_sl) }
+                        else if op == lir.LI_FSUB { x86_64.subsd_xm(inout em.cb, out_x, x86_64.RBP, b_sl) }
+                        else if op == lir.LI_FMUL { x86_64.mulsd_xm(inout em.cb, out_x, x86_64.RBP, b_sl) }
+                        else { x86_64.divsd_xm(inout em.cb, out_x, x86_64.RBP, b_sl) }
+                    }
+                }
+            }
+            xmm_cache_inv(inout xcache, out_x)
+            store_xmm_dst(inout em, f, dst, is_f32, out_x, saved_bytes)
+            return
+        }
+
+        let ax = load_xmm_operand_cached(inout em, f, inout xcache, a_v, is_f32, x86_64.XMM14, saved_bytes)
+        var bx = if a_v == b_v { ax } else { load_xmm_operand_cached(inout em, f, inout xcache, b_v, is_f32, x86_64.XMM15, saved_bytes) }
         let out_x = if dr != lir.PHYS_NONE { dr } else { x86_64.XMM14 }
+        if use_avx2_fma {
+            if is_f32 {
+                if op == lir.LI_FADD { x86_64.vaddss(inout em.cb, out_x, ax, bx) }
+                else if op == lir.LI_FSUB { x86_64.vsubss(inout em.cb, out_x, ax, bx) }
+                else if op == lir.LI_FMUL { x86_64.vmulss(inout em.cb, out_x, ax, bx) }
+                else { x86_64.vdivss(inout em.cb, out_x, ax, bx) }
+            } else {
+                if op == lir.LI_FADD { x86_64.vaddsd(inout em.cb, out_x, ax, bx) }
+                else if op == lir.LI_FSUB { x86_64.vsubsd(inout em.cb, out_x, ax, bx) }
+                else if op == lir.LI_FMUL { x86_64.vmulsd(inout em.cb, out_x, ax, bx) }
+                else { x86_64.vdivsd(inout em.cb, out_x, ax, bx) }
+            }
+            xmm_cache_inv(inout xcache, out_x)
+            store_xmm_dst(inout em, f, dst, is_f32, out_x, saved_bytes)
+            return
+        }
         if (out_x == bx) and (out_x != ax) {
             x86_64.movaps_xx(inout em.cb, x86_64.XMM15, bx)
+            xmm_cache_inv(inout xcache, x86_64.XMM15)
             bx = x86_64.XMM15
         }
         if out_x != ax {
@@ -7433,6 +8012,7 @@ fn emit_lir_inst(
             else if op == lir.LI_FMUL { x86_64.mulsd(inout em.cb, out_x, bx) }
             else { x86_64.divsd(inout em.cb, out_x, bx) }
         }
+        xmm_cache_inv(inout xcache, out_x)
         store_xmm_dst(inout em, f, dst, is_f32, out_x, saved_bytes)
         return
     }
@@ -7440,19 +8020,21 @@ fn emit_lir_inst(
     // Float unary: fneg, fabs, fsqrt, float_to_float.
     if op == lir.LI_FNEG {
         let is_f32 = f.vreg_width[usize.from(dst)] == 32u8
-        let ax = load_xmm_operand(inout em, f, s0, is_f32, x86_64.XMM14, saved_bytes)
+        let ax = load_xmm_operand_cached(inout em, f, inout xcache, s0, is_f32, x86_64.XMM14, saved_bytes)
         let dr = f.vreg_phys[usize.from(dst)]
         let out_x = if dr != lir.PHYS_NONE { dr } else { x86_64.XMM14 }
         if out_x != ax { x86_64.movaps_xx(inout em.cb, out_x, ax) }
         x86_64.lea_rip_rodata(inout em.cb, x86_64.R10, if is_f32 { rt.ro_f32_sign_off } else { rt.ro_f64_sign_off })
         x86_64.movdqu_xm(inout em.cb, x86_64.XMM15, x86_64.R10, 0)
+        xmm_cache_inv(inout xcache, x86_64.XMM15)
         if is_f32 { x86_64.xorps(inout em.cb, out_x, x86_64.XMM15) } else { x86_64.xorpd(inout em.cb, out_x, x86_64.XMM15) }
+        xmm_cache_inv(inout xcache, out_x)
         store_xmm_dst(inout em, f, dst, is_f32, out_x, saved_bytes)
         return
     }
     if op == lir.LI_FABS {
         let is_f32 = f.vreg_width[usize.from(dst)] == 32u8
-        let ax = load_xmm_operand(inout em, f, s0, is_f32, x86_64.XMM14, saved_bytes)
+        let ax = load_xmm_operand_cached(inout em, f, inout xcache, s0, is_f32, x86_64.XMM14, saved_bytes)
         let dr = f.vreg_phys[usize.from(dst)]
         let out_x = if dr != lir.PHYS_NONE { dr } else { x86_64.XMM14 }
         if out_x != ax { x86_64.movaps_xx(inout em.cb, out_x, ax) }
@@ -7463,27 +8045,31 @@ fn emit_lir_inst(
         }
         if is_f32 {
             x86_64.movss_rip_rodata(inout em.cb, x86_64.XMM15, mask_off)
+            xmm_cache_inv(inout xcache, x86_64.XMM15)
             x86_64.andps(inout em.cb, out_x, x86_64.XMM15)
         } else {
             x86_64.movsd_rip_rodata(inout em.cb, x86_64.XMM15, mask_off)
+            xmm_cache_inv(inout xcache, x86_64.XMM15)
             x86_64.andpd(inout em.cb, out_x, x86_64.XMM15)
         }
+        xmm_cache_inv(inout xcache, out_x)
         store_xmm_dst(inout em, f, dst, is_f32, out_x, saved_bytes)
         return
     }
     if op == lir.LI_FSQRT {
         let is_f32 = f.vreg_width[usize.from(dst)] == 32u8
-        let ax = load_xmm_operand(inout em, f, s0, is_f32, x86_64.XMM14, saved_bytes)
+        let ax = load_xmm_operand_cached(inout em, f, inout xcache, s0, is_f32, x86_64.XMM14, saved_bytes)
         let dr = f.vreg_phys[usize.from(dst)]
         let out_x = if dr != lir.PHYS_NONE { dr } else { x86_64.XMM14 }
         if is_f32 { x86_64.sqrtss(inout em.cb, out_x, ax) } else { x86_64.sqrtsd(inout em.cb, out_x, ax) }
+        xmm_cache_inv(inout xcache, out_x)
         store_xmm_dst(inout em, f, dst, is_f32, out_x, saved_bytes)
         return
     }
     if op == lir.LI_FLOAT_TO_FLOAT {
         let dst_f32 = f.vreg_width[usize.from(dst)] == 32u8
         let src_f32 = f.vreg_width[usize.from(s0)] == 32u8
-        let ax = load_xmm_operand(inout em, f, s0, src_f32, x86_64.XMM14, saved_bytes)
+        let ax = load_xmm_operand_cached(inout em, f, inout xcache, s0, src_f32, x86_64.XMM14, saved_bytes)
         let dr = f.vreg_phys[usize.from(dst)]
         let out_x = if dr != lir.PHYS_NONE { dr } else { x86_64.XMM14 }
         if src_f32 and (!dst_f32) {
@@ -7493,6 +8079,7 @@ fn emit_lir_inst(
         } else if out_x != ax {
             x86_64.movaps_xx(inout em.cb, out_x, ax)
         }
+        xmm_cache_inv(inout xcache, out_x)
         store_xmm_dst(inout em, f, dst, dst_f32, out_x, saved_bytes)
         return
     }
@@ -7591,13 +8178,23 @@ fn emit_lir_inst(
     // Float comparison producing bool in GP register.
     if op == lir.LI_FCMP {
         let is_f32 = f.vreg_width[usize.from(s0)] == 32u8
-        let ax = load_xmm_operand(inout em, f, s0, is_f32, x86_64.XMM14, saved_bytes)
-        let bx = load_xmm_operand(inout em, f, s1, is_f32, x86_64.XMM15, saved_bytes)
+        let cmp_cc = u8.trunc(aux)
         let dr = f.vreg_phys[usize.from(dst)]
         let out_r = if dr != lir.PHYS_NONE { dr } else { x86_64.R10 }
+        if (cmp_cc != lir.CMP_EQ) and (cmp_cc != lir.CMP_NE) {
+            let swap_f = (cmp_cc == lir.CMP_LT) or (cmp_cc == lir.CMP_LE)
+            let fl = if swap_f { s1 } else { s0 }
+            let fr_v = if swap_f { s0 } else { s1 }
+            emit_ucomis_vregs(inout em, f, inout xcache, is_f32, fl, fr_v, saved_bytes, use_avx2_fma)
+            let cc = if (cmp_cc == lir.CMP_GT) or (cmp_cc == lir.CMP_LT) { x86_64.CC_A } else { x86_64.CC_AE }
+            x86_64.setcc(inout em.cb, cc, out_r)
+            x86_64.movzx_r64_r8(inout em.cb, out_r, out_r)
+            store_gp_dst(inout em, f, dst, out_r, saved_bytes)
+            return
+        }
         let true_lbl = x86_64.new_label(inout em.cb)
         let done_lbl = x86_64.new_label(inout em.cb)
-        emit_native_simd.emit_float_cmp_jcc(inout em, cmp_to_token_op(u8.trunc(aux)), is_f32, ax, bx, true_lbl, true)
+        emit_fcmp_vregs_jcc(inout em, f, inout xcache, cmp_to_token_op(cmp_cc), is_f32, s0, s1, true_lbl, true, saved_bytes, use_avx2_fma)
         x86_64.xor_rr32(inout em.cb, out_r, out_r)
         x86_64.jmp_label(inout em.cb, done_lbl)
         x86_64.bind_label(inout em.cb, true_lbl)
@@ -7653,6 +8250,7 @@ fn emit_lir_inst(
                 }
             }
             x86_64.bind_label(inout em.cb, done_lbl)
+            xmm_cache_inv(inout xcache, out_x)
             store_xmm_dst(inout em, f, dst, dst_f32, out_x, saved_bytes)
             return
         }
@@ -7664,6 +8262,7 @@ fn emit_lir_inst(
             x86_64.xorps(inout em.cb, out_x, out_x)
             if dst_f32 { x86_64.cvtsi2ss_r64(inout em.cb, out_x, ar) } else { x86_64.cvtsi2sd_r64(inout em.cb, out_x, ar) }
         }
+        xmm_cache_inv(inout xcache, out_x)
         store_xmm_dst(inout em, f, dst, dst_f32, out_x, saved_bytes)
         return
     }
@@ -7859,7 +8458,11 @@ fn emit_lir_inst(
                 return
             }
             let is_f32 = ew == 4u32
-            let vx = load_xmm_operand(inout em, f, s1, is_f32, x86_64.XMM14, saved_bytes)
+            let vx = if ew <= 8u32 {
+                load_xmm_operand_cached(inout em, f, inout xcache, s1, is_f32, x86_64.XMM14, saved_bytes)
+            } else {
+                load_xmm_operand(inout em, f, s1, is_f32, x86_64.XMM14, saved_bytes)
+            }
             if ew == 32u32 {
                 x86_64.vmovdqu_my(inout em.cb, base_r, disp, vx)
             } else if ew == 16u32 {
@@ -7939,7 +8542,11 @@ fn emit_lir_inst(
                 return
             }
             let is_f32 = ew == 4u32
-            let vx = load_xmm_operand(inout em, f, s2, is_f32, x86_64.XMM14, saved_bytes)
+            let vx = if ew <= 8u32 {
+                load_xmm_operand_cached(inout em, f, inout xcache, s2, is_f32, x86_64.XMM14, saved_bytes)
+            } else {
+                load_xmm_operand(inout em, f, s2, is_f32, x86_64.XMM14, saved_bytes)
+            }
             if ew == 32u32 {
                 x86_64.vmovdqu_my_sib(inout em.cb, base_r, idx_r, scale, disp, vx)
             } else if ew == 16u32 {
@@ -8076,7 +8683,8 @@ fn emit_lir_inst(
                 x86_64.mov_mr8(inout em.cb, dr_p, off, x86_64.R11)
             }
         } else if nbytes <= 256u64 {
-            if has_simd256 and (nbytes >= 32u64) {
+            // Emit strictly disjoint stores so later loads forward without STLF stalls.
+            if has_simd256 {
                 x86_64.vpxor(inout em.cb, x86_64.XMM14, x86_64.XMM14, x86_64.XMM14)
                 var off: i32 = 0
                 var rem = nbytes
@@ -8086,8 +8694,31 @@ fn emit_lir_inst(
                     off = off + 32
                     rem = rem - 32u64
                 }
+                if rem >= 16u64 {
+                    x86_64.vmovdqu_mx(inout em.cb, dr_p, off, x86_64.XMM14)
+                    off = off + 16
+                    rem = rem - 16u64
+                }
+                if rem >= 8u64 {
+                    x86_64.vmovq_mx(inout em.cb, dr_p, off, x86_64.XMM14)
+                    off = off + 8
+                    rem = rem - 8u64
+                }
+                if rem >= 4u64 {
+                    x86_64.vmovd_mx(inout em.cb, dr_p, off, x86_64.XMM14)
+                    off = off + 4
+                    rem = rem - 4u64
+                }
                 if rem > 0u64 {
-                    x86_64.vmovdqu_my(inout em.cb, dr_p, i32.trunc(nbytes - 32u64), x86_64.XMM14)
+                    x86_64.xor_rr32(inout em.cb, x86_64.R11, x86_64.R11)
+                    if rem >= 2u64 {
+                        x86_64.mov_mr16(inout em.cb, dr_p, off, x86_64.R11)
+                        off = off + 2
+                        rem = rem - 2u64
+                    }
+                    if rem >= 1u64 {
+                        x86_64.mov_mr8(inout em.cb, dr_p, off, x86_64.R11)
+                    }
                 }
             } else {
                 x86_64.pxor(inout em.cb, x86_64.XMM14, x86_64.XMM14)
@@ -8099,8 +8730,26 @@ fn emit_lir_inst(
                     off = off + 16
                     rem = rem - 16u64
                 }
+                if rem >= 8u64 {
+                    x86_64.movq_mx(inout em.cb, dr_p, off, x86_64.XMM14)
+                    off = off + 8
+                    rem = rem - 8u64
+                }
+                if rem >= 4u64 {
+                    x86_64.movd_mx(inout em.cb, dr_p, off, x86_64.XMM14)
+                    off = off + 4
+                    rem = rem - 4u64
+                }
                 if rem > 0u64 {
-                    x86_64.movdqu_mx(inout em.cb, dr_p, i32.trunc(nbytes - 16u64), x86_64.XMM14)
+                    x86_64.xor_rr32(inout em.cb, x86_64.R11, x86_64.R11)
+                    if rem >= 2u64 {
+                        x86_64.mov_mr16(inout em.cb, dr_p, off, x86_64.R11)
+                        off = off + 2
+                        rem = rem - 2u64
+                    }
+                    if rem >= 1u64 {
+                        x86_64.mov_mr8(inout em.cb, dr_p, off, x86_64.R11)
+                    }
                 }
             }
         } else {
@@ -9646,20 +10295,18 @@ fn emit_lir_inst(
 
         if is_flt {
             let is_f32 = f.vreg_width[usize.from(s0)] == 32u8
-            let ax = load_xmm_operand(inout em, f, s0, is_f32, x86_64.XMM14, saved_bytes)
-            let bx = load_xmm_operand(inout em, f, s1, is_f32, x86_64.XMM15, saved_bytes)
             let tok_op = cmp_to_token_op(cc_raw)
             if (Vec.len(else_moves) == 0usize) and (then_tgt == next_blk) and (Vec.len(then_moves) == 0usize) {
-                emit_native_simd.emit_float_cmp_jcc(inout em, tok_op, is_f32, ax, bx, blk_labels[usize.from(else_tgt)], false)
+                emit_fcmp_vregs_jcc(inout em, f, inout xcache, tok_op, is_f32, s0, s1, blk_labels[usize.from(else_tgt)], false, saved_bytes, use_avx2_fma)
                 return
             }
             if Vec.len(then_moves) == 0usize {
-                emit_native_simd.emit_float_cmp_jcc(inout em, tok_op, is_f32, ax, bx, blk_labels[usize.from(then_tgt)], true)
+                emit_fcmp_vregs_jcc(inout em, f, inout xcache, tok_op, is_f32, s0, s1, blk_labels[usize.from(then_tgt)], true, saved_bytes, use_avx2_fma)
                 emit_edge_jump(inout em, f, else_e, blk_labels, next_blk, saved_bytes)
                 return
             }
             let else_tramp = x86_64.new_label(inout em.cb)
-            emit_native_simd.emit_float_cmp_jcc(inout em, tok_op, is_f32, ax, bx, else_tramp, false)
+            emit_fcmp_vregs_jcc(inout em, f, inout xcache, tok_op, is_f32, s0, s1, else_tramp, false, saved_bytes, use_avx2_fma)
             emit_gen_parallel_moves(inout em, then_moves)
             x86_64.jmp_label(inout em.cb, blk_labels[usize.from(then_tgt)])
             x86_64.bind_label(inout em.cb, else_tramp)
@@ -11167,6 +11814,8 @@ fn emit_lir_function_impl(
     let epilogue_lbl = x86_64.new_label(inout em.cb)
 
     // Emit reachable blocks in RPO order.
+    let vreg_use_counts = compute_x64_vreg_use_counts(f)
+    var xcache = xmm_cache_new()
     for ri in 0usize..rpo_len {
         let b = f.rpo_order[ri]
         let bi = usize.from(b)
@@ -11180,16 +11829,35 @@ fn emit_lir_function_impl(
             }
             x86_64.bind_label(inout em.cb, blk_labels[bi])
         }
+        xmm_cache_clear(inout xcache)
         let next_blk = if (ri + 1usize) < rpo_len { f.rpo_order[ri + 1usize] } else { lir.INVALID_BLK }
+        var pending_fused_cmp: u32 = lir.INVALID_INST
+        var pending_fused_sel: u32 = lir.INVALID_INST
         var cur = f.blk_first_inst[bi]
         loop {
             if cur == lir.INVALID_INST { break }
             let next_i = f.inst_next[usize.from(cur)]
+            if pending_fused_sel == lir.INVALID_INST {
+                let sel_i = find_x64_fused_select_for_cmp(f, vreg_use_counts, cur)
+                if sel_i != lir.INVALID_INST {
+                    pending_fused_cmp = cur
+                    pending_fused_sel = sel_i
+                    cur = next_i
+                    continue
+                }
+            }
+            var fused_cmp: u32 = lir.INVALID_INST
+            if cur == pending_fused_sel {
+                fused_cmp = pending_fused_cmp
+                pending_fused_cmp = lir.INVALID_INST
+                pending_fused_sel = lir.INVALID_INST
+            }
             emit_lir_inst(
                 inout em, f, pool, sr, rm, strings, cur, blk_labels, saved_regs, epilogue_lbl, next_blk, saved_bytes,
                 fma_a_slot, fma_b_slot, fma_soft_slot, simd_fma_a_slot, simd_fma_b_slot, simd_fma_soft_slot, simd_tmp_slot,
-                call_slice_base_slot, utf8_buf_slot, has_simd256, use_avx2_fma,
+                call_slice_base_slot, utf8_buf_slot, has_simd256, use_avx2_fma, inout xcache, fused_cmp,
             )
+            update_xmm_cache_after_inst(inout xcache, f, usize.from(cur), fused_cmp, use_avx2_fma)
             cur = next_i
         }
     }
@@ -11404,4 +12072,313 @@ test "emit_lir_function pre-allocates f32 and f64 LI_FFMA software scratch witho
     let strings_empty = intern.new()
     emit_lir_function(inout em, inout f, pool_empty, sr, rm_empty, strings_empty)
     assert(em.cur_frame_bytes == 88u32)
+}
+
+fn bytes_contains_seq(in hay: Vec[u8], start: usize, end: usize, needle: view [u8]) -> bool {
+    let nlen = Slice.len(needle)
+    if (nlen == 0usize) or (end <= start) or ((end - start) < nlen) {
+        return false
+    }
+    let last = end - nlen
+    var i = start
+    loop {
+        var ok = true
+        for j in 0usize..nlen {
+            if hay[i + j] != needle[j] {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+        if i >= last { break }
+        i = i + 1usize
+    }
+    false
+}
+
+fn bytes_count_seq(in hay: Vec[u8], start: usize, end: usize, needle: view [u8]) -> usize {
+    let nlen = Slice.len(needle)
+    if (nlen == 0usize) or (end <= start) or ((end - start) < nlen) {
+        return 0usize
+    }
+    var cnt: usize = 0usize
+    let last = end - nlen
+    var i = start
+    loop {
+        var ok = true
+        for j in 0usize..nlen {
+            if hay[i + j] != needle[j] {
+                ok = false
+                break
+            }
+        }
+        if ok { cnt = cnt + 1usize }
+        if i >= last { break }
+        i = i + 1usize
+    }
+    cnt
+}
+
+fn make_empty_x64_isel_test_env() -> (sema.SemaResult, rvsdg.RvsdgModule, ast.AstPool, intern.StringInterner) needs Alloc {
+    let sr = sema_model.make_sema_result(0usize, 0u32)
+    let rm_empty = rvsdg.RvsdgModule.{
+        graph: rvsdg.new_graph(),
+        functions: Vec.[rvsdg.RvsdgFunction].new(),
+        proven_in_bounds_ast: Vec.[u8].new(),
+        total_cse_eliminated: 0u32,
+        total_const_folded: 0u32,
+        total_bce_eliminated: 0u32,
+        total_dce_eliminated: 0u32,
+    }
+    (move sr, move rm_empty, ast.new(), intern.new())
+}
+
+test "lir_isel_x64 emits disjoint memzero stores for 24B SSE2 and 40B AVX2" {
+    let (sr, rm_empty, pool_empty, strings_empty) = make_empty_x64_isel_test_env()
+    let inline_info = rvsdg_native.InlineAnalysis.{ cands: Vec.[u8].new(), node_costs: Vec.[u32].new() }
+
+    // 24-byte SSE2 zero fill uses 16-byte movdqu at +0 and disjoint 8-byte movq at +16.
+    var em = emit_native_model.new_native_emitter_for_os(sr, inline_info, emit_native_model.TARGET_OS_LINUX)
+    let fn_lbl = x86_64.new_label(inout em.cb)
+    Vec.push(inout em.fn_labels, fn_lbl)
+    var f = lir.new_func(0u32, lir.LIR_RET_DEFAULT)
+    let entry = lir.new_block(inout f, 0u32)
+    Vec.push(inout f.rpo_order, entry)
+    let ptr = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    f.vreg_phys[usize.from(ptr)] = x86_64.RDI
+    let _ = lir.append_inst(inout f, entry, lir.LI_PARAM_GP, ptr, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_MEMZERO, lir.INVALID_VREG, ptr, lir.INVALID_VREG, lir.INVALID_VREG, 24u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_RET, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    emit_lir_function(inout em, inout f, pool_empty, sr, rm_empty, strings_empty)
+    let end_sse = Vec.len(em.cb.bytes)
+    let movdqu_prefix: [u8; 4] = [0xF3u8, 0x44u8, 0x0Fu8, 0x7Fu8]
+    let movq_16: [u8; 6] = [0x66u8, 0x44u8, 0x0Fu8, 0xD6u8, 0x77u8, 0x10u8]
+    assert(bytes_count_seq(em.cb.bytes, 0usize, end_sse, Slice.as_view(movdqu_prefix)) == 1usize)
+    assert(bytes_contains_seq(em.cb.bytes, 0usize, end_sse, Slice.as_view(movq_16)))
+
+    // 40-byte AVX2 zero fill uses 32-byte vmovdqu at +0 and disjoint 8-byte vmovq at +32.
+    var em2 = emit_native_model.new_native_emitter_for_os(sr, inline_info, emit_native_model.TARGET_OS_LINUX)
+    let fn_lbl2 = x86_64.new_label(inout em2.cb)
+    Vec.push(inout em2.fn_labels, fn_lbl2)
+    var f2 = lir.new_func(0u32, lir.LIR_RET_DEFAULT)
+    let entry2 = lir.new_block(inout f2, 0u32)
+    Vec.push(inout f2.rpo_order, entry2)
+    let ptr2 = lir.new_vreg(inout f2, lir.VCLASS_GP, 64u8, false)
+    let _y256 = lir.new_vreg(inout f2, lir.VCLASS_XMM, lir.VWIDTH_256, false)
+    f2.vreg_phys[usize.from(ptr2)] = x86_64.RDI
+    let _ = lir.append_inst(inout f2, entry2, lir.LI_PARAM_GP, ptr2, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f2, entry2, lir.LI_MEMZERO, lir.INVALID_VREG, ptr2, lir.INVALID_VREG, lir.INVALID_VREG, 40u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f2, entry2, lir.LI_RET, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = emit_lir_function_impl(inout em2, inout f2, pool_empty, sr, rm_empty, strings_empty, fn_lbl2, false, false)
+    let end_avx = Vec.len(em2.cb.bytes)
+    let vmovdqu_32: [u8; 4] = [0xC5u8, 0x7Eu8, 0x7Fu8, 0x37u8]
+    let vmovq_32: [u8; 5] = [0xC5u8, 0x79u8, 0xD6u8, 0x77u8, 0x20u8]
+    assert(bytes_count_seq(em2.cb.bytes, 0usize, end_avx, Slice.as_view(vmovdqu_32)) == 1usize)
+    assert(bytes_contains_seq(em2.cb.bytes, 0usize, end_avx, Slice.as_view(vmovq_32)))
+}
+
+test "lir_isel_x64 lowers bitmask ands to single-instruction zero-extending moves" {
+    let (sr, rm_empty, pool_empty, strings_empty) = make_empty_x64_isel_test_env()
+    let inline_info = rvsdg_native.InlineAnalysis.{ cands: Vec.[u8].new(), node_costs: Vec.[u32].new() }
+    var em = emit_native_model.new_native_emitter_for_os(sr, inline_info, emit_native_model.TARGET_OS_LINUX)
+    let fn_lbl = x86_64.new_label(inout em.cb)
+    Vec.push(inout em.fn_labels, fn_lbl)
+
+    var f = lir.new_func(0u32, lir.LIR_RET_DEFAULT)
+    let entry = lir.new_block(inout f, 0u32)
+    Vec.push(inout f.rpo_order, entry)
+    let x = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let m32 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let m16 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let m8 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let r32 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let r16 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let r8 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    f.vreg_phys[usize.from(x)] = x86_64.RDI
+    f.vreg_phys[usize.from(r32)] = x86_64.RAX
+    f.vreg_phys[usize.from(r16)] = x86_64.RCX
+    f.vreg_phys[usize.from(r8)] = x86_64.RDX
+    f.vreg_is_remat[usize.from(m32)] = 1u8
+    f.vreg_remat_op[usize.from(m32)] = lir.LI_CONST_I
+    f.vreg_remat_imm[usize.from(m32)] = 0xFFFF_FFFFu64
+    f.vreg_is_remat[usize.from(m16)] = 1u8
+    f.vreg_remat_op[usize.from(m16)] = lir.LI_CONST_I
+    f.vreg_remat_imm[usize.from(m16)] = 0xFFFFu64
+    f.vreg_is_remat[usize.from(m8)] = 1u8
+    f.vreg_remat_op[usize.from(m8)] = lir.LI_CONST_I
+    f.vreg_remat_imm[usize.from(m8)] = 0xFFu64
+
+    let _ = lir.append_inst(inout f, entry, lir.LI_PARAM_GP, x, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_BIT_AND, r32, x, m32, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_BIT_AND, r16, m16, x, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_BIT_AND, r8, x, m8, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_RET, lir.INVALID_VREG, r32, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    emit_lir_function(inout em, inout f, pool_empty, sr, rm_empty, strings_empty)
+
+    let end_b = Vec.len(em.cb.bytes)
+    let mov_eax_edi: [u8; 2] = [0x89u8, 0xF8u8]
+    let movzx_ecx_di: [u8; 3] = [0x0Fu8, 0xB7u8, 0xCFu8]
+    let movzx_edx_dil: [u8; 4] = [0x40u8, 0x0Fu8, 0xB6u8, 0xD7u8]
+    let imm_ffff_ffff: [u8; 4] = [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+    assert(bytes_contains_seq(em.cb.bytes, 0usize, end_b, Slice.as_view(mov_eax_edi)))
+    assert(bytes_contains_seq(em.cb.bytes, 0usize, end_b, Slice.as_view(movzx_ecx_di)))
+    assert(bytes_contains_seq(em.cb.bytes, 0usize, end_b, Slice.as_view(movzx_edx_dil)))
+    assert(!bytes_contains_seq(em.cb.bytes, 0usize, end_b, Slice.as_view(imm_ffff_ffff)))
+}
+
+test "lir_isel_x64 fuses single-use LI_CMP and LI_FCMP into cmovcc without setcc" {
+    let (sr, rm_empty, pool_empty, strings_empty) = make_empty_x64_isel_test_env()
+    let inline_info = rvsdg_native.InlineAnalysis.{ cands: Vec.[u8].new(), node_costs: Vec.[u32].new() }
+    var em = emit_native_model.new_native_emitter_for_os(sr, inline_info, emit_native_model.TARGET_OS_LINUX)
+    let fn_lbl = x86_64.new_label(inout em.cb)
+    Vec.push(inout em.fn_labels, fn_lbl)
+
+    var f = lir.new_func(0u32, lir.LIR_RET_DEFAULT)
+    let entry = lir.new_block(inout f, 0u32)
+    Vec.push(inout f.rpo_order, entry)
+    let a = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let b = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let tv = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let fv = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let c1 = lir.new_vreg(inout f, lir.VCLASS_GP, 8u8, false)
+    let r1 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let fa = lir.new_vreg(inout f, lir.VCLASS_XMM, 32u8, false)
+    let fb = lir.new_vreg(inout f, lir.VCLASS_XMM, 32u8, false)
+    let c2 = lir.new_vreg(inout f, lir.VCLASS_GP, 8u8, false)
+    let r2 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    f.vreg_phys[usize.from(a)] = x86_64.RDI
+    f.vreg_phys[usize.from(b)] = x86_64.RSI
+    f.vreg_phys[usize.from(tv)] = x86_64.RDX
+    f.vreg_phys[usize.from(fv)] = x86_64.RCX
+    f.vreg_phys[usize.from(c1)] = x86_64.R8
+    f.vreg_phys[usize.from(r1)] = x86_64.RAX
+    f.vreg_phys[usize.from(fa)] = x86_64.XMM0
+    f.vreg_phys[usize.from(fb)] = x86_64.XMM1
+    f.vreg_phys[usize.from(c2)] = x86_64.R9
+    f.vreg_phys[usize.from(r2)] = x86_64.RAX
+
+    let _ = lir.append_inst(inout f, entry, lir.LI_PARAM_GP, a, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_PARAM_GP, b, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 1u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_PARAM_GP, tv, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 2u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_PARAM_GP, fv, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 3u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_PARAM_XMM, fa, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_PARAM_XMM, fb, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 1u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_CMP, c1, a, b, lir.INVALID_VREG, 0u64, u32.from(lir.CMP_GE), 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_SELECT, r1, c1, tv, fv, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_FCMP, c2, fa, fb, lir.INVALID_VREG, 0u64, u32.from(lir.CMP_LT), 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_SELECT, r2, c2, r1, fv, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_RET, lir.INVALID_VREG, r2, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    emit_lir_function(inout em, inout f, pool_empty, sr, rm_empty, strings_empty)
+
+    let end_b = Vec.len(em.cb.bytes)
+    let cmovae_rax_rdx: [u8; 4] = [0x48u8, 0x0Fu8, 0x43u8, 0xC2u8]
+    let ucomiss_xmm1_xmm0: [u8; 3] = [0x0Fu8, 0x2Eu8, 0xC8u8]
+    let cmovbe_rax_rcx: [u8; 4] = [0x48u8, 0x0Fu8, 0x46u8, 0xC1u8]
+    let setae_prefix: [u8; 2] = [0x0Fu8, 0x93u8]
+    assert(bytes_contains_seq(em.cb.bytes, 0usize, end_b, Slice.as_view(cmovae_rax_rdx)))
+    assert(bytes_contains_seq(em.cb.bytes, 0usize, end_b, Slice.as_view(ucomiss_xmm1_xmm0)))
+    assert(bytes_contains_seq(em.cb.bytes, 0usize, end_b, Slice.as_view(cmovbe_rax_rcx)))
+    assert(!bytes_contains_seq(em.cb.bytes, 0usize, end_b, Slice.as_view(setae_prefix)))
+}
+
+test "lir_isel_x64 folds scalar FP stack operands and caches intra-block rodata constants" {
+    let (sr, rm_empty, pool_empty, strings_empty) = make_empty_x64_isel_test_env()
+    let inline_info = rvsdg_native.InlineAnalysis.{ cands: Vec.[u8].new(), node_costs: Vec.[u32].new() }
+    var em = emit_native_model.new_native_emitter_for_os(sr, inline_info, emit_native_model.TARGET_OS_LINUX)
+    let fn_lbl = x86_64.new_label(inout em.cb)
+    Vec.push(inout em.fn_labels, fn_lbl)
+
+    var f = lir.new_func(0u32, lir.LIR_RET_DEFAULT)
+    f.spill_frame_bytes = 16u32
+    let entry = lir.new_block(inout f, 0u32)
+    Vec.push(inout f.rpo_order, entry)
+    let x = lir.new_vreg(inout f, lir.VCLASS_XMM, 32u8, false)
+    let sp = lir.new_vreg(inout f, lir.VCLASS_XMM, 32u8, false)
+    let k1 = lir.new_vreg(inout f, lir.VCLASS_XMM, 32u8, false)
+    let k2 = lir.new_vreg(inout f, lir.VCLASS_XMM, 32u8, false)
+    let sum = lir.new_vreg(inout f, lir.VCLASS_XMM, 32u8, false)
+    let gt = lir.new_vreg(inout f, lir.VCLASS_GP, 8u8, false)
+    f.vreg_phys[usize.from(x)] = x86_64.XMM0
+    f.vreg_spill_slot[usize.from(sp)] = -8
+    f.vreg_phys[usize.from(k1)] = x86_64.XMM1
+    f.vreg_phys[usize.from(k2)] = x86_64.XMM2
+    f.vreg_phys[usize.from(sum)] = x86_64.XMM0
+    f.vreg_phys[usize.from(gt)] = x86_64.RAX
+
+    let _ = lir.append_inst(inout f, entry, lir.LI_PARAM_XMM, x, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_CONST_F32, k1, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0x3F80_0000u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_CONST_F32, k2, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0x3F80_0000u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_FADD, sum, x, sp, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_FCMP, gt, sum, sp, lir.INVALID_VREG, 0u64, u32.from(lir.CMP_GT), 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_RET, lir.INVALID_VREG, sum, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    emit_lir_function(inout em, inout f, pool_empty, sr, rm_empty, strings_empty)
+
+    let end_b = Vec.len(em.cb.bytes)
+    let movaps_xmm2_xmm1: [u8; 3] = [0x0Fu8, 0x28u8, 0xD1u8]
+    let addss_xmm0_rbp: [u8; 5] = [0xF3u8, 0x0Fu8, 0x58u8, 0x45u8, 0xF8u8]
+    let ucomiss_xmm0_rbp: [u8; 4] = [0x0Fu8, 0x2Eu8, 0x45u8, 0xF8u8]
+    assert(stable_vec.StableVec.len(em.cb.rodata_fixups) == 1usize)
+    assert(bytes_contains_seq(em.cb.bytes, 0usize, end_b, Slice.as_view(movaps_xmm2_xmm1)))
+    assert(bytes_contains_seq(em.cb.bytes, 0usize, end_b, Slice.as_view(addss_xmm0_rbp)))
+    assert(bytes_contains_seq(em.cb.bytes, 0usize, end_b, Slice.as_view(ucomiss_xmm0_rbp)))
+}
+
+test "lir_isel_x64 emits 3-address VEX scalar FP under AVX2 and keeps SSE2 fallback VEX-free" {
+    let (sr, rm_empty, pool_empty, strings_empty) = make_empty_x64_isel_test_env()
+    let inline_info = rvsdg_native.InlineAnalysis.{ cands: Vec.[u8].new(), node_costs: Vec.[u32].new() }
+    var em = emit_native_model.new_native_emitter_for_os(sr, inline_info, emit_native_model.TARGET_OS_LINUX)
+    let fn_lbl = x86_64.new_label(inout em.cb)
+    Vec.push(inout em.fn_labels, fn_lbl)
+
+    var f = lir.new_func(0u32, lir.LIR_RET_DEFAULT)
+    f.spill_frame_bytes = 16u32
+    let entry = lir.new_block(inout f, 0u32)
+    Vec.push(inout f.rpo_order, entry)
+    let a = lir.new_vreg(inout f, lir.VCLASS_XMM, 32u8, false)
+    let b = lir.new_vreg(inout f, lir.VCLASS_XMM, 32u8, false)
+    let sp = lir.new_vreg(inout f, lir.VCLASS_XMM, 32u8, false)
+    let rc = lir.new_vreg(inout f, lir.VCLASS_XMM, 32u8, false)
+    let r_add = lir.new_vreg(inout f, lir.VCLASS_XMM, 32u8, false)
+    let r_sub = lir.new_vreg(inout f, lir.VCLASS_XMM, 32u8, false)
+    let r_mul = lir.new_vreg(inout f, lir.VCLASS_XMM, 32u8, false)
+    let r_fma = lir.new_vreg(inout f, lir.VCLASS_XMM, 32u8, false)
+    f.vreg_phys[usize.from(a)] = x86_64.XMM0
+    f.vreg_phys[usize.from(b)] = x86_64.XMM1
+    f.vreg_spill_slot[usize.from(sp)] = -8
+    f.vreg_is_remat[usize.from(rc)] = 1u8
+    f.vreg_remat_op[usize.from(rc)] = lir.LI_CONST_F32
+    f.vreg_remat_imm[usize.from(rc)] = 0x4000_0000u64
+    f.vreg_phys[usize.from(r_add)] = x86_64.XMM2
+    f.vreg_phys[usize.from(r_sub)] = x86_64.XMM3
+    f.vreg_phys[usize.from(r_mul)] = x86_64.XMM4
+    f.vreg_phys[usize.from(r_fma)] = x86_64.XMM5
+
+    let _ = lir.append_inst(inout f, entry, lir.LI_PARAM_XMM, a, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_PARAM_XMM, b, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 1u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_FADD, r_add, a, b, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_FSUB, r_sub, a, sp, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_FMUL, r_mul, a, rc, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_FFMA, r_fma, r_add, r_sub, r_mul, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_RET, lir.INVALID_VREG, r_fma, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+
+    let fb_lbl = emit_lir_function_impl(inout em, inout f, pool_empty, sr, rm_empty, strings_empty, fn_lbl, false, true)
+    let fast_end = Vec.len(em.cb.bytes)
+    assert(fb_lbl != x86_64.INVALID_POS)
+    let vaddss_2_0_1: [u8; 4] = [0xC5u8, 0xFAu8, 0x58u8, 0xD1u8]
+    let vsubss_3_0_rbp: [u8; 5] = [0xC5u8, 0xFAu8, 0x5Cu8, 0x5Du8, 0xF8u8]
+    let vmulss_4_0_rip: [u8; 4] = [0xC5u8, 0xFAu8, 0x59u8, 0x25u8]
+    assert(bytes_contains_seq(em.cb.bytes, 0usize, fast_end, Slice.as_view(vaddss_2_0_1)))
+    assert(bytes_contains_seq(em.cb.bytes, 0usize, fast_end, Slice.as_view(vsubss_3_0_rbp)))
+    assert(bytes_contains_seq(em.cb.bytes, 0usize, fast_end, Slice.as_view(vmulss_4_0_rip)))
+
+    // Portable SSE2 fallback emits zero VEX scalar arithmetic instructions.
+    let _ = emit_lir_function_impl(inout em, inout f, pool_empty, sr, rm_empty, strings_empty, fb_lbl, true, false)
+    let fb_end = Vec.len(em.cb.bytes)
+    let addss_2_1: [u8; 4] = [0xF3u8, 0x0Fu8, 0x58u8, 0xD1u8]
+    let subss_3_rbp: [u8; 5] = [0xF3u8, 0x0Fu8, 0x5Cu8, 0x5Du8, 0xF8u8]
+    assert(bytes_contains_seq(em.cb.bytes, fast_end, fb_end, Slice.as_view(addss_2_1)))
+    assert(bytes_contains_seq(em.cb.bytes, fast_end, fb_end, Slice.as_view(subss_3_rbp)))
+    assert(!bytes_contains_seq(em.cb.bytes, fast_end, fb_end, Slice.as_view(vaddss_2_0_1)))
+    assert(!bytes_contains_seq(em.cb.bytes, fast_end, fb_end, Slice.as_view(vsubss_3_0_rbp)))
+    assert(!bytes_contains_seq(em.cb.bytes, fast_end, fb_end, Slice.as_view(vmulss_4_0_rip)))
 }
