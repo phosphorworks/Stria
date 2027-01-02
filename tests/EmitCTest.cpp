@@ -3432,4 +3432,375 @@ fn main(args: view [Str]) -> i32 needs Alloc {
 #endif
 }
 
+TEST(EmitCTest, C11MatchBorrowRecursiveEnumAndDropDeclsAsanParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto compilers = StriaTest::detectCCompilers();
+    if (compilers.empty()) {
+        GTEST_SKIP() << "no C compiler found";
+    }
+
+    const auto tmpDir = StriaTest::makeUniqueTempDir("stria_c11_drop_rec_match");
+    ASSERT_FALSE(tmpDir.empty());
+    const StriaTest::TempDirGuard guard(tmpDir);
+
+    const auto srcPath = guard.path() / "drop_rec_match.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, R"stria(module drop_rec_match
+import std/core as core
+import std/io as io
+
+enum Node {
+    Leaf(String),
+    Boxed(ArcBox[Node]),
+    Children(Vec[Node]),
+    Empty,
+}
+
+enum ExprA {
+    Text(String),
+    Right(Vec[ExprB]),
+}
+
+enum ExprB {
+    Items(Vec[ExprA]),
+    Link(Option[ArcBox[ExprA]]),
+}
+
+struct InnerData {
+    items: Vec[i32],
+}
+
+struct OuterHolder {
+    name: String,
+    node: Node,
+    inner: InnerData,
+}
+
+fn is_leaf_node(in n: Node) -> bool {
+    match n {
+        .Leaf(_) => true,
+        _ => false,
+    }
+}
+
+fn tag_code(in n: Node) -> i32 {
+    match n {
+        .Leaf(_) => 1,
+        .Boxed(_) => 2,
+        .Children(_) => 3,
+        .Empty => 0,
+    }
+}
+
+fn check_holder_inout(inout h: OuterHolder) -> i32 {
+    match h.node {
+        .Children(_) => 30,
+        .Leaf(_) => 10,
+        .Boxed(_) => 20,
+        .Empty => 0,
+    }
+}
+
+fn apply_pred(f: fn() -> bool) -> bool {
+    f()
+}
+
+fn check_in_closure(in n: Node) -> bool {
+    apply_pred(|| -> bool {
+        match n {
+            .Leaf(_) => true,
+            _ => false,
+        }
+    })
+}
+
+fn make_owned_leaf() -> Node needs Alloc {
+    Node.Leaf(String.from_str("owned temporary leaf string for heap allocation!"))
+}
+
+fn main() -> i32 needs Alloc {
+    // Borrow match on an in parameter keeps the caller value live for reuse and drops once at exit.
+    let single = Node.Leaf(String.from_str("borrowed leaf string for heap allocation!"))
+    assert(is_leaf_node(in single))
+    assert(is_leaf_node(in single))
+    assert(check_in_closure(in single))
+    assert(tag_code(in single) == 1)
+
+    // Borrow match on a local twice, then consume the local with an owning match.
+    let local_leaf = Node.Leaf(String.from_str("local enum string for double borrow then move!"))
+    let b1 = match local_leaf {
+        .Leaf(_) => 1,
+        _ => 0,
+    }
+    let b2 = match local_leaf {
+        .Leaf(_) => 2,
+        _ => 0,
+    }
+    assert((b1 + b2) == 3)
+    let moved_len = match move local_leaf {
+        .Leaf(s) => String.len(s),
+        _ => 0usize,
+    }
+    assert(moved_len == 46usize)
+
+    // Owned rvalue temporary drops once at match exit without leaking.
+    let tmp_ok = match make_owned_leaf() {
+        .Leaf(_) => true,
+        _ => false,
+    }
+    assert(tmp_ok)
+
+    // Self-recursive owning enum with String, ArcBox, and Vec drops cleanly.
+    let child_a = Node.Boxed(ArcBox.[Node].new(Node.Leaf(String.from_str("boxed child string for heap allocation!"))))
+    var kids = Vec.[Node].new()
+    Vec.push(inout kids, move child_a)
+    Vec.push(inout kids, Node.Leaf(String.from_str("second child string for heap allocation!")))
+    var nums = Vec.[i32].new()
+    Vec.push(inout nums, 11)
+    Vec.push(inout nums, 22)
+    var holder = OuterHolder.{
+        name: String.from_str("holder name string for heap allocation!"),
+        node: Node.Children(move kids),
+        inner: InnerData.{ items: move nums },
+    }
+    assert(check_holder_inout(inout holder) == 30)
+    assert(check_holder_inout(inout holder) == 30)
+    let taken_name = core.replace(inout holder.name, String.new())
+    let taken_items = core.replace(inout holder.inner.items, Vec.[i32].new())
+    assert(String.len(taken_name) == 39usize)
+    assert(String.len(holder.name) == 0usize)
+    assert((Vec.len(taken_items) == 2usize) and (taken_items[0usize] + taken_items[1usize] == 33))
+
+    // Mutually recursive owning enums drop cleanly across Vec, Option, and ArcBox.
+    let leaf_a = ArcBox.[ExprA].new(ExprA.Text(String.from_str("mutual recursion leaf string for heap!")))
+    let b_link = ExprB.Link(Option.[ArcBox[ExprA]].Some(move leaf_a))
+    var b_list = Vec.[ExprB].new()
+    Vec.push(inout b_list, move b_link)
+    let root_a = ExprA.Right(move b_list)
+    let mut_ok = match root_a {
+        .Right(_) => true,
+        .Text(_) => false,
+    }
+    assert(mut_ok)
+
+    io.println("drop_rec_match_ok")
+    0
+}
+)stria"));
+
+    const auto stdDir = (std::filesystem::path(STRIA_SOURCE_DIR) / "std").string();
+
+    // Probe which detected C compilers support ASan and UBSan on this host.
+    const auto sanProbeC = guard.path() / "san_probe.c";
+    ASSERT_TRUE(StriaTest::writeTextFile(sanProbeC, "int main(void) { return 0; }\n"));
+    std::vector<bool> compilerHasAsan(compilers.size(), false);
+    for (size_t ci = 0; ci < compilers.size(); ++ci) {
+        const auto probeBin = guard.path() / ("san_probe_" + std::to_string(ci));
+        const ProcResult probeCc =
+            runCommand({compilers[ci], "-std=c11", "-O2", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                        sanProbeC.string(), "-o", probeBin.string()});
+        if (probeCc.exitCode == 0 && runCommand({probeBin.string()}).exitCode == 0) {
+            compilerHasAsan[ci] = true;
+        }
+    }
+
+    auto verifyCompiler = [&](const std::string& striaBin, const std::string& tag) {
+        const auto cPath = guard.path() / (tag + ".c");
+        const ProcResult emitRes = StriaTest::runCommandWithEnv(
+            {striaBin, "emit-c", srcPath.string(), "-o", cPath.string()}, {{"STRIA_STD_DIR", stdDir}});
+        ASSERT_EQ(emitRes.exitCode, 0) << tag << " emit-c:\n" << emitRes.stderrText;
+        const std::string cText = readWholeTextFile(cPath);
+
+        // Verify forward stria_drop_t declarations precede the first stria_drop_t body.
+        const size_t firstDropDecl = cText.find("static inline void stria_drop_t");
+        ASSERT_NE(firstDropDecl, std::string::npos) << tag;
+        const size_t firstSemi = cText.find(";\n", firstDropDecl);
+        const size_t firstBody = cText.find(") {\n", firstDropDecl);
+        ASSERT_NE(firstSemi, std::string::npos) << tag;
+        ASSERT_NE(firstBody, std::string::npos) << tag;
+        EXPECT_LT(firstSemi, firstBody) << tag << " must forward-declare stria_drop_t helpers before bodies";
+
+        // Verify is_leaf_node borrows its in parameter without dropping or zeroing it.
+        const size_t fnProtoPos = cText.find("_fn_is_leaf_node(");
+        ASSERT_NE(fnProtoPos, std::string::npos) << tag;
+        const size_t fnBodyStart = cText.find("_fn_is_leaf_node(", fnProtoPos + 1U);
+        ASSERT_NE(fnBodyStart, std::string::npos) << tag;
+        const size_t fnEnd = cText.find("\n}\n", fnBodyStart);
+        ASSERT_NE(fnEnd, std::string::npos) << tag;
+        const std::string_view fnBody(cText.data() + fnBodyStart, fnEnd - fnBodyStart);
+        EXPECT_NE(fnBody.find(") {\n"), std::string_view::npos) << tag << ":\n" << fnBody;
+        EXPECT_NE(fnBody.find("const "), std::string_view::npos) << tag << ":\n" << fnBody;
+        EXPECT_EQ(fnBody.find("stria_drop_"), std::string_view::npos) << tag << ":\n" << fnBody;
+        EXPECT_EQ(fnBody.find("memset("), std::string_view::npos) << tag << ":\n" << fnBody;
+
+        bool ranSanitized = false;
+        for (size_t ci = 0; ci < compilers.size(); ++ci) {
+            const std::string& cc = compilers[ci];
+            const auto binPath = guard.path() / (tag + "_" + std::to_string(ci) + ".out");
+            std::vector<std::string> cmd = {cc,        "-std=c11",   "-O2",     "-Wall",
+                                            "-Wextra", "-Wpedantic", "-Werror", "-Wno-overlength-strings"};
+            if (compilerHasAsan[ci]) {
+                cmd.emplace_back("-fsanitize=address,undefined");
+                cmd.emplace_back("-fno-sanitize-recover=all");
+            }
+            cmd.push_back(cPath.string());
+            cmd.emplace_back("-o");
+            cmd.push_back(binPath.string());
+            cmd.emplace_back("-lm");
+            cmd.emplace_back("-pthread");
+
+            const ProcResult ccRes = runCommand(cmd);
+            ASSERT_EQ(ccRes.exitCode, 0) << tag << " " << cc << ":\n" << ccRes.stderrText;
+            const ProcResult runRes = runCommand({binPath.string()});
+            ASSERT_EQ(runRes.exitCode, 0) << tag << " " << cc << " run:\n" << runRes.stderrText;
+            EXPECT_EQ(runRes.stdoutText, "drop_rec_match_ok\n") << tag << " " << cc;
+            if (compilerHasAsan[ci]) {
+                ranSanitized = true;
+            }
+        }
+#if defined(__linux__) && defined(__x86_64__)
+        EXPECT_TRUE(ranSanitized) << tag << " expected ASan and UBSan execution on Linux x86-64";
+#else
+        (void)ranSanitized;
+#endif
+    };
+
+    ASSERT_NO_FATAL_FAILURE(verifyCompiler(STRIA_BIN_PATH, "bootstrap"));
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    ASSERT_NO_FATAL_FAILURE(verifyCompiler(selfHost->native.string(), "selfhost"));
+#endif
+}
+
+TEST(EmitCTest, C11MoveFieldPlaceZeroesSourceWithoutDoubleFreeAsan)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto compilers = StriaTest::detectCCompilers();
+    if (compilers.empty()) {
+        GTEST_SKIP() << "no C compiler found";
+    }
+#if !((defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__))
+    GTEST_SKIP() << "requires self-hosted compiler";
+#else
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto tmpDir = StriaTest::makeUniqueTempDir("stria_c11_move_field");
+    ASSERT_FALSE(tmpDir.empty());
+    const StriaTest::TempDirGuard guard(tmpDir);
+
+    const auto srcPath = guard.path() / "move_field.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, R"stria(module move_field
+import std/io as io
+
+struct SingleField {
+    name: Option[String],
+}
+
+struct InnerItems {
+    items: Option[Vec[i32]],
+}
+
+struct OuterWrap {
+    inner: InnerItems,
+}
+
+struct ListHolder {
+    items: Vec[i32],
+}
+
+fn take_single_field() -> String needs Alloc {
+    var s = SingleField.{
+        name: Option.[String].Some(String.from_str("single moved struct field string for heap!")),
+    }
+    (move s.name) ?? String.from_str("fallback")
+}
+
+fn take_nested_field() -> Vec[i32] needs Alloc {
+    var v = Vec.[i32].new()
+    Vec.push(inout v, 10)
+    Vec.push(inout v, 32)
+    var outer = OuterWrap.{ inner: InnerItems.{ items: Option.[Vec[i32]].Some(move v) } }
+    (move outer.inner.items) ?? Vec.[i32].new()
+}
+
+fn sum_moved_field_vec() -> i32 needs Alloc {
+    var v = Vec.[i32].new()
+    Vec.push(inout v, 15)
+    Vec.push(inout v, 27)
+    var h = ListHolder.{ items: move v }
+    var total: i32 = 0
+    for x in move h.items {
+        total = total + x
+    }
+    total
+}
+
+fn main() -> i32 needs Alloc {
+    let taken_name = take_single_field()
+    assert(String.len(taken_name) == 42usize)
+    let taken_items = take_nested_field()
+    assert((Vec.len(taken_items) == 2usize) and ((taken_items[0usize] + taken_items[1usize]) == 42))
+    assert(sum_moved_field_vec() == 42)
+    io.println("move_field_ok")
+    0
+}
+)stria"));
+
+    const auto stdDir = (std::filesystem::path(STRIA_SOURCE_DIR) / "std").string();
+    const auto cPath = guard.path() / "move_field.c";
+    const ProcResult emitRes = StriaTest::runCommandWithEnv(
+        {selfHost->native.string(), "emit-c", srcPath.string(), "-o", cPath.string()}, {{"STRIA_STD_DIR", stdDir}});
+    ASSERT_EQ(emitRes.exitCode, 0) << emitRes.stderrText;
+    const std::string cText = readWholeTextFile(cPath);
+
+    // Verify nested field move evaluates the place address once and zeroes the source slot.
+    EXPECT_NE(cText.find("_outer.f_inner.f_items);"), std::string::npos) << cText;
+    EXPECT_NE(cText.find("_s.f_name);"), std::string::npos) << cText;
+    EXPECT_NE(cText.find("_h.f_items);"), std::string::npos) << cText;
+    EXPECT_NE(cText.find("memset("), std::string::npos) << cText;
+
+    const auto sanProbeC = guard.path() / "san_probe.c";
+    ASSERT_TRUE(StriaTest::writeTextFile(sanProbeC, "int main(void) { return 0; }\n"));
+    bool ranSanitized = false;
+    for (size_t ci = 0; ci < compilers.size(); ++ci) {
+        const std::string& cc = compilers[ci];
+        const auto probeBin = guard.path() / ("san_probe_" + std::to_string(ci));
+        const bool hasAsan = (runCommand({cc, "-std=c11", "-O2", "-fsanitize=address,undefined",
+                                          "-fno-sanitize-recover=all", sanProbeC.string(), "-o", probeBin.string()})
+                                  .exitCode
+                              == 0)
+            && (runCommand({probeBin.string()}).exitCode == 0);
+
+        const auto binPath = guard.path() / ("move_field_" + std::to_string(ci) + ".out");
+        std::vector<std::string> cmd = {cc,        "-std=c11",   "-O2",     "-Wall",
+                                        "-Wextra", "-Wpedantic", "-Werror", "-Wno-overlength-strings"};
+        if (hasAsan) {
+            cmd.emplace_back("-fsanitize=address,undefined");
+            cmd.emplace_back("-fno-sanitize-recover=all");
+        }
+        cmd.push_back(cPath.string());
+        cmd.emplace_back("-o");
+        cmd.push_back(binPath.string());
+        cmd.emplace_back("-lm");
+        cmd.emplace_back("-pthread");
+
+        const ProcResult ccRes = runCommand(cmd);
+        ASSERT_EQ(ccRes.exitCode, 0) << cc << ":\n" << ccRes.stderrText;
+        const ProcResult runRes = runCommand({binPath.string()});
+        ASSERT_EQ(runRes.exitCode, 0) << cc << " run:\n" << runRes.stderrText;
+        EXPECT_EQ(runRes.stdoutText, "move_field_ok\n") << cc;
+        if (hasAsan) {
+            ranSanitized = true;
+        }
+    }
+#if defined(__linux__) && defined(__x86_64__)
+    EXPECT_TRUE(ranSanitized) << "expected ASan and UBSan execution on Linux x86-64";
+#else
+    (void)ranSanitized;
+#endif
+#endif
+}
+
 } // namespace

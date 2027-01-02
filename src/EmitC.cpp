@@ -14585,24 +14585,146 @@ private:
         }
     }
 
+    enum class MovePlaceAccess : uint8_t {
+        None = 0,
+        ReadOnlyBorrow = 1,
+        ZeroableMove = 2,
+    };
+
+    bool isReadOnlyLocalBorrow(uint32_t lid) const
+    {
+        if (lid >= m_sema.locals.size()) {
+            return false;
+        }
+        const auto& loc = m_sema.locals[lid];
+        if (m_curIndForCaptures.contains(lid)) {
+            return !loc.isMut || loc.isInBorrow || (loc.isPassedByPtr && !loc.isInoutParam);
+        }
+        if (const auto it = m_curLambdaCaptures.find(lid); it != m_curLambdaCaptures.end()) {
+            return it->second == CaptureMode::In;
+        }
+        return loc.isInBorrow || (loc.isPassedByPtr && !loc.isInoutParam);
+    }
+
+    MovePlaceAccess classifyMovePlace(NodeId id) const
+    {
+        NodeId cur = id;
+        while (cur != kInvalidNode) {
+            switch (m_ast.kinds[cur]) {
+            case NodeKind::IdentExpr:
+                if (m_sema.nodeTargetKinds[cur] != TargetKind::Local) {
+                    return MovePlaceAccess::None;
+                }
+                return isReadOnlyLocalBorrow(m_sema.nodeTargets[cur]) ? MovePlaceAccess::ReadOnlyBorrow
+                                                                      : MovePlaceAccess::ZeroableMove;
+            case NodeKind::FieldExpr: {
+                const TargetKind tk = m_sema.nodeTargetKinds[cur];
+                if (tk == TargetKind::Const || tk == TargetKind::OptionNone || tk == TargetKind::EnumVariant
+                    || tk == TargetKind::TableColField || tk == TargetKind::IdNull || tk == TargetKind::FnValue
+                    || tk == TargetKind::NumericConst) {
+                    return MovePlaceAccess::None;
+                }
+                const TypeId baseTy = m_sema.nodeTypes[m_ast.a[cur]];
+                if (isStridedStd140Field(baseTy, m_ast.names[cur])) {
+                    return MovePlaceAccess::None;
+                }
+                if (m_sema.types.kindOf(baseTy) == TypeKind::Struct
+                    && m_sema.types.structInfo(baseTy).layoutKind == StructLayoutKind::Packed) {
+                    return MovePlaceAccess::None;
+                }
+                cur = m_ast.a[cur];
+                break;
+            }
+            case NodeKind::TupleIndexExpr:
+                cur = m_ast.a[cur];
+                break;
+            case NodeKind::IndexExpr: {
+                const NodeId base = m_ast.a[cur];
+                if (m_sema.nodeTargetKinds[base] == TargetKind::TableColField) {
+                    cur = m_ast.a[m_ast.a[base]];
+                    break;
+                }
+                if (base != kInvalidNode && m_ast.kinds[base] == NodeKind::FieldExpr
+                    && m_sema.types.kindOf(m_sema.nodeTypes[base]) == TypeKind::Array
+                    && isStridedStd140Field(m_sema.nodeTypes[m_ast.a[base]], m_ast.names[base])) {
+                    TypeId elemBase = m_sema.types.arrayInfo(m_sema.nodeTypes[base]).elem;
+                    while (m_sema.types.kindOf(elemBase) == TypeKind::Distinct) {
+                        elemBase = m_sema.types.distinctInfo(elemBase).underlying;
+                    }
+                    if (m_sema.types.kindOf(elemBase) == TypeKind::Mat2) {
+                        return MovePlaceAccess::None;
+                    }
+                    cur = m_ast.a[base];
+                    break;
+                }
+                TypeId baseTy = m_sema.nodeTypes[base];
+                while (m_sema.types.kindOf(baseTy) == TypeKind::Distinct) {
+                    baseTy = m_sema.types.distinctInfo(baseTy).underlying;
+                }
+                if (m_sema.types.isMatrix(baseTy)) {
+                    return MovePlaceAccess::None;
+                }
+                if (m_sema.types.kindOf(baseTy) == TypeKind::ViewSlice) {
+                    return m_sema.types.viewSliceInfo(baseTy).isMut ? MovePlaceAccess::ZeroableMove
+                                                                    : MovePlaceAccess::ReadOnlyBorrow;
+                }
+                cur = base;
+                break;
+            }
+            default:
+                return MovePlaceAccess::None;
+            }
+        }
+        return MovePlaceAccess::None;
+    }
+
+    bool isReadOnlyBorrowPlace(NodeId id) const
+    {
+        return classifyMovePlace(id) == MovePlaceAccess::ReadOnlyBorrow;
+    }
+
+    bool isZeroableMovePlace(NodeId id) const
+    {
+        return classifyMovePlace(id) == MovePlaceAccess::ZeroableMove;
+    }
+
     std::string emitMoveOrExpr(NodeId id, std::ostringstream& out, uint32_t ind)
     {
-        if (id == kInvalidNode) {
+        NodeId cur = id;
+        while (cur != kInvalidNode && m_ast.kinds[cur] == NodeKind::MoveExpr) {
+            cur = m_ast.a[cur];
+        }
+        if (cur == kInvalidNode) {
             return "((stria_unit){0})";
         }
-        const TypeId ty = m_sema.nodeTypes[id];
-        if (m_ast.kinds[id] == NodeKind::IdentExpr && m_sema.nodeTargetKinds[id] == TargetKind::Local
-            && m_sema.types.needsDrop(ty)) {
-            const uint32_t lid = m_sema.nodeTargets[id];
-            const std::string ref = localRef(lid);
+        const TypeId ty = m_sema.nodeTypes[cur];
+        if (m_sema.types.needsDrop(ty) && isZeroableMovePlace(cur)) {
+            if (m_ast.kinds[cur] == NodeKind::IdentExpr) {
+                const uint32_t lid = m_sema.nodeTargets[cur];
+                const std::string ref = localRef(lid);
+                const std::string tmp = freshTmp();
+                indent(out, ind);
+                out << cType(ty) << " " << tmp << " = " << ref << ";\n";
+                indent(out, ind);
+                out << "memset(&(" << ref << "), 0, sizeof(" << ref << "));\n";
+                return tmp;
+            }
+            const std::string place = emitPlace(cur, out, ind, /*isReadOnly=*/false);
+            if (ty == kNeverType || place.empty()) {
+                return {};
+            }
+            const std::string ptr = freshTmp();
             const std::string tmp = freshTmp();
+            const std::string ct = cType(ty);
             indent(out, ind);
-            out << cType(ty) << " " << tmp << " = " << ref << ";\n";
+            out << ct << "* " << ptr << " = &(" << place << ");\n";
             indent(out, ind);
-            out << "memset(&(" << ref << "), 0, sizeof(" << ref << "));\n";
+            out << ct << " " << tmp << " = *" << ptr << ";\n";
+            indent(out, ind);
+            out << "memset(" << ptr << ", 0, sizeof(" << tmp << "));\n";
             return tmp;
         }
-        return emitExpr(id, out, ind);
+        return emitExpr(cur, out, ind);
     }
 
     std::string emitExpr(NodeId id, std::ostringstream& out, uint32_t ind)
@@ -21701,7 +21823,8 @@ private:
         const TypeId st = m_sema.nodeTypes[scrut];
         const TypeId resTy = m_sema.nodeTypes[id];
         const bool hasValue = (resTy != kUnitType && resTy != kNeverType);
-        const bool isBorrowMatch = (m_sema.nodeTargetKinds[id] == TargetKind::MatchBorrow);
+        const bool isBorrowMatch = (m_sema.nodeTargetKinds[id] == TargetKind::MatchBorrow)
+            || (m_sema.types.needsDrop(st) && isReadOnlyBorrowPlace(scrut));
 
         std::string scrutTmp;
         if (isBorrowMatch) {
