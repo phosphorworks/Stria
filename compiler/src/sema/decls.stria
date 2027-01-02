@@ -375,6 +375,7 @@ pub fn instantiate_generic_type(
             sema_model.GenInstCache.{ decl_node: decl, arg_types: move resolved_types, arg_consts: move resolved_consts, effect_args: Vec.[sema_model.PolyEffectArg].new(), result_id: res_ty },
         )
         let sp_idx = usize.from(types.payload_of(ck.out[0usize].types, res_ty))
+        var any_gen_default = false
         for i in 0u32..lc {
             let item = sema_model.list_item(pool, ls, i)
             if (item != ast.INVALID_NODE) and (pool.kinds[usize.from(item)] == ast.NODE_FIELD_DECL) {
@@ -382,12 +383,47 @@ pub fn instantiate_generic_type(
                 if (fty != types.TY_ERROR) and types.contains_shader_only_handle_cached(inout ck.out[0usize].types, fty) {
                     diag.error(inout diags, "E_SEMA_GPU_STAGE", ast.span_of(pool, item), "shader handle or Uniform type is only allowed as a shader parameter")
                 }
+                let fidx = Vec.len(ck.out[0usize].types.structs[sp_idx].fields)
                 Vec.push(
                     inout ck.out[0usize].types.structs[sp_idx].fields,
                     types.FieldInfo.{ name: pool.names[usize.from(item)], ty: fty, is_cold: false },
                 )
+                let fdef = pool.extra[usize.from(item)]
+                if fdef != ast.INVALID_NODE {
+                    types.set_struct_field_default(inout ck.out[0usize].types, sp_idx, fidx, fdef)
+                    any_gen_default = true
+                }
                 types.invalidate_property_cache_from(inout ck.out[0usize].types, res_ty)
             }
+        }
+        if any_gen_default {
+            var p_names = Vec.[u32].new()
+            var p_types = Vec.[u32].new()
+            var p_is_const = Vec.[u8].new()
+            var p_const_vals = Vec.[u64].new()
+            var p_gp_nodes = Vec.[u32].new()
+            var p_gp_mods = Vec.[u32].new()
+            for gi_k in prev_gen_len..Vec.len(ck.gen_names) {
+                Vec.push(inout p_names, ck.gen_names[gi_k])
+                Vec.push(inout p_types, ck.gen_types[gi_k])
+                Vec.push(inout p_is_const, ck.gen_is_const[gi_k])
+                Vec.push(inout p_const_vals, ck.gen_const_vals[gi_k])
+                Vec.push(inout p_gp_nodes, ck.gen_gp_nodes[gi_k])
+                Vec.push(inout p_gp_mods, ck.gen_gp_mods[gi_k])
+            }
+            let _ = stable_vec.StableVec.push(
+                inout ck.pending_gen_struct_defaults,
+                sema_model.PendingGenStructDefault.{
+                    struct_ty: res_ty,
+                    module_id: decl_mod,
+                    param_names: move p_names,
+                    param_types: move p_types,
+                    param_is_const: move p_is_const,
+                    param_const_vals: move p_const_vals,
+                    param_gp_nodes: move p_gp_nodes,
+                    param_gp_mods: move p_gp_mods,
+                },
+            )
         }
     } else if dk == ast.NODE_ENUM_DECL {
         let is_pub = (pool.flags[usize.from(decl)] & ast.FLAG_PUB) != 0u32
@@ -2611,6 +2647,7 @@ pub fn eval_const_expr(
         }
         let fcount = Vec.len(ck.out[0usize].types.structs[sp_idx].fields)
         let has_zeroed = (pool.flags[usize.from(expr)] & ast.FLAG_ZEROED) != 0u32
+        let base_expr = pool.extra[usize.from(expr)]
         var field_vids = Vec.[u32].with_capacity(fcount)
         var field_set = Vec.[u8].with_capacity(fcount)
         for _ in 0usize..fcount {
@@ -2620,6 +2657,21 @@ pub fn eval_const_expr(
             Vec.push(inout ck.out[0usize].const_vals, zv)
             Vec.push(inout field_vids, zid)
             Vec.push(inout field_set, 0u8)
+        }
+        if base_expr != ast.INVALID_NODE {
+            let bcv = eval_const_expr(inout ck, pool, prog, base_expr, sty, inout strings, inout diags)
+            if bcv.kind == sema_model.CV_ZEROED {
+                for k in 0usize..fcount {
+                    field_set[k] = 1u8
+                }
+            } else if (bcv.kind == sema_model.CV_STRUCT) and (usize.from(bcv.elem_count) == fcount) {
+                for k in 0usize..fcount {
+                    field_vids[k] = ck.out[0usize].const_elems[usize.from(bcv.elem_start) + k]
+                    field_set[k] = 1u8
+                }
+            } else {
+                return sema_model.empty_const_val()
+            }
         }
         let is_ = pool.a[usize.from(expr)]
         let ic = pool.b[usize.from(expr)]
@@ -2642,10 +2694,66 @@ pub fn eval_const_expr(
                 }
             }
         }
-        if !has_zeroed {
+        if (!has_zeroed) and (base_expr == ast.INVALID_NODE) {
             for k in 0usize..fcount {
                 if field_set[k] == 0u8 {
-                    return sema_model.empty_const_val()
+                    let def_expr = types.struct_field_default(ck.out[0usize].types, sp_idx, k)
+                    if def_expr == ast.INVALID_NODE {
+                        return sema_model.empty_const_val()
+                    }
+                    if sema_model.vec_contains_u32(ck.const_default_visiting, sty) {
+                        return sema_model.empty_const_val()
+                    }
+                    Vec.push(inout ck.const_default_visiting, sty)
+                    let fty = ck.out[0usize].types.structs[sp_idx].fields[k].ty
+                    let saved_mod = ck.cur_mod
+                    let saved_self = ck.self_type
+                    let prev_gen_len = Vec.len(ck.gen_names)
+                    if ck.out[0usize].types.structs[sp_idx].is_generic_inst {
+                        let pg_len = stable_vec.StableVec.len(ck.pending_gen_struct_defaults)
+                        for pgi in 0usize..pg_len {
+                            if stable_vec.StableVec.elem_slice(ck.pending_gen_struct_defaults, pgi)[0usize].struct_ty == sty {
+                                let pn = Vec.len(stable_vec.StableVec.elem_slice(ck.pending_gen_struct_defaults, pgi)[0usize].param_names)
+                                for gki in 0usize..pn {
+                                    let gname = stable_vec.StableVec.elem_slice(ck.pending_gen_struct_defaults, pgi)[0usize].param_names[gki]
+                                    let gty = stable_vec.StableVec.elem_slice(ck.pending_gen_struct_defaults, pgi)[0usize].param_types[gki]
+                                    let gic = stable_vec.StableVec.elem_slice(ck.pending_gen_struct_defaults, pgi)[0usize].param_is_const[gki]
+                                    let gcv = stable_vec.StableVec.elem_slice(ck.pending_gen_struct_defaults, pgi)[0usize].param_const_vals[gki]
+                                    let ggp = stable_vec.StableVec.elem_slice(ck.pending_gen_struct_defaults, pgi)[0usize].param_gp_nodes[gki]
+                                    let gmod = stable_vec.StableVec.elem_slice(ck.pending_gen_struct_defaults, pgi)[0usize].param_gp_mods[gki]
+                                    Vec.push(inout ck.gen_names, gname)
+                                    Vec.push(inout ck.gen_types, gty)
+                                    Vec.push(inout ck.gen_is_const, gic)
+                                    Vec.push(inout ck.gen_const_vals, gcv)
+                                    Vec.push(inout ck.gen_gp_nodes, ggp)
+                                    Vec.push(inout ck.gen_gp_mods, gmod)
+                                }
+                                break
+                            }
+                        }
+                    }
+                    ck.cur_mod = ck.out[0usize].types.structs[sp_idx].module_id
+                    ck.self_type = sty
+                    let fcv = eval_const_expr(inout ck, pool, prog, def_expr, fty, inout strings, inout diags)
+                    ck.cur_mod = saved_mod
+                    ck.self_type = saved_self
+                    loop {
+                        if Vec.len(ck.gen_names) <= prev_gen_len { break }
+                        let _ = Vec.pop(inout ck.gen_names)
+                        let _ = Vec.pop(inout ck.gen_types)
+                        let _ = Vec.pop(inout ck.gen_is_const)
+                        let _ = Vec.pop(inout ck.gen_const_vals)
+                        let _ = Vec.pop(inout ck.gen_gp_nodes)
+                        let _ = Vec.pop(inout ck.gen_gp_mods)
+                    }
+                    let _ = Vec.pop(inout ck.const_default_visiting)
+                    if fcv.kind == sema_model.CV_INVALID {
+                        return sema_model.empty_const_val()
+                    }
+                    let fvid = u32.trunc(Vec.len(ck.out[0usize].const_vals))
+                    Vec.push(inout ck.out[0usize].const_vals, fcv)
+                    field_vids[k] = fvid
+                    field_set[k] = 1u8
                 }
             }
         }
@@ -3000,7 +3108,7 @@ pub fn eval_const_expr(
                 if (gname == "offset_of") and (gcount == 2u32) {
                     let sty = resolve_type(inout ck, pool, prog, sema_model.list_item(pool, gstart, 0u32), inout strings, inout diags)
                     let fnode = sema_model.list_item(pool, gstart, 1u32)
-                    if fnode != ast.INVALID_NODE {
+                    if (fnode != ast.INVALID_NODE) and types.has_fixed_abi_layout(ck.out[0usize].types, sty) {
                         match types.offset_of_field(ck.out[0usize].types, sty, pool.names[usize.from(fnode)]) {
                             .Some(off) => {
                                 var cv = sema_model.empty_const_val()
@@ -3945,7 +4053,12 @@ pub fn resolve_all_decls(
             if ck.out[0usize].types.structs[p].is_flat and (!types.is_plain_cached(inout ck.out[0usize].types, fty)) {
                 diag.error(inout diags, "E_SEMA_NOT_PLAIN", ast.span_of(pool, item), "'@flat' struct field must satisfy Plain")
             }
+            let fidx = Vec.len(ck.out[0usize].types.structs[p].fields)
             Vec.push(inout ck.out[0usize].types.structs[p].fields, types.FieldInfo.{ name: fname, ty: fty, is_cold: false })
+            let fdef = pool.extra[usize.from(item)]
+            if fdef != ast.INVALID_NODE {
+                types.set_struct_field_default(inout ck.out[0usize].types, p, fidx, fdef)
+            }
             types.invalidate_property_cache(inout ck.out[0usize].types)
         }
     }
@@ -4021,6 +4134,29 @@ pub fn resolve_all_decls(
         if (rhs != ast.INVALID_NODE) and (pool.kinds[usize.from(rhs)] == ast.NODE_TYPE_ERROR_UNION) {
             if !types.is_affine(ck.out[0usize].types, target) {
                 diag.error(inout diags, "E_SEMA_INVALID_ERROR_TYPE", ast.span_of(pool, decl), "error type must be affine (non-view and non-linear)")
+            }
+        }
+    }
+
+    // 4c. Validate fixed ABI layout attributes (@zero_pad, @align, @abi_hash) on non-generic structs.
+    for i in 0usize..Vec.len(ck.out[0usize].types.struct_types) {
+        let tid = ck.out[0usize].types.struct_types[i]
+        let p = usize.from(types.payload_of(ck.out[0usize].types, tid))
+        if ck.out[0usize].types.structs[p].is_generic_inst or ck.out[0usize].types.structs[p].is_extern_c or
+            (ck.out[0usize].types.structs[p].decl_node == ast.INVALID_NODE) {
+            continue
+        }
+        let need_fixed = ck.out[0usize].types.structs[p].is_zero_pad or
+            (ck.out[0usize].types.structs[p].explicit_align != 0u64) or
+            ck.out[0usize].types.structs[p].has_abi_hash
+        if need_fixed {
+            let sl = types.struct_layout_of(ck.out[0usize].types, tid)
+            let sp = ast.span_of(pool, ck.out[0usize].types.structs[p].decl_node)
+            if (!sl.valid) or (!types.has_fixed_abi_layout(ck.out[0usize].types, tid)) {
+                diag.error(inout diags, "E_SEMA_LAYOUT_INVALID", sp, "cannot compute fixed byte layout for struct required by '@zero_pad', '@align' or '@abi_hash'")
+            } else if (ck.out[0usize].types.structs[p].explicit_align != 0u64) and
+                (ck.out[0usize].types.structs[p].explicit_align < sl.natural_align) {
+                diag.error(inout diags, "E_SEMA_LAYOUT_INVALID", sp, "'@align' on struct is less than its natural alignment")
             }
         }
     }
@@ -6232,6 +6368,15 @@ pub fn resolve_type_target_expr(
                 .Some(tmod) => {
                     match sema_model.lookup_named_type_in_mod(ck, tmod, fname, sp, strings, inout diags) {
                         .Some(tid) => { return tid }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+            match sema_model.find_cimport_header(ck, ck.cur_mod, pool.names[usize.from(base)]) {
+                .Some(hidx) => {
+                    match sema_c_import.find_c_header_struct(ck.c_headers[usize.from(hidx)], fname) {
+                        .Some(sty) => { return sty }
                         .None => {}
                     }
                 }

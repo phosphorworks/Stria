@@ -23,6 +23,7 @@ struct LoadOptions
 {
     std::unordered_map<std::string, std::filesystem::path> depOverrides;
     bool offline = false;
+    bool noCodegen = false;
     std::unordered_map<std::string, std::string> fileOverlays;
     TargetInfo target = hostTargetInfo();
 };

@@ -868,6 +868,10 @@ fn check_stmt(
     }
 
     if sk == ast.NODE_RETURN_STMT {
+        if ck.recording_default_caps and (!ck.in_lambda) {
+            diag.error(inout diags, "E_SEMA_CONTROL_FLOW", sp, "'return' is forbidden inside a struct field default value")
+            return types.TY_NEVER
+        }
         if ck.in_contract {
             diag.error(inout diags, "E_SEMA_CONTRACT_CONTROL_FLOW", sp, "'return' is forbidden inside a 'requires' or 'ensures' contract")
             return types.TY_NEVER
@@ -2787,6 +2791,35 @@ fn check_expr_inner(
                     return bvt
                 }
             }
+            if (lt != types.TY_ERROR) and (lt != types.TY_NEVER) and (rt != types.TY_ERROR) and (rt != types.TY_NEVER) {
+                let eq_ty = types.unwrap_distinct(ck.out[0usize].types, lt)
+                let eq_k = types.kind_of(ck.out[0usize].types, eq_ty)
+                var is_unit_enum = false
+                if eq_k == types.TK_ENUM {
+                    is_unit_enum = true
+                    let ep = usize.from(types.payload_of(ck.out[0usize].types, eq_ty))
+                    for vi in 0usize..Vec.len(ck.out[0usize].types.enums[ep].variants) {
+                        if Vec.len(ck.out[0usize].types.enums[ep].variants[vi].payloads) > 0usize {
+                            is_unit_enum = false
+                            break
+                        }
+                    }
+                }
+                let is_str_like = (eq_ty == types.TY_STR) or (eq_ty == types.TY_STRING) or (eq_ty == types.TY_TEMP_STR)
+                let ok_eq = types.is_numeric(ck.out[0usize].types, eq_ty) or
+                    types.is_bit_uint(ck.out[0usize].types, eq_ty) or
+                    types.is_endian_int(ck.out[0usize].types, eq_ty) or
+                    types.is_simd_vec(ck.out[0usize].types, eq_ty) or
+                    types.is_matrix(ck.out[0usize].types, eq_ty) or
+                    (eq_ty == types.TY_BOOL) or is_str_like or is_unit_enum or
+                    (eq_k == types.TK_CPTR) or (eq_k == types.TK_CFN) or (eq_k == types.TK_ID) or
+                    types.supports_struct_eq(ck.out[0usize].types, eq_ty)
+                if !ok_eq {
+                    let tname = types.format_type(ck.out[0usize].types, lt, strings)
+                    let msg = String.fmt("cannot compare values of type '{}'", String.as_str(tname))
+                    diag.error(inout diags, "E_SEMA_BINARY_OP", sp, String.as_str(msg))
+                }
+            }
             sema_model.set_node_ty(inout ck, expr, types.TY_BOOL)
             return types.TY_BOOL
         }
@@ -3175,6 +3208,7 @@ fn check_expr_inner(
             sty = sema_decls.resolve_type_target_expr(inout ck, pool, prog, target, inout strings, inout diags)
         }
         let is_zeroed = (pool.flags[usize.from(expr)] & ast.FLAG_ZEROED) != 0u32
+        let base_expr = pool.extra[usize.from(expr)]
         let is_ = pool.a[usize.from(expr)]
         let ic = pool.b[usize.from(expr)]
 
@@ -3186,6 +3220,9 @@ fn check_expr_inner(
         }
 
         if sk == types.TK_TABLE {
+            if (base_expr != ast.INVALID_NODE) and is_zeroed {
+                diag.error(inout diags, "E_SEMA_STRUCT_UPDATE", sp, "cannot combine '..zeroed' and '..base' in table row literal")
+            }
             let tp = usize.from(types.payload_of(ck.out[0usize].types, sty))
             let cn = Vec.len(ck.out[0usize].types.tables[tp].cols)
             var seen = Vec.[u8].new()
@@ -3203,9 +3240,11 @@ fn check_expr_inner(
                         }
                         seen[ci] = 1u8
                         let cty = ck.out[0usize].types.tables[tp].cols[ci].ty
-                        let vt = check_expr(inout ck, pool, prog, pool.a[usize.from(fi)], cty, inout strings, inout diags)
+                        let val_node = pool.a[usize.from(fi)]
+                        let vt = check_expr(inout ck, pool, prog, val_node, cty, inout strings, inout diags)
                         sema_model.check_assignable(ck, cty, vt, ast.span_of(pool, fi), "table row column", strings, inout diags)
-                        sema_ownership.consume_value_if_affine(inout ck, pool, pool.a[usize.from(fi)], strings, inout diags)
+                        sema_ownership.consume_value_if_affine(inout ck, pool, val_node, strings, inout diags)
+                        sema_model.set_node_ty(inout ck, fi, cty)
                         break
                     }
                 }
@@ -3214,24 +3253,48 @@ fn check_expr_inner(
                     diag.error(inout diags, "E_SEMA_UNKNOWN_COLUMN", ast.span_of(pool, fi), String.as_str(msg))
                 }
             }
-            for ci in 0usize..cn {
-                if seen[ci] == 0u8 {
-                    if is_zeroed {
-                        if !types.is_zero_valid(ck.out[0usize].types, ck.out[0usize].types.tables[tp].cols[ci].ty) {
-                            diag.error(inout diags, "E_SEMA_NOT_ZERO_VALID", sp, "omitted column in '..zeroed' is not ZeroValid")
+            let row_ty = types.intern_table_row(inout ck.out[0usize].types, sty)
+            if base_expr != ast.INVALID_NODE {
+                let bty = check_expr(inout ck, pool, prog, base_expr, row_ty, inout strings, inout diags)
+                sema_model.check_assignable(ck, row_ty, bty, ast.span_of(pool, base_expr), "table row update base", strings, inout diags)
+                sema_ownership.merge_node_origin(inout ck, expr, base_expr)
+                if !types.is_plain_cached(inout ck.out[0usize].types, row_ty) {
+                    sema_ownership.consume_value_if_affine(inout ck, pool, base_expr, strings, inout diags)
+                    for ci in 0usize..cn {
+                        let cty = ck.out[0usize].types.tables[tp].cols[ci].ty
+                        if (seen[ci] != 0u8) and types.is_linear_cached(inout ck.out[0usize].types, cty) {
+                            let cname = intern.get(strings, ck.out[0usize].types.tables[tp].cols[ci].name)
+                            let lmsg = String.fmt("cannot discard linear column '{}' in table row update '..base'", cname)
+                            diag.error(inout diags, "E_SEMA_LINEAR_CONSUME", sp, String.as_str(lmsg))
                         }
-                    } else {
-                        diag.error(inout diags, "E_SEMA_MISSING_FIELD", sp, "missing column in table row literal")
+                    }
+                }
+            } else {
+                for ci in 0usize..cn {
+                    if seen[ci] == 0u8 {
+                        if is_zeroed {
+                            if !types.is_zero_valid(ck.out[0usize].types, ck.out[0usize].types.tables[tp].cols[ci].ty) {
+                                diag.error(inout diags, "E_SEMA_NOT_ZERO_VALID", sp, "omitted column in '..zeroed' is not ZeroValid")
+                            }
+                        } else {
+                            diag.error(inout diags, "E_SEMA_MISSING_FIELD", sp, "missing column in table row literal")
+                        }
                     }
                 }
             }
-            let row_ty = types.intern_table_row(inout ck.out[0usize].types, sty)
             sema_model.set_node_ty(inout ck, expr, row_ty)
             return row_ty
         }
 
         if sk == types.TK_STRUCT {
+            ensure_struct_defaults_checked(inout ck, pool, prog, sty, inout strings, inout diags)
             let sp_idx = usize.from(types.payload_of(ck.out[0usize].types, sty))
+            if (base_expr != ast.INVALID_NODE) and is_zeroed {
+                diag.error(inout diags, "E_SEMA_STRUCT_UPDATE", sp, "cannot combine '..zeroed' and '..base' in struct literal")
+            }
+            if (base_expr != ast.INVALID_NODE) and ck.out[0usize].types.structs[sp_idx].is_union {
+                diag.error(inout diags, "E_SEMA_STRUCT_UPDATE", sp, "cannot use '..base' struct update syntax on union")
+            }
             let fn_len = Vec.len(ck.out[0usize].types.structs[sp_idx].fields)
             var seen = Vec.[u8].new()
             Vec.resize(inout seen, fn_len, 0u8)
@@ -3253,6 +3316,7 @@ fn check_expr_inner(
                         sema_model.check_assignable(ck, fty, vt, ast.span_of(pool, val_node), "struct field initializer", strings, inout diags)
                         sema_ownership.merge_node_origin(inout ck, expr, val_node)
                         sema_ownership.consume_value_if_affine(inout ck, pool, val_node, strings, inout diags)
+                        sema_model.set_node_ty(inout ck, fi, fty)
                         break
                     }
                 }
@@ -3261,16 +3325,44 @@ fn check_expr_inner(
                     diag.error(inout diags, "E_SEMA_UNKNOWN_FIELD", ast.span_of(pool, fi), String.as_str(msg))
                 }
             }
-            for k in 0usize..fn_len {
-                if seen[k] == 0u8 {
-                    if is_zeroed {
-                        if !types.is_zero_valid(ck.out[0usize].types, ck.out[0usize].types.structs[sp_idx].fields[k].ty) {
-                            diag.error(inout diags, "E_SEMA_NOT_ZERO_VALID", sp, "omitted field in '..zeroed' does not satisfy ZeroValid")
+            if base_expr != ast.INVALID_NODE {
+                let bty = check_expr(inout ck, pool, prog, base_expr, sty, inout strings, inout diags)
+                sema_model.check_assignable(ck, sty, bty, ast.span_of(pool, base_expr), "struct update base", strings, inout diags)
+                sema_ownership.merge_node_origin(inout ck, expr, base_expr)
+                if !types.is_plain_cached(inout ck.out[0usize].types, sty) {
+                    sema_ownership.consume_value_if_affine(inout ck, pool, base_expr, strings, inout diags)
+                    for k in 0usize..fn_len {
+                        let fty = ck.out[0usize].types.structs[sp_idx].fields[k].ty
+                        if (seen[k] != 0u8) and types.is_linear_cached(inout ck.out[0usize].types, fty) {
+                            let fname = intern.get(strings, ck.out[0usize].types.structs[sp_idx].fields[k].name)
+                            let lmsg = String.fmt("cannot discard linear field '{}' in struct update '..base'", fname)
+                            diag.error(inout diags, "E_SEMA_LINEAR_CONSUME", sp, String.as_str(lmsg))
                         }
-                    } else {
-                        let fname = intern.get(strings, ck.out[0usize].types.structs[sp_idx].fields[k].name)
-                        let msg = String.fmt("missing field '{}' in struct literal", fname)
-                        diag.error(inout diags, "E_SEMA_MISSING_FIELD", sp, String.as_str(msg))
+                    }
+                }
+            } else {
+                for k in 0usize..fn_len {
+                    if seen[k] == 0u8 {
+                        if is_zeroed {
+                            if !types.is_zero_valid(ck.out[0usize].types, ck.out[0usize].types.structs[sp_idx].fields[k].ty) {
+                                diag.error(inout diags, "E_SEMA_NOT_ZERO_VALID", sp, "omitted field in '..zeroed' does not satisfy ZeroValid")
+                            }
+                        } else if types.struct_field_default(ck.out[0usize].types, sp_idx, k) != ast.INVALID_NODE {
+                            if k < Vec.len(ck.out[0usize].types.structs[sp_idx].field_default_cap_count) {
+                                let cstart = usize.from(ck.out[0usize].types.structs[sp_idx].field_default_cap_start[k])
+                                let ccnt = usize.from(ck.out[0usize].types.structs[sp_idx].field_default_cap_count[k])
+                                let fname = intern.get(strings, ck.out[0usize].types.structs[sp_idx].fields[k].name)
+                                let what = String.fmt("default value for field '{}'", fname)
+                                for ci in 0usize..ccnt {
+                                    let req_cid = ck.out[0usize].types.field_default_caps[cstart + ci]
+                                    sema_model.require_cap(inout ck, req_cid, sp, String.as_str(what), inout diags)
+                                }
+                            }
+                        } else {
+                            let fname = intern.get(strings, ck.out[0usize].types.structs[sp_idx].fields[k].name)
+                            let msg = String.fmt("missing field '{}' in struct literal", fname)
+                            diag.error(inout diags, "E_SEMA_MISSING_FIELD", sp, String.as_str(msg))
+                        }
                     }
                 }
             }
@@ -5237,9 +5329,13 @@ fn check_call_expr(
                     let fnode = sema_model.list_item(pool, gstart, 1u32)
                     var off: u64 = 0u64
                     if fnode != ast.INVALID_NODE {
-                        match types.offset_of_field(ck.out[0usize].types, sty, pool.names[usize.from(fnode)]) {
-                            .Some(v) => { off = v }
-                            .None => { diag.error(inout diags, "E_SEMA_OFFSET_OF", sp, "invalid field in 'offset_of'") }
+                        if !types.has_fixed_abi_layout(ck.out[0usize].types, sty) {
+                            diag.error(inout diags, "E_SEMA_OFFSET_OF", sp, "'offset_of' requires a struct with a fixed ABI layout")
+                        } else {
+                            match types.offset_of_field(ck.out[0usize].types, sty, pool.names[usize.from(fnode)]) {
+                                .Some(v) => { off = v }
+                                .None => { diag.error(inout diags, "E_SEMA_OFFSET_OF", sp, "invalid field in 'offset_of'") }
+                            }
                         }
                     }
                     let idx = u32.trunc(Vec.len(ck.out[0usize].const_builtin_u64s))
@@ -9435,6 +9531,9 @@ fn validate_own_lambda_captures_rec(
         if pool.c[idx] != ast.INVALID_NODE {
             validate_own_lambda_captures_rec(inout ck, pool, pool.c[idx], lam_local_base, inout checked_lids, strings, inout diags)
         }
+        if pool.extra[idx] != ast.INVALID_NODE {
+            validate_own_lambda_captures_rec(inout ck, pool, pool.extra[idx], lam_local_base, inout checked_lids, strings, inout diags)
+        }
         return
     }
     if k == ast.NODE_CALL_EXPR {
@@ -13238,9 +13337,11 @@ fn collect_fn_direct_calls(
 ) needs Alloc {
     if (root == ast.INVALID_NODE) or (usize.from(root) >= Vec.len(pool.kinds)) { return }
     var stack = Vec.[u32].with_capacity(64usize)
+    var visited_def_structs = Vec.[u32].new()
     Vec.push(inout stack, root)
     let n_nodes = Vec.len(pool.kinds)
     let n_tk = Vec.len(sr.node_target_kinds)
+    let n_ty = Vec.len(sr.node_types)
     let n_consts = Vec.len(sr.consts)
     loop {
         if Vec.len(stack) == 0usize { break }
@@ -13309,6 +13410,32 @@ fn collect_fn_direct_calls(
                     Vec.push(inout stack, pool.a[usize.from(fi)])
                 }
             }
+            if pool.extra[ni] != ast.INVALID_NODE {
+                Vec.push(inout stack, pool.extra[ni])
+            } else if ((pool.flags[ni] & ast.FLAG_ZEROED) == 0u32) and (ni < n_ty) {
+                let sty = sr.node_types[ni]
+                if (types.kind_of(sr.types, sty) == types.TK_STRUCT) and (!sema_model.vec_contains_u32(visited_def_structs, sty)) {
+                    Vec.push(inout visited_def_structs, sty)
+                    let sp_idx = usize.from(types.payload_of(sr.types, sty))
+                    let fn_len = Vec.len(sr.types.structs[sp_idx].fields)
+                    for k_fi in 0usize..fn_len {
+                        let def_e = types.struct_field_default(sr.types, sp_idx, k_fi)
+                        if def_e == ast.INVALID_NODE { continue }
+                        let fname = sr.types.structs[sp_idx].fields[k_fi].name
+                        var is_set = false
+                        for i in 0u32..c {
+                            let fi = sema_model.list_item(pool, s, i)
+                            if (fi != ast.INVALID_NODE) and (pool.names[usize.from(fi)] == fname) {
+                                is_set = true
+                                break
+                            }
+                        }
+                        if !is_set {
+                            Vec.push(inout stack, def_e)
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -13334,6 +13461,7 @@ fn validate_shader_helper_body(
 ) needs Alloc {
     if (root == ast.INVALID_NODE) or (usize.from(root) >= Vec.len(pool.kinds)) { return }
     var stack = Vec.[u32].with_capacity(64usize)
+    var visited_def_structs = Vec.[u32].new()
     Vec.push(inout stack, root)
     let n_nodes = Vec.len(pool.kinds)
     let n_tk = Vec.len(sr.node_target_kinds)
@@ -13435,6 +13563,32 @@ fn validate_shader_helper_body(
                 let fi = sema_model.list_item(pool, s, i)
                 if fi != ast.INVALID_NODE {
                     Vec.push(inout stack, pool.a[usize.from(fi)])
+                }
+            }
+            if pool.extra[ni] != ast.INVALID_NODE {
+                Vec.push(inout stack, pool.extra[ni])
+            } else if ((pool.flags[ni] & ast.FLAG_ZEROED) == 0u32) and (ni < n_ty) {
+                let sty = sr.node_types[ni]
+                if (types.kind_of(sr.types, sty) == types.TK_STRUCT) and (!sema_model.vec_contains_u32(visited_def_structs, sty)) {
+                    Vec.push(inout visited_def_structs, sty)
+                    let sp_idx = usize.from(types.payload_of(sr.types, sty))
+                    let fn_len = Vec.len(sr.types.structs[sp_idx].fields)
+                    for k_fi in 0usize..fn_len {
+                        let def_e = types.struct_field_default(sr.types, sp_idx, k_fi)
+                        if def_e == ast.INVALID_NODE { continue }
+                        let fname = sr.types.structs[sp_idx].fields[k_fi].name
+                        var is_set = false
+                        for i in 0u32..c {
+                            let fi = sema_model.list_item(pool, s, i)
+                            if (fi != ast.INVALID_NODE) and (pool.names[usize.from(fi)] == fname) {
+                                is_set = true
+                                break
+                            }
+                        }
+                        if !is_set {
+                            Vec.push(inout stack, def_e)
+                        }
+                    }
                 }
             }
         }
@@ -15644,6 +15798,10 @@ fn prune_target_branches(
             let it = sema_model.list_item(pool, s, i)
             prune_target_branches(inout pool, ck, prog, const_tevals, it, mod_id, inout shadowed, strings, inout diags)
         }
+        if (k == ast.NODE_STRUCT_LIT_EXPR) and (pool.extra[idx] != ast.INVALID_NODE) {
+            let bx = pool.extra[idx]
+            prune_target_branches(inout pool, ck, prog, const_tevals, bx, mod_id, inout shadowed, strings, inout diags)
+        }
         return
     }
     if (k == ast.NODE_CALL_EXPR) or (k == ast.NODE_STRUCT_LIT_EXPR) or (k == ast.NODE_GENERIC_APPLY_EXPR) or (k == ast.NODE_WITH_STMT) {
@@ -15654,6 +15812,10 @@ fn prune_target_branches(
         for i in 0u32..c {
             let it = sema_model.list_item(pool, s, i)
             prune_target_branches(inout pool, ck, prog, const_tevals, it, mod_id, inout shadowed, strings, inout diags)
+        }
+        if (k == ast.NODE_STRUCT_LIT_EXPR) and (pool.extra[idx] != ast.INVALID_NODE) {
+            let bx = pool.extra[idx]
+            prune_target_branches(inout pool, ck, prog, const_tevals, bx, mod_id, inout shadowed, strings, inout diags)
         }
         return
     }
@@ -16206,9 +16368,6 @@ fn validate_and_collect_custom_attrs(
             Vec.push(inout seen_fields, item_name)
             let def_expr = pool.extra[usize.from(item)]
             if !is_attr {
-                if def_expr != ast.INVALID_NODE {
-                    diag.error(inout diags, "E_SEMA_ATTR_INVALID", ast.span_of(pool, def_expr), "field default values are only supported on '@attr' structs")
-                }
                 field_idx = field_idx + 1usize
                 continue
             }
@@ -16358,9 +16517,6 @@ fn validate_and_collect_custom_attrs(
                 for j in 0u32..lc {
                     let item = sema_model.list_item(pool, ls, j)
                     if (item != ast.INVALID_NODE) and (pool.kinds[usize.from(item)] == ast.NODE_FIELD_DECL) {
-                        if pool.extra[usize.from(item)] != ast.INVALID_NODE {
-                            diag.error(inout diags, "E_SEMA_ATTR_INVALID", ast.span_of(pool, pool.extra[usize.from(item)]), "field default values are only supported on '@attr' structs")
-                        }
                         let fnm = pool.names[usize.from(item)]
                         if sema_model.vec_contains_u32(seen_gf, fnm) { continue }
                         Vec.push(inout seen_gf, fnm)
@@ -17599,6 +17755,184 @@ fn is_pure_place_ast(in pool: ast.AstPool, node: u32) -> bool {
     }
 }
 
+fn ensure_struct_defaults_checked(
+    inout ck: sema_model.Checker,
+    in pool: ast.AstPool,
+    in prog: modules.Program,
+    tid: u32,
+    inout strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) needs Alloc {
+    if types.kind_of(ck.out[0usize].types, tid) != types.TK_STRUCT { return }
+    let p = usize.from(types.payload_of(ck.out[0usize].types, tid))
+    if sema_model.vec_contains_u32(ck.checking_default_structs, tid) {
+        let decl_n = ck.out[0usize].types.structs[p].decl_node
+        diag.error(inout diags, "E_SEMA_CYCLIC_DEFAULT", ast.span_of(pool, decl_n), "cyclic struct field default value")
+        return
+    }
+    if ck.out[0usize].types.structs[p].defaults_checked or
+        ck.out[0usize].types.structs[p].is_extern_c or
+        (ck.out[0usize].types.structs[p].decl_node == ast.INVALID_NODE) {
+        return
+    }
+    let is_gen_inst = ck.out[0usize].types.structs[p].is_generic_inst
+    var found_gdi = sema_model.INVALID_INDEX
+    if is_gen_inst {
+        let pg_len = stable_vec.StableVec.len(ck.pending_gen_struct_defaults)
+        for pgi in 0usize..pg_len {
+            if stable_vec.StableVec.elem_slice(ck.pending_gen_struct_defaults, pgi)[0usize].struct_ty == tid {
+                found_gdi = u32.trunc(pgi)
+                break
+            }
+        }
+        if found_gdi == sema_model.INVALID_INDEX {
+            ck.out[0usize].types.structs[p].defaults_checked = true
+            return
+        }
+    }
+    let fn_len = Vec.len(ck.out[0usize].types.structs[p].fields)
+    var any_def = false
+    for fi in 0usize..fn_len {
+        if types.struct_field_default(ck.out[0usize].types, p, fi) != ast.INVALID_NODE {
+            any_def = true
+            break
+        }
+    }
+    if !any_def {
+        ck.out[0usize].types.structs[p].defaults_checked = true
+        return
+    }
+    Vec.push(inout ck.checking_default_structs, tid)
+    ck.out[0usize].types.structs[p].defaults_checked = true
+
+    let saved_mod = ck.cur_mod
+    let saved_fn_idx = ck.cur_fn_idx
+    let saved_ret_ty = ck.cur_return_type
+    let saved_in_lambda = ck.in_lambda
+    let saved_in_contract = ck.in_contract
+    let saved_defer_depth = ck.defer_depth
+    let saved_in_test = ck.in_test_body
+    let saved_alloc_depths = sema_model.copy_vec_u32(ck.alloc_scope_depths)
+    var saved_scope_starts = Vec.[usize].with_capacity(Vec.len(ck.scope_starts))
+    for si in 0usize..Vec.len(ck.scope_starts) { Vec.push(inout saved_scope_starts, ck.scope_starts[si]) }
+    let saved_scope_names = sema_model.copy_vec_u32(ck.scope_names)
+    let saved_scope_locals = sema_model.copy_vec_u32(ck.scope_locals)
+    let saved_scope_prev = sema_model.copy_vec_u32(ck.scope_prev_local)
+    var saved_loops = Vec.[sema_model.LoopFrame].with_capacity(Vec.len(ck.loops))
+    for li in 0usize..Vec.len(ck.loops) { Vec.push(inout saved_loops, ck.loops[li]) }
+    let saved_caps = sema_model.copy_vec_u32(ck.active_caps)
+    let saved_err = ck.cur_error_type
+    let saved_fails = sema_model.copy_vec_u32(ck.cur_fail_types)
+    let saved_self = ck.self_type
+    let saved_in_kernel = ck.in_kernel
+    let saved_rec = ck.recording_default_caps
+    let saved_rec_caps = sema_model.copy_vec_u32(ck.recorded_default_caps)
+    let prev_gen_len = Vec.len(ck.gen_names)
+
+    Vec.clear(inout ck.scope_starts)
+    Vec.clear(inout ck.scope_names)
+    Vec.clear(inout ck.scope_locals)
+    Vec.clear(inout ck.scope_prev_local)
+    Vec.clear(inout ck.loops)
+    Vec.clear(inout ck.active_caps)
+    Vec.clear(inout ck.cur_fail_types)
+    Vec.clear(inout ck.recorded_default_caps)
+    Vec.clear(inout ck.alloc_scope_depths)
+    ck.cur_mod = ck.out[0usize].types.structs[p].module_id
+    ck.cur_fn_idx = sema_model.INVALID_INDEX
+    ck.cur_return_type = types.TY_UNIT
+    ck.in_lambda = false
+    ck.in_contract = false
+    ck.defer_depth = 0u32
+    ck.in_test_body = false
+    ck.self_type = tid
+    ck.cur_error_type = types.TY_ERROR
+    ck.in_kernel = false
+    ck.recording_default_caps = true
+
+    if found_gdi != sema_model.INVALID_INDEX {
+        let gdi_u = usize.from(found_gdi)
+        let pn = Vec.len(stable_vec.StableVec.elem_slice(ck.pending_gen_struct_defaults, gdi_u)[0usize].param_names)
+        for k in 0usize..pn {
+            let gname = stable_vec.StableVec.elem_slice(ck.pending_gen_struct_defaults, gdi_u)[0usize].param_names[k]
+            let gty = stable_vec.StableVec.elem_slice(ck.pending_gen_struct_defaults, gdi_u)[0usize].param_types[k]
+            let gic = stable_vec.StableVec.elem_slice(ck.pending_gen_struct_defaults, gdi_u)[0usize].param_is_const[k]
+            let gcv = stable_vec.StableVec.elem_slice(ck.pending_gen_struct_defaults, gdi_u)[0usize].param_const_vals[k]
+            let ggp = stable_vec.StableVec.elem_slice(ck.pending_gen_struct_defaults, gdi_u)[0usize].param_gp_nodes[k]
+            let gmod = stable_vec.StableVec.elem_slice(ck.pending_gen_struct_defaults, gdi_u)[0usize].param_gp_mods[k]
+            Vec.push(inout ck.gen_names, gname)
+            Vec.push(inout ck.gen_types, gty)
+            Vec.push(inout ck.gen_is_const, gic)
+            Vec.push(inout ck.gen_const_vals, gcv)
+            Vec.push(inout ck.gen_gp_nodes, ggp)
+            Vec.push(inout ck.gen_gp_mods, gmod)
+        }
+    }
+
+    let is_union = ck.out[0usize].types.structs[p].is_union
+    for fi in 0usize..fn_len {
+        let def_expr = types.struct_field_default(ck.out[0usize].types, p, fi)
+        if def_expr == ast.INVALID_NODE { continue }
+        if is_union {
+            diag.error(inout diags, "E_SEMA_LAYOUT_INVALID", ast.span_of(pool, def_expr), "union field cannot have a default value")
+            continue
+        }
+        let fty = ck.out[0usize].types.structs[p].fields[fi].ty
+        Vec.clear(inout ck.recorded_default_caps)
+        let vt = check_expr(inout ck, pool, prog, def_expr, fty, inout strings, inout diags)
+        sema_model.check_assignable(ck, fty, vt, ast.span_of(pool, def_expr), "struct field default value", strings, inout diags)
+        let caps_snap = sema_model.copy_vec_u32(ck.recorded_default_caps)
+        if Vec.len(caps_snap) > 0usize {
+            types.set_struct_field_default_caps(inout ck.out[0usize].types, p, fi, Vec.as_slice(caps_snap))
+        }
+    }
+
+    loop {
+        if Vec.len(ck.gen_names) <= prev_gen_len { break }
+        let _ = Vec.pop(inout ck.gen_names)
+        let _ = Vec.pop(inout ck.gen_types)
+        let _ = Vec.pop(inout ck.gen_is_const)
+        let _ = Vec.pop(inout ck.gen_const_vals)
+        let _ = Vec.pop(inout ck.gen_gp_nodes)
+        let _ = Vec.pop(inout ck.gen_gp_mods)
+    }
+    ck.cur_mod = saved_mod
+    ck.cur_fn_idx = saved_fn_idx
+    ck.cur_return_type = saved_ret_ty
+    ck.in_lambda = saved_in_lambda
+    ck.in_contract = saved_in_contract
+    ck.defer_depth = saved_defer_depth
+    ck.in_test_body = saved_in_test
+    ck.alloc_scope_depths = move saved_alloc_depths
+    ck.scope_starts = move saved_scope_starts
+    ck.scope_names = move saved_scope_names
+    ck.scope_locals = move saved_scope_locals
+    ck.scope_prev_local = move saved_scope_prev
+    ck.loops = move saved_loops
+    ck.active_caps = move saved_caps
+    ck.cur_error_type = saved_err
+    ck.cur_fail_types = move saved_fails
+    ck.self_type = saved_self
+    ck.in_kernel = saved_in_kernel
+    ck.recording_default_caps = saved_rec
+    ck.recorded_default_caps = move saved_rec_caps
+    let _ = Vec.pop(inout ck.checking_default_structs)
+}
+
+fn check_all_struct_field_defaults(
+    inout ck: sema_model.Checker,
+    in pool: ast.AstPool,
+    in prog: modules.Program,
+    inout strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) needs Alloc {
+    let n = Vec.len(ck.out[0usize].types.struct_types)
+    for i in 0usize..n {
+        let tid = ck.out[0usize].types.struct_types[i]
+        ensure_struct_defaults_checked(inout ck, pool, prog, tid, inout strings, inout diags)
+    }
+}
+
 fn check_cap_handler_lit_node(
     inout ck: sema_model.Checker,
     in pool: ast.AstPool,
@@ -17619,6 +17953,10 @@ fn check_cap_handler_lit_node(
     if is_zeroed {
         let zmsg = String.fmt("capability handler '{}' cannot use '..zeroed'", String.as_str(cap_name))
         diag.error(inout diags, "E_SEMA_CAP_HANDLER", sp, String.as_str(zmsg))
+    }
+    if pool.extra[usize.from(expr)] != ast.INVALID_NODE {
+        let bmsg = String.fmt("capability handler '{}' cannot use '..base' update syntax", String.as_str(cap_name))
+        diag.error(inout diags, "E_SEMA_CAP_HANDLER", ast.span_of(pool, pool.extra[usize.from(expr)]), String.as_str(bmsg))
     }
     let mn = Vec.len(ck.out[0usize].caps[ci_u].methods)
     var seen = Vec.[u8].new()
@@ -18492,6 +18830,9 @@ fn lower_named_cap_binds_in_node(
             for i in 0u32..c {
                 Vec.push(inout stack, sema_model.list_item(pool, s, i))
             }
+            if (k == ast.NODE_STRUCT_LIT_EXPR) and (pool.extra[idx] != ast.INVALID_NODE) {
+                Vec.push(inout stack, pool.extra[idx])
+            }
         } else if (k == ast.NODE_MATCH_ARM) or (k == ast.NODE_IF_EXPR) or (k == ast.NODE_FOR_STMT) or (k == ast.NODE_WEAK_STMT) {
             Vec.push(inout stack, pool.a[idx])
             Vec.push(inout stack, pool.b[idx])
@@ -18674,6 +19015,7 @@ pub fn check_program(
             }
         }
     }
+    check_all_struct_field_defaults(inout ck, pool, prog, inout strings, inout diags)
     for ci in 0usize..const_count {
         if cap_const_had_err[ci] != 0u8 {
             continue
@@ -18741,10 +19083,96 @@ pub fn check_program(
         check_test_body(inout ck, pool, prog, ti, inout strings, inout diags)
     }
 
-    // Drain instantiated generic function bodies with cloned AST subtrees.
+    // Drain instantiated generic function bodies and generic struct field defaults with cloned AST subtrees.
     var gi: usize = 0usize
+    var gdi: usize = 0usize
     loop {
-        if gi >= stable_vec.StableVec.len(ck.pending_gen_fns) { break }
+        if (gi >= stable_vec.StableVec.len(ck.pending_gen_fns)) and
+            (gdi >= stable_vec.StableVec.len(ck.pending_gen_struct_defaults)) {
+            break
+        }
+        if gdi < stable_vec.StableVec.len(ck.pending_gen_struct_defaults) {
+            let st_ty = stable_vec.StableVec.elem_slice(ck.pending_gen_struct_defaults, gdi)[0usize].struct_ty
+            let st_mod = stable_vec.StableVec.elem_slice(ck.pending_gen_struct_defaults, gdi)[0usize].module_id
+            let sp_idx = usize.from(types.payload_of(ck.out[0usize].types, st_ty))
+            let fn_len = Vec.len(ck.out[0usize].types.structs[sp_idx].fields)
+            for fi in 0usize..fn_len {
+                let orig_def = types.struct_field_default(ck.out[0usize].types, sp_idx, fi)
+                if orig_def != ast.INVALID_NODE {
+                    let cloned_def = ast.clone_subtree(inout pool, orig_def)
+                    types.set_struct_field_default(inout ck.out[0usize].types, sp_idx, fi, cloned_def)
+                }
+            }
+            if Vec.len(pool.kinds) > 0usize {
+                sema_model.ensure_node_slots(inout ck, u32.trunc(Vec.len(pool.kinds) - 1usize))
+            }
+            let prev_gen_len = Vec.len(ck.gen_names)
+            let prev_self = ck.self_type
+            let prev_mod = ck.cur_mod
+            let prev_rec = ck.recording_default_caps
+            ck.self_type = st_ty
+            ck.cur_mod = st_mod
+            ck.recording_default_caps = true
+            let pn = Vec.len(stable_vec.StableVec.elem_slice(ck.pending_gen_struct_defaults, gdi)[0usize].param_names)
+            for k in 0usize..pn {
+                let gname = stable_vec.StableVec.elem_slice(ck.pending_gen_struct_defaults, gdi)[0usize].param_names[k]
+                let gty = stable_vec.StableVec.elem_slice(ck.pending_gen_struct_defaults, gdi)[0usize].param_types[k]
+                let gic = stable_vec.StableVec.elem_slice(ck.pending_gen_struct_defaults, gdi)[0usize].param_is_const[k]
+                let gcv = stable_vec.StableVec.elem_slice(ck.pending_gen_struct_defaults, gdi)[0usize].param_const_vals[k]
+                let ggp = stable_vec.StableVec.elem_slice(ck.pending_gen_struct_defaults, gdi)[0usize].param_gp_nodes[k]
+                let gmod = stable_vec.StableVec.elem_slice(ck.pending_gen_struct_defaults, gdi)[0usize].param_gp_mods[k]
+                Vec.push(inout ck.gen_names, gname)
+                Vec.push(inout ck.gen_types, gty)
+                Vec.push(inout ck.gen_is_const, gic)
+                Vec.push(inout ck.gen_const_vals, gcv)
+                Vec.push(inout ck.gen_gp_nodes, ggp)
+                Vec.push(inout ck.gen_gp_mods, gmod)
+            }
+            sema_ownership.reset_fn_local_state(inout ck)
+            let already_checked = ck.out[0usize].types.structs[sp_idx].defaults_checked
+            ck.out[0usize].types.structs[sp_idx].defaults_checked = true
+            let is_union = ck.out[0usize].types.structs[sp_idx].is_union
+            Vec.push(inout ck.checking_default_structs, st_ty)
+            var scratch_diags = diag.new()
+            for fi in 0usize..fn_len {
+                let def_expr = types.struct_field_default(ck.out[0usize].types, sp_idx, fi)
+                if def_expr == ast.INVALID_NODE { continue }
+                if is_union {
+                    if !already_checked {
+                        diag.error(inout diags, "E_SEMA_LAYOUT_INVALID", ast.span_of(pool, def_expr), "union field cannot have a default value")
+                    }
+                    continue
+                }
+                let fty = ck.out[0usize].types.structs[sp_idx].fields[fi].ty
+                Vec.clear(inout ck.recorded_default_caps)
+                if already_checked {
+                    let vt = check_expr(inout ck, pool, prog, def_expr, fty, inout strings, inout scratch_diags)
+                    sema_model.check_assignable(ck, fty, vt, ast.span_of(pool, def_expr), "struct field default value", strings, inout scratch_diags)
+                } else {
+                    let vt = check_expr(inout ck, pool, prog, def_expr, fty, inout strings, inout diags)
+                    sema_model.check_assignable(ck, fty, vt, ast.span_of(pool, def_expr), "struct field default value", strings, inout diags)
+                }
+                let caps_snap = sema_model.copy_vec_u32(ck.recorded_default_caps)
+                if Vec.len(caps_snap) > 0usize {
+                    types.set_struct_field_default_caps(inout ck.out[0usize].types, sp_idx, fi, Vec.as_slice(caps_snap))
+                }
+            }
+            let _ = Vec.pop(inout ck.checking_default_structs)
+            ck.self_type = prev_self
+            ck.cur_mod = prev_mod
+            ck.recording_default_caps = prev_rec
+            loop {
+                if Vec.len(ck.gen_names) <= prev_gen_len { break }
+                let _ = Vec.pop(inout ck.gen_names)
+                let _ = Vec.pop(inout ck.gen_types)
+                let _ = Vec.pop(inout ck.gen_is_const)
+                let _ = Vec.pop(inout ck.gen_const_vals)
+                let _ = Vec.pop(inout ck.gen_gp_nodes)
+                let _ = Vec.pop(inout ck.gen_gp_mods)
+            }
+            gdi = gdi + 1usize
+            continue
+        }
         let fn_idx = stable_vec.StableVec.elem_slice(ck.pending_gen_fns, gi)[0usize].fn_idx
         let orig_decl = ck.out[0usize].fns[usize.from(fn_idx)].decl_node
         let cloned_decl = ast.clone_subtree(inout pool, orig_decl)

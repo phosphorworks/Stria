@@ -1740,6 +1740,32 @@ fn scan_addr_taken(inout em: WasmEmitter, in pool: ast.AstPool, in sr: sema.Sema
         let s = pool.a[idx]
         let c = pool.b[idx]
         for i in 0u32..c { scan_addr_taken(inout em, pool, sr, pool.a[usize.from(pool.lists[usize.from(s + i)])]) }
+        let base_expr = pool.extra[idx]
+        if base_expr != ast.INVALID_NODE {
+            scan_addr_taken(inout em, pool, sr, base_expr)
+        } else if (pool.flags[idx] & ast.FLAG_ZEROED) == 0u32 {
+            let ty = types.unwrap_distinct(sr.types, sr.node_types[idx])
+            if types.kind_of(sr.types, ty) == types.TK_STRUCT {
+                let sp = usize.from(types.payload_of(sr.types, ty))
+                let nf = Vec.len(sr.types.structs[sp].fields)
+                for fk in 0usize..nf {
+                    var seen = false
+                    for i in 0u32..c {
+                        let fi = pool.lists[usize.from(s + i)]
+                        if pool.names[usize.from(fi)] == sr.types.structs[sp].fields[fk].name {
+                            seen = true
+                            break
+                        }
+                    }
+                    if !seen {
+                        let def_e = types.struct_field_default(sr.types, sp, fk)
+                        if def_e != ast.INVALID_NODE {
+                            scan_addr_taken(inout em, pool, sr, def_e)
+                        }
+                    }
+                }
+            }
+        }
         return
     }
     if (k == ast.NODE_LET_STMT) or (k == ast.NODE_IF_EXPR) or (k == ast.NODE_FOR_STMT) {
@@ -1809,7 +1835,13 @@ fn collect_decls(inout em: WasmEmitter, in pool: ast.AstPool, in sr: sema.SemaRe
     }
     if (k == ast.NODE_STRUCT_LIT_EXPR) or (k == ast.NODE_ARRAY_EXPR) {
         let ty = types.unwrap_distinct(sr.types, sr.node_types[idx])
-        let sl = alloc_frame_slot(inout em, mem_type_size(sr.types, ty, m64), mem_type_align(sr.types, ty, m64))
+        let sz = mem_type_size(sr.types, ty, m64)
+        let al = mem_type_align(sr.types, ty, m64)
+        let total = if (k == ast.NODE_STRUCT_LIT_EXPR) and (pool.extra[idx] != ast.INVALID_NODE) {
+            let stride = align_up_u32(if sz < 4u32 { 4u32 } else { sz }, if al < 4u32 { 4u32 } else { al })
+            stride * 2u32
+        } else { sz }
+        let sl = alloc_frame_slot(inout em, total, al)
         em.expr_mem_off[idx] = sl
     }
     if (k == ast.NODE_BLOCK) or (k == ast.NODE_MOVE_EXPR) {
@@ -1898,6 +1930,32 @@ fn collect_decls(inout em: WasmEmitter, in pool: ast.AstPool, in sr: sema.SemaRe
         let s = pool.a[idx]
         let c = pool.b[idx]
         for i in 0u32..c { collect_decls(inout em, pool, sr, pool.a[usize.from(pool.lists[usize.from(s + i)])]) }
+        let base_expr = pool.extra[idx]
+        if base_expr != ast.INVALID_NODE {
+            collect_decls(inout em, pool, sr, base_expr)
+        } else if (pool.flags[idx] & ast.FLAG_ZEROED) == 0u32 {
+            let ty = types.unwrap_distinct(sr.types, sr.node_types[idx])
+            if types.kind_of(sr.types, ty) == types.TK_STRUCT {
+                let sp = usize.from(types.payload_of(sr.types, ty))
+                let nf = Vec.len(sr.types.structs[sp].fields)
+                for fk in 0usize..nf {
+                    var seen = false
+                    for i in 0u32..c {
+                        let fi = pool.lists[usize.from(s + i)]
+                        if pool.names[usize.from(fi)] == sr.types.structs[sp].fields[fk].name {
+                            seen = true
+                            break
+                        }
+                    }
+                    if !seen {
+                        let def_e = types.struct_field_default(sr.types, sp, fk)
+                        if def_e != ast.INVALID_NODE {
+                            collect_decls(inout em, pool, sr, def_e)
+                        }
+                    }
+                }
+            }
+        }
         return
     }
     if k == ast.NODE_IF_EXPR {
@@ -4068,17 +4126,24 @@ fn emit_expr(
         emit_memzero_const(inout em, base_t, mem_type_size(sr.types, ty, m64))
         let s = pool.a[idx]
         let c = pool.b[idx]
+        let base_expr = pool.extra[idx]
+        let sz_ty = mem_type_size(sr.types, ty, m64)
+        let al_ty = mem_type_align(sr.types, ty, m64)
+        let base_stride = align_up_u32(if sz_ty < 4u32 { 4u32 } else { sz_ty }, if al_ty < 4u32 { 4u32 } else { al_ty })
         ok = true
         if stk == types.TK_TABLE_ROW {
             let tbl_ty = sr.types.table_row_targets[usize.from(types.payload_of(sr.types, ty))]
             let tp = usize.from(types.payload_of(sr.types, tbl_ty))
             let cn = Vec.len(sr.types.tables[tp].cols)
+            var provided = Vec.[u8].with_capacity(cn)
+            Vec.resize(inout provided, cn, 0u8)
             for i in 0u32..c {
                 let fi_node = pool.lists[usize.from(s + i)]
                 let fname = pool.names[usize.from(fi_node)]
                 let fval = pool.a[usize.from(fi_node)]
                 for fk in 0usize..cn {
                     if sr.types.tables[tp].cols[fk].name == fname {
+                        provided[fk] = 1u8
                         let foff = table_row_col_offset(sr.types, ty, fk, m64)
                         let fty = sr.types.tables[tp].cols[fk].ty
                         if is_aggregate(sr.types, fty) {
@@ -4106,17 +4171,68 @@ fn emit_expr(
                     }
                 }
             }
+            if base_expr != ast.INVALID_NODE {
+                let src_base_t = alloc_local(inout em, pvt)
+                let src_off = off + base_stride
+                w_local_get(inout em, fp_lit)
+                if src_off > 0u32 {
+                    w_ptr_const(inout em, u64.from(src_off))
+                    w_ptr_add(inout em)
+                }
+                w_local_set(inout em, src_base_t)
+                if types.needs_drop(sr.types, ty) {
+                    if !emit_move_to_dest(inout em, pool, sr, strings, base_expr, src_base_t, ty, inout diags) { return false }
+                } else {
+                    let src_tmp = alloc_local(inout em, pvt)
+                    if !emit_expr(inout em, pool, sr, strings, base_expr, true, false, inout diags) { return false }
+                    w_local_set(inout em, src_tmp)
+                    emit_memcpy_const(inout em, src_base_t, src_tmp, sz_ty)
+                }
+                for fk in 0usize..cn {
+                    let foff = table_row_col_offset(sr.types, ty, fk, m64)
+                    let fty = sr.types.tables[tp].cols[fk].ty
+                    if provided[fk] == 0u8 {
+                        let dst_f = alloc_local(inout em, pvt)
+                        w_local_get(inout em, base_t)
+                        if foff > 0u32 {
+                            w_ptr_const(inout em, u64.from(foff))
+                            w_ptr_add(inout em)
+                        }
+                        w_local_set(inout em, dst_f)
+                        let src_f = alloc_local(inout em, pvt)
+                        w_local_get(inout em, src_base_t)
+                        if foff > 0u32 {
+                            w_ptr_const(inout em, u64.from(foff))
+                            w_ptr_add(inout em)
+                        }
+                        w_local_set(inout em, src_f)
+                        emit_memcpy_const(inout em, dst_f, src_f, mem_type_size(sr.types, fty, m64))
+                    } else if types.needs_drop(sr.types, fty) {
+                        let drop_f = alloc_local(inout em, pvt)
+                        w_local_get(inout em, src_base_t)
+                        if foff > 0u32 {
+                            w_ptr_const(inout em, u64.from(foff))
+                            w_ptr_add(inout em)
+                        }
+                        w_local_set(inout em, drop_f)
+                        emit_drop_ptr(inout em, sr.types, drop_f, fty)
+                    }
+                }
+            }
             w_local_get(inout em, base_t)
         } else {
             let sp = usize.from(types.payload_of(sr.types, ty))
             let sl = compute_struct_layout(sr.types, ty, m64)
             let nf = Vec.len(sr.types.structs[sp].fields)
+            var provided = Vec.[u8].with_capacity(nf)
+            Vec.resize(inout provided, nf, 0u8)
             for i in 0u32..c {
                 let fi_node = pool.lists[usize.from(s + i)]
                 let fname = pool.names[usize.from(fi_node)]
                 let fval = pool.a[usize.from(fi_node)]
                 for fk in 0usize..nf {
                     if sr.types.structs[sp].fields[fk].name == fname {
+                        provided[fk] = 1u8
                         let foff = sl.field_offsets[fk]
                         let fty = sr.types.structs[sp].fields[fk].ty
                         if is_aggregate(sr.types, fty) {
@@ -4141,6 +4257,85 @@ fn emit_expr(
                             if !emit_store_typed(inout em, sr.types, ast.span_of(pool, fi_node), fty, foff, inout diags) { return false }
                         }
                         break
+                    }
+                }
+            }
+            if base_expr != ast.INVALID_NODE {
+                let src_base_t = alloc_local(inout em, pvt)
+                let src_off = off + base_stride
+                w_local_get(inout em, fp_lit)
+                if src_off > 0u32 {
+                    w_ptr_const(inout em, u64.from(src_off))
+                    w_ptr_add(inout em)
+                }
+                w_local_set(inout em, src_base_t)
+                if types.needs_drop(sr.types, ty) {
+                    if !emit_move_to_dest(inout em, pool, sr, strings, base_expr, src_base_t, ty, inout diags) { return false }
+                } else {
+                    let src_tmp = alloc_local(inout em, pvt)
+                    if !emit_expr(inout em, pool, sr, strings, base_expr, true, false, inout diags) { return false }
+                    w_local_set(inout em, src_tmp)
+                    emit_memcpy_const(inout em, src_base_t, src_tmp, sz_ty)
+                }
+                for fk in 0usize..nf {
+                    let foff = sl.field_offsets[fk]
+                    let fty = sr.types.structs[sp].fields[fk].ty
+                    if provided[fk] == 0u8 {
+                        let dst_f = alloc_local(inout em, pvt)
+                        w_local_get(inout em, base_t)
+                        if foff > 0u32 {
+                            w_ptr_const(inout em, u64.from(foff))
+                            w_ptr_add(inout em)
+                        }
+                        w_local_set(inout em, dst_f)
+                        let src_f = alloc_local(inout em, pvt)
+                        w_local_get(inout em, src_base_t)
+                        if foff > 0u32 {
+                            w_ptr_const(inout em, u64.from(foff))
+                            w_ptr_add(inout em)
+                        }
+                        w_local_set(inout em, src_f)
+                        emit_memcpy_const(inout em, dst_f, src_f, mem_type_size(sr.types, fty, m64))
+                    } else if types.needs_drop(sr.types, fty) {
+                        let drop_f = alloc_local(inout em, pvt)
+                        w_local_get(inout em, src_base_t)
+                        if foff > 0u32 {
+                            w_ptr_const(inout em, u64.from(foff))
+                            w_ptr_add(inout em)
+                        }
+                        w_local_set(inout em, drop_f)
+                        emit_drop_ptr(inout em, sr.types, drop_f, fty)
+                    }
+                }
+            } else if (pool.flags[idx] & ast.FLAG_ZEROED) == 0u32 {
+                for fk in 0usize..nf {
+                    if provided[fk] == 0u8 {
+                        let def_e = types.struct_field_default(sr.types, sp, fk)
+                        if def_e != ast.INVALID_NODE {
+                            let foff = sl.field_offsets[fk]
+                            let fty = sr.types.structs[sp].fields[fk].ty
+                            if is_aggregate(sr.types, fty) {
+                                let dst_t = alloc_local(inout em, pvt)
+                                w_local_get(inout em, base_t)
+                                if foff > 0u32 {
+                                    w_ptr_const(inout em, u64.from(foff))
+                                    w_ptr_add(inout em)
+                                }
+                                w_local_set(inout em, dst_t)
+                                if types.needs_drop(sr.types, fty) {
+                                    if !emit_move_to_dest(inout em, pool, sr, strings, def_e, dst_t, fty, inout diags) { return false }
+                                } else {
+                                    let src_t = alloc_local(inout em, pvt)
+                                    if !emit_expr(inout em, pool, sr, strings, def_e, true, false, inout diags) { return false }
+                                    w_local_set(inout em, src_t)
+                                    emit_memcpy_const(inout em, dst_t, src_t, mem_type_size(sr.types, fty, m64))
+                                }
+                            } else {
+                                w_local_get(inout em, base_t)
+                                if !emit_expr(inout em, pool, sr, strings, def_e, true, false, inout diags) { return false }
+                                if !emit_store_typed(inout em, sr.types, ast.span_of(pool, def_e), fty, foff, inout diags) { return false }
+                            }
+                        }
                     }
                 }
             }
@@ -7264,6 +7459,32 @@ fn wasm_walk_host_ast(in pool: ast.AstPool, in sr: sema.SemaResult, nid: u32, in
             let fi = pool.lists[usize.from(s + i)]
             if fi != ast.INVALID_NODE {
                 wasm_walk_host_ast(pool, sr, pool.a[usize.from(fi)], inout reach, inout wl)
+            }
+        }
+        let base_expr = pool.extra[idx]
+        if base_expr != ast.INVALID_NODE {
+            wasm_walk_host_ast(pool, sr, base_expr, inout reach, inout wl)
+        } else if (pool.flags[idx] & ast.FLAG_ZEROED) == 0u32 {
+            let ty = types.unwrap_distinct(sr.types, sr.node_types[idx])
+            if types.kind_of(sr.types, ty) == types.TK_STRUCT {
+                let sp = usize.from(types.payload_of(sr.types, ty))
+                let nf = Vec.len(sr.types.structs[sp].fields)
+                for fk in 0usize..nf {
+                    var seen = false
+                    for i in 0u32..c {
+                        let fi = pool.lists[usize.from(s + i)]
+                        if (fi != ast.INVALID_NODE) and (pool.names[usize.from(fi)] == sr.types.structs[sp].fields[fk].name) {
+                            seen = true
+                            break
+                        }
+                    }
+                    if !seen {
+                        let def_e = types.struct_field_default(sr.types, sp, fk)
+                        if def_e != ast.INVALID_NODE {
+                            wasm_walk_host_ast(pool, sr, def_e, inout reach, inout wl)
+                        }
+                    }
+                }
             }
         }
         return

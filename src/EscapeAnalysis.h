@@ -303,6 +303,9 @@ struct Analyzer
                     collectCandidates(ast.a[fi]);
                 }
             }
+            if (ast.d[n] != kInvalidNode) {
+                collectCandidates(ast.d[n]);
+            }
             return;
         }
         case NodeKind::CallExpr: {
@@ -435,6 +438,9 @@ struct Analyzer
                 if (fi != kInvalidNode && fi < ast.a.size()) {
                     walkEscapeAll(ast.a[fi]);
                 }
+            }
+            if (ast.d[n] != kInvalidNode) {
+                walkEscapeAll(ast.d[n]);
             }
             return;
         }
@@ -718,6 +724,9 @@ struct Analyzer
                 if (fi != kInvalidNode && fi < ast.a.size()) {
                     walkNormal(ast.a[fi]);
                 }
+            }
+            if (ast.d[n] != kInvalidNode) {
+                walkNormal(ast.d[n]);
             }
             return;
         }

@@ -853,6 +853,9 @@ fn hoist_scan_node(inout em: emit_c_model.Emitter, inout sc: LoopHoistScan, in p
                 hoist_scan_node(inout em, inout sc, pool, sr, rm, pool.a[usize.from(fi)], range_ind_lid)
             }
         }
+        if pool.extra[idx] != ast.INVALID_NODE {
+            hoist_scan_node(inout em, inout sc, pool, sr, rm, pool.extra[idx], range_ind_lid)
+        }
         return
     }
     sc.abort_scan = true
@@ -1027,6 +1030,9 @@ fn collect_dom_indices(inout plan: LoopHoistPlan, in pool: ast.AstPool, in sr: s
             if fi != ast.INVALID_NODE {
                 collect_dom_indices(inout plan, pool, sr, rm, pool.a[usize.from(fi)], j_lid, dom_ci)
             }
+        }
+        if pool.extra[idx] != ast.INVALID_NODE {
+            collect_dom_indices(inout plan, pool, sr, rm, pool.extra[idx], j_lid, dom_ci)
         }
     }
 }
@@ -1503,6 +1509,9 @@ fn scan_ind_for_node(
                 scan_ind_for_node(pool, sr, pool.a[usize.from(fi)], inout defined, inout plan)
                 if !plan.eligible { return }
             }
+        }
+        if pool.extra[idx] != ast.INVALID_NODE {
+            scan_ind_for_node(pool, sr, pool.extra[idx], inout defined, inout plan)
         }
         return
     }
@@ -4330,11 +4339,15 @@ fn emit_expr(
             String.push_str(inout dst, " };\n")
             return tmp
         }
+        let base_expr = pool.extra[idx]
+        let has_zeroed = (pool.flags[idx] & ast.FLAG_ZEROED) != 0u32
         emit_c_model.push_scope(inout em)
         var vals = Vec.[String].with_capacity(usize.from(c))
+        var provided_syms = Vec.[u32].with_capacity(usize.from(c))
         var diverged = false
         for i in 0u32..c {
             let fi_node = emit_c_model.list_item(pool, s, i)
+            Vec.push(inout provided_syms, pool.names[usize.from(fi_node)])
             let val_node = pool.a[usize.from(fi_node)]
             let fv = emit_move_or_expr(inout em, pool, sr, rm, sm, strings, val_node, inout dst, ind, inout diags)
             let ft = emit_c_model.node_ty(sr, val_node)
@@ -4342,23 +4355,71 @@ fn emit_expr(
                 diverged = true
                 break
             }
-            if types.needs_drop(sr.types, ft) {
+            if types.needs_drop(sr.types, ft) or ((base_expr != ast.INVALID_NODE) and (ft != types.TY_UNIT)) {
                 let hold = emit_c_model.fresh_tmp(inout em)
                 let fct = emit_c_model.c_type(sr.types, strings, ft)
                 emit_c_model.push_indent(inout dst, ind)
                 emit_c_model.push_owned(inout dst, String.fmt("{} {} = {};\n", String.as_str(fct), String.as_str(hold), String.as_str(fv)))
-                emit_c_model.push_cleanup(inout em, emit_c_model.make_drop_tmp(String.as_str(hold), ft))
+                if types.needs_drop(sr.types, ft) {
+                    emit_c_model.push_cleanup(inout em, emit_c_model.make_drop_tmp(String.as_str(hold), ft))
+                }
                 Vec.push(inout vals, move hold)
             } else {
                 Vec.push(inout vals, move fv)
             }
         }
+        var base_val = String.new()
+        if (!diverged) and (base_expr != ast.INVALID_NODE) {
+            base_val = emit_move_or_expr(inout em, pool, sr, rm, sm, strings, base_expr, inout dst, ind, inout diags)
+            let bt = emit_c_model.node_ty(sr, base_expr)
+            if (bt == types.TY_NEVER) or String.is_empty(base_val) {
+                diverged = true
+            }
+        }
+        var def_syms = Vec.[u32].new()
+        var def_vals = Vec.[String].new()
+        if (!diverged) and (base_expr == ast.INVALID_NODE) and (!has_zeroed) and (types.kind_of(sr.types, ty) == types.TK_STRUCT) {
+            let sp = usize.from(types.payload_of(sr.types, ty))
+            let fn_len = Vec.len(sr.types.structs[sp].fields)
+            for fi in 0usize..fn_len {
+                let fsym = sr.types.structs[sp].fields[fi].name
+                var was_prov = false
+                for pi in 0usize..Vec.len(provided_syms) {
+                    if provided_syms[pi] == fsym {
+                        was_prov = true
+                        break
+                    }
+                }
+                if was_prov { continue }
+                let dexpr = types.struct_field_default(sr.types, sp, fi)
+                if dexpr == ast.INVALID_NODE { continue }
+                let dv = emit_move_or_expr(inout em, pool, sr, rm, sm, strings, dexpr, inout dst, ind, inout diags)
+                let dt = emit_c_model.node_ty(sr, dexpr)
+                if (dt == types.TY_NEVER) or String.is_empty(dv) {
+                    diverged = true
+                    break
+                }
+                if types.needs_drop(sr.types, dt) {
+                    let hold = emit_c_model.fresh_tmp(inout em)
+                    let dct = emit_c_model.c_type(sr.types, strings, dt)
+                    emit_c_model.push_indent(inout dst, ind)
+                    emit_c_model.push_owned(inout dst, String.fmt("{} {} = {};\n", String.as_str(dct), String.as_str(hold), String.as_str(dv)))
+                    emit_c_model.push_cleanup(inout em, emit_c_model.make_drop_tmp(String.as_str(hold), dt))
+                    Vec.push(inout def_syms, fsym)
+                    Vec.push(inout def_vals, move hold)
+                } else {
+                    Vec.push(inout def_syms, fsym)
+                    Vec.push(inout def_vals, move dv)
+                }
+            }
+        }
         emit_c_model.pop_scope(inout em)
         if diverged or (ty == types.TY_NEVER) {
             emit_c_builtins.emit_void_values(vals, inout dst, ind)
+            emit_c_builtins.emit_void_values(def_vals, inout dst, ind)
             return String.new()
         }
-        return emit_c_builtins.emit_struct_lit_body(inout em, pool, sr, strings, ty, s, c, vals, inout dst, ind)
+        return emit_c_builtins.emit_struct_lit_body(inout em, pool, sr, strings, ty, s, c, vals, base_expr != ast.INVALID_NODE, String.as_str(base_val), def_syms, def_vals, inout dst, ind)
     }
     if k == ast.NODE_FIELD_EXPR {
         let tk = emit_c_model.node_tk(sr, id)

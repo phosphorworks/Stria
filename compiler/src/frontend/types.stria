@@ -305,6 +305,10 @@ pub struct StructInfo {
     extern_c_name: String,
     generic_args: Vec[GenericArgDisplay],
     fields: Vec[FieldInfo],
+    field_defaults: Vec[u32],
+    field_default_cap_start: Vec[u32],
+    field_default_cap_count: Vec[u32],
+    defaults_checked: bool,
 }
 
 pub struct TableInfo {
@@ -462,6 +466,7 @@ pub struct TypePool {
     struct_field_len: Vec[u32],
     struct_field_layouts: Vec[FieldLayout],
     struct_phys_orders: Vec[u32],
+    field_default_caps: Vec[u32],
 
     structs: Vec[StructInfo],
     tables: Vec[TableInfo],
@@ -548,6 +553,7 @@ pub fn new() -> TypePool needs Alloc {
         struct_field_len: Vec.[u32].new(),
         struct_field_layouts: Vec.[FieldLayout].new(),
         struct_phys_orders: Vec.[u32].new(),
+        field_default_caps: Vec.[u32].new(),
         structs: Vec.[StructInfo].new(),
         tables: Vec.[TableInfo].new(),
         table_row_targets: Vec.[u32].new(),
@@ -796,7 +802,41 @@ pub fn make_struct_info(name: u32, decl_node: u32, module_id: u32, is_pub: bool)
         extern_c_name: String.new(),
         generic_args: Vec.[GenericArgDisplay].new(),
         fields: Vec.[FieldInfo].new(),
+        field_defaults: Vec.[u32].new(),
+        field_default_cap_start: Vec.[u32].new(),
+        field_default_cap_count: Vec.[u32].new(),
+        defaults_checked: false,
     }
+}
+
+pub fn struct_field_default(in pool: TypePool, struct_p: usize, field_idx: usize) -> u32 {
+    if field_idx < Vec.len(pool.structs[struct_p].field_defaults) {
+        return pool.structs[struct_p].field_defaults[field_idx]
+    }
+    ast.INVALID_NODE
+}
+
+pub fn set_struct_field_default(inout pool: TypePool, struct_p: usize, field_idx: usize, expr_node: u32) needs Alloc {
+    loop {
+        if Vec.len(pool.structs[struct_p].field_defaults) > field_idx { break }
+        Vec.push(inout pool.structs[struct_p].field_defaults, ast.INVALID_NODE)
+    }
+    pool.structs[struct_p].field_defaults[field_idx] = expr_node
+}
+
+pub fn set_struct_field_default_caps(inout pool: TypePool, struct_p: usize, field_idx: usize, caps: view [u32]) needs Alloc {
+    loop {
+        if Vec.len(pool.structs[struct_p].field_default_cap_start) > field_idx { break }
+        Vec.push(inout pool.structs[struct_p].field_default_cap_start, 0u32)
+        Vec.push(inout pool.structs[struct_p].field_default_cap_count, 0u32)
+    }
+    let start = u32.trunc(Vec.len(pool.field_default_caps))
+    let cnt = u32.trunc(Slice.len(caps))
+    for i in 0usize..Slice.len(caps) {
+        Vec.push(inout pool.field_default_caps, caps[i])
+    }
+    pool.structs[struct_p].field_default_cap_start[field_idx] = start
+    pool.structs[struct_p].field_default_cap_count[field_idx] = cnt
 }
 
 pub fn add_struct(inout pool: TypePool, move info: StructInfo) -> u32 needs Alloc {
@@ -3110,6 +3150,10 @@ fn layout_composite_body(in pool: TypePool, id: u32, k: u8, inout active: SmallT
     }
     if k == TK_OPTION {
         let inner = pool.options[usize.from(payload_of(pool, id))]
+        let iu = unwrap_distinct(pool, inner)
+        if (kind_of(pool, iu) == TK_UNIT) or (kind_of(pool, iu) == TK_NEVER) {
+            return TypeLayout.{ size: 1u64, align: 1u64, has_padding: false, valid: true }
+        }
         let il = layout_impl(pool, inner, inout active, ptr_size)
         if !il.valid { return empty_type_layout() }
         let al = max_u64(1u64, il.align)
@@ -3127,6 +3171,48 @@ fn layout_composite_body(in pool: TypePool, id: u32, k: u8, inout active: SmallT
             .Some(sz) => { return TypeLayout.{ size: sz, align: al, has_padding: true, valid: true } }
             .None => { return empty_type_layout() }
         }
+    }
+    if k == TK_TABLE {
+        let p = usize.from(payload_of(pool, id))
+        let slots = 9u64 + u64.from(Vec.len(pool.tables[p].cols))
+        match mul_u64(slots, ptr_size) {
+            .Some(sz) => { return TypeLayout.{ size: sz, align: ptr_size, has_padding: false, valid: true } }
+            .None => { return empty_type_layout() }
+        }
+    }
+    if k == TK_TABLE_ROW {
+        let tbl_ty = pool.table_row_targets[usize.from(payload_of(pool, id))]
+        if kind_of(pool, tbl_ty) != TK_TABLE { return empty_type_layout() }
+        let tp = usize.from(payload_of(pool, tbl_ty))
+        let cn = Vec.len(pool.tables[tp].cols)
+        if cn == 0usize {
+            return TypeLayout.{ size: 1u64, align: 1u64, has_padding: false, valid: true }
+        }
+        var offset: u64 = 0u64
+        var max_al: u64 = 1u64
+        var has_pad = false
+        for i in 0usize..cn {
+            let cl = layout_impl(pool, pool.tables[tp].cols[i].ty, inout active, ptr_size)
+            if !cl.valid { return empty_type_layout() }
+            var aligned: u64 = 0u64
+            match align_up_u64(offset, cl.align) {
+                .Some(a) => { aligned = a }
+                .None => { return empty_type_layout() }
+            }
+            if (aligned != offset) or cl.has_padding { has_pad = true }
+            match add_u64(aligned, cl.size) {
+                .Some(nv) => { offset = nv }
+                .None => { return empty_type_layout() }
+            }
+            max_al = max_u64(max_al, cl.align)
+        }
+        var final_sz: u64 = 0u64
+        match align_up_u64(offset, max_al) {
+            .Some(s) => { final_sz = s }
+            .None => { return empty_type_layout() }
+        }
+        if final_sz != offset { has_pad = true }
+        return TypeLayout.{ size: final_sz, align: max_al, has_padding: has_pad, valid: true }
     }
     if k == TK_ENUM {
         let p = usize.from(payload_of(pool, id))
@@ -3292,6 +3378,154 @@ pub fn struct_layout_of_for_ptr_size(in pool: TypePool, id: u32, ptr_size: u64) 
 
 pub fn struct_layout_of(in pool: TypePool, id: u32) -> StructLayout needs Alloc {
     struct_layout_of_for_ptr_size(pool, id, u64.from(size_of.[usize]()))
+}
+
+fn has_fixed_abi_layout_impl(in pool: TypePool, id: u32, inout visited: SmallTypeSet) -> bool needs Alloc {
+    if !small_type_set_insert(inout visited, id) {
+        return false
+    }
+    let k = kind_of(pool, id)
+    var ok = true
+    if (k == TK_OPTION) or (k == TK_TABLE) or (k == TK_TABLE_ROW) or (k == TK_TASK) or
+        (k == TK_SCOPE_HANDLE) or (k == TK_CAP_HANDLER) or (k == TK_ERROR) or (k == TK_NEVER) {
+        ok = false
+    } else if k == TK_DISTINCT {
+        ok = has_fixed_abi_layout_impl(pool, pool.distincts[usize.from(payload_of(pool, id))].underlying, inout visited)
+    } else if k == TK_ATOMIC {
+        ok = has_fixed_abi_layout_impl(pool, pool.atomics[usize.from(payload_of(pool, id))], inout visited)
+    } else if k == TK_ARRAY {
+        ok = has_fixed_abi_layout_impl(pool, pool.arrays[usize.from(payload_of(pool, id))].elem, inout visited)
+    } else if k == TK_TUPLE {
+        let p = usize.from(payload_of(pool, id))
+        for i in 0usize..Vec.len(pool.tuples[p].elems) {
+            if !has_fixed_abi_layout_impl(pool, pool.tuples[p].elems[i], inout visited) {
+                ok = false
+                break
+            }
+        }
+    } else if k == TK_STRUCT {
+        let p = usize.from(payload_of(pool, id))
+        for i in 0usize..Vec.len(pool.structs[p].fields) {
+            if !has_fixed_abi_layout_impl(pool, pool.structs[p].fields[i].ty, inout visited) {
+                ok = false
+                break
+            }
+        }
+    } else if k == TK_ENUM {
+        let p = usize.from(payload_of(pool, id))
+        for vi in 0usize..Vec.len(pool.enums[p].variants) {
+            for pi in 0usize..Vec.len(pool.enums[p].variants[vi].payloads) {
+                if !has_fixed_abi_layout_impl(pool, pool.enums[p].variants[vi].payloads[pi], inout visited) {
+                    ok = false
+                    break
+                }
+            }
+            if !ok { break }
+        }
+    } else if k == TK_ERROR_UNION {
+        let p = usize.from(payload_of(pool, id))
+        for i in 0usize..Vec.len(pool.error_unions[p].variants) {
+            if !has_fixed_abi_layout_impl(pool, pool.error_unions[p].variants[i], inout visited) {
+                ok = false
+                break
+            }
+        }
+    }
+    small_type_set_pop(inout visited)
+    ok
+}
+
+pub fn has_fixed_abi_layout(in pool: TypePool, id: u32) -> bool needs Alloc {
+    var visited = small_type_set_new()
+    has_fixed_abi_layout_impl(pool, id, inout visited)
+}
+
+fn supports_value_eq_impl(in pool: TypePool, id: u32, inout visited: SmallTypeSet) -> bool needs Alloc {
+    if id == TY_ERROR { return false }
+    if !small_type_set_insert(inout visited, id) { return false }
+    let k = kind_of(pool, id)
+    var ok = false
+    if (k == TK_UNIT) or (k == TK_NEVER) or (k == TK_BOOL) or is_numeric(pool, id) or
+        is_bit_uint(pool, id) or is_endian_int(pool, id) or (k == TK_SIMD_VEC) or
+        is_matrix(pool, id) or (k == TK_ID) or (k == TK_CPTR) or (k == TK_CFN) {
+        ok = true
+    } else if k == TK_DISTINCT {
+        ok = supports_value_eq_impl(pool, pool.distincts[usize.from(payload_of(pool, id))].underlying, inout visited)
+    } else if k == TK_ARRAY {
+        ok = supports_value_eq_impl(pool, pool.arrays[usize.from(payload_of(pool, id))].elem, inout visited)
+    } else if k == TK_TUPLE {
+        ok = true
+        let p = usize.from(payload_of(pool, id))
+        for i in 0usize..Vec.len(pool.tuples[p].elems) {
+            if !supports_value_eq_impl(pool, pool.tuples[p].elems[i], inout visited) {
+                ok = false
+                break
+            }
+        }
+    } else if k == TK_OPTION {
+        ok = supports_value_eq_impl(pool, pool.options[usize.from(payload_of(pool, id))], inout visited)
+    } else if k == TK_ENUM {
+        ok = true
+        let p = usize.from(payload_of(pool, id))
+        for vi in 0usize..Vec.len(pool.enums[p].variants) {
+            for pi in 0usize..Vec.len(pool.enums[p].variants[vi].payloads) {
+                if !supports_value_eq_impl(pool, pool.enums[p].variants[vi].payloads[pi], inout visited) {
+                    ok = false
+                    break
+                }
+            }
+            if !ok { break }
+        }
+    } else if k == TK_ERROR_UNION {
+        ok = true
+        let p = usize.from(payload_of(pool, id))
+        for i in 0usize..Vec.len(pool.error_unions[p].variants) {
+            if !supports_value_eq_impl(pool, pool.error_unions[p].variants[i], inout visited) {
+                ok = false
+                break
+            }
+        }
+    } else if k == TK_TABLE_ROW {
+        let tbl = pool.table_row_targets[usize.from(payload_of(pool, id))]
+        if kind_of(pool, tbl) == TK_TABLE {
+            ok = true
+            let tp = usize.from(payload_of(pool, tbl))
+            for i in 0usize..Vec.len(pool.tables[tp].cols) {
+                if !supports_value_eq_impl(pool, pool.tables[tp].cols[i].ty, inout visited) {
+                    ok = false
+                    break
+                }
+            }
+        }
+    } else if k == TK_STRUCT {
+        let p = usize.from(payload_of(pool, id))
+        if (!pool.structs[p].is_union) and (!pool.structs[p].is_opaque) {
+            ok = true
+            for i in 0usize..Vec.len(pool.structs[p].fields) {
+                if !supports_value_eq_impl(pool, pool.structs[p].fields[i].ty, inout visited) {
+                    ok = false
+                    break
+                }
+            }
+        }
+    }
+    small_type_set_pop(inout visited)
+    ok
+}
+
+pub fn supports_value_eq(in pool: TypePool, id: u32) -> bool needs Alloc {
+    var visited = small_type_set_new()
+    supports_value_eq_impl(pool, id, inout visited)
+}
+
+pub fn supports_struct_eq(in pool: TypePool, id: u32) -> bool needs Alloc {
+    let u = unwrap_distinct(pool, id)
+    if kind_of(pool, u) != TK_STRUCT { return false }
+    let p = usize.from(payload_of(pool, u))
+    if (!pool.structs[p].is_flat) or pool.structs[p].is_union or pool.structs[p].is_opaque or pool.structs[p].is_extern_c {
+        return false
+    }
+    supports_value_eq(pool, u)
 }
 
 pub fn layout_of_for_ptr_size(in pool: TypePool, id: u32, ptr_size: u64) -> TypeLayout needs Alloc {

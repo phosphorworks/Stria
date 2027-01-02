@@ -90,6 +90,14 @@ struct CppHeaderEntry
     std::vector<std::string> linkLibs;
 };
 
+struct CodegenEntry
+{
+    std::string tool;
+    std::vector<std::string> inputs;
+    std::vector<std::string> outputs;
+    std::vector<std::string> args;
+};
+
 struct Manifest
 {
     std::string packageName;
@@ -110,6 +118,7 @@ struct Manifest
     std::vector<CHeaderEntry> cHeaders;
     std::vector<CSourceEntry> cSources;
     std::vector<CppHeaderEntry> cppHeaders;
+    std::vector<CodegenEntry> codegen;
     std::string noTests; // "", "error", "ok", or "warn"
     uint32_t truncateDiff = 4096;
     std::filesystem::path rootDir;
@@ -140,7 +149,12 @@ std::optional<std::filesystem::path> findWorkspaceRoot(const std::filesystem::pa
 // Match a slash-separated module path (e.g. `core/math/vec2`) against a glob pattern (`core/**`, `sys/*`, `ui/view`).
 bool matchModuleGlob(std::string_view pattern, std::string_view modPath);
 
+// Run declarative `[[codegen]]` build hooks with incremental mtime skipping.
+bool runManifestCodegen(const Manifest& manifest, DiagSink& diags);
+
 // Validate safe FFI identifiers, preprocessor defines, C++ standards, package names, URLs and paths.
+bool isSafeCodegenTool(std::string_view value);
+bool isSafeCodegenGlob(std::string_view value);
 bool isValidPackageName(std::string_view value);
 bool isValidHexString(std::string_view value, size_t expectedLen);
 bool isSafeGitUrl(std::string_view value);

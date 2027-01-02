@@ -993,6 +993,7 @@ bool collectEmbedAssetPathsRange(const Program& program, size_t startMod, size_t
                 }
                 case NodeKind::FnDecl:
                 case NodeKind::LambdaExpr:
+                case NodeKind::StructLitExpr:
                     pushList(ast.a[nid], ast.b[nid]);
                     pushNode(ast.c[nid]);
                     pushNode(ast.d[nid]);
@@ -1007,7 +1008,6 @@ bool collectEmbedAssetPathsRange(const Program& program, size_t startMod, size_t
                     break;
                 case NodeKind::WithStmt:
                 case NodeKind::CallExpr:
-                case NodeKind::StructLitExpr:
                 case NodeKind::GenericApplyExpr:
                 case NodeKind::MatchExpr:
                 case NodeKind::TypePath:

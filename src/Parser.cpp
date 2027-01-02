@@ -2079,38 +2079,37 @@ private:
                     advance();
                     ++m_groupDepth;
                     uint32_t sf = 0;
+                    NodeId baseExpr = kInvalidNode;
                     ScratchFrame initsFrame(m_scratch);
-                    if (check(TokenKind::DotDot) && checkNext(TokenKind::KwZeroed)) {
-                        advance();
-                        advance();
-                        sf |= kFlagZeroed;
-                    } else {
-                        while (!check(TokenKind::RBrace) && !atEof()) {
-                            if (check(TokenKind::DotDot) && checkNext(TokenKind::KwZeroed)) {
-                                advance();
-                                advance();
+                    while (!check(TokenKind::RBrace) && !atEof()) {
+                        if (check(TokenKind::DotDot)) {
+                            advance();
+                            if (match(TokenKind::KwZeroed)) {
                                 sf |= kFlagZeroed;
-                                break;
+                            } else {
+                                baseExpr = parseExpr(false);
                             }
-                            const Span fStart = curSpan();
-                            const SymId fName = expectIdent("as field name in struct literal");
-                            if (fName == kInvalidSym) {
-                                break;
-                            }
-                            expect(TokenKind::Colon, "after field name in struct literal");
-                            const NodeId val = parseExpr(false);
-                            m_scratch.push_back(
-                                m_ast.add(NodeKind::FieldInit, mergeSpans(fStart, prevSpan()), fName, 0, val));
-                            if (!match(TokenKind::Comma)) {
-                                break;
-                            }
+                            (void)match(TokenKind::Comma);
+                            break;
+                        }
+                        const Span fStart = curSpan();
+                        const SymId fName = expectIdent("as field name in struct literal");
+                        if (fName == kInvalidSym) {
+                            break;
+                        }
+                        expect(TokenKind::Colon, "after field name in struct literal");
+                        const NodeId val = parseExpr(false);
+                        m_scratch.push_back(
+                            m_ast.add(NodeKind::FieldInit, mergeSpans(fStart, prevSpan()), fName, 0, val));
+                        if (!match(TokenKind::Comma)) {
+                            break;
                         }
                     }
                     --m_groupDepth;
                     expect(TokenKind::RBrace, "closing struct literal");
                     const NodeList list = flushScratch(initsFrame.mark);
                     expr = m_ast.add(NodeKind::StructLitExpr, mergeSpans(m_ast.spans[expr], prevSpan()), kInvalidSym,
-                                     sf, list.start, list.count, expr);
+                                     sf, list.start, list.count, expr, baseExpr);
                     isParenBase = false;
                     trailingTryCount = 0;
                     continue;

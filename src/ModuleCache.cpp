@@ -280,6 +280,7 @@ void hashCanonicalNode(Sha256& h, const AstPool& ast, const StringPool& strings,
         break;
     case NodeKind::ImplDecl:
     case NodeKind::LambdaExpr:
+    case NodeKind::StructLitExpr:
         hashCanonicalList(h, ast, strings, ast.a[id], ast.b[id], depth, sawEmbed, depthOverflow);
         hashCanonicalNode(h, ast, strings, ast.c[id], /*skipFnBody=*/false, depth + 1U, sawEmbed, depthOverflow);
         hashCanonicalNode(h, ast, strings, ast.d[id], /*skipFnBody=*/false, depth + 1U, sawEmbed, depthOverflow);
@@ -290,7 +291,6 @@ void hashCanonicalNode(Sha256& h, const AstPool& ast, const StringPool& strings,
     case NodeKind::CapHandlerDecl:
     case NodeKind::TypeFn:
     case NodeKind::CallExpr:
-    case NodeKind::StructLitExpr:
     case NodeKind::GenericApplyExpr:
     case NodeKind::TypePath:
     case NodeKind::PatternPath:

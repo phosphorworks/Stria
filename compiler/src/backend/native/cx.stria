@@ -5778,6 +5778,8 @@ fn cx_emit_expr(
     }
     if k == ast.NODE_STRUCT_LIT_EXPR {
         let sk = types.kind_of(sr.types, ty)
+        let base_expr = pool.extra[idx]
+        let has_zeroed = (pool.flags[idx] & ast.FLAG_ZEROED) != 0u32
         if sk == types.TK_TABLE_ROW {
             let slot = cx_alloc_slot_aligned(inout cx, cx_type_size(sr.types, ty), cx_type_align(sr.types, ty))
             let sz = cx_type_size(sr.types, ty)
@@ -5788,12 +5790,15 @@ fn cx_emit_expr(
             let ls = pool.a[idx]
             let lc = pool.b[idx]
             let nc = Vec.len(sr.types.tables[tp].cols)
+            var prov_c = Vec.[u8].with_capacity(nc)
+            Vec.resize(inout prov_c, nc, 0u8)
             for i in 0u32..lc {
                 let fi_node = pool.lists[usize.from(ls + i)]
                 let fname = pool.names[usize.from(fi_node)]
                 let fval = pool.a[usize.from(fi_node)]
                 for ci in 0usize..nc {
                     if sr.types.tables[tp].cols[ci].name == fname {
+                        prov_c[ci] = 1u8
                         if !cx_emit_expr(inout cx, pool, sr, strings, fval, true, inout diags) { return false }
                         let foff = i32.trunc(emit_native_model.table_row_col_offset(sr.types, ty, ci))
                         let fty = sr.types.tables[tp].cols[ci].ty
@@ -5805,6 +5810,24 @@ fn cx_emit_expr(
                         }
                         break
                     }
+                }
+            }
+            if base_expr != ast.INVALID_NODE {
+                if !cx_emit_expr(inout cx, pool, sr, strings, base_expr, true, inout diags) { return false }
+                let bptr_slot = cx_alloc_slot_aligned(inout cx, 8u32, 8u32)
+                x86_64.mov_mr64(inout cx.cb, x86_64.RBP, bptr_slot, x86_64.RAX)
+                for ci in 0usize..nc {
+                    if prov_c[ci] != 0u8 { continue }
+                    let fty = sr.types.tables[tp].cols[ci].ty
+                    let fsz = cx_type_size(sr.types, fty)
+                    if fsz == 0u32 { continue }
+                    let foff = i32.trunc(emit_native_model.table_row_col_offset(sr.types, ty, ci))
+                    x86_64.mov_rm64(inout cx.cb, x86_64.R9, x86_64.RBP, bptr_slot)
+                    if foff > 0 {
+                        x86_64.lea_rm64(inout cx.cb, x86_64.R9, x86_64.R9, foff)
+                    }
+                    x86_64.lea_rm64(inout cx.cb, x86_64.R8, x86_64.RBP, slot + foff)
+                    cx_memcpy_const(inout cx, x86_64.R8, x86_64.R9, fsz)
                 }
             }
             x86_64.lea_rm64(inout cx.cb, x86_64.RAX, x86_64.RBP, slot)
@@ -5824,12 +5847,15 @@ fn cx_emit_expr(
         let ls = pool.a[idx]
         let lc = pool.b[idx]
         let nf = Vec.len(sr.types.structs[sp].fields)
+        var prov = Vec.[u8].with_capacity(nf)
+        Vec.resize(inout prov, nf, 0u8)
         for i in 0u32..lc {
             let fi_node = pool.lists[usize.from(ls + i)]
             let fname = pool.names[usize.from(fi_node)]
             let fval = pool.a[usize.from(fi_node)]
             for fk in 0usize..nf {
                 if sr.types.structs[sp].fields[fk].name == fname {
+                    prov[fk] = 1u8
                     if !cx_emit_expr(inout cx, pool, sr, strings, fval, true, inout diags) { return false }
                     let foff = u32.trunc(sl.fields[fk].byte_offset)
                     let fdisp = slot + i32.trunc(foff)
@@ -5841,6 +5867,40 @@ fn cx_emit_expr(
                         cx_store_typed(inout cx, sr.types, x86_64.RBP, fdisp, fty)
                     }
                     break
+                }
+            }
+        }
+        if base_expr != ast.INVALID_NODE {
+            if !cx_emit_expr(inout cx, pool, sr, strings, base_expr, true, inout diags) { return false }
+            let bptr_slot = cx_alloc_slot_aligned(inout cx, 8u32, 8u32)
+            x86_64.mov_mr64(inout cx.cb, x86_64.RBP, bptr_slot, x86_64.RAX)
+            for fk in 0usize..nf {
+                if prov[fk] != 0u8 { continue }
+                let fty = sr.types.structs[sp].fields[fk].ty
+                let fsz = cx_type_size(sr.types, fty)
+                if fsz == 0u32 { continue }
+                let foff = i32.trunc(u32.trunc(sl.fields[fk].byte_offset))
+                x86_64.mov_rm64(inout cx.cb, x86_64.R9, x86_64.RBP, bptr_slot)
+                if foff > 0 {
+                    x86_64.lea_rm64(inout cx.cb, x86_64.R9, x86_64.R9, foff)
+                }
+                x86_64.lea_rm64(inout cx.cb, x86_64.R8, x86_64.RBP, slot + foff)
+                cx_memcpy_const(inout cx, x86_64.R8, x86_64.R9, fsz)
+            }
+        } else if !has_zeroed {
+            for fk in 0usize..nf {
+                if prov[fk] != 0u8 { continue }
+                let dexpr = types.struct_field_default(sr.types, sp, fk)
+                if dexpr == ast.INVALID_NODE { continue }
+                if !cx_emit_expr(inout cx, pool, sr, strings, dexpr, true, inout diags) { return false }
+                let foff = u32.trunc(sl.fields[fk].byte_offset)
+                let fdisp = slot + i32.trunc(foff)
+                let fty = sr.types.structs[sp].fields[fk].ty
+                if cx_is_aggregate(sr.types, fty) {
+                    x86_64.lea_rm64(inout cx.cb, x86_64.R8, x86_64.RBP, fdisp)
+                    cx_memcpy_const(inout cx, x86_64.R8, x86_64.RAX, cx_type_size(sr.types, fty))
+                } else if !cx_is_unit_or_never(sr.types, fty) {
+                    cx_store_typed(inout cx, sr.types, x86_64.RBP, fdisp, fty)
                 }
             }
         }

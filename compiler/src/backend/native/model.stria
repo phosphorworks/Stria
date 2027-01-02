@@ -1015,7 +1015,11 @@ pub fn type_size(in pool: types.TypePool, ty: u32) -> u64 needs Alloc {
         return align_up_u64(off, max_al)
     }
     if k == types.TK_OPTION {
-        let inner = pool.options[usize.from(types.payload_of(pool, u))]
+        let inner = unwrap_distinct(pool, pool.options[usize.from(types.payload_of(pool, u))])
+        let ik = types.kind_of(pool, inner)
+        if (ik == types.TK_UNIT) or (ik == types.TK_NEVER) {
+            return 1u64
+        }
         let al = type_align(pool, inner)
         let ial = if al < 1u64 { 1u64 } else { al }
         let poff = align_up_u64(1u64, ial)
@@ -4060,7 +4064,12 @@ pub fn emit_cabi_extend_gp_rax(inout em: NativeEmitter, in tp: types.TypePool, t
 
 // Returns true when an AST subtree invokes capability cid directly or through a callee.
 pub fn node_uses_cap(in pool: ast.AstPool, in sr: sema.SemaResult, node: u32, cid: u32) -> bool {
-    if node == ast.INVALID_NODE { return false }
+    node_uses_cap_depth(pool, sr, node, cid, 0u32)
+}
+
+fn node_uses_cap_depth(in pool: ast.AstPool, in sr: sema.SemaResult, node: u32, cid: u32, depth: u32) -> bool {
+    if (node == ast.INVALID_NODE) or (depth >= 64u32) { return false }
+    let nd = depth + 1u32
     let idx = usize.from(node)
     let nk = pool.kinds[idx]
     if nk == ast.NODE_CALL_EXPR {
@@ -4081,12 +4090,12 @@ pub fn node_uses_cap(in pool: ast.AstPool, in sr: sema.SemaResult, node: u32, ci
                 }
             }
         }
-        if node_uses_cap(pool, sr, pool.c[idx], cid) { return true }
+        if node_uses_cap_depth(pool, sr, pool.c[idx], cid, nd) { return true }
         let s = pool.a[idx]
         let c = pool.b[idx]
         for i in 0u32..c {
             let arg = list_item(pool, s, i)
-            if (arg != ast.INVALID_NODE) and node_uses_cap(pool, sr, pool.a[usize.from(arg)], cid) {
+            if (arg != ast.INVALID_NODE) and node_uses_cap_depth(pool, sr, pool.a[usize.from(arg)], cid, nd) {
                 return true
             }
         }
@@ -4096,21 +4105,21 @@ pub fn node_uses_cap(in pool: ast.AstPool, in sr: sema.SemaResult, node: u32, ci
         let s = pool.a[idx]
         let c = pool.b[idx]
         for i in 0u32..c {
-            if node_uses_cap(pool, sr, list_item(pool, s, i), cid) {
+            if node_uses_cap_depth(pool, sr, list_item(pool, s, i), cid, nd) {
                 return true
             }
         }
         return false
     }
     if nk == ast.NODE_LAMBDA_EXPR {
-        return node_uses_cap(pool, sr, pool.extra[idx], cid)
+        return node_uses_cap_depth(pool, sr, pool.extra[idx], cid, nd)
     }
     if nk == ast.NODE_FOR_STMT {
-        return node_uses_cap(pool, sr, pool.b[idx], cid) or node_uses_cap(pool, sr, pool.c[idx], cid)
+        return node_uses_cap_depth(pool, sr, pool.b[idx], cid, nd) or node_uses_cap_depth(pool, sr, pool.c[idx], cid, nd)
     }
     if (nk == ast.NODE_STRUCT_LIT_EXPR) or (nk == ast.NODE_TUPLE_EXPR) or (nk == ast.NODE_ARRAY_EXPR) or
         (nk == ast.NODE_MATCH_EXPR) {
-        if (nk == ast.NODE_MATCH_EXPR) and node_uses_cap(pool, sr, pool.c[idx], cid) {
+        if (nk == ast.NODE_MATCH_EXPR) and node_uses_cap_depth(pool, sr, pool.c[idx], cid, nd) {
             return true
         }
         let s = pool.a[idx]
@@ -4119,14 +4128,43 @@ pub fn node_uses_cap(in pool: ast.AstPool, in sr: sema.SemaResult, node: u32, ci
             let it = list_item(pool, s, i)
             if it == ast.INVALID_NODE { continue }
             if nk == ast.NODE_STRUCT_LIT_EXPR {
-                if node_uses_cap(pool, sr, pool.a[usize.from(it)], cid) { return true }
+                if node_uses_cap_depth(pool, sr, pool.a[usize.from(it)], cid, nd) { return true }
             } else if nk == ast.NODE_MATCH_EXPR {
-                if node_uses_cap(pool, sr, pool.b[usize.from(it)], cid) or
-                    node_uses_cap(pool, sr, pool.c[usize.from(it)], cid) {
+                if node_uses_cap_depth(pool, sr, pool.b[usize.from(it)], cid, nd) or
+                    node_uses_cap_depth(pool, sr, pool.c[usize.from(it)], cid, nd) {
                     return true
                 }
-            } else if node_uses_cap(pool, sr, it, cid) {
+            } else if node_uses_cap_depth(pool, sr, it, cid, nd) {
                 return true
+            }
+        }
+        if nk == ast.NODE_STRUCT_LIT_EXPR {
+            if pool.extra[idx] != ast.INVALID_NODE {
+                if node_uses_cap_depth(pool, sr, pool.extra[idx], cid, nd) {
+                    return true
+                }
+            } else if ((pool.flags[idx] & ast.FLAG_ZEROED) == 0u32) and (idx < Vec.len(sr.node_types)) {
+                let sty = sr.node_types[idx]
+                if types.kind_of(sr.types, sty) == types.TK_STRUCT {
+                    let sp_idx = usize.from(types.payload_of(sr.types, sty))
+                    let fn_len = Vec.len(sr.types.structs[sp_idx].fields)
+                    for k_fi in 0usize..fn_len {
+                        let def_e = types.struct_field_default(sr.types, sp_idx, k_fi)
+                        if def_e == ast.INVALID_NODE { continue }
+                        let fname = sr.types.structs[sp_idx].fields[k_fi].name
+                        var is_set = false
+                        for i in 0u32..c {
+                            let fi = list_item(pool, s, i)
+                            if (fi != ast.INVALID_NODE) and (pool.names[usize.from(fi)] == fname) {
+                                is_set = true
+                                break
+                            }
+                        }
+                        if (!is_set) and node_uses_cap_depth(pool, sr, def_e, cid, nd) {
+                            return true
+                        }
+                    }
+                }
             }
         }
         return false
@@ -4137,34 +4175,34 @@ pub fn node_uses_cap(in pool: ast.AstPool, in sr: sema.SemaResult, node: u32, ci
         for i in 0u32..c {
             let b = list_item(pool, s, i)
             if (b != ast.INVALID_NODE) and
-                (node_uses_cap(pool, sr, pool.extra[usize.from(b)], cid) or
-                    node_uses_cap(pool, sr, pool.a[usize.from(b)], cid)) {
+                (node_uses_cap_depth(pool, sr, pool.extra[usize.from(b)], cid, nd) or
+                    node_uses_cap_depth(pool, sr, pool.a[usize.from(b)], cid, nd)) {
                 return true
             }
         }
-        return node_uses_cap(pool, sr, pool.c[idx], cid)
+        return node_uses_cap_depth(pool, sr, pool.c[idx], cid, nd)
     }
     if nk == ast.NODE_LET_STMT {
-        return node_uses_cap(pool, sr, pool.c[idx], cid)
+        return node_uses_cap_depth(pool, sr, pool.c[idx], cid, nd)
     }
     if nk == ast.NODE_VAR_STMT {
-        return node_uses_cap(pool, sr, pool.b[idx], cid)
+        return node_uses_cap_depth(pool, sr, pool.b[idx], cid, nd)
     }
     if (nk == ast.NODE_ASSIGN_STMT) or (nk == ast.NODE_BINARY_EXPR) or (nk == ast.NODE_INDEX_EXPR) or
         (nk == ast.NODE_CATCH_EXPR) or (nk == ast.NODE_COALESCE_EXPR) or (nk == ast.NODE_RANGE_EXPR) {
-        return node_uses_cap(pool, sr, pool.a[idx], cid) or node_uses_cap(pool, sr, pool.b[idx], cid)
+        return node_uses_cap_depth(pool, sr, pool.a[idx], cid, nd) or node_uses_cap_depth(pool, sr, pool.b[idx], cid, nd)
     }
     if (nk == ast.NODE_IF_EXPR) or (nk == ast.NODE_WEAK_STMT) {
-        return node_uses_cap(pool, sr, pool.a[idx], cid) or
-            node_uses_cap(pool, sr, pool.b[idx], cid) or
-            node_uses_cap(pool, sr, pool.c[idx], cid)
+        return node_uses_cap_depth(pool, sr, pool.a[idx], cid, nd) or
+            node_uses_cap_depth(pool, sr, pool.b[idx], cid, nd) or
+            node_uses_cap_depth(pool, sr, pool.c[idx], cid, nd)
     }
     if (nk == ast.NODE_EXPR_STMT) or (nk == ast.NODE_RETURN_STMT) or (nk == ast.NODE_BREAK_STMT) or
         (nk == ast.NODE_DEFER_STMT) or (nk == ast.NODE_ERRDEFER_STMT) or (nk == ast.NODE_UNARY_EXPR) or
         (nk == ast.NODE_FIELD_EXPR) or (nk == ast.NODE_TUPLE_INDEX_EXPR) or (nk == ast.NODE_TRY_EXPR) or
         (nk == ast.NODE_FAIL_EXPR) or (nk == ast.NODE_MOVE_EXPR) or (nk == ast.NODE_LOOP_EXPR) or
         (nk == ast.NODE_TRUST_EXPR) or (nk == ast.NODE_SCOPE_STMT) {
-        return node_uses_cap(pool, sr, pool.a[idx], cid)
+        return node_uses_cap_depth(pool, sr, pool.a[idx], cid, nd)
     }
     false
 }

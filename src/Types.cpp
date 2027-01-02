@@ -1368,6 +1368,8 @@ TypeLayout layoutOfImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& acti
         return TypeLayout{sizeof(const char*), alignof(const char*), false, true};
     case TypeKind::CPtr:
     case TypeKind::CFn:
+    case TypeKind::Task:
+    case TypeKind::ScopeHandle:
     case TypeKind::JoinHandle:
     case TypeKind::ArcBox:
     case TypeKind::WeakBox:
@@ -1421,6 +1423,76 @@ TypeLayout layoutOfImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& acti
                 return TypeLayout{};
             }
             maxAlign = std::max(maxAlign, el.align);
+        }
+        uint64_t finalSize = 0;
+        if (!alignUpChecked(offset, maxAlign, finalSize)) {
+            return TypeLayout{};
+        }
+        if (finalSize != offset) {
+            hasPad = true;
+        }
+        return TypeLayout{finalSize, maxAlign, hasPad, true};
+    }
+    case TypeKind::Option: {
+        const TypeId inner = pool.optionInfo(id).inner;
+        TypeId iu = inner;
+        while (pool.kindOf(iu) == TypeKind::Distinct) {
+            iu = pool.distinctInfo(iu).underlying;
+        }
+        if (pool.kindOf(iu) == TypeKind::Unit || pool.kindOf(iu) == TypeKind::Never) {
+            return TypeLayout{1, 1, false, true};
+        }
+        const TypeLayout il = layoutOfImpl(pool, inner, active);
+        if (!il.valid) {
+            return TypeLayout{};
+        }
+        const uint64_t al = std::max<uint64_t>(1ULL, il.align);
+        uint64_t off = 0;
+        uint64_t endOff = 0;
+        uint64_t finalSize = 0;
+        if (!alignUpChecked(1ULL, il.align, off) || !addCheckedU64(off, il.size, endOff)
+            || !alignUpChecked(endOff, al, finalSize)) {
+            return TypeLayout{};
+        }
+        return TypeLayout{finalSize, al, true, true};
+    }
+    case TypeKind::Table: {
+        const uint64_t ptrSize = sizeof(void*);
+        const uint64_t slots = 9ULL + static_cast<uint64_t>(pool.tableInfo(id).cols.size());
+        uint64_t finalSize = 0;
+        if (!mulCheckedU64(slots, ptrSize, finalSize)) {
+            return TypeLayout{};
+        }
+        return TypeLayout{finalSize, ptrSize, false, true};
+    }
+    case TypeKind::TableRow: {
+        const TypeId tblTy = pool.tableRowTarget(id);
+        if (pool.kindOf(tblTy) != TypeKind::Table) {
+            return TypeLayout{};
+        }
+        const auto& cols = pool.tableInfo(tblTy).cols;
+        if (cols.empty()) {
+            return TypeLayout{1, 1, false, true};
+        }
+        uint64_t offset = 0;
+        uint64_t maxAlign = 1;
+        bool hasPad = false;
+        for (const auto& col : cols) {
+            const TypeLayout cl = layoutOfImpl(pool, col.type, active);
+            if (!cl.valid) {
+                return TypeLayout{};
+            }
+            uint64_t aligned = 0;
+            if (!alignUpChecked(offset, cl.align, aligned)) {
+                return TypeLayout{};
+            }
+            if (aligned != offset || cl.hasPadding) {
+                hasPad = true;
+            }
+            if (!addCheckedU64(aligned, cl.size, offset)) {
+                return TypeLayout{};
+            }
+            maxAlign = std::max(maxAlign, cl.align);
         }
         uint64_t finalSize = 0;
         if (!alignUpChecked(offset, maxAlign, finalSize)) {
@@ -2488,6 +2560,187 @@ StructLayout TypePool::structLayoutOf(TypeId id) const
 {
     TypesSmallTypeSet visited;
     return structLayoutOfImpl(*this, id, visited);
+}
+
+bool TypePool::hasFixedAbiLayout(TypeId id) const
+{
+    TypesSmallTypeSet visited;
+    auto check = [&](auto&& self, TypeId tid) -> bool {
+        if (!visited.insert(tid)) {
+            return false;
+        }
+        const ScopedVisit guard{visited};
+        if (isEndianInt(tid)) {
+            return true;
+        }
+        switch (kindOf(tid)) {
+        case TypeKind::Option:
+        case TypeKind::Table:
+        case TypeKind::TableRow:
+        case TypeKind::Task:
+        case TypeKind::ScopeHandle:
+        case TypeKind::CapHandler:
+        case TypeKind::Error:
+        case TypeKind::Never:
+            return false;
+        case TypeKind::Distinct:
+            return self(self, distinctInfo(tid).underlying);
+        case TypeKind::Atomic:
+            return self(self, atomicInfo(tid).elem);
+        case TypeKind::Array:
+            return self(self, arrayInfo(tid).elem);
+        case TypeKind::Tuple:
+            for (TypeId e : tupleInfo(tid).elems) {
+                if (!self(self, e)) {
+                    return false;
+                }
+            }
+            return true;
+        case TypeKind::Struct:
+            for (const auto& f : structInfo(tid).fields) {
+                if (!self(self, f.type)) {
+                    return false;
+                }
+            }
+            return true;
+        case TypeKind::Enum:
+            for (const auto& v : enumInfo(tid).variants) {
+                for (TypeId pt : v.payloads) {
+                    if (!self(self, pt)) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        case TypeKind::ErrorUnion:
+            for (TypeId vt : errorUnionInfo(tid).variants) {
+                if (!self(self, vt)) {
+                    return false;
+                }
+            }
+            return true;
+        default:
+            return true;
+        }
+    };
+    return check(check, id);
+}
+
+bool TypePool::supportsValueEq(TypeId id) const
+{
+    TypesSmallTypeSet visited;
+    auto check = [&](auto&& self, TypeId tid) -> bool {
+        if (tid == kErrorType) {
+            return false;
+        }
+        if (!visited.insert(tid)) {
+            return false;
+        }
+        const ScopedVisit guard{visited};
+        if (isEndianInt(tid)) {
+            return true;
+        }
+        switch (kindOf(tid)) {
+        case TypeKind::Unit:
+        case TypeKind::Never:
+        case TypeKind::Bool:
+        case TypeKind::I8:
+        case TypeKind::I16:
+        case TypeKind::I32:
+        case TypeKind::I64:
+        case TypeKind::I128:
+        case TypeKind::U8:
+        case TypeKind::U16:
+        case TypeKind::U32:
+        case TypeKind::U64:
+        case TypeKind::U128:
+        case TypeKind::ISize:
+        case TypeKind::USize:
+        case TypeKind::F32:
+        case TypeKind::F64:
+        case TypeKind::BitUInt:
+        case TypeKind::SimdVec:
+        case TypeKind::Mat2:
+        case TypeKind::Mat3:
+        case TypeKind::Mat4:
+        case TypeKind::Id:
+        case TypeKind::CPtr:
+        case TypeKind::CFn:
+            return true;
+        case TypeKind::Distinct:
+            return self(self, distinctInfo(tid).underlying);
+        case TypeKind::Array:
+            return self(self, arrayInfo(tid).elem);
+        case TypeKind::Tuple:
+            for (TypeId e : tupleInfo(tid).elems) {
+                if (!self(self, e)) {
+                    return false;
+                }
+            }
+            return true;
+        case TypeKind::Option:
+            return self(self, optionInfo(tid).inner);
+        case TypeKind::Enum:
+            for (const auto& v : enumInfo(tid).variants) {
+                for (TypeId pt : v.payloads) {
+                    if (!self(self, pt)) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        case TypeKind::ErrorUnion:
+            for (TypeId vt : errorUnionInfo(tid).variants) {
+                if (!self(self, vt)) {
+                    return false;
+                }
+            }
+            return true;
+        case TypeKind::TableRow: {
+            const TypeId tbl = tableRowTarget(tid);
+            if (kindOf(tbl) != TypeKind::Table) {
+                return false;
+            }
+            for (const auto& col : tableInfo(tbl).cols) {
+                if (!self(self, col.type)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        case TypeKind::Struct: {
+            const auto& si = structInfo(tid);
+            if (si.isUnion || si.isOpaque || si.isCppOpaque) {
+                return false;
+            }
+            for (const auto& f : si.fields) {
+                if (!self(self, f.type)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        default:
+            return false;
+        }
+    };
+    return check(check, id);
+}
+
+bool TypePool::supportsStructEq(TypeId id) const
+{
+    TypeId u = id;
+    while (kindOf(u) == TypeKind::Distinct) {
+        u = distinctInfo(u).underlying;
+    }
+    if (kindOf(u) != TypeKind::Struct) {
+        return false;
+    }
+    const auto& si = structInfo(u);
+    if (!si.isFlat || si.isUnion || si.isOpaque || si.isCppOpaque || si.isExternC) {
+        return false;
+    }
+    return supportsValueEq(u);
 }
 
 uint64_t TypePool::packedBitWidthOf(TypeId id) const

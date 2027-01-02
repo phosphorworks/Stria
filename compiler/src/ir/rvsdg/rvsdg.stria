@@ -983,6 +983,7 @@ struct Builder {
     touched_ssa_lids: Vec[u32],
     touched_mut_lids: Vec[u32],
     touched_alloc_lids: Vec[u32],
+    default_walk_structs: Vec[u32],
 }
 
 fn new_builder(local_count: usize) -> Builder needs Alloc {
@@ -1007,6 +1008,7 @@ fn new_builder(local_count: usize) -> Builder needs Alloc {
         touched_ssa_lids: Vec.[u32].with_capacity(64usize),
         touched_mut_lids: Vec.[u32].with_capacity(32usize),
         touched_alloc_lids: Vec.[u32].with_capacity(32usize),
+        default_walk_structs: Vec.[u32].new(),
     }
 }
 
@@ -1203,6 +1205,39 @@ fn mark_all_local_refs_mutated(inout b: Builder, in pool: ast.AstPool, in sr: se
                 mark_all_local_refs_mutated(inout b, pool, sr, pool.a[usize.from(fi)])
             }
         }
+        if pool.extra[ni] != ast.INVALID_NODE {
+            mark_all_local_refs_mutated(inout b, pool, sr, pool.extra[ni])
+        } else if ((pool.flags[ni] & ast.FLAG_ZEROED) == 0u32) and (ni < Vec.len(sr.node_types)) {
+            let sty = sr.node_types[ni]
+            if types.kind_of(sr.types, sty) == types.TK_STRUCT {
+                var visiting = false
+                for vi in 0usize..Vec.len(b.default_walk_structs) {
+                    if b.default_walk_structs[vi] == sty { visiting = true break }
+                }
+                if !visiting {
+                    Vec.push(inout b.default_walk_structs, sty)
+                    let sp_idx = usize.from(types.payload_of(sr.types, sty))
+                    let fn_len = Vec.len(sr.types.structs[sp_idx].fields)
+                    for k_fi in 0usize..fn_len {
+                        let def_e = types.struct_field_default(sr.types, sp_idx, k_fi)
+                        if def_e == ast.INVALID_NODE { continue }
+                        let fname = sr.types.structs[sp_idx].fields[k_fi].name
+                        var is_set = false
+                        for i in 0u32..c {
+                            let fi = list_item(pool, s, i)
+                            if (fi != ast.INVALID_NODE) and (pool.names[usize.from(fi)] == fname) {
+                                is_set = true
+                                break
+                            }
+                        }
+                        if !is_set {
+                            mark_all_local_refs_mutated(inout b, pool, sr, def_e)
+                        }
+                    }
+                    let _ = Vec.pop(inout b.default_walk_structs)
+                }
+            }
+        }
         return
     }
     if k == ast.NODE_LAMBDA_EXPR {
@@ -1355,6 +1390,39 @@ fn collect_mutated_locals(inout b: Builder, in pool: ast.AstPool, in sr: sema.Se
             let fi = list_item(pool, s, i)
             if fi != ast.INVALID_NODE {
                 collect_mutated_locals(inout b, pool, sr, pool.a[usize.from(fi)])
+            }
+        }
+        if pool.extra[ni] != ast.INVALID_NODE {
+            collect_mutated_locals(inout b, pool, sr, pool.extra[ni])
+        } else if ((pool.flags[ni] & ast.FLAG_ZEROED) == 0u32) and (ni < Vec.len(sr.node_types)) {
+            let sty = sr.node_types[ni]
+            if types.kind_of(sr.types, sty) == types.TK_STRUCT {
+                var visiting = false
+                for vi in 0usize..Vec.len(b.default_walk_structs) {
+                    if b.default_walk_structs[vi] == sty { visiting = true break }
+                }
+                if !visiting {
+                    Vec.push(inout b.default_walk_structs, sty)
+                    let sp_idx = usize.from(types.payload_of(sr.types, sty))
+                    let fn_len = Vec.len(sr.types.structs[sp_idx].fields)
+                    for k_fi in 0usize..fn_len {
+                        let def_e = types.struct_field_default(sr.types, sp_idx, k_fi)
+                        if def_e == ast.INVALID_NODE { continue }
+                        let fname = sr.types.structs[sp_idx].fields[k_fi].name
+                        var is_set = false
+                        for i in 0u32..c {
+                            let fi = list_item(pool, s, i)
+                            if (fi != ast.INVALID_NODE) and (pool.names[usize.from(fi)] == fname) {
+                                is_set = true
+                                break
+                            }
+                        }
+                        if !is_set {
+                            collect_mutated_locals(inout b, pool, sr, def_e)
+                        }
+                    }
+                    let _ = Vec.pop(inout b.default_walk_structs)
+                }
             }
         }
         return
@@ -3548,8 +3616,11 @@ fn lower_expr(
             let fcount = Vec.len(sr.types.tables[tidx].cols)
             var fvals = Vec.[u32].with_capacity(fcount)
             Vec.resize(inout fvals, fcount, INVALID_NODE)
+            var provided = Vec.[u8].with_capacity(fcount)
+            Vec.resize(inout provided, fcount, 0u8)
             let s = pool.a[ni]
             let c = pool.b[ni]
+            let base_expr = pool.extra[ni]
             for i in 0u32..c {
                 let fin = list_item(pool, s, i)
                 let fn_sym = pool.names[usize.from(fin)]
@@ -3557,17 +3628,41 @@ fn lower_expr(
                 for k in 0usize..fcount {
                     if sr.types.tables[tidx].cols[k].name == fn_sym {
                         fvals[k] = fv
+                        provided[k] = 1u8
                         break
                     }
                 }
             }
-            for k in 0usize..fcount {
-                if fvals[k] == INVALID_NODE {
-                    fvals[k] = add_node_0(inout g, region, OP_CONST_ZERO, sr.types.tables[tidx].cols[k].ty, sp, id, 0u64, 0u32, 0u32, FLAG_PURE)
+            var base_val = INVALID_NODE
+            if base_expr != ast.INVALID_NODE {
+                base_val = lower_move_or_expr(inout b, inout g, pool, strings, sr, region, base_expr)
+                for k in 0usize..fcount {
+                    if fvals[k] == INVALID_NODE {
+                        let cty = sr.types.tables[tidx].cols[k].ty
+                        let pfl = if types.needs_drop(sr.types, cty) { 0u8 } else { FLAG_PURE }
+                        fvals[k] = add_node_1(inout g, region, OP_FIELD_PROJ, cty, sp, id, base_val, 0u64, u32.trunc(k), 0u32, pfl)
+                    }
+                }
+            } else {
+                for k in 0usize..fcount {
+                    if fvals[k] == INVALID_NODE {
+                        fvals[k] = add_node_0(inout g, region, OP_CONST_ZERO, sr.types.tables[tidx].cols[k].ty, sp, id, 0u64, 0u32, 0u32, FLAG_PURE)
+                    }
                 }
             }
             let fl = if (!b.is_kernel) and types.needs_drop(sr.types, ty) { 0u8 } else { FLAG_PURE }
-            return add_node(inout g, region, OP_STRUCT_CONSTRUCT, ty, sp, id, Vec.as_slice(fvals), 0u64, 0u32, 0u32, fl)
+            let res = add_node(inout g, region, OP_STRUCT_CONSTRUCT, ty, sp, id, Vec.as_slice(fvals), 0u64, 0u32, 0u32, fl)
+            if (base_val != INVALID_NODE) and (!b.is_kernel) and types.needs_drop(sr.types, ty) {
+                for k in 0usize..fcount {
+                    let cty = sr.types.tables[tidx].cols[k].ty
+                    if (provided[k] != 0u8) and types.needs_drop(sr.types, cty) {
+                        let old_fv = add_node_1(inout g, region, OP_FIELD_PROJ, cty, sp, id, base_val, 0u64, u32.trunc(k), 0u32, 0u8)
+                        b.state = add_node_2(inout g, region, OP_DROP_VALUE, types.TY_UNIT, sp, id, b.state, old_fv, 0u64, 0u32, 0u32, 0u8)
+                    }
+                }
+                b.state = add_node_2(inout g, region, OP_DROP_VALUE, types.TY_UNIT, sp, id, b.state, base_val, 0u64, 1u32, 0u32, 0u8)
+            }
+            return res
         }
         if types.kind_of(sr.types, ty) != types.TK_STRUCT {
             return add_node_1(inout g, region, OP_OPAQUE_EXPR, ty, sp, id, b.state, 0u64, 0u32, 0u32, 0u8)
@@ -3576,6 +3671,8 @@ fn lower_expr(
         let fcount = Vec.len(sr.types.structs[sidx].fields)
         let s = pool.a[ni]
         let c = pool.b[ni]
+        let base_expr = pool.extra[ni]
+        let has_zeroed = (pool.flags[ni] & ast.FLAG_ZEROED) != 0u32
         if sr.types.structs[sidx].is_union {
             var init_idx = 0u32
             var init_val = INVALID_NODE
@@ -3599,6 +3696,8 @@ fn lower_expr(
         }
         var fvals = Vec.[u32].with_capacity(fcount)
         Vec.resize(inout fvals, fcount, INVALID_NODE)
+        var provided = Vec.[u8].with_capacity(fcount)
+        Vec.resize(inout provided, fcount, 0u8)
         for i in 0u32..c {
             let fin = list_item(pool, s, i)
             let fn_sym = pool.names[usize.from(fin)]
@@ -3606,18 +3705,47 @@ fn lower_expr(
             for k in 0usize..fcount {
                 if sr.types.structs[sidx].fields[k].name == fn_sym {
                     fvals[k] = fv
+                    provided[k] = 1u8
                     break
                 }
             }
         }
-        for k in 0usize..fcount {
-            if fvals[k] == INVALID_NODE {
-                let fty = sr.types.structs[sidx].fields[k].ty
-                fvals[k] = add_node_0(inout g, region, OP_CONST_ZERO, fty, sp, id, 0u64, 0u32, 0u32, FLAG_PURE)
+        var base_val = INVALID_NODE
+        if base_expr != ast.INVALID_NODE {
+            base_val = lower_move_or_expr(inout b, inout g, pool, strings, sr, region, base_expr)
+            for k in 0usize..fcount {
+                if fvals[k] == INVALID_NODE {
+                    let fty = sr.types.structs[sidx].fields[k].ty
+                    let pfl = if types.needs_drop(sr.types, fty) { 0u8 } else { FLAG_PURE }
+                    fvals[k] = add_node_1(inout g, region, OP_FIELD_PROJ, fty, sp, id, base_val, 0u64, u32.trunc(k), 0u32, pfl)
+                }
+            }
+        } else {
+            for k in 0usize..fcount {
+                if fvals[k] == INVALID_NODE {
+                    let dexpr = if has_zeroed { ast.INVALID_NODE } else { types.struct_field_default(sr.types, sidx, k) }
+                    if dexpr != ast.INVALID_NODE {
+                        fvals[k] = lower_move_or_expr(inout b, inout g, pool, strings, sr, region, dexpr)
+                    } else {
+                        let fty = sr.types.structs[sidx].fields[k].ty
+                        fvals[k] = add_node_0(inout g, region, OP_CONST_ZERO, fty, sp, id, 0u64, 0u32, 0u32, FLAG_PURE)
+                    }
+                }
             }
         }
         let fl = if (!b.is_kernel) and types.needs_drop(sr.types, ty) { 0u8 } else { FLAG_PURE }
-        return add_node(inout g, region, OP_STRUCT_CONSTRUCT, ty, sp, id, Vec.as_slice(fvals), 0u64, 0u32, 0u32, fl)
+        let res = add_node(inout g, region, OP_STRUCT_CONSTRUCT, ty, sp, id, Vec.as_slice(fvals), 0u64, 0u32, 0u32, fl)
+        if (base_val != INVALID_NODE) and (!b.is_kernel) and types.needs_drop(sr.types, ty) {
+            for k in 0usize..fcount {
+                let fty = sr.types.structs[sidx].fields[k].ty
+                if (provided[k] != 0u8) and types.needs_drop(sr.types, fty) {
+                    let old_fv = add_node_1(inout g, region, OP_FIELD_PROJ, fty, sp, id, base_val, 0u64, u32.trunc(k), 0u32, 0u8)
+                    b.state = add_node_2(inout g, region, OP_DROP_VALUE, types.TY_UNIT, sp, id, b.state, old_fv, 0u64, 0u32, 0u32, 0u8)
+                }
+            }
+            b.state = add_node_2(inout g, region, OP_DROP_VALUE, types.TY_UNIT, sp, id, b.state, base_val, 0u64, 1u32, 0u32, 0u8)
+        }
+        return res
     }
 
     if nk == ast.NODE_INDEX_EXPR {

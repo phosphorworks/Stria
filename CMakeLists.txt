@@ -358,6 +358,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         tests/StdCrossOsFsIoSyncTest.cpp
         tests/StdCrossOsNetProcSysTest.cpp
         tests/StdSpecTomlSyncBigintTest.cpp
+        tests/CompilerUiErgonomicsTest.cpp
         tests/StdSpecUnicodeRegexEncodingTest.cpp
         tests/StdSpecTarHttpDnsCryptoTest.cpp
         tests/StdSpecJsonSemverPercentUtf16Test.cpp

@@ -92,6 +92,13 @@ pub struct CppHeaderEntry {
     link_libs: Vec[String],
 }
 
+pub struct CodegenEntry {
+    tool: String,
+    inputs: Vec[String],
+    outputs: Vec[String],
+    args: Vec[String],
+}
+
 pub struct Manifest {
     valid: bool,
     package_name: String,
@@ -112,6 +119,7 @@ pub struct Manifest {
     c_headers: Vec[CHeaderEntry],
     c_sources: Vec[CSourceEntry],
     cpp_headers: Vec[CppHeaderEntry],
+    codegen: Vec[CodegenEntry],
     no_tests: String,
     truncate_diff: u32,
     root_dir: String,
@@ -145,6 +153,7 @@ pub fn empty() -> Manifest needs Alloc {
         c_headers: Vec.[CHeaderEntry].new(),
         c_sources: Vec.[CSourceEntry].new(),
         cpp_headers: Vec.[CppHeaderEntry].new(),
+        codegen: Vec.[CodegenEntry].new(),
         no_tests: String.new(),
         truncate_diff: 4096u32,
         root_dir: String.new(),
@@ -387,6 +396,44 @@ pub fn has_traversal_segment(value: Str) -> bool {
 pub fn is_safe_relative_path(value: Str) -> bool {
     let n = Slice.len(value)
     if (n == 0usize) or (value[0usize] == '-') or (value[0usize] == '/') or (value[0usize] == '\\') {
+        return false
+    }
+    if (n >= 2usize) and (value[1usize] == ':') {
+        return false
+    }
+    (!has_unsafe_path_chars(value)) and (!has_traversal_segment(value))
+}
+
+pub fn is_safe_codegen_tool(value: Str) -> bool {
+    let n = Slice.len(value)
+    if (n == 0usize) or (value[0usize] == '-') or (value[0usize] == '/') or (value[0usize] == '\\') {
+        return false
+    }
+    if (n >= 2usize) and (value[1usize] == ':') {
+        return false
+    }
+    if has_unsafe_path_chars(value) or has_traversal_segment(value) {
+        return false
+    }
+    if (value == ".") or (value == "..") {
+        return false
+    }
+    for i in 0usize..n {
+        let c = value[i]
+        if (c <= 0x20u8) or (c == '*') or (c == '?') or (c == '[') or (c == ']') or (c == '!') or
+            (c == '#') or (c == '~') or (c == '{') or (c == '}') or (c == '(') or (c == ')') {
+            return false
+        }
+    }
+    true
+}
+
+pub fn is_safe_codegen_glob(value: Str) -> bool {
+    let n = Slice.len(value)
+    if (n == 0usize) or (value[0usize] == '-') or (value[0usize] == '/') or (value[0usize] == '\\') {
+        return false
+    }
+    if (n >= 2usize) and (value[1usize] == ':') {
         return false
     }
     (!has_unsafe_path_chars(value)) and (!has_traversal_segment(value))
@@ -1390,6 +1437,396 @@ fn parse_cpp_headers_array(in doc: toml.TomlDoc, arr_id: u32, path: Str, inout m
     true
 }
 
+fn str_has_glob_chars(s: Str) -> bool {
+    for i in 0usize..Slice.len(s) {
+        let c = s[i]
+        if (c == '*') or (c == '?') {
+            return true
+        }
+    }
+    false
+}
+
+fn str_has_nul(s: Str) -> bool {
+    for i in 0usize..Slice.len(s) {
+        if s[i] == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+fn str_has_slash(s: Str) -> bool {
+    for i in 0usize..Slice.len(s) {
+        if s[i] == '/' {
+            return true
+        }
+    }
+    false
+}
+
+fn parse_codegen_array(in doc: toml.TomlDoc, arr_id: u32, path: Str, inout m: Manifest, inout diags: diag.DiagBag) -> bool needs Alloc {
+    if toml.TomlDoc.kind(doc, arr_id) != toml.ValKind.Array {
+        manifest_err(inout diags, path, "expected array of tables for 'codegen'")
+        return false
+    }
+    for i in 0usize..toml.TomlDoc.array_len(doc, arr_id) {
+        let elem_id = match expect_table_elem(doc, arr_id, i, path, "expected table entry in 'codegen'", inout diags) {
+            .Some(id) => id,
+            .None => { return false }
+        }
+        var entry = CodegenEntry.{
+            tool: String.new(),
+            inputs: Vec.[String].new(),
+            outputs: Vec.[String].new(),
+            args: Vec.[String].new(),
+        }
+        var has_tool = false
+        if (!read_opt_str(doc, elem_id, "tool", inout entry.tool, inout has_tool)) or
+            (!has_tool) or (!is_safe_codegen_tool(String.as_str(entry.tool))) {
+            manifest_err(inout diags, path, "invalid or unsafe tool path for 'codegen.tool'")
+            return false
+        }
+        if !read_arr_field(doc, elem_id, "inputs", inout entry.inputs, path, "expected non-empty string array for 'codegen.inputs'", inout diags) {
+            return false
+        }
+        if Vec.len(entry.inputs) == 0usize {
+            manifest_err(inout diags, path, "expected non-empty string array for 'codegen.inputs'")
+            return false
+        }
+        for ii in 0usize..Vec.len(entry.inputs) {
+            if !is_safe_codegen_glob(String.as_str(entry.inputs[ii])) {
+                manifest_err(inout diags, path, "unsafe input pattern in 'codegen.inputs'")
+                return false
+            }
+        }
+        if !read_arr_field(doc, elem_id, "outputs", inout entry.outputs, path, "expected non-empty string array for 'codegen.outputs'", inout diags) {
+            return false
+        }
+        if Vec.len(entry.outputs) == 0usize {
+            manifest_err(inout diags, path, "expected non-empty string array for 'codegen.outputs'")
+            return false
+        }
+        for oi in 0usize..Vec.len(entry.outputs) {
+            let outp = String.as_str(entry.outputs[oi])
+            if (!is_safe_relative_path(outp)) or str_has_glob_chars(outp) {
+                manifest_err(inout diags, path, "unsafe output path in 'codegen.outputs'")
+                return false
+            }
+        }
+        if !read_arr_field(doc, elem_id, "args", inout entry.args, path, "expected string array for 'codegen.args'", inout diags) {
+            return false
+        }
+        for ai in 0usize..Vec.len(entry.args) {
+            if str_has_nul(String.as_str(entry.args[ai])) {
+                manifest_err(inout diags, path, "NUL byte is not allowed in 'codegen.args'")
+                return false
+            }
+        }
+        Vec.push(inout m.codegen, move entry)
+    }
+    true
+}
+
+fn match_wildcard_segment(pat: Str, text: Str) -> bool {
+    let pn = Slice.len(pat)
+    let sn = Slice.len(text)
+    var pi: usize = 0usize
+    var si: usize = 0usize
+    var has_star = false
+    var star_pi: usize = 0usize
+    var star_si: usize = 0usize
+    loop {
+        if si >= sn { break }
+        if (pi < pn) and ((pat[pi] == '?') or (pat[pi] == text[si])) {
+            pi = pi + 1usize
+            si = si + 1usize
+        } else if (pi < pn) and (pat[pi] == '*') {
+            has_star = true
+            star_pi = pi
+            pi = pi + 1usize
+            star_si = si
+        } else if has_star {
+            pi = star_pi + 1usize
+            star_si = star_si + 1usize
+            si = star_si
+        } else {
+            return false
+        }
+    }
+    loop {
+        if (pi < pn) and (pat[pi] == '*') {
+            pi = pi + 1usize
+        } else {
+            break
+        }
+    }
+    pi == pn
+}
+
+fn split_glob_segs(s: Str) -> Vec[String] needs Alloc {
+    var segs = Vec.[String].new()
+    let n = Slice.len(s)
+    var pos: usize = 0usize
+    loop {
+        var sep = pos
+        loop {
+            if (sep >= n) or (s[sep] == '/') { break }
+            sep = sep + 1usize
+        }
+        let seg = Slice.sub(s, pos, sep)
+        if (Slice.len(seg) > 0usize) and (seg != ".") {
+            let dup_star = (seg == "**") and (Vec.len(segs) > 0usize) and
+                (String.as_str(segs[Vec.len(segs) - 1usize]) == "**")
+            if !dup_star {
+                Vec.push(inout segs, String.from_str(seg))
+            }
+        }
+        if sep >= n { break }
+        pos = sep + 1usize
+    }
+    segs
+}
+
+fn match_glob_segs(in pat_segs: Vec[String], in path_segs: Vec[String]) -> bool {
+    let pn = Vec.len(pat_segs)
+    let sn = Vec.len(path_segs)
+    var pi: usize = 0usize
+    var si: usize = 0usize
+    var has_star = false
+    var star_pi: usize = 0usize
+    var star_si: usize = 0usize
+    loop {
+        if si >= sn { break }
+        if (pi < pn) and (String.as_str(pat_segs[pi]) == "**") {
+            has_star = true
+            star_pi = pi
+            pi = pi + 1usize
+            star_si = si
+        } else if (pi < pn) and match_wildcard_segment(String.as_str(pat_segs[pi]), String.as_str(path_segs[si])) {
+            pi = pi + 1usize
+            si = si + 1usize
+        } else if has_star {
+            pi = star_pi + 1usize
+            star_si = star_si + 1usize
+            si = star_si
+        } else {
+            return false
+        }
+    }
+    loop {
+        if (pi < pn) and (String.as_str(pat_segs[pi]) == "**") {
+            pi = pi + 1usize
+        } else {
+            break
+        }
+    }
+    pi == pn
+}
+
+fn match_file_glob(pattern: Str, rel_path: Str) -> bool needs Alloc {
+    let pat_segs = split_glob_segs(pattern)
+    let path_segs = split_glob_segs(rel_path)
+    match_glob_segs(pat_segs, path_segs)
+}
+
+fn get_reg_file_mtime_ns(p: Str) -> (bool, i64) {
+    let (rc, mode, _, mtime_ns) = os.stat_info(p, true)
+    if (rc != 0) or ((mode & 0xF000u32) != 0x8000u32) {
+        return (false, 0i64)
+    }
+    (true, mtime_ns)
+}
+
+fn collect_glob_max_mtime(dir_abs: Str, root_s: Str, rel_prefix: Str, pat: Str, depth: u32, inout max_ns: i64) needs Alloc {
+    if depth >= 64u32 {
+        return
+    }
+    let entries = match os.read_dir(dir_abs) {
+        .Some(v) => move v,
+        .None => { return }
+    }
+    let pat_allows_build = starts_with(pat, "build/") or starts_with(pat, "build-")
+    for i in 0usize..Vec.len(entries) {
+        let name = String.as_str(entries[i])
+        if (name == ".") or (name == "..") {
+            continue
+        }
+        let child_abs = path_join(dir_abs, name)
+        let child_rel = if Slice.len(rel_prefix) == 0usize {
+            String.from_str(name)
+        } else {
+            path_join(rel_prefix, name)
+        }
+        // Use lstat (follow_symlinks = false) so directory symlinks never cause cycles or root escapes.
+        let (rc, mode, _, mtime_ns) = os.stat_info(String.as_str(child_abs), false)
+        if rc != 0 {
+            continue
+        }
+        let ftype = mode & 0xF000u32
+        if ftype == 0x4000u32 {
+            let skip_build = (!pat_allows_build) and ((name == "build") or starts_with(name, "build-"))
+            if (name == ".git") or (name == ".stria-cache") or skip_build {
+                continue
+            }
+            collect_glob_max_mtime(String.as_str(child_abs), root_s, String.as_str(child_rel), pat, depth + 1u32, inout max_ns)
+        } else if ftype == 0x8000u32 {
+            if match_file_glob(pat, String.as_str(child_rel)) and path_is_strictly_inside(String.as_str(child_abs), root_s) {
+                if mtime_ns > max_ns {
+                    max_ns = mtime_ns
+                }
+            }
+        }
+    }
+}
+
+pub fn run_manifest_codegen(in m: Manifest, inout diags: diag.DiagBag) -> bool needs Alloc {
+    let n = Vec.len(m.codegen)
+    if n == 0usize {
+        return true
+    }
+    let root_s = String.as_str(m.root_dir)
+    let (has_mf_t, mf_ns) = get_reg_file_mtime_ns(String.as_str(m.manifest_path))
+    let base_mf_ns = if has_mf_t { mf_ns } else { 0i64 }
+
+    for ci in 0usize..n {
+        let tool_s = String.as_str(m.codegen[ci].tool)
+        var max_input_ns = base_mf_ns
+        var tool_exec = String.from_str(tool_s)
+        if str_has_slash(tool_s) {
+            let tool_path = path_join(root_s, tool_s)
+            if !path_is_strictly_inside(String.as_str(tool_path), root_s) {
+                let msg = String.fmt("codegen tool '{}' escapes project root", tool_s)
+                diag.error(inout diags, "E_CODEGEN_TOOL", source.span_invalid(), String.as_str(msg))
+                return false
+            }
+            let (ok_t, t_ns) = get_reg_file_mtime_ns(String.as_str(tool_path))
+            if !ok_t {
+                let msg = String.fmt("codegen tool '{}' not found at '{}'", tool_s, String.as_str(tool_path))
+                diag.error(inout diags, "E_CODEGEN_TOOL", source.span_invalid(), String.as_str(msg))
+                return false
+            }
+            if t_ns > max_input_ns {
+                max_input_ns = t_ns
+            }
+            tool_exec = path_abs(String.as_str(tool_path))
+        }
+
+        let in_count = Vec.len(m.codegen[ci].inputs)
+        for ii in 0usize..in_count {
+            let pat = String.as_str(m.codegen[ci].inputs[ii])
+            if !str_has_glob_chars(pat) {
+                let inp_path = path_join(root_s, pat)
+                if !path_is_strictly_inside(String.as_str(inp_path), root_s) {
+                    let msg = String.fmt("codegen input '{}' escapes project root", pat)
+                    diag.error(inout diags, "E_CODEGEN_INPUT", source.span_invalid(), String.as_str(msg))
+                    return false
+                }
+                let (ok_i, i_ns) = get_reg_file_mtime_ns(String.as_str(inp_path))
+                if !ok_i {
+                    let msg = String.fmt("codegen input '{}' not found for tool '{}'", pat, tool_s)
+                    diag.error(inout diags, "E_CODEGEN_INPUT", source.span_invalid(), String.as_str(msg))
+                    return false
+                }
+                if i_ns > max_input_ns {
+                    max_input_ns = i_ns
+                }
+            } else {
+                collect_glob_max_mtime(root_s, root_s, "", pat, 0u32, inout max_input_ns)
+            }
+        }
+
+        let out_count = Vec.len(m.codegen[ci].outputs)
+        for oi in 0usize..out_count {
+            let out_rel = String.as_str(m.codegen[ci].outputs[oi])
+            let out_path = path_join(root_s, out_rel)
+            if !path_is_strictly_inside(String.as_str(out_path), root_s) {
+                let msg = String.fmt("codegen output '{}' escapes project root", out_rel)
+                diag.error(inout diags, "E_CODEGEN_OUTPUT", source.span_invalid(), String.as_str(msg))
+                return false
+            }
+        }
+
+        var all_outputs_exist = true
+        var has_min_out = false
+        var min_output_ns: i64 = 0i64
+        for oi in 0usize..out_count {
+            let out_rel = String.as_str(m.codegen[ci].outputs[oi])
+            let out_path = path_join(root_s, out_rel)
+            let (ok_o, o_ns) = get_reg_file_mtime_ns(String.as_str(out_path))
+            if !ok_o {
+                all_outputs_exist = false
+                break
+            }
+            if (!has_min_out) or (o_ns < min_output_ns) {
+                min_output_ns = o_ns
+                has_min_out = true
+            }
+        }
+        if all_outputs_exist and has_min_out and (min_output_ns >= max_input_ns) {
+            continue
+        }
+
+        for oi in 0usize..out_count {
+            let out_path = path_join(root_s, String.as_str(m.codegen[ci].outputs[oi]))
+            let _ = os.ensure_parent_dirs(String.as_str(out_path))
+        }
+
+        if !str_has_slash(tool_s) {
+            match os.resolve_in_path(tool_s) {
+                .Some(resolved) => {
+                    tool_exec = move resolved
+                }
+                .None => {
+                    let msg = String.fmt("codegen tool '{}' not found in PATH", tool_s)
+                    diag.error(inout diags, "E_CODEGEN_TOOL", source.span_invalid(), String.as_str(msg))
+                    return false
+                }
+            }
+        }
+
+        let exec_res = os.spawn_capture_in_dir(String.as_str(tool_exec), m.codegen[ci].args, root_s)
+        if !exec_res.ok {
+            if exec_res.exit_code == 127 {
+                let msg = String.fmt("codegen tool '{}' not found in PATH", tool_s)
+                diag.error(inout diags, "E_CODEGEN_TOOL", source.span_invalid(), String.as_str(msg))
+            } else {
+                let msg = String.fmt("failed to spawn codegen tool '{}'", tool_s)
+                diag.error(inout diags, "E_CODEGEN_FAILED", source.span_invalid(), String.as_str(msg))
+            }
+            return false
+        }
+        if exec_res.exit_code != 0 {
+            var msg = if exec_res.exit_code < 0 {
+                String.fmt("codegen tool '{}' terminated by signal {}", tool_s, -exec_res.exit_code)
+            } else {
+                String.fmt("codegen tool '{}' exited with code {}", tool_s, exec_res.exit_code)
+            }
+            if !String.is_empty(exec_res.stderr) {
+                String.push_str(inout msg, ":\n")
+                String.push_str(inout msg, String.as_str(exec_res.stderr))
+            } else if !String.is_empty(exec_res.stdout) {
+                String.push_str(inout msg, ":\n")
+                String.push_str(inout msg, String.as_str(exec_res.stdout))
+            }
+            diag.error(inout diags, "E_CODEGEN_FAILED", source.span_invalid(), String.as_str(msg))
+            return false
+        }
+
+        for oi in 0usize..out_count {
+            let out_rel = String.as_str(m.codegen[ci].outputs[oi])
+            let out_path = path_join(root_s, out_rel)
+            let (ok_o, _) = get_reg_file_mtime_ns(String.as_str(out_path))
+            if !ok_o {
+                let msg = String.fmt("codegen tool '{}' did not produce declared output '{}'", tool_s, out_rel)
+                diag.error(inout diags, "E_CODEGEN_OUTPUT", source.span_invalid(), String.as_str(msg))
+                return false
+            }
+        }
+    }
+    true
+}
+
 fn parse_test_table(in doc: toml.TomlDoc, tbl_id: u32, path: Str, inout m: Manifest, inout diags: diag.DiagBag) -> bool needs Alloc {
     if toml.TomlDoc.kind(doc, tbl_id) != toml.ValKind.Table {
         manifest_err(inout diags, path, "expected table for 'test'")
@@ -1477,6 +1914,10 @@ pub fn parse_manifest_text(text: Str, path: Str, inout diags: diag.DiagBag) -> M
     }
     match toml.TomlDoc.get_key(doc, root, "cpp_headers") {
         .Some(id) => { if !parse_cpp_headers_array(doc, id, path, inout m, inout diags) { return m } }
+        .None => {}
+    }
+    match toml.TomlDoc.get_key(doc, root, "codegen") {
+        .Some(id) => { if !parse_codegen_array(doc, id, path, inout m, inout diags) { return m } }
         .None => {}
     }
     match toml.TomlDoc.get_key(doc, root, "test") {

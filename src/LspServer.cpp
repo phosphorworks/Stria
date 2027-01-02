@@ -3647,6 +3647,7 @@ private:
 
         LoadOptions loadOpts;
         loadOpts.target = m_target;
+        loadOpts.noCodegen = true;
         for (const auto& [ovUri, ovText] : m_overlays) {
             const auto pathIt = m_uriToCanonPath.find(ovUri);
             if (pathIt != m_uriToCanonPath.end() && !pathIt->second.empty()) {

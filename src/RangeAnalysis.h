@@ -2422,6 +2422,9 @@ inline void invalidateMutatedInExpr(RangeState& st, const AstPool& ast, const Se
             const NodeId fi = listItem(ast, ast.a[id], i);
             invalidateMutatedInExpr(st, ast, sema, ast.a[fi], hasClosures);
         }
+        if (ast.d[id] != kInvalidNode) {
+            invalidateMutatedInExpr(st, ast, sema, ast.d[id], hasClosures);
+        }
         return;
     case NodeKind::TupleExpr:
     case NodeKind::ArrayExpr:

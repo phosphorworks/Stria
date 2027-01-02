@@ -383,7 +383,8 @@ fn main() -> i32 {
         }
     }
 
-    // Verify value-bearing loop break, f64.to_i32_sat precision, and temporary owning enum equality under ASan.
+    // Verify value-bearing loop break, f64.to_i32_sat precision, temporary owning String equality, and enum drop under
+    // ASan.
     constexpr std::string_view kRegSrc = R"(module codegen_reg
 
 enum Msg {
@@ -415,8 +416,16 @@ fn main() -> i32 needs Alloc {
     assert(f64.to_i32_sat(2147483648.0) == 2147483647)
     assert(f64.to_i32_sat(-2147483649.0) == -2147483648)
 
-    assert(make_msg("alpha") == make_msg("beta"))
-    assert(make_msg("alpha") != Msg.Empty)
+    assert(String.from_str("alpha") == String.from_str("alpha"))
+    assert(String.from_str("alpha") != String.from_str("beta"))
+    match make_msg("alpha") {
+        .Text(s) => assert(String.as_str(s) == "alpha"),
+        .Empty => assert(false),
+    }
+    match Msg.Empty {
+        .Empty => {}
+        .Text(_) => assert(false),
+    }
     0
 }
 )";

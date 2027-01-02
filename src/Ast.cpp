@@ -395,13 +395,17 @@ void dumpNode(const AstPool& ast, NodeId id, const StringPool& strings, std::ost
         dumpNode(ast, ast.c[id], strings, out, depth + 1); // target type
         break;
     case NodeKind::CallExpr:
-    case NodeKind::StructLitExpr:
     case NodeKind::GenericApplyExpr:
     case NodeKind::TypePath:
     case NodeKind::PatternPath:
     case NodeKind::PatternDotVariant:
         dumpNode(ast, ast.c[id], strings, out, depth + 1);
         dumpList(ast.a[id], ast.b[id]);
+        break;
+    case NodeKind::StructLitExpr:
+        dumpNode(ast, ast.c[id], strings, out, depth + 1);
+        dumpList(ast.a[id], ast.b[id]);
+        dumpNode(ast, ast.d[id], strings, out, depth + 1);
         break;
     case NodeKind::WithStmt:
     case NodeKind::CapHandlerDecl:
@@ -604,7 +608,6 @@ NodeId cloneSubtreeImpl(AstPool& ast, NodeId root, std::vector<NodeId>& scratch)
         break;
     }
     case NodeKind::CallExpr:
-    case NodeKind::StructLitExpr:
     case NodeKind::GenericApplyExpr:
     case NodeKind::TypePath:
     case NodeKind::PatternPath:
@@ -614,6 +617,14 @@ NodeId cloneSubtreeImpl(AstPool& ast, NodeId root, std::vector<NodeId>& scratch)
         fa = nl.start;
         fb = nl.count;
         fc = cloneSubtreeImpl(ast, fc, scratch);
+        break;
+    }
+    case NodeKind::StructLitExpr: {
+        const NodeList nl = cloneList(fa, fb);
+        fa = nl.start;
+        fb = nl.count;
+        fc = cloneSubtreeImpl(ast, fc, scratch);
+        fd = cloneSubtreeImpl(ast, fd, scratch);
         break;
     }
     case NodeKind::MatchArm:
