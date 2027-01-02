@@ -3507,9 +3507,53 @@ private:
             m_out << "}\n";
             return;
         }
+        if (k == TypeKind::ErrorUnion) {
+            const auto& eu = m_sema.types.errorUnionInfo(tid);
+            const std::string ct = cType(tid);
+            const std::string ea = "_erua" + std::to_string(depth);
+            const std::string eb = "_erub" + std::to_string(depth);
+            indent(m_out, ind);
+            m_out << "{\n";
+            indent(m_out, ind + 1);
+            m_out << "const " << ct << " " << ea << " = (" << aExpr << ");\n";
+            indent(m_out, ind + 1);
+            m_out << "const " << ct << " " << eb << " = (" << bExpr << ");\n";
+            indent(m_out, ind + 1);
+            m_out << "if (" << ea << ".tag != " << eb << ".tag) return false;\n";
+            indent(m_out, ind + 1);
+            m_out << "switch (" << ea << ".tag) {\n";
+            for (size_t vi = 0; vi < eu.variants.size(); ++vi) {
+                indent(m_out, ind + 1);
+                m_out << "case " << vi << "u:\n";
+                emitValueEqCheck(ea + ".u.v" + std::to_string(vi), eb + ".u.v" + std::to_string(vi), eu.variants[vi],
+                                 ind + 2, depth + 1);
+                indent(m_out, ind + 2);
+                m_out << "break;\n";
+            }
+            indent(m_out, ind + 1);
+            m_out << "default:\n";
+            indent(m_out, ind + 2);
+            m_out << "break;\n";
+            indent(m_out, ind + 1);
+            m_out << "}\n";
+            indent(m_out, ind);
+            m_out << "}\n";
+            return;
+        }
+        if (k == TypeKind::TableRow) {
+            const TypeId tbl = m_sema.types.tableRowTarget(tid);
+            if (m_sema.types.kindOf(tbl) == TypeKind::Table) {
+                for (const auto& col : m_sema.types.tableInfo(tbl).cols) {
+                    const std::string cn(m_strings.view(col.name));
+                    emitValueEqCheck("(" + aExpr + ").c_" + cn, "(" + bExpr + ").c_" + cn, col.type, ind, depth + 1);
+                }
+            }
+            return;
+        }
         if (k == TypeKind::Struct) {
             const auto& si = m_sema.types.structInfo(tid);
             const std::string ct = cType(tid);
+            const std::string pfx = structFieldPrefix(tid);
             if (si.layoutKind == StructLayoutKind::Packed) {
                 for (const auto& f : si.fields) {
                     const std::string fn(m_strings.view(f.name));
@@ -3542,14 +3586,14 @@ private:
                         indent(m_out, ind);
                         m_out << "for (size_t " << iv << " = 0; " << iv << " < " << ai.length << "u; ++" << iv
                               << ") {\n";
-                        emitValueEqCheck("(" + aExpr + ").f_" + fn + "[" + iv + "].v",
-                                         "(" + bExpr + ").f_" + fn + "[" + iv + "].v", ai.elem, ind + 1, depth + 1);
+                        emitValueEqCheck("(" + aExpr + ")." + pfx + fn + "[" + iv + "].v",
+                                         "(" + bExpr + ")." + pfx + fn + "[" + iv + "].v", ai.elem, ind + 1, depth + 1);
                         indent(m_out, ind);
                         m_out << "}\n";
                     }
                 } else {
-                    emitValueEqCheck("(" + aExpr + ").f_" + fn, "(" + bExpr + ").f_" + fn, si.fields[i].type, ind,
-                                     depth + 1);
+                    emitValueEqCheck("(" + aExpr + ")." + pfx + fn, "(" + bExpr + ")." + pfx + fn, si.fields[i].type,
+                                     ind, depth + 1);
                 }
             }
             return;
@@ -4933,7 +4977,7 @@ private:
                     }
                 }
             }
-            if (s.isFlat && s.isZeroPad) {
+            if (m_sema.types.supportsStructEq(tid)) {
                 m_out << "STRIA_MAYBE_UNUSED static inline bool " << ct << "_eq(" << ct << " a, " << ct << " b) {\n"
                       << "    (void)a; (void)b;\n";
                 emitValueEqCheck("a", "b", tid, 1);
@@ -4969,16 +5013,11 @@ private:
                 m_out << "    " << cType(c.type) << "* c_" << m_strings.view(c.name) << ";\n";
             }
             m_out << "};\n\n";
-            m_out << "struct stria_id_" << tid << " {\n"
-                  << "    uint32_t slot;\n"
-                  << "    uint32_t gen;\n"
-                  << "};\n\n";
         } else if (k == TypeKind::TableRow) {
             emitted.insert(tid);
             emitTypeDefRecursive(m_sema.types.tableRowTarget(tid), emitted);
         } else if (k == TypeKind::Id) {
             emitted.insert(tid);
-            emitTypeDefRecursive(m_sema.types.idInfo(tid).tableType, emitted);
         } else if (k == TypeKind::Vec) {
             emitted.insert(tid);
             const TypeId elem = m_sema.types.vecInfo(tid).elem;
@@ -5216,7 +5255,8 @@ private:
             if (k == TypeKind::Table) {
                 m_out << "typedef struct " << cType(tid) << "_row " << cType(tid) << "_row;\n";
                 m_out << "typedef struct " << cType(tid) << " " << cType(tid) << ";\n";
-                m_out << "typedef struct stria_id_" << tid << " stria_id_" << tid << ";\n";
+                m_out << "typedef struct stria_id_" << tid << " { uint32_t slot; uint32_t gen; } stria_id_" << tid
+                      << ";\n";
                 anyFwd = true;
             } else if (k == TypeKind::Struct) {
                 const auto& si = m_sema.types.structInfo(tid);
@@ -7345,6 +7385,9 @@ private:
                 if (fi != kInvalidNode && !scanInlineHintNode(m_ast.a[fi], selfFnIdx, budget)) {
                     return false;
                 }
+            }
+            if (m_ast.d[id] != kInvalidNode && !scanInlineHintNode(m_ast.d[id], selfFnIdx, budget)) {
+                return false;
             }
             return true;
         case NodeKind::CallExpr: {
@@ -12572,6 +12615,9 @@ private:
                         self(self, m_ast.a[fi]);
                     }
                 }
+                if (m_ast.d[id] != kInvalidNode) {
+                    self(self, m_ast.d[id]);
+                }
                 return;
             default:
                 abortScan = true;
@@ -12765,6 +12811,9 @@ private:
                     if (fi != kInvalidNode) {
                         self(self, m_ast.a[fi], jLid, domCi);
                     }
+                }
+                if (m_ast.d[id] != kInvalidNode) {
+                    self(self, m_ast.d[id], jLid, domCi);
                 }
                 return;
             default:
@@ -13063,6 +13112,9 @@ private:
                     if (fi != kInvalidNode) {
                         self(self, m_ast.a[fi]);
                     }
+                }
+                if (m_ast.d[nid] != kInvalidNode) {
+                    self(self, m_ast.d[nid]);
                 }
                 return;
             }
@@ -15139,12 +15191,16 @@ private:
             }
             const uint32_t s = m_ast.a[id];
             const uint32_t c = m_ast.b[id];
+            const NodeId baseExpr = m_ast.d[id];
+            const bool hasZeroed = (m_ast.flags[id] & kFlagZeroed) != 0;
             m_scopes.emplace_back();
             std::vector<std::string> vals;
             vals.reserve(c);
+            std::unordered_set<SymId> providedSyms;
             bool diverged = false;
             for (uint32_t i = 0; i < c; ++i) {
                 const NodeId fi = listItem(s, i);
+                providedSyms.insert(m_ast.names[fi]);
                 const NodeId valNode = m_ast.a[fi];
                 const std::string fv = emitMoveOrExpr(valNode, out, ind);
                 const TypeId ft = m_sema.nodeTypes[valNode];
@@ -15152,14 +15208,48 @@ private:
                     diverged = true;
                     break;
                 }
-                if (m_sema.types.needsDrop(ft)) {
+                if (m_sema.types.needsDrop(ft) || (baseExpr != kInvalidNode && ft != kUnitType)) {
                     const std::string hold = freshTmp();
                     indent(out, ind);
                     out << cType(ft) << " " << hold << " = " << fv << ";\n";
-                    m_scopes.back().push_back(CleanupItem::makeDropTmp(hold, ft));
+                    if (m_sema.types.needsDrop(ft)) {
+                        m_scopes.back().push_back(CleanupItem::makeDropTmp(hold, ft));
+                    }
                     vals.push_back(hold);
                 } else {
                     vals.push_back(fv);
+                }
+            }
+            std::string baseVal;
+            if (!diverged && baseExpr != kInvalidNode) {
+                baseVal = emitMoveOrExpr(baseExpr, out, ind);
+                const TypeId bt = m_sema.nodeTypes[baseExpr];
+                if (bt == kNeverType || baseVal.empty()) {
+                    diverged = true;
+                }
+            }
+            std::vector<std::pair<SymId, std::string>> defaultVals;
+            if (!diverged && baseExpr == kInvalidNode && !hasZeroed && m_sema.types.kindOf(ty) == TypeKind::Struct) {
+                const auto& si = m_sema.types.structInfo(ty);
+                for (const auto& f : si.fields) {
+                    if (providedSyms.contains(f.name) || f.defaultExpr == kInvalidNode) {
+                        continue;
+                    }
+                    const std::string dv = emitMoveOrExpr(f.defaultExpr, out, ind);
+                    const TypeId dt = m_sema.nodeTypes[f.defaultExpr];
+                    if (dt == kNeverType || dv.empty()) {
+                        diverged = true;
+                        break;
+                    }
+                    if (m_sema.types.needsDrop(dt)) {
+                        const std::string hold = freshTmp();
+                        indent(out, ind);
+                        out << cType(dt) << " " << hold << " = " << dv << ";\n";
+                        m_scopes.back().push_back(CleanupItem::makeDropTmp(hold, dt));
+                        defaultVals.emplace_back(f.name, hold);
+                    } else {
+                        defaultVals.emplace_back(f.name, dv);
+                    }
                 }
             }
             m_scopes.pop_back();
@@ -15168,6 +15258,10 @@ private:
                     indent(out, ind);
                     out << "(void)(" << v << ");\n";
                 }
+                for (const auto& dv : defaultVals) {
+                    indent(out, ind);
+                    out << "(void)(" << dv.second << ");\n";
+                }
                 return {};
             }
             const bool isTableRow = (m_sema.types.kindOf(ty) == TypeKind::TableRow);
@@ -15175,15 +15269,61 @@ private:
                                    && m_sema.types.structInfo(ty).layoutKind == StructLayoutKind::Packed);
             const std::string prefix = isTableRow ? "c_" : structFieldPrefix(ty);
             const std::string tmp = freshTmp();
-            emitZeroInitDecl(out, ind, ty, tmp);
-            for (uint32_t i = 0; i < c; ++i) {
-                const NodeId fi = listItem(s, i);
+            if (baseExpr != kInvalidNode) {
                 indent(out, ind);
-                if (isPacked || isStridedStd140Field(ty, m_ast.names[fi])) {
-                    out << cType(ty) << "_set_" << m_strings.view(m_ast.names[fi]) << "(&" << tmp << ", " << vals[i]
-                        << ");\n";
-                } else {
-                    out << tmp << "." << prefix << m_strings.view(m_ast.names[fi]) << " = " << vals[i] << ";\n";
+                out << cType(ty) << " " << tmp << " = " << baseVal << ";\n";
+                const bool needOverwriteDrop = !m_sema.types.isPlain(ty);
+                for (uint32_t i = 0; i < c; ++i) {
+                    const NodeId fi = listItem(s, i);
+                    TypeId ft = m_sema.nodeTypes[m_ast.a[fi]];
+                    if (isTableRow) {
+                        const auto& ti = m_sema.types.tableInfo(m_sema.types.tableRowTarget(ty));
+                        for (const auto& col : ti.cols) {
+                            if (col.name == m_ast.names[fi]) {
+                                ft = col.type;
+                                break;
+                            }
+                        }
+                    } else if (m_sema.types.kindOf(ty) == TypeKind::Struct) {
+                        const auto& si = m_sema.types.structInfo(ty);
+                        for (const auto& f : si.fields) {
+                            if (f.name == m_ast.names[fi]) {
+                                ft = f.type;
+                                break;
+                            }
+                        }
+                    }
+                    if (needOverwriteDrop && m_sema.types.needsDrop(ft)) {
+                        emitDropCall(out, tmp + "." + prefix + std::string(m_strings.view(m_ast.names[fi])), ft, ind);
+                    }
+                    indent(out, ind);
+                    if (isPacked || isStridedStd140Field(ty, m_ast.names[fi])) {
+                        out << cType(ty) << "_set_" << m_strings.view(m_ast.names[fi]) << "(&" << tmp << ", " << vals[i]
+                            << ");\n";
+                    } else {
+                        out << tmp << "." << prefix << m_strings.view(m_ast.names[fi]) << " = " << vals[i] << ";\n";
+                    }
+                }
+            } else {
+                emitZeroInitDecl(out, ind, ty, tmp);
+                for (uint32_t i = 0; i < c; ++i) {
+                    const NodeId fi = listItem(s, i);
+                    indent(out, ind);
+                    if (isPacked || isStridedStd140Field(ty, m_ast.names[fi])) {
+                        out << cType(ty) << "_set_" << m_strings.view(m_ast.names[fi]) << "(&" << tmp << ", " << vals[i]
+                            << ");\n";
+                    } else {
+                        out << tmp << "." << prefix << m_strings.view(m_ast.names[fi]) << " = " << vals[i] << ";\n";
+                    }
+                }
+                for (const auto& [defSym, defVal] : defaultVals) {
+                    indent(out, ind);
+                    if (isPacked || isStridedStd140Field(ty, defSym)) {
+                        out << cType(ty) << "_set_" << m_strings.view(defSym) << "(&" << tmp << ", " << defVal
+                            << ");\n";
+                    } else {
+                        out << tmp << "." << prefix << m_strings.view(defSym) << " = " << defVal << ";\n";
+                    }
                 }
             }
             return tmp;

@@ -246,6 +246,8 @@ struct FieldInfo
     SymId name = kInvalidSym;
     TypeId type = kErrorType;
     bool isCold = false;
+    NodeId defaultExpr = kInvalidNode;
+    std::vector<uint32_t> defaultCaps = {};
 };
 
 struct GenericArgDisplay
@@ -274,6 +276,7 @@ struct StructInfo
     bool isOpaque = false;
     bool isCppOpaque = false;
     bool isCppByValue = false;
+    bool defaultsChecked = false;
     StructLayoutKind layoutKind = StructLayoutKind::Default;
     uint64_t explicitAlign = 0;
     std::string externCName;
@@ -448,6 +451,9 @@ public:
     bool containsShaderOnlyHandle(TypeId id) const;
     TypeLayout layoutOf(TypeId id) const;
     StructLayout structLayoutOf(TypeId id) const;
+    bool hasFixedAbiLayout(TypeId id) const;
+    bool supportsValueEq(TypeId id) const;
+    bool supportsStructEq(TypeId id) const;
     uint64_t packedBitWidthOf(TypeId id) const;
     bool isGpuLegalType(TypeId id, StructLayoutKind layoutKind, std::string* reasonOut = nullptr) const;
     bool isKernelGpuLegalType(TypeId id, std::string* reasonOut = nullptr, bool insideArray = false) const;

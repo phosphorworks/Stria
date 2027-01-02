@@ -5,6 +5,7 @@ module sys/os
 
 import std/fs/ops as fs
 import std/fs/path as path
+import std/os/errno as errno
 @target(os = .FreeBSD)
 import std/os/freebsd as freebsd
 @target(os = .Linux)
@@ -548,7 +549,25 @@ pub fn stat_info(p: Str, follow_symlinks: bool) -> (i32, u32, i64, i64) {
     match target.os {
         .Linux => linux.stat_info(p, follow_symlinks),
         .FreeBSD => freebsd.stat_info(p, follow_symlinks),
-        _ => (-1, 0u32, 0i64, 0i64),
+        .MacOS => macos.stat_info(p, follow_symlinks),
+        _ => {
+            var ok = true
+            let md = if follow_symlinks {
+                fs.stat(p) catch |_| {
+                    ok = false
+                    fs.Metadata.{ kind: fs.FileKind.Other, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+                }
+            } else {
+                fs.lstat(p) catch |_| {
+                    ok = false
+                    fs.Metadata.{ kind: fs.FileKind.Other, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+                }
+            }
+            if !ok {
+                return (-1, 0u32, 0i64, 0i64)
+            }
+            (0, md.mode, i64.trunc(md.size), md.mtime_ns)
+        }
     }
 }
 
@@ -1332,6 +1351,30 @@ pub fn spawn_capture(program: Str, args: view [Str]) -> ExecCapture needs Alloc 
 pub fn spawn_capture_strings(program: Str, in args: Vec[String]) -> ExecCapture needs Alloc {
     let c = make_command_strings(program, args)
     run_command_capture(in c)
+}
+
+pub fn spawn_capture_in_dir(program: Str, in args: Vec[String], dir: Str) -> ExecCapture needs Alloc {
+    var c = make_command_strings(program, args)
+    if Slice.len(dir) > 0usize {
+        cmd.Command.cwd(inout c, dir)
+    }
+    var ok = true
+    var err_code: i32 = -1
+    let out = cmd.Command.output_capped(in c, MAX_CAPTURE_BYTES) catch |e| {
+        ok = false
+        err_code = e
+        cmd.Output.empty()
+    }
+    if !ok {
+        let code = if err_code == errno.ENOENT { 127 } else { -1 }
+        return ExecCapture.{ ok: false, exit_code: code, stdout: String.new(), stderr: String.new() }
+    }
+    ExecCapture.{
+        ok: true,
+        exit_code: out.exit_code,
+        stdout: String.from_str(Vec.as_slice(out.stdout)),
+        stderr: String.from_str(Vec.as_slice(out.stderr)),
+    }
 }
 
 // Parses a decimal floating-point literal into an exact IEEE-754 binary64 value without libc.

@@ -865,7 +865,9 @@ bool loadAndCheckForQuery(const std::string& path, LoadedCheckedProgram& out, st
         errOut = "invalid input path containing embedded NUL byte";
         return false;
     }
-    out.loaded = loadProgram(path, out.sources, out.strings, out.ast, out.diags, out.program);
+    LoadOptions loadOpts;
+    loadOpts.noCodegen = true;
+    out.loaded = loadProgram(path, out.sources, out.strings, out.ast, out.diags, out.program, loadOpts);
     if (!out.loaded || out.program.modules.empty()) {
         if (!out.diags.diagnostics().empty()) {
             errOut = out.diags.diagnostics().front().message;
@@ -1427,6 +1429,7 @@ private:
     const StringPool& m_strings;
     FnCapGraphNode m_cur;
     std::unordered_set<CapId> m_discharged;
+    std::vector<TypeId> m_defaultWalkStructs;
 
     void recordDirect(CapId cid, std::string reason, Span sp)
     {
@@ -1671,7 +1674,41 @@ private:
         case NodeKind::EmbedExpr:
             walkList(m_ast.a[id], m_ast.b[id]);
             return;
-        case NodeKind::StructLitExpr:
+        case NodeKind::StructLitExpr: {
+            walk(m_ast.c[id], /*isAssignLhs=*/false);
+            const uint32_t s = m_ast.a[id];
+            const uint32_t c = m_ast.b[id];
+            walkList(s, c);
+            if (m_ast.d[id] != kInvalidNode) {
+                walk(m_ast.d[id], /*isAssignLhs=*/false);
+            } else if ((m_ast.flags[id] & kFlagZeroed) == 0U && id < m_sema.nodeTypes.size()) {
+                const TypeId sty = m_sema.nodeTypes[id];
+                if (m_sema.types.kindOf(sty) == TypeKind::Struct && !std::ranges::contains(m_defaultWalkStructs, sty)) {
+                    m_defaultWalkStructs.push_back(sty);
+                    const auto& si = m_sema.types.structInfo(sty);
+                    for (const auto& f : si.fields) {
+                        if (f.defaultExpr == kInvalidNode) {
+                            continue;
+                        }
+                        bool isSet = false;
+                        for (uint32_t i = 0; i < c; ++i) {
+                            const uint64_t lidx = static_cast<uint64_t>(s) + static_cast<uint64_t>(i);
+                            const NodeId fi = (lidx < m_ast.listPool.size()) ? m_ast.listPool[static_cast<size_t>(lidx)]
+                                                                             : kInvalidNode;
+                            if (fi != kInvalidNode && m_ast.names[fi] == f.name) {
+                                isSet = true;
+                                break;
+                            }
+                        }
+                        if (!isSet) {
+                            walk(f.defaultExpr, /*isAssignLhs=*/false);
+                        }
+                    }
+                    m_defaultWalkStructs.pop_back();
+                }
+            }
+            return;
+        }
         case NodeKind::GenericApplyExpr:
         case NodeKind::MatchExpr:
             walk(m_ast.c[id], /*isAssignLhs=*/false);
@@ -3659,7 +3696,9 @@ QueryResult queryHeader(const HeaderQueryOptions& opts)
         DiagSink diags;
         AstPool ast;
         Program program;
-        if (!loadProgram(inputPath, sources, strings, ast, diags, program) || program.modules.empty()) {
+        LoadOptions loadOpts;
+        loadOpts.noCodegen = true;
+        if (!loadProgram(inputPath, sources, strings, ast, diags, program, loadOpts) || program.modules.empty()) {
             const std::string msg = !diags.diagnostics().empty() ? diags.diagnostics().front().message
                                                                  : ("failed to load '" + opts.path + "'");
             return makeQueryError(msg);
@@ -4855,7 +4894,9 @@ QueryResult queryCheck(const std::string& path)
     } else {
         AstPool ast;
         Program program;
-        if (loadProgram(path, sources, strings, ast, diags, program) && !diags.hasErrors()) {
+        LoadOptions loadOpts;
+        loadOpts.noCodegen = true;
+        if (loadProgram(path, sources, strings, ast, diags, program, loadOpts) && !diags.hasErrors()) {
             (void)checkProgram(ast, program, strings, diags);
         }
     }

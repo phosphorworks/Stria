@@ -1464,7 +1464,6 @@ private:
                     break;
                 case NodeKind::WithStmt:
                 case NodeKind::CallExpr:
-                case NodeKind::StructLitExpr:
                 case NodeKind::GenericApplyExpr:
                 case NodeKind::MatchExpr:
                     self(self, m_ast.c[nid], outEdges, outLams);
@@ -1472,6 +1471,37 @@ private:
                         self(self, m_ast.listPool[m_ast.a[nid] + i], outEdges, outLams);
                     }
                     break;
+                case NodeKind::StructLitExpr: {
+                    self(self, m_ast.c[nid], outEdges, outLams);
+                    const uint32_t s = m_ast.a[nid];
+                    const uint32_t c = m_ast.b[nid];
+                    for (uint32_t i = 0; i < c; ++i) {
+                        self(self, m_ast.listPool[s + i], outEdges, outLams);
+                    }
+                    const NodeId baseExpr = m_ast.d[nid];
+                    if (baseExpr != kInvalidNode) {
+                        self(self, baseExpr, outEdges, outLams);
+                    } else if ((m_ast.flags[nid] & kFlagZeroed) == 0U && nid < m_sema.nodeTypes.size()) {
+                        const TypeId sty = unwrapDistinct(m_sema.nodeTypes[nid]);
+                        if (m_sema.types.kindOf(sty) == TypeKind::Struct) {
+                            const auto& si = m_sema.types.structInfo(sty);
+                            for (size_t fk = 0; fk < si.fields.size(); ++fk) {
+                                bool seen = false;
+                                for (uint32_t i = 0; i < c; ++i) {
+                                    const NodeId fi = m_ast.listPool[s + i];
+                                    if (fi != kInvalidNode && m_ast.names[fi] == si.fields[fk].name) {
+                                        seen = true;
+                                        break;
+                                    }
+                                }
+                                if (!seen && si.fields[fk].defaultExpr != kInvalidNode) {
+                                    self(self, si.fields[fk].defaultExpr, outEdges, outLams);
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
                 case NodeKind::LambdaExpr:
                     self(self, m_ast.c[nid], outEdges, outLams);
                     self(self, m_ast.d[nid], outEdges, outLams);
@@ -9761,14 +9791,18 @@ private:
 
         const uint32_t s = m_ast.a[id];
         const uint32_t c = m_ast.b[id];
+        const NodeId baseExpr = m_ast.d[id];
+        const bool hasZeroed = (m_ast.flags[id] & kFlagZeroed) != 0;
         if (tk == TypeKind::TableRow) {
             const auto& ti = m_sema.types.tableInfo(m_sema.types.tableRowTarget(ty));
+            std::vector<uint8_t> providedCols(ti.cols.size(), 0U);
             for (uint32_t i = 0; i < c; ++i) {
                 const NodeId fi = m_ast.listPool[s + i];
                 const SymId fname = m_ast.names[fi];
                 const NodeId fval = m_ast.a[fi];
                 for (size_t k = 0; k < ti.cols.size(); ++k) {
                     if (ti.cols[k].name == fname) {
+                        providedCols[k] = 1U;
                         if (!emitExpr(fval, true)) {
                             return false;
                         }
@@ -9783,18 +9817,44 @@ private:
                     }
                 }
             }
+            if (baseExpr != kInvalidNode) {
+                if (!emitExpr(baseExpr, true)) {
+                    return false;
+                }
+                const uint32_t basePtrSlot = allocStackSlot(8U, 8U);
+                m_cb.computeFpAddr(kX15, basePtrSlot);
+                m_cb.str64(kX0, kX15, 0U);
+                for (size_t k = 0; k < ti.cols.size(); ++k) {
+                    if (providedCols[k] != 0U) {
+                        continue;
+                    }
+                    const uint32_t colOff = tableRowColOffset(ty, k);
+                    const uint32_t colSz = typeSize(ti.cols[k].type);
+                    if (colSz == 0U) {
+                        continue;
+                    }
+                    m_cb.computeFpAddr(kX15, basePtrSlot);
+                    m_cb.ldr64(kX15, kX15, 0U);
+                    emitAddConst(kX15, colOff);
+                    m_cb.computeFpAddr(kX16, tmpSlot);
+                    emitAddConst(kX16, colOff);
+                    emitMemcpyConst(kX16, kX15, colSz);
+                }
+            }
             m_cb.computeFpAddr(kX0, tmpSlot);
             return true;
         }
 
         const auto& si = m_sema.types.structInfo(ty);
         const auto sl = m_sema.types.structLayoutOf(ty);
+        std::vector<uint8_t> providedFields(si.fields.size(), 0U);
         for (uint32_t i = 0; i < c; ++i) {
             const NodeId fi = m_ast.listPool[s + i];
             const SymId fname = m_ast.names[fi];
             const NodeId fval = m_ast.a[fi];
             for (size_t k = 0; k < si.fields.size() && k < sl.fields.size(); ++k) {
                 if (si.fields[k].name == fname) {
+                    providedFields[k] = 1U;
                     if (!emitExpr(fval, true)) {
                         return false;
                     }
@@ -9806,6 +9866,46 @@ private:
                         storeTypedToAddr(kX16, si.fields[k].type);
                     }
                     break;
+                }
+            }
+        }
+        if (baseExpr != kInvalidNode) {
+            if (!emitExpr(baseExpr, true)) {
+                return false;
+            }
+            const uint32_t basePtrSlot = allocStackSlot(8U, 8U);
+            m_cb.computeFpAddr(kX15, basePtrSlot);
+            m_cb.str64(kX0, kX15, 0U);
+            for (size_t k = 0; k < si.fields.size() && k < sl.fields.size(); ++k) {
+                if (providedFields[k] != 0U) {
+                    continue;
+                }
+                const uint32_t fieldOff = static_cast<uint32_t>(sl.fields[k].byteOffset);
+                const uint32_t fieldSz = typeSize(si.fields[k].type);
+                if (fieldSz == 0U) {
+                    continue;
+                }
+                m_cb.computeFpAddr(kX15, basePtrSlot);
+                m_cb.ldr64(kX15, kX15, 0U);
+                emitAddConst(kX15, fieldOff);
+                m_cb.computeFpAddr(kX16, tmpSlot);
+                emitAddConst(kX16, fieldOff);
+                emitMemcpyConst(kX16, kX15, fieldSz);
+            }
+        } else if (!hasZeroed) {
+            for (size_t k = 0; k < si.fields.size() && k < sl.fields.size(); ++k) {
+                if (providedFields[k] != 0U || si.fields[k].defaultExpr == kInvalidNode) {
+                    continue;
+                }
+                if (!emitExpr(si.fields[k].defaultExpr, true)) {
+                    return false;
+                }
+                m_cb.computeFpAddr(kX16, tmpSlot);
+                emitAddConst(kX16, static_cast<uint32_t>(sl.fields[k].byteOffset));
+                if (isAggregate(si.fields[k].type)) {
+                    emitMemcpyConst(kX16, kX0, typeSize(si.fields[k].type));
+                } else {
+                    storeTypedToAddr(kX16, si.fields[k].type);
                 }
             }
         }

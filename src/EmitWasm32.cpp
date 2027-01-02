@@ -216,6 +216,29 @@ public:
                         self(self, m_ast.a[fi]);
                     }
                 }
+                const NodeId baseExpr = m_ast.d[nid];
+                if (baseExpr != kInvalidNode) {
+                    self(self, baseExpr);
+                } else if ((m_ast.flags[nid] & kFlagZeroed) == 0U) {
+                    const TypeId ty = unwrapDistinct(m_sema.nodeTypes[nid]);
+                    if (m_sema.types.kindOf(ty) == TypeKind::Struct) {
+                        const auto& si = m_sema.types.structInfo(ty);
+                        for (size_t fk = 0; fk < si.fields.size(); ++fk) {
+                            bool seen = false;
+                            for (uint32_t i = 0; i < c; ++i) {
+                                const NodeId fi = m_ast.listPool[s + i];
+                                if (fi != kInvalidNode && fi < m_ast.kinds.size()
+                                    && m_ast.names[fi] == si.fields[fk].name) {
+                                    seen = true;
+                                    break;
+                                }
+                            }
+                            if (!seen && si.fields[fk].defaultExpr != kInvalidNode) {
+                                self(self, si.fields[fk].defaultExpr);
+                            }
+                        }
+                    }
+                }
                 break;
             }
             case NodeKind::CallExpr: {
@@ -2254,7 +2277,14 @@ private:
         }
         if (k == NodeKind::StructLitExpr || k == NodeKind::ArrayExpr) {
             const TypeId ty = unwrapDistinct(m_sema.nodeTypes[id]);
-            m_exprMemOff[id] = allocFrameSlot(memTypeSize(ty), memTypeAlign(ty));
+            const uint32_t sz = memTypeSize(ty);
+            const uint32_t al = memTypeAlign(ty);
+            uint32_t total = sz;
+            if (k == NodeKind::StructLitExpr && m_ast.d[id] != kInvalidNode) {
+                const uint32_t stride = alignUpU32(std::max(sz, 4U), std::max(al, 4U));
+                total = stride * 2U;
+            }
+            m_exprMemOff[id] = allocFrameSlot(total, al);
         }
         if (k == NodeKind::Block) {
             const TypeId ty = unwrapDistinct(m_sema.nodeTypes[id]);
@@ -2334,13 +2364,38 @@ private:
                 collectBodyDecls(m_ast.listPool[m_ast.a[id] + i]);
             }
             break;
-        case NodeKind::StructLitExpr:
+        case NodeKind::StructLitExpr: {
             collectBodyDecls(m_ast.c[id]);
-            for (uint32_t i = 0; i < m_ast.b[id]; ++i) {
-                const NodeId item = m_ast.listPool[m_ast.a[id] + i];
+            const uint32_t s = m_ast.a[id];
+            const uint32_t c = m_ast.b[id];
+            for (uint32_t i = 0; i < c; ++i) {
+                const NodeId item = m_ast.listPool[s + i];
                 collectBodyDecls(m_ast.a[item]);
             }
+            const NodeId baseExpr = m_ast.d[id];
+            if (baseExpr != kInvalidNode) {
+                collectBodyDecls(baseExpr);
+            } else if ((m_ast.flags[id] & kFlagZeroed) == 0U) {
+                const TypeId ty = unwrapDistinct(m_sema.nodeTypes[id]);
+                if (m_sema.types.kindOf(ty) == TypeKind::Struct) {
+                    const auto& si = m_sema.types.structInfo(ty);
+                    for (size_t fk = 0; fk < si.fields.size(); ++fk) {
+                        bool seen = false;
+                        for (uint32_t i = 0; i < c; ++i) {
+                            const NodeId fi = m_ast.listPool[s + i];
+                            if (fi != kInvalidNode && m_ast.names[fi] == si.fields[fk].name) {
+                                seen = true;
+                                break;
+                            }
+                        }
+                        if (!seen && si.fields[fk].defaultExpr != kInvalidNode) {
+                            collectBodyDecls(si.fields[fk].defaultExpr);
+                        }
+                    }
+                }
+            }
             break;
+        }
         case NodeKind::IfExpr:
             collectBodyDecls(m_ast.a[id]);
             collectBodyDecls(m_ast.b[id]);
@@ -2406,12 +2461,37 @@ private:
                 scanAddrTakenLocals(m_ast.listPool[m_ast.a[id] + i]);
             }
             break;
-        case NodeKind::StructLitExpr:
+        case NodeKind::StructLitExpr: {
             scanAddrTakenLocals(m_ast.c[id]);
-            for (uint32_t i = 0; i < m_ast.b[id]; ++i) {
-                scanAddrTakenLocals(m_ast.a[m_ast.listPool[m_ast.a[id] + i]]);
+            const uint32_t s = m_ast.a[id];
+            const uint32_t c = m_ast.b[id];
+            for (uint32_t i = 0; i < c; ++i) {
+                scanAddrTakenLocals(m_ast.a[m_ast.listPool[s + i]]);
+            }
+            const NodeId baseExpr = m_ast.d[id];
+            if (baseExpr != kInvalidNode) {
+                scanAddrTakenLocals(baseExpr);
+            } else if ((m_ast.flags[id] & kFlagZeroed) == 0U) {
+                const TypeId ty = unwrapDistinct(m_sema.nodeTypes[id]);
+                if (m_sema.types.kindOf(ty) == TypeKind::Struct) {
+                    const auto& si = m_sema.types.structInfo(ty);
+                    for (size_t fk = 0; fk < si.fields.size(); ++fk) {
+                        bool seen = false;
+                        for (uint32_t i = 0; i < c; ++i) {
+                            const NodeId fi = m_ast.listPool[s + i];
+                            if (fi != kInvalidNode && m_ast.names[fi] == si.fields[fk].name) {
+                                seen = true;
+                                break;
+                            }
+                        }
+                        if (!seen && si.fields[fk].defaultExpr != kInvalidNode) {
+                            scanAddrTakenLocals(si.fields[fk].defaultExpr);
+                        }
+                    }
+                }
             }
             break;
+        }
         case NodeKind::LetStmt:
         case NodeKind::IfExpr:
         case NodeKind::ForStmt:
@@ -7010,15 +7090,22 @@ private:
 
         const uint32_t s = m_ast.a[id];
         const uint32_t c = m_ast.b[id];
+        const NodeId baseExpr = m_ast.d[id];
+        const bool hasZeroed = (m_ast.flags[id] & kFlagZeroed) != 0;
+        const uint32_t szTy = memTypeSize(ty);
+        const uint32_t alTy = memTypeAlign(ty);
+        const uint32_t baseStride = alignUpU32(std::max(szTy, 4U), std::max(alTy, 4U));
         if (tk == TypeKind::TableRow) {
             const TypeId tblTy = m_sema.types.tableRowTarget(ty);
             const auto& ti = m_sema.types.tableInfo(tblTy);
+            std::vector<uint8_t> providedCols(ti.cols.size(), 0U);
             for (uint32_t i = 0; i < c; ++i) {
                 const NodeId fi = m_ast.listPool[s + i];
                 const SymId fname = m_ast.names[fi];
                 const NodeId fval = m_ast.a[fi];
                 for (size_t k = 0; k < ti.cols.size(); ++k) {
                     if (ti.cols[k].name == fname) {
+                        providedCols[k] = 1U;
                         const uint32_t foff = tableRowColOffset(ty, k);
                         const TypeId fty = ti.cols[k].type;
                         if (isAggregate(fty)) {
@@ -7054,18 +7141,72 @@ private:
                     }
                 }
             }
+            if (baseExpr != kInvalidNode) {
+                const uint32_t srcBaseTmp = allocLocal(ptrValType());
+                const uint32_t srcOff = slotOff + baseStride;
+                localGet(m_fpLocal);
+                if (srcOff > 0U) {
+                    ptrConst(srcOff);
+                    ptrAdd();
+                }
+                localSet(srcBaseTmp);
+                if (needsDrop(ty)) {
+                    if (!emitMoveToDest(baseExpr, srcBaseTmp, ty)) {
+                        return false;
+                    }
+                } else {
+                    const uint32_t srcTmp = allocLocal(ptrValType());
+                    if (!emitExpr(baseExpr, true)) {
+                        return false;
+                    }
+                    localSet(srcTmp);
+                    emitMemcpyConst(srcBaseTmp, srcTmp, szTy);
+                }
+                for (size_t k = 0; k < ti.cols.size(); ++k) {
+                    const uint32_t foff = tableRowColOffset(ty, k);
+                    const TypeId fty = ti.cols[k].type;
+                    if (providedCols[k] == 0U) {
+                        const uint32_t dstF = allocLocal(ptrValType());
+                        localGet(baseTmp);
+                        if (foff > 0U) {
+                            ptrConst(foff);
+                            ptrAdd();
+                        }
+                        localSet(dstF);
+                        const uint32_t srcF = allocLocal(ptrValType());
+                        localGet(srcBaseTmp);
+                        if (foff > 0U) {
+                            ptrConst(foff);
+                            ptrAdd();
+                        }
+                        localSet(srcF);
+                        emitMemcpyConst(dstF, srcF, memTypeSize(fty));
+                    } else if (needsDrop(fty)) {
+                        const uint32_t dropF = allocLocal(ptrValType());
+                        localGet(srcBaseTmp);
+                        if (foff > 0U) {
+                            ptrConst(foff);
+                            ptrAdd();
+                        }
+                        localSet(dropF);
+                        emitDropPtr(dropF, fty);
+                    }
+                }
+            }
             localGet(baseTmp);
             return true;
         }
 
         const auto& si = m_sema.types.structInfo(ty);
         const auto sl = computeStructLayout(ty);
+        std::vector<uint8_t> providedFields(si.fields.size(), 0U);
         for (uint32_t i = 0; i < c; ++i) {
             const NodeId fi = m_ast.listPool[s + i];
             const SymId fname = m_ast.names[fi];
             const NodeId fval = m_ast.a[fi];
             for (size_t k = 0; k < si.fields.size() && k < sl.fieldOffsets.size(); ++k) {
                 if (si.fields[k].name == fname) {
+                    providedFields[k] = 1U;
                     const uint32_t foff = sl.fieldOffsets[k];
                     const TypeId fty = si.fields[k].type;
                     if (isAggregate(fty)) {
@@ -7098,6 +7239,96 @@ private:
                         }
                     }
                     break;
+                }
+            }
+        }
+        if (baseExpr != kInvalidNode) {
+            const uint32_t srcBaseTmp = allocLocal(ptrValType());
+            const uint32_t srcOff = slotOff + baseStride;
+            localGet(m_fpLocal);
+            if (srcOff > 0U) {
+                ptrConst(srcOff);
+                ptrAdd();
+            }
+            localSet(srcBaseTmp);
+            if (needsDrop(ty)) {
+                if (!emitMoveToDest(baseExpr, srcBaseTmp, ty)) {
+                    return false;
+                }
+            } else {
+                const uint32_t srcTmp = allocLocal(ptrValType());
+                if (!emitExpr(baseExpr, true)) {
+                    return false;
+                }
+                localSet(srcTmp);
+                emitMemcpyConst(srcBaseTmp, srcTmp, szTy);
+            }
+            for (size_t k = 0; k < si.fields.size() && k < sl.fieldOffsets.size(); ++k) {
+                const uint32_t foff = sl.fieldOffsets[k];
+                const TypeId fty = si.fields[k].type;
+                if (providedFields[k] == 0U) {
+                    const uint32_t dstF = allocLocal(ptrValType());
+                    localGet(baseTmp);
+                    if (foff > 0U) {
+                        ptrConst(foff);
+                        ptrAdd();
+                    }
+                    localSet(dstF);
+                    const uint32_t srcF = allocLocal(ptrValType());
+                    localGet(srcBaseTmp);
+                    if (foff > 0U) {
+                        ptrConst(foff);
+                        ptrAdd();
+                    }
+                    localSet(srcF);
+                    emitMemcpyConst(dstF, srcF, memTypeSize(fty));
+                } else if (needsDrop(fty)) {
+                    const uint32_t dropF = allocLocal(ptrValType());
+                    localGet(srcBaseTmp);
+                    if (foff > 0U) {
+                        ptrConst(foff);
+                        ptrAdd();
+                    }
+                    localSet(dropF);
+                    emitDropPtr(dropF, fty);
+                }
+            }
+        } else if (!hasZeroed) {
+            for (size_t k = 0; k < si.fields.size() && k < sl.fieldOffsets.size(); ++k) {
+                if (providedFields[k] != 0U || si.fields[k].defaultExpr == kInvalidNode) {
+                    continue;
+                }
+                const uint32_t foff = sl.fieldOffsets[k];
+                const TypeId fty = si.fields[k].type;
+                const NodeId defExpr = si.fields[k].defaultExpr;
+                if (isAggregate(fty)) {
+                    const uint32_t dstTmp = allocLocal(ptrValType());
+                    localGet(baseTmp);
+                    if (foff > 0U) {
+                        ptrConst(foff);
+                        ptrAdd();
+                    }
+                    localSet(dstTmp);
+                    if (needsDrop(fty)) {
+                        if (!emitMoveToDest(defExpr, dstTmp, fty)) {
+                            return false;
+                        }
+                    } else {
+                        const uint32_t srcTmp = allocLocal(ptrValType());
+                        if (!emitExpr(defExpr, true)) {
+                            return false;
+                        }
+                        localSet(srcTmp);
+                        emitMemcpyConst(dstTmp, srcTmp, memTypeSize(fty));
+                    }
+                } else {
+                    localGet(baseTmp);
+                    if (!emitExpr(defExpr, true)) {
+                        return false;
+                    }
+                    if (!emitStoreTyped(m_ast.spans[id], fty, foff)) {
+                        return false;
+                    }
                 }
             }
         }

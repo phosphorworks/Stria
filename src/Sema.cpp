@@ -853,7 +853,7 @@ public:
                                               + "' has linear field '" + std::string(m_strings.view(fname))
                                               + "' and must be declared `linear struct`");
                         }
-                        m_out.types.structInfo(tid).fields.push_back(FieldInfo{fname, fty, false});
+                        m_out.types.structInfo(tid).fields.push_back(FieldInfo{fname, fty, false, m_ast.d[item], {}});
                         m_out.types.invalidatePropertyCache();
                     }
                     break;
@@ -1499,6 +1499,9 @@ public:
 
         // Validate '@attr' struct definitions and evaluate custom annotations before static assertions and bodies.
         validateAndCollectCustomAttrs(realModCount);
+
+        // Validate field default expressions on all declared structs.
+        checkAllStructFieldDefaults();
 
         // Check top-level `static_assert(cond)` declarations after layouts, constants, and custom attributes resolve.
         for (uint32_t modId = 0; modId < realModCount; ++modId) {
@@ -2439,6 +2442,9 @@ private:
     const PolyEffectArg* m_activeParamPolyEffect = nullptr;
     std::unordered_set<uint32_t> m_coercedFnSet;
     std::unordered_set<CapId> m_activeCaps;
+    bool m_recordingDefaultCaps = false;
+    std::vector<CapId> m_recordedDefaultCaps;
+    std::unordered_set<TypeId> m_checkingDefaultStructs;
     std::vector<TypeId> m_curFailTypes;
     TypeId m_curErrorType = kErrorType;
     uint32_t m_curFnIdx = std::numeric_limits<uint32_t>::max();
@@ -7665,6 +7671,10 @@ private:
                     return true;
                 }
             }
+            if (m_ast.kinds[id] == NodeKind::StructLitExpr && m_ast.d[id] != kInvalidNode
+                && exprUsesSpecConstImpl(m_ast.d[id], visitedConsts)) {
+                return true;
+            }
             return false;
         }
         default:
@@ -7796,6 +7806,7 @@ private:
         };
         std::vector<std::vector<CallEdge>> adj(fnCount);
         std::vector<std::vector<uint32_t>> fnSpecConsts(fnCount);
+        std::vector<TypeId> visitedDefStructs;
         auto collectCalls = [&](auto&& self, uint32_t ownerFn, NodeId n) -> void {
             if (n == kInvalidNode || n >= m_ast.kinds.size()) {
                 return;
@@ -7882,6 +7893,32 @@ private:
                 const uint32_t c = m_ast.b[n];
                 for (uint32_t i = 0; i < c; ++i) {
                     self(self, ownerFn, m_ast.a[listItem(s, i)]);
+                }
+                if (m_ast.d[n] != kInvalidNode) {
+                    self(self, ownerFn, m_ast.d[n]);
+                } else if ((m_ast.flags[n] & kFlagZeroed) == 0U && n < m_out.nodeTypes.size()) {
+                    const TypeId sty = m_out.nodeTypes[n];
+                    if (m_out.types.kindOf(sty) == TypeKind::Struct && !std::ranges::contains(visitedDefStructs, sty)) {
+                        visitedDefStructs.push_back(sty);
+                        const auto& si = m_out.types.structInfo(sty);
+                        for (const auto& f : si.fields) {
+                            if (f.defaultExpr == kInvalidNode) {
+                                continue;
+                            }
+                            bool isSet = false;
+                            for (uint32_t i = 0; i < c; ++i) {
+                                const NodeId fi = listItem(s, i);
+                                if (fi != kInvalidNode && m_ast.names[fi] == f.name) {
+                                    isSet = true;
+                                    break;
+                                }
+                            }
+                            if (!isSet) {
+                                self(self, ownerFn, f.defaultExpr);
+                            }
+                        }
+                        visitedDefStructs.pop_back();
+                    }
                 }
                 break;
             }
@@ -8121,6 +8158,32 @@ private:
                 const uint32_t c = m_ast.b[n];
                 for (uint32_t i = 0; i < c; ++i) {
                     self(self, m_ast.a[listItem(s, i)], hname);
+                }
+                if (m_ast.d[n] != kInvalidNode) {
+                    self(self, m_ast.d[n], hname);
+                } else if ((m_ast.flags[n] & kFlagZeroed) == 0U && n < m_out.nodeTypes.size()) {
+                    const TypeId sty = m_out.nodeTypes[n];
+                    if (m_out.types.kindOf(sty) == TypeKind::Struct && !std::ranges::contains(visitedDefStructs, sty)) {
+                        visitedDefStructs.push_back(sty);
+                        const auto& si = m_out.types.structInfo(sty);
+                        for (const auto& f : si.fields) {
+                            if (f.defaultExpr == kInvalidNode) {
+                                continue;
+                            }
+                            bool isSet = false;
+                            for (uint32_t i = 0; i < c; ++i) {
+                                const NodeId fi = listItem(s, i);
+                                if (fi != kInvalidNode && m_ast.names[fi] == f.name) {
+                                    isSet = true;
+                                    break;
+                                }
+                            }
+                            if (!isSet) {
+                                self(self, f.defaultExpr, hname);
+                            }
+                        }
+                        visitedDefStructs.pop_back();
+                    }
                 }
                 return;
             }
@@ -10893,10 +10956,6 @@ private:
                 }
                 const NodeId defExpr = m_ast.d[item];
                 if (!isAttr) {
-                    if (defExpr != kInvalidNode) {
-                        m_diags.error("E_SEMA_ATTR_INVALID", m_ast.spans[defExpr],
-                                      "field default values are only supported on '@attr' structs");
-                    }
                     ++fieldIdx;
                     continue;
                 }
@@ -11064,10 +11123,6 @@ private:
                     for (uint32_t i = 0; i < lc; ++i) {
                         const NodeId item = listItem(ls, i);
                         if (item != kInvalidNode && m_ast.kinds[item] == NodeKind::FieldDecl) {
-                            if (m_ast.d[item] != kInvalidNode) {
-                                m_diags.error("E_SEMA_ATTR_INVALID", m_ast.spans[m_ast.d[item]],
-                                              "field default values are only supported on '@attr' structs");
-                            }
                             if (!seenGenFields.insert(m_ast.names[item]).second) {
                                 continue;
                             }
@@ -11212,7 +11267,7 @@ private:
 
         if (si.isZeroPad || si.explicitAlign != 0 || si.hasAbiHash) {
             const StructLayout sl = m_out.types.structLayoutOf(tid);
-            if (!sl.valid) {
+            if (!sl.valid || !m_out.types.hasFixedAbiLayout(tid)) {
                 if (!hadFieldLayoutErr) {
                     m_diags.error("E_SEMA_LAYOUT_INVALID", fallbackSpan,
                                   "cannot compute fixed byte layout for struct '" + sname
@@ -14022,6 +14077,14 @@ private:
                 }
                 return;
             case NodeKind::StructLitExpr:
+                self(self, m_ast.c[n], FallibleCtx::None, hasFails);
+                for (uint32_t i = 0; i < m_ast.b[n]; ++i) {
+                    self(self, listItem(m_ast.a[n], i), FallibleCtx::None, hasFails);
+                }
+                if (m_ast.d[n] != kInvalidNode) {
+                    self(self, m_ast.d[n], FallibleCtx::None, hasFails);
+                }
+                return;
             case NodeKind::GenericApplyExpr:
             case NodeKind::MatchExpr:
                 self(self, m_ast.c[n], FallibleCtx::None, hasFails);
@@ -14328,10 +14391,16 @@ private:
                                   "struct '" + m_out.types.format(result, m_strings) + "' has linear field '"
                                       + std::string(m_strings.view(fname)) + "' and must be declared `linear struct`");
                 }
-                m_out.types.structInfo(result).fields.push_back(FieldInfo{fname, fty, false});
+                NodeId fieldDef = kInvalidNode;
+                if (m_ast.d[item] != kInvalidNode) {
+                    fieldDef = cloneSubtree(m_ast, m_ast.d[item]);
+                    ensureNodeCapacity();
+                }
+                m_out.types.structInfo(result).fields.push_back(FieldInfo{fname, fty, false, fieldDef, {}});
                 m_out.types.invalidatePropertyCache();
             }
             validateStructLayout(result, useSpan, /*useFieldSpans=*/false);
+            ensureStructDefaultsChecked(result);
         } else if (dk == NodeKind::EnumDecl) {
             EnumInfo info;
             info.name = name;
@@ -15644,8 +15713,9 @@ private:
             const auto& si = m_out.types.structInfo(ty);
             const uint32_t s = m_ast.a[id];
             const uint32_t c = m_ast.b[id];
+            const NodeId baseExpr = m_ast.d[id];
             const bool hasZeroed = (m_ast.flags[id] & kFlagZeroed) != 0;
-            if (hasZeroed && c == 0) {
+            if (hasZeroed && c == 0 && baseExpr == kInvalidNode) {
                 if (!m_out.types.isZeroValid(ty)) {
                     return false;
                 }
@@ -15658,6 +15728,27 @@ private:
             out.kind = ConstValue::Kind::Struct;
             out.elements.resize(si.fields.size());
             std::vector<bool> initialized(si.fields.size(), false);
+            if (baseExpr != kInvalidNode) {
+                ConstValue baseVal;
+                if (!evalConstValue(baseExpr, baseVal, visiting)) {
+                    return false;
+                }
+                if (baseVal.kind == ConstValue::Kind::Zeroed) {
+                    for (size_t fi = 0; fi < si.fields.size(); ++fi) {
+                        if (!makeZeroedConstValue(si.fields[fi].type, out.elements[fi])) {
+                            return false;
+                        }
+                        initialized[fi] = true;
+                    }
+                } else if (baseVal.kind == ConstValue::Kind::Struct && baseVal.elements.size() == si.fields.size()) {
+                    for (size_t fi = 0; fi < si.fields.size(); ++fi) {
+                        out.elements[fi] = std::move(baseVal.elements[fi]);
+                        initialized[fi] = true;
+                    }
+                } else {
+                    return false;
+                }
+            }
             for (uint32_t i = 0; i < c; ++i) {
                 const NodeId fiNode = listItem(s, i);
                 if (fiNode == kInvalidNode || m_ast.kinds[fiNode] != NodeKind::FieldInit) {
@@ -15678,7 +15769,21 @@ private:
             }
             for (size_t fi = 0; fi < si.fields.size(); ++fi) {
                 if (!initialized[fi]) {
-                    if (!hasZeroed || !makeZeroedConstValue(si.fields[fi].type, out.elements[fi])) {
+                    if (hasZeroed) {
+                        if (!makeZeroedConstValue(si.fields[fi].type, out.elements[fi])) {
+                            return false;
+                        }
+                    } else if (si.fields[fi].defaultExpr != kInvalidNode) {
+                        const uint32_t defKey = 0x80000000U | static_cast<uint32_t>(ty);
+                        if (!visiting.insert(defKey).second) {
+                            return false;
+                        }
+                        const bool ok = evalConstValue(si.fields[fi].defaultExpr, out.elements[fi], visiting);
+                        visiting.erase(defKey);
+                        if (!ok) {
+                            return false;
+                        }
+                    } else {
                         return false;
                     }
                 }
@@ -16744,6 +16849,14 @@ private:
 
     void checkNeedsSatisfied(const std::vector<CapId>& required, Span callSpan, std::string_view calleeDesc)
     {
+        if (m_recordingDefaultCaps) {
+            for (CapId capId : required) {
+                if (!std::ranges::contains(m_recordedDefaultCaps, capId)) {
+                    m_recordedDefaultCaps.push_back(capId);
+                }
+            }
+            return;
+        }
         for (CapId capId : required) {
             if (checkForbiddenCap(capId, callSpan, calleeDesc)) {
                 continue;
@@ -18293,6 +18406,9 @@ private:
             for (uint32_t i = 0U; i < c; ++i) {
                 pruneTargetBranches(listItem(s, i), modId, shadowed);
             }
+            if (m_ast.kinds[node] == NodeKind::StructLitExpr && m_ast.d[node] != kInvalidNode) {
+                pruneTargetBranches(m_ast.d[node], modId, shadowed);
+            }
             break;
         }
         case NodeKind::LetStmt:
@@ -18700,6 +18816,9 @@ private:
                 const uint32_t c = m_ast.b[n];
                 for (uint32_t i = 0; i < c; ++i) {
                     self(self, listItem(s, i), false, inDisallowedCtx);
+                }
+                if (m_ast.d[n] != kInvalidNode) {
+                    self(self, m_ast.d[n], false, inDisallowedCtx);
                 }
                 return;
             }
@@ -19980,6 +20099,11 @@ private:
             return resTy;
         }
         case NodeKind::ReturnStmt: {
+            if (m_recordingDefaultCaps && m_lambdaStack.empty()) {
+                m_diags.error("E_SEMA_CONTROL_FLOW", m_ast.spans[st],
+                              "'return' is forbidden inside a struct field default value");
+                return kNeverType;
+            }
             if (m_inContract) {
                 m_diags.error("E_SEMA_CONTRACT_CONTROL_FLOW", m_ast.spans[st],
                               "'return' is forbidden inside a 'requires' or 'ensures' contract");
@@ -22452,16 +22576,14 @@ private:
                     const bool isCFn = (m_out.types.kindOf(eqTy) == TypeKind::CFn);
                     const bool isId = (m_out.types.kindOf(eqTy) == TypeKind::Id);
                     const bool isStringLike = (eqTy == kStringType || eqTy == kTempStrType);
-                    const bool isFlatZeroPadStruct =
-                        (m_out.types.kindOf(eqTy) == TypeKind::Struct && m_out.types.structInfo(eqTy).isFlat
-                         && m_out.types.structInfo(eqTy).isZeroPad);
+                    const bool isFlatStruct = m_out.types.supportsStructEq(eqTy);
                     if (!m_out.types.isNumeric(eqTy) && !m_out.types.isBitUInt(eqTy) && !m_out.types.isEndianInt(eqTy)
                         && !m_out.types.isSimdVec(eqTy) && eqTy != kBoolType && eqTy != kStrType && !isUnitEnum
-                        && !isCPtr && !isCFn && !isId && !isStringLike && !isFlatZeroPadStruct) {
+                        && !isCPtr && !isCFn && !isId && !isStringLike && !isFlatStruct) {
                         const std::string hint = (m_out.types.kindOf(eqTy) == TypeKind::Enum)
                             ? "use `match` to inspect payload enum variants"
                             : ((m_out.types.kindOf(eqTy) == TypeKind::Struct)
-                                   ? "annotate the struct with `@flat @zero_pad` to derive `==` and `!=`"
+                                   ? "annotate the struct with `@flat` to derive `==` and `!=`"
                                    : "");
                         m_diags.error("E_SEMA_BINARY_OP", m_ast.spans[id],
                                       "cannot compare values of type '" + m_out.types.format(checkTy, m_strings) + "'",
@@ -23423,12 +23545,132 @@ private:
         return kErrorType;
     }
 
+    void ensureStructDefaultsChecked(TypeId tid)
+    {
+        if (m_out.types.kindOf(tid) != TypeKind::Struct) {
+            return;
+        }
+        if (m_checkingDefaultStructs.contains(tid)) {
+            m_diags.error("E_SEMA_CYCLIC_DEFAULT", m_ast.spans[m_out.types.structInfo(tid).declNode],
+                          "cyclic struct field default value in '" + m_out.types.format(tid, m_strings) + "'");
+            return;
+        }
+        {
+            const auto& si = m_out.types.structInfo(tid);
+            if (si.defaultsChecked || si.isExternC || si.declNode == kInvalidNode) {
+                return;
+            }
+            bool anyDefault = false;
+            for (const auto& f : si.fields) {
+                if (f.defaultExpr != kInvalidNode) {
+                    anyDefault = true;
+                    break;
+                }
+            }
+            if (!anyDefault) {
+                m_out.types.structInfo(tid).defaultsChecked = true;
+                return;
+            }
+        }
+        m_checkingDefaultStructs.insert(tid);
+        m_out.types.structInfo(tid).defaultsChecked = true;
+
+        const uint32_t savedMod = m_curMod;
+        auto savedScopes = std::move(m_scopes);
+        auto savedLoops = std::move(m_loops);
+        const auto savedCaps = m_activeCaps;
+        const TypeId savedRet = m_curReturnType;
+        const uint32_t savedFnIdx = m_curFnIdx;
+        auto savedLambdaStack = std::move(m_lambdaStack);
+        const bool savedInContract = m_inContract;
+        const uint32_t savedDeferDepth = m_deferDepth;
+        auto savedIndForStack = std::move(m_indForControlFlowStack);
+        auto savedAllocScopeDepths = std::move(m_allocScopeDepths);
+        auto savedLiveLinearTempScopes = std::move(m_liveLinearTempScopes);
+        const TypeId savedErr = m_curErrorType;
+        const auto savedFails = m_curFailTypes;
+        const TypeId savedSelf = m_selfType;
+        const bool savedInKernel = m_inKernel;
+        const bool savedRec = m_recordingDefaultCaps;
+        auto savedRecCaps = std::move(m_recordedDefaultCaps);
+
+        m_scopes.clear();
+        m_loops.clear();
+        m_activeCaps.clear();
+        m_curReturnType = kErrorType;
+        m_curFnIdx = std::numeric_limits<uint32_t>::max();
+        m_lambdaStack.clear();
+        m_inContract = false;
+        m_deferDepth = 0;
+        m_indForControlFlowStack.clear();
+        m_allocScopeDepths.clear();
+        m_liveLinearTempScopes.clear();
+        m_curMod = m_out.types.structInfo(tid).moduleId;
+        m_selfType = tid;
+        m_curErrorType = kErrorType;
+        m_curFailTypes.clear();
+        m_inKernel = false;
+        m_recordingDefaultCaps = true;
+
+        const size_t fieldCount = m_out.types.structInfo(tid).fields.size();
+        const bool isUnion = m_out.types.structInfo(tid).isUnion;
+        for (size_t i = 0; i < fieldCount; ++i) {
+            const NodeId defExpr = m_out.types.structInfo(tid).fields[i].defaultExpr;
+            const TypeId fty = m_out.types.structInfo(tid).fields[i].type;
+            if (defExpr == kInvalidNode) {
+                continue;
+            }
+            if (isUnion) {
+                m_diags.error("E_SEMA_LAYOUT_INVALID", m_ast.spans[defExpr],
+                              "union field '" + std::string(m_strings.view(m_out.types.structInfo(tid).fields[i].name))
+                                  + "' cannot have a default value");
+                continue;
+            }
+            m_recordedDefaultCaps.clear();
+            const TypeId vt = checkExpr(defExpr, fty);
+            checkAssignable(fty, vt, m_ast.spans[defExpr], "struct field default value");
+            m_out.types.structInfo(tid).fields[i].defaultCaps = m_recordedDefaultCaps;
+        }
+
+        m_curMod = savedMod;
+        m_scopes = std::move(savedScopes);
+        m_loops = std::move(savedLoops);
+        m_activeCaps = savedCaps;
+        m_curReturnType = savedRet;
+        m_curFnIdx = savedFnIdx;
+        m_lambdaStack = std::move(savedLambdaStack);
+        m_inContract = savedInContract;
+        m_deferDepth = savedDeferDepth;
+        m_indForControlFlowStack = std::move(savedIndForStack);
+        m_allocScopeDepths = std::move(savedAllocScopeDepths);
+        m_liveLinearTempScopes = std::move(savedLiveLinearTempScopes);
+        m_curErrorType = savedErr;
+        m_curFailTypes = savedFails;
+        m_selfType = savedSelf;
+        m_inKernel = savedInKernel;
+        m_recordingDefaultCaps = savedRec;
+        m_recordedDefaultCaps = std::move(savedRecCaps);
+        m_checkingDefaultStructs.erase(tid);
+    }
+
+    void checkAllStructFieldDefaults()
+    {
+        const auto structTypes = m_out.types.allStructTypes();
+        for (TypeId tid : structTypes) {
+            ensureStructDefaultsChecked(tid);
+        }
+    }
+
     TypeId checkCapHandlerLit(NodeId id, CapId capId)
     {
         const CapInfo cap = m_out.caps[capId];
         if ((m_ast.flags[id] & kFlagZeroed) != 0) {
             m_diags.error("E_SEMA_CAP_HANDLER", m_ast.spans[id],
                           "capability handler '" + cap.nameStr + "' cannot use `..zeroed`");
+        }
+        if (m_ast.d[id] != kInvalidNode) {
+            m_diags.error("E_SEMA_CAP_HANDLER", m_ast.spans[m_ast.d[id]],
+                          "capability handler '" + cap.nameStr + "' cannot use `..base` update syntax");
         }
         const uint32_t s = m_ast.a[id];
         const uint32_t c = m_ast.b[id];
@@ -23753,11 +23995,25 @@ private:
                               + "' with a struct literal");
             return kErrorType;
         }
+        if (tk == TypeKind::Struct) {
+            ensureStructDefaultsChecked(ty);
+        }
         const std::vector<FieldInfo> fields =
             (tk == TypeKind::Struct) ? m_out.types.structInfo(ty).fields : m_out.types.tableInfo(ty).cols;
 
         const uint32_t s = m_ast.a[id];
         const uint32_t c = m_ast.b[id];
+        const NodeId baseExpr = m_ast.d[id];
+        const bool zeroed = (m_ast.flags[id] & kFlagZeroed) != 0;
+        if (baseExpr != kInvalidNode && zeroed) {
+            m_diags.error("E_SEMA_STRUCT_UPDATE", m_ast.spans[id],
+                          "cannot combine `..zeroed` and `..base` in struct literal");
+        }
+        if (baseExpr != kInvalidNode && tk == TypeKind::Struct && m_out.types.structInfo(ty).isUnion) {
+            m_diags.error("E_SEMA_STRUCT_UPDATE", m_ast.spans[id],
+                          "cannot use `..base` struct update syntax on union '" + m_out.types.format(ty, m_strings)
+                              + "'");
+        }
         std::unordered_set<SymId> provided;
         bool diverged = false;
         size_t maxFieldDepth = 0;
@@ -23799,15 +24055,43 @@ private:
             }
             setNode(fi, fieldType);
         }
+        const TypeId litTy = (tk == TypeKind::Table) ? m_out.types.internTableRow(ty) : ty;
+        if (baseExpr != kInvalidNode) {
+            const TypeId baseTy = checkExpr(baseExpr, litTy);
+            if (baseTy == kNeverType) {
+                diverged = true;
+            }
+            maxFieldDepth = std::max(maxFieldDepth, nodeClosureDepth(baseExpr));
+            checkAssignable(litTy, baseTy, m_ast.spans[baseExpr], "struct update base");
+            if (!m_out.types.isPlain(litTy)) {
+                consumeValueIfAffine(baseExpr);
+                for (const auto& f : fields) {
+                    if (provided.contains(f.name) && m_out.types.isLinear(f.type)) {
+                        m_diags.error("E_SEMA_LINEAR_CONSUME", m_ast.spans[id],
+                                      "cannot discard linear field '" + std::string(m_strings.view(f.name))
+                                          + "' in struct update `..base`");
+                    }
+                }
+            }
+        }
         m_liveLinearTempScopes.resize(linTempMark);
 
-        const bool zeroed = (m_ast.flags[id] & kFlagZeroed) != 0;
-        if (!zeroed) {
+        if (baseExpr != kInvalidNode) {
+            // `..base` supplies all omitted fields.
+        } else if (!zeroed) {
             for (const auto& f : fields) {
                 if (!provided.contains(f.name)) {
-                    m_diags.error("E_SEMA_MISSING_FIELD", m_ast.spans[id],
-                                  "missing field '" + std::string(m_strings.view(f.name)) + "' in '"
-                                      + m_out.types.format(ty, m_strings) + "' literal");
+                    if (tk == TypeKind::Struct && f.defaultExpr != kInvalidNode) {
+                        if (!f.defaultCaps.empty()) {
+                            checkNeedsSatisfied(f.defaultCaps, m_ast.spans[id],
+                                                "default value for field '" + std::string(m_strings.view(f.name))
+                                                    + "'");
+                        }
+                    } else {
+                        m_diags.error("E_SEMA_MISSING_FIELD", m_ast.spans[id],
+                                      "missing field '" + std::string(m_strings.view(f.name)) + "' in '"
+                                          + m_out.types.format(ty, m_strings) + "' literal");
+                    }
                 }
             }
         } else {
@@ -23820,7 +24104,6 @@ private:
                 }
             }
         }
-        const TypeId litTy = (tk == TypeKind::Table) ? m_out.types.internTableRow(ty) : ty;
         const TypeId resTy = diverged ? kNeverType : litTy;
         setNode(id, resTy, TargetKind::TypeName, litTy);
         setNodeClosureDepth(id, maxFieldDepth);
@@ -23831,6 +24114,10 @@ private:
                 appendNodeBorrowOrigins(id, fExpr);
                 mergeNodeScratchRegion(id, nodeScratchRegion(fExpr));
             }
+        }
+        if (baseExpr != kInvalidNode) {
+            appendNodeBorrowOrigins(id, baseExpr);
+            mergeNodeScratchRegion(id, nodeScratchRegion(baseExpr));
         }
         return resTy;
     }
@@ -30405,7 +30692,8 @@ private:
                                                   + std::string(m_strings.view(fieldSym)) + "'");
                             } else {
                                 const StructLayout sl = m_out.types.structLayoutOf(targetTy);
-                                if (!sl.valid || fieldIdx >= sl.fields.size()) {
+                                if (!sl.valid || fieldIdx >= sl.fields.size()
+                                    || !m_out.types.hasFixedAbiLayout(targetTy)) {
                                     m_diags.error("E_SEMA_OFFSET_OF", m_ast.spans[id],
                                                   "cannot compute layout for struct '"
                                                       + m_out.types.format(targetTy, m_strings) + "'");

@@ -972,6 +972,7 @@ private:
     std::vector<uint32_t> m_touchedSsa;
     std::vector<uint32_t> m_touchedMut;
     std::vector<uint32_t> m_touchedAlloc;
+    std::vector<TypeId> m_defaultWalkStructs;
     uint32_t m_nextTempLocal = 0;
 
     void resetPerFunctionState()
@@ -1172,6 +1173,32 @@ private:
             for (uint32_t i = 0; i < c; ++i) {
                 markAllLocalRefsMutated(m_ast.a[listItem(s, i)]);
             }
+            if (m_ast.d[n] != kInvalidNode) {
+                markAllLocalRefsMutated(m_ast.d[n]);
+            } else if ((m_ast.flags[n] & kFlagZeroed) == 0U && n < m_sema.nodeTypes.size()) {
+                const TypeId sty = m_sema.nodeTypes[n];
+                if (m_sema.types.kindOf(sty) == TypeKind::Struct && !std::ranges::contains(m_defaultWalkStructs, sty)) {
+                    m_defaultWalkStructs.push_back(sty);
+                    const auto& si = m_sema.types.structInfo(sty);
+                    for (const auto& f : si.fields) {
+                        if (f.defaultExpr == kInvalidNode) {
+                            continue;
+                        }
+                        bool isSet = false;
+                        for (uint32_t i = 0; i < c; ++i) {
+                            const NodeId fi = listItem(s, i);
+                            if (fi != kInvalidNode && m_ast.names[fi] == f.name) {
+                                isSet = true;
+                                break;
+                            }
+                        }
+                        if (!isSet) {
+                            markAllLocalRefsMutated(f.defaultExpr);
+                        }
+                    }
+                    m_defaultWalkStructs.pop_back();
+                }
+            }
             break;
         }
         case NodeKind::LambdaExpr:
@@ -1338,6 +1365,32 @@ private:
             const uint32_t c = m_ast.b[n];
             for (uint32_t i = 0; i < c; ++i) {
                 collectMutatedLocals(m_ast.a[listItem(s, i)]);
+            }
+            if (m_ast.d[n] != kInvalidNode) {
+                collectMutatedLocals(m_ast.d[n]);
+            } else if ((m_ast.flags[n] & kFlagZeroed) == 0U && n < m_sema.nodeTypes.size()) {
+                const TypeId sty = m_sema.nodeTypes[n];
+                if (m_sema.types.kindOf(sty) == TypeKind::Struct && !std::ranges::contains(m_defaultWalkStructs, sty)) {
+                    m_defaultWalkStructs.push_back(sty);
+                    const auto& si = m_sema.types.structInfo(sty);
+                    for (const auto& f : si.fields) {
+                        if (f.defaultExpr == kInvalidNode) {
+                            continue;
+                        }
+                        bool isSet = false;
+                        for (uint32_t i = 0; i < c; ++i) {
+                            const NodeId fi = listItem(s, i);
+                            if (fi != kInvalidNode && m_ast.names[fi] == f.name) {
+                                isSet = true;
+                                break;
+                            }
+                        }
+                        if (!isSet) {
+                            collectMutatedLocals(f.defaultExpr);
+                        }
+                    }
+                    m_defaultWalkStructs.pop_back();
+                }
             }
             break;
         }
@@ -3522,7 +3575,9 @@ private:
                 const auto& cols = m_sema.types.tableInfo(tblTy).cols;
                 const uint32_t s = m_ast.a[id];
                 const uint32_t c = m_ast.b[id];
+                const NodeId baseExpr = m_ast.d[id];
                 std::vector<RvsdgNodeId> fieldVals(cols.size(), kInvalidRvsdgNode);
+                std::vector<bool> provided(cols.size(), false);
                 for (uint32_t i = 0; i < c; ++i) {
                     const NodeId fiNode = listItem(s, i);
                     const SymId fnSym = m_ast.names[fiNode];
@@ -3530,18 +3585,45 @@ private:
                     for (size_t k = 0; k < cols.size(); ++k) {
                         if (cols[k].name == fnSym) {
                             fieldVals[k] = fv;
+                            provided[k] = true;
                             break;
                         }
                     }
                 }
-                for (size_t k = 0; k < cols.size(); ++k) {
-                    if (fieldVals[k] == kInvalidRvsdgNode) {
-                        fieldVals[k] = m_graph.addNode(region, RvsdgOp::ConstZero, cols[k].type, sp, id, {}, 0, 0, 0,
-                                                       kRvsdgFlagPure);
+                RvsdgNodeId baseVal = kInvalidRvsdgNode;
+                if (baseExpr != kInvalidNode) {
+                    baseVal = lowerMoveOrExpr(region, baseExpr);
+                    for (size_t k = 0; k < cols.size(); ++k) {
+                        if (fieldVals[k] == kInvalidRvsdgNode) {
+                            const uint8_t pfl = m_sema.types.needsDrop(cols[k].type) ? 0U : kRvsdgFlagPure;
+                            fieldVals[k] = m_graph.addNode(region, RvsdgOp::FieldProj, cols[k].type, sp, id, {baseVal},
+                                                           0, static_cast<uint32_t>(k), 0, pfl);
+                        }
+                    }
+                } else {
+                    for (size_t k = 0; k < cols.size(); ++k) {
+                        if (fieldVals[k] == kInvalidRvsdgNode) {
+                            fieldVals[k] = m_graph.addNode(region, RvsdgOp::ConstZero, cols[k].type, sp, id, {}, 0, 0,
+                                                           0, kRvsdgFlagPure);
+                        }
                     }
                 }
                 const uint8_t fl = (!m_isKernel && m_sema.types.needsDrop(ty)) ? 0U : kRvsdgFlagPure;
-                return m_graph.addNode(region, RvsdgOp::StructConstruct, ty, sp, id, fieldVals, 0, 0, 0, fl);
+                const RvsdgNodeId res =
+                    m_graph.addNode(region, RvsdgOp::StructConstruct, ty, sp, id, fieldVals, 0, 0, 0, fl);
+                if (baseVal != kInvalidRvsdgNode && !m_isKernel && m_sema.types.needsDrop(ty)) {
+                    for (size_t k = 0; k < cols.size(); ++k) {
+                        if (provided[k] && m_sema.types.needsDrop(cols[k].type)) {
+                            const RvsdgNodeId oldFv = m_graph.addNode(region, RvsdgOp::FieldProj, cols[k].type, sp, id,
+                                                                      {baseVal}, 0, static_cast<uint32_t>(k), 0, 0U);
+                            m_state = m_graph.addNode(region, RvsdgOp::DropValue, kUnitType, sp, id, {m_state, oldFv},
+                                                      0, 0U, 0U, 0U);
+                        }
+                    }
+                    m_state = m_graph.addNode(region, RvsdgOp::DropValue, kUnitType, sp, id, {m_state, baseVal}, 0, 1U,
+                                              0U, 0U);
+                }
+                return res;
             }
             if (m_sema.types.kindOf(ty) != TypeKind::Struct) {
                 return m_graph.addNode(region, RvsdgOp::OpaqueExpr, ty, sp, id, {m_state});
@@ -3549,6 +3631,8 @@ private:
             const auto& si = m_sema.types.structInfo(ty);
             const uint32_t s = m_ast.a[id];
             const uint32_t c = m_ast.b[id];
+            const NodeId baseExpr = m_ast.d[id];
+            const bool hasZeroed = (m_ast.flags[id] & kFlagZeroed) != 0;
             if (si.isUnion) {
                 uint32_t initIdx = 0U;
                 RvsdgNodeId initVal = kInvalidRvsdgNode;
@@ -3571,6 +3655,7 @@ private:
                 return m_graph.addNode(region, RvsdgOp::StructConstruct, ty, sp, id, {}, 0, 0U, 0U, fl);
             }
             std::vector<RvsdgNodeId> fieldVals(si.fields.size(), kInvalidRvsdgNode);
+            std::vector<bool> provided(si.fields.size(), false);
             for (uint32_t i = 0; i < c; ++i) {
                 const NodeId fiNode = listItem(s, i);
                 const SymId fnSym = m_ast.names[fiNode];
@@ -3578,18 +3663,49 @@ private:
                 for (size_t k = 0; k < si.fields.size(); ++k) {
                     if (si.fields[k].name == fnSym) {
                         fieldVals[k] = fv;
+                        provided[k] = true;
                         break;
                     }
                 }
             }
-            for (size_t k = 0; k < si.fields.size(); ++k) {
-                if (fieldVals[k] == kInvalidRvsdgNode) {
-                    fieldVals[k] = m_graph.addNode(region, RvsdgOp::ConstZero, si.fields[k].type, sp, id, {}, 0, 0, 0,
-                                                   kRvsdgFlagPure);
+            RvsdgNodeId baseVal = kInvalidRvsdgNode;
+            if (baseExpr != kInvalidNode) {
+                baseVal = lowerMoveOrExpr(region, baseExpr);
+                for (size_t k = 0; k < si.fields.size(); ++k) {
+                    if (fieldVals[k] == kInvalidRvsdgNode) {
+                        const uint8_t pfl = m_sema.types.needsDrop(si.fields[k].type) ? 0U : kRvsdgFlagPure;
+                        fieldVals[k] = m_graph.addNode(region, RvsdgOp::FieldProj, si.fields[k].type, sp, id, {baseVal},
+                                                       0, static_cast<uint32_t>(k), 0, pfl);
+                    }
+                }
+            } else {
+                for (size_t k = 0; k < si.fields.size(); ++k) {
+                    if (fieldVals[k] == kInvalidRvsdgNode) {
+                        if (!hasZeroed && si.fields[k].defaultExpr != kInvalidNode) {
+                            fieldVals[k] = lowerMoveOrExpr(region, si.fields[k].defaultExpr);
+                        } else {
+                            fieldVals[k] = m_graph.addNode(region, RvsdgOp::ConstZero, si.fields[k].type, sp, id, {}, 0,
+                                                           0, 0, kRvsdgFlagPure);
+                        }
+                    }
                 }
             }
             const uint8_t fl = (!m_isKernel && m_sema.types.needsDrop(ty)) ? 0U : kRvsdgFlagPure;
-            return m_graph.addNode(region, RvsdgOp::StructConstruct, ty, sp, id, fieldVals, 0, 0, 0, fl);
+            const RvsdgNodeId res =
+                m_graph.addNode(region, RvsdgOp::StructConstruct, ty, sp, id, fieldVals, 0, 0, 0, fl);
+            if (baseVal != kInvalidRvsdgNode && !m_isKernel && m_sema.types.needsDrop(ty)) {
+                for (size_t k = 0; k < si.fields.size(); ++k) {
+                    if (provided[k] && m_sema.types.needsDrop(si.fields[k].type)) {
+                        const RvsdgNodeId oldFv = m_graph.addNode(region, RvsdgOp::FieldProj, si.fields[k].type, sp, id,
+                                                                  {baseVal}, 0, static_cast<uint32_t>(k), 0, 0U);
+                        m_state = m_graph.addNode(region, RvsdgOp::DropValue, kUnitType, sp, id, {m_state, oldFv}, 0,
+                                                  0U, 0U, 0U);
+                    }
+                }
+                m_state =
+                    m_graph.addNode(region, RvsdgOp::DropValue, kUnitType, sp, id, {m_state, baseVal}, 0, 1U, 0U, 0U);
+            }
+            return res;
         }
         case NodeKind::IndexExpr: {
             RvsdgNodeId baseVal = tryLowerWorkgroupRef(region, m_ast.a[id]);

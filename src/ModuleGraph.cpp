@@ -186,6 +186,11 @@ public:
                 return false;
             }
             applyDepOverrides(*m_out.manifest);
+            if (!m_opts.noCodegen && !m_out.manifest->codegen.empty()) {
+                if (!runManifestCodegen(*m_out.manifest, m_diags)) {
+                    return false;
+                }
+            }
         }
 
         entryFile = canonicalOrSelf(entryFile);

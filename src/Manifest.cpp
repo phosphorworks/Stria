@@ -5,12 +5,23 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <charconv>
+#include <chrono>
+#include <cstring>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <system_error>
 #include <unordered_map>
 #include <unordered_set>
+
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 namespace Stria {
 
@@ -705,6 +716,7 @@ bool loadManifest(const std::filesystem::path& path, Manifest& out, DiagSink& di
         CHeader,
         CSource,
         CppHeader,
+        Codegen,
         Test,
         Other,
     };
@@ -782,6 +794,9 @@ bool loadManifest(const std::filesystem::path& path, Manifest& out, DiagSink& di
             } else if (secName == "cpp_headers") {
                 section = Section::CppHeader;
                 out.cppHeaders.emplace_back();
+            } else if (secName == "codegen") {
+                section = Section::Codegen;
+                out.codegen.emplace_back();
             } else {
                 section = Section::Other;
             }
@@ -1301,6 +1316,62 @@ bool loadManifest(const std::filesystem::path& path, Manifest& out, DiagSink& di
                     }
                 }
             }
+        } else if (section == Section::Codegen) {
+            auto& entry = out.codegen.back();
+            if (key == "tool") {
+                if (!parseTomlString(val, entry.tool) || !isSafeCodegenTool(entry.tool)) {
+                    diags.error("E_MANIFEST_PARSE", Span{},
+                                path.string() + ":" + std::to_string(errLine)
+                                    + ": invalid or unsafe tool path for 'codegen.tool'");
+                    return false;
+                }
+            } else if (key == "inputs") {
+                if (!parseTomlStringArray(val, entry.inputs) || entry.inputs.empty()) {
+                    diags.error("E_MANIFEST_PARSE", Span{},
+                                path.string() + ":" + std::to_string(errLine)
+                                    + ": expected non-empty string array for 'codegen.inputs'");
+                    return false;
+                }
+                for (const auto& inp : entry.inputs) {
+                    if (!isSafeCodegenGlob(inp)) {
+                        diags.error("E_MANIFEST_PARSE", Span{},
+                                    path.string() + ":" + std::to_string(errLine) + ": unsafe input pattern '" + inp
+                                        + "' in 'codegen.inputs'");
+                        return false;
+                    }
+                }
+            } else if (key == "outputs") {
+                if (!parseTomlStringArray(val, entry.outputs) || entry.outputs.empty()) {
+                    diags.error("E_MANIFEST_PARSE", Span{},
+                                path.string() + ":" + std::to_string(errLine)
+                                    + ": expected non-empty string array for 'codegen.outputs'");
+                    return false;
+                }
+                for (const auto& outp : entry.outputs) {
+                    if (!isSafeRelativePath(outp) || outp.find('*') != std::string::npos
+                        || outp.find('?') != std::string::npos) {
+                        diags.error("E_MANIFEST_PARSE", Span{},
+                                    path.string() + ":" + std::to_string(errLine) + ": unsafe output path '" + outp
+                                        + "' in 'codegen.outputs'");
+                        return false;
+                    }
+                }
+            } else if (key == "args") {
+                if (!parseTomlStringArray(val, entry.args)) {
+                    diags.error("E_MANIFEST_PARSE", Span{},
+                                path.string() + ":" + std::to_string(errLine)
+                                    + ": expected string array for 'codegen.args'");
+                    return false;
+                }
+                for (const auto& a : entry.args) {
+                    if (a.find('\0') != std::string::npos) {
+                        diags.error("E_MANIFEST_PARSE", Span{},
+                                    path.string() + ":" + std::to_string(errLine)
+                                        + ": NUL byte is not allowed in 'codegen.args'");
+                        return false;
+                    }
+                }
+            }
         } else if (section == Section::Test) {
             if (key == "no_tests") {
                 std::string mode;
@@ -1333,6 +1404,25 @@ bool loadManifest(const std::filesystem::path& path, Manifest& out, DiagSink& di
 
     if (!flushDepSubtable()) {
         return false;
+    }
+
+    for (size_t i = 0; i < out.codegen.size(); ++i) {
+        const auto& cg = out.codegen[i];
+        if (cg.tool.empty()) {
+            diags.error("E_MANIFEST_PARSE", Span{},
+                        path.string() + ": missing required 'tool' in [[codegen]] entry " + std::to_string(i));
+            return false;
+        }
+        if (cg.inputs.empty()) {
+            diags.error("E_MANIFEST_PARSE", Span{},
+                        path.string() + ": missing required 'inputs' in [[codegen]] entry " + std::to_string(i));
+            return false;
+        }
+        if (cg.outputs.empty()) {
+            diags.error("E_MANIFEST_PARSE", Span{},
+                        path.string() + ": missing required 'outputs' in [[codegen]] entry " + std::to_string(i));
+            return false;
+        }
     }
 
     if (!hasExplicitSrcDir) {
@@ -1747,6 +1837,9 @@ bool isSafeRelativePath(std::string_view value)
     if (value.empty() || value.front() == '-' || value.front() == '/' || value.front() == '\\') {
         return false;
     }
+    if (value.size() >= 2U && value[1] == ':') {
+        return false;
+    }
     if (hasUnsafePathChars(value) || hasTraversalSegment(value)) {
         return false;
     }
@@ -1803,6 +1896,447 @@ bool isSafeHeaderIncludePath(std::string_view value)
     }
     if (hasUnsafePathChars(value) || hasTraversalSegment(value)) {
         return false;
+    }
+    return true;
+}
+
+bool isSafeCodegenTool(std::string_view value)
+{
+    if (value.empty() || value.front() == '-' || value.front() == '/' || value.front() == '\\') {
+        return false;
+    }
+    if (value.size() >= 2U && value[1] == ':') {
+        return false;
+    }
+    if (hasUnsafePathChars(value) || hasTraversalSegment(value)) {
+        return false;
+    }
+    for (char c : value) {
+        const unsigned char uc = static_cast<unsigned char>(c);
+        if (uc <= 0x20U || c == '*' || c == '?' || c == '[' || c == ']' || c == '!' || c == '#' || c == '~' || c == '{'
+            || c == '}' || c == '(' || c == ')') {
+            return false;
+        }
+    }
+    if (value == "." || value == "..") {
+        return false;
+    }
+    return true;
+}
+
+bool isSafeCodegenGlob(std::string_view value)
+{
+    if (value.empty() || value.front() == '-' || value.front() == '/' || value.front() == '\\') {
+        return false;
+    }
+    if (value.size() >= 2U && value[1] == ':') {
+        return false;
+    }
+    if (hasUnsafePathChars(value) || hasTraversalSegment(value)) {
+        return false;
+    }
+    return true;
+}
+
+namespace {
+
+bool matchWildcardSegment(std::string_view pat, std::string_view str)
+{
+    size_t pi = 0;
+    size_t si = 0;
+    size_t starPi = std::string_view::npos;
+    size_t starSi = 0;
+    while (si < str.size()) {
+        if (pi < pat.size() && (pat[pi] == '?' || pat[pi] == str[si])) {
+            ++pi;
+            ++si;
+        } else if (pi < pat.size() && pat[pi] == '*') {
+            starPi = pi++;
+            starSi = si;
+        } else if (starPi != std::string_view::npos) {
+            pi = starPi + 1U;
+            si = ++starSi;
+        } else {
+            return false;
+        }
+    }
+    while (pi < pat.size() && pat[pi] == '*') {
+        ++pi;
+    }
+    return pi == pat.size();
+}
+
+std::vector<std::string_view> splitPathSegs(std::string_view s)
+{
+    std::vector<std::string_view> segs;
+    size_t pos = 0;
+    while (pos <= s.size()) {
+        const size_t sep = s.find('/', pos);
+        const std::string_view seg = (sep == std::string_view::npos) ? s.substr(pos) : s.substr(pos, sep - pos);
+        if (!seg.empty() && seg != ".") {
+            if (!(seg == "**" && !segs.empty() && segs.back() == "**")) {
+                segs.push_back(seg);
+            }
+        }
+        if (sep == std::string_view::npos) {
+            break;
+        }
+        pos = sep + 1U;
+    }
+    return segs;
+}
+
+bool matchGlobPathSegs(const std::vector<std::string_view>& patSegs, const std::vector<std::string_view>& pathSegs)
+{
+    size_t pi = 0;
+    size_t si = 0;
+    size_t starPi = std::string_view::npos;
+    size_t starSi = 0;
+    while (si < pathSegs.size()) {
+        if (pi < patSegs.size() && patSegs[pi] == "**") {
+            starPi = pi++;
+            starSi = si;
+        } else if (pi < patSegs.size() && matchWildcardSegment(patSegs[pi], pathSegs[si])) {
+            ++pi;
+            ++si;
+        } else if (starPi != std::string_view::npos) {
+            pi = starPi + 1U;
+            si = ++starSi;
+        } else {
+            return false;
+        }
+    }
+    while (pi < patSegs.size() && patSegs[pi] == "**") {
+        ++pi;
+    }
+    return pi == patSegs.size();
+}
+
+bool matchFileGlob(std::string_view pattern, std::string_view relPath)
+{
+    return matchGlobPathSegs(splitPathSegs(pattern), splitPathSegs(relPath));
+}
+
+bool getFileMtimeNs(const std::filesystem::path& p, int64_t& outNs)
+{
+#ifndef _WIN32
+    struct stat st{};
+    if (::stat(p.c_str(), &st) != 0) {
+        return false;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        return false;
+    }
+#if defined(__APPLE__)
+    outNs = static_cast<int64_t>(st.st_mtimespec.tv_sec) * 1000000000LL + static_cast<int64_t>(st.st_mtimespec.tv_nsec);
+#else
+    outNs = static_cast<int64_t>(st.st_mtim.tv_sec) * 1000000000LL + static_cast<int64_t>(st.st_mtim.tv_nsec);
+#endif
+    return true;
+#else
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(p, ec)) {
+        return false;
+    }
+    const auto ft = std::filesystem::last_write_time(p, ec);
+    if (ec) {
+        return false;
+    }
+    outNs = std::chrono::duration_cast<std::chrono::nanoseconds>(ft.time_since_epoch()).count();
+    return true;
+#endif
+}
+
+#ifndef _WIN32
+bool createCloexecPipe(int fds[2])
+{
+#if defined(__linux__) || defined(__FreeBSD__)
+    return ::pipe2(fds, O_CLOEXEC) == 0;
+#else
+    if (::pipe(fds) != 0) {
+        return false;
+    }
+    if (::fcntl(fds[0], F_SETFD, FD_CLOEXEC) != 0 || ::fcntl(fds[1], F_SETFD, FD_CLOEXEC) != 0) {
+        ::close(fds[0]);
+        ::close(fds[1]);
+        return false;
+    }
+    return true;
+#endif
+}
+#endif
+
+struct CodegenSpawnResult
+{
+    bool spawned = false;
+    bool toolNotFound = false;
+    int exitCode = -1;
+    int termSignal = 0;
+    std::string output;
+};
+
+CodegenSpawnResult spawnCodegenProcess(const std::string& toolExec, const std::vector<std::string>& args,
+                                       const std::filesystem::path& workDir)
+{
+    CodegenSpawnResult res;
+#ifndef _WIN32
+    int pipeFds[2] = {-1, -1};
+    int errFds[2] = {-1, -1};
+    if (!createCloexecPipe(pipeFds)) {
+        res.output = "failed to create output pipe";
+        return res;
+    }
+    if (!createCloexecPipe(errFds)) {
+        ::close(pipeFds[0]);
+        ::close(pipeFds[1]);
+        res.output = "failed to create exec error pipe";
+        return res;
+    }
+
+    // Build argv before fork() so the child calls only async-signal-safe functions.
+    std::vector<char*> argv;
+    argv.reserve(args.size() + 2U);
+    argv.push_back(const_cast<char*>(toolExec.c_str()));
+    for (const auto& a : args) {
+        argv.push_back(const_cast<char*>(a.c_str()));
+    }
+    argv.push_back(nullptr);
+    const std::string workDirStr = workDir.string();
+
+    const pid_t pid = ::fork();
+    if (pid < 0) {
+        ::close(pipeFds[0]);
+        ::close(pipeFds[1]);
+        ::close(errFds[0]);
+        ::close(errFds[1]);
+        res.output = "fork failed";
+        return res;
+    }
+    if (pid == 0) {
+        ::close(pipeFds[0]);
+        ::close(errFds[0]);
+        (void)::dup2(pipeFds[1], STDOUT_FILENO);
+        (void)::dup2(pipeFds[1], STDERR_FILENO);
+        ::close(pipeFds[1]);
+        if (!workDirStr.empty() && ::chdir(workDirStr.c_str()) != 0) {
+            const int err = errno;
+            (void)::write(errFds[1], &err, sizeof(err));
+            ::_exit(126);
+        }
+        ::execvp(toolExec.c_str(), argv.data());
+        const int err = errno;
+        (void)::write(errFds[1], &err, sizeof(err));
+        ::_exit(err == ENOENT ? 127 : 126);
+    }
+    ::close(pipeFds[1]);
+    ::close(errFds[1]);
+    std::string captured;
+    char buf[4096];
+    for (;;) {
+        const ssize_t n = ::read(pipeFds[0], buf, sizeof(buf));
+        if (n > 0) {
+            if (captured.size() < 65536U) {
+                captured.append(buf, std::min<size_t>(static_cast<size_t>(n), 65536U - captured.size()));
+            }
+        } else if (n == 0) {
+            break;
+        } else if (errno != EINTR) {
+            break;
+        }
+    }
+    ::close(pipeFds[0]);
+    int execErr = 0;
+    ssize_t errRead = 0;
+    do {
+        errRead = ::read(errFds[0], &execErr, sizeof(execErr));
+    } while (errRead < 0 && errno == EINTR);
+    ::close(errFds[0]);
+    int status = 0;
+    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) { }
+    if (errRead == static_cast<ssize_t>(sizeof(execErr)) && execErr != 0) {
+        res.spawned = false;
+        res.toolNotFound = (execErr == ENOENT);
+        res.output = std::strerror(execErr);
+        return res;
+    }
+    res.spawned = true;
+    res.output = std::move(captured);
+    if (WIFEXITED(status)) {
+        res.exitCode = WEXITSTATUS(status);
+    } else if (WIFSIGNALED(status)) {
+        res.termSignal = WTERMSIG(status);
+        res.exitCode = 128 + res.termSignal;
+    }
+    return res;
+#else
+    (void)toolExec;
+    (void)args;
+    (void)workDir;
+    res.output = "codegen hooks are not implemented on this host";
+    return res;
+#endif
+}
+
+} // namespace
+
+bool runManifestCodegen(const Manifest& manifest, DiagSink& diags)
+{
+    if (manifest.codegen.empty()) {
+        return true;
+    }
+
+    int64_t manifestMtimeNs = 0;
+    (void)getFileMtimeNs(manifest.manifestPath, manifestMtimeNs);
+
+    for (const auto& entry : manifest.codegen) {
+        int64_t maxInputNs = manifestMtimeNs;
+
+        // Include the mtime of a project-relative tool and enforce root containment.
+        std::string toolExec = entry.tool;
+        if (entry.tool.find('/') != std::string::npos) {
+            const auto toolPath = manifest.rootDir / entry.tool;
+            if (!pathIsStrictlyInside(toolPath, manifest.rootDir)) {
+                diags.error("E_CODEGEN_TOOL", Span{}, "codegen tool '" + entry.tool + "' escapes project root");
+                return false;
+            }
+            int64_t toolNs = 0;
+            if (!getFileMtimeNs(toolPath, toolNs)) {
+                diags.error("E_CODEGEN_TOOL", Span{},
+                            "codegen tool '" + entry.tool + "' not found at '" + toolPath.string() + "'");
+                return false;
+            }
+            maxInputNs = std::max(maxInputNs, toolNs);
+            std::error_code absEc;
+            const auto absTool = std::filesystem::absolute(toolPath, absEc);
+            toolExec = absEc ? toolPath.string() : absTool.string();
+        }
+
+        // Expand input paths and globs relative to manifest.rootDir.
+        for (const auto& pat : entry.inputs) {
+            const bool isGlob = (pat.find('*') != std::string::npos || pat.find('?') != std::string::npos);
+            if (!isGlob) {
+                const auto inpPath = manifest.rootDir / pat;
+                if (!pathIsStrictlyInside(inpPath, manifest.rootDir)) {
+                    diags.error("E_CODEGEN_INPUT", Span{}, "codegen input '" + pat + "' escapes project root");
+                    return false;
+                }
+                int64_t inNs = 0;
+                if (!getFileMtimeNs(inpPath, inNs)) {
+                    diags.error("E_CODEGEN_INPUT", Span{},
+                                "codegen input '" + pat + "' not found for tool '" + entry.tool + "'");
+                    return false;
+                }
+                maxInputNs = std::max(maxInputNs, inNs);
+            } else {
+                const bool patAllowsBuild = (pat.starts_with("build/") || pat.starts_with("build-"));
+                std::error_code ec;
+                std::vector<std::filesystem::path> matched;
+                for (auto it = std::filesystem::recursive_directory_iterator(
+                         manifest.rootDir, std::filesystem::directory_options::skip_permission_denied, ec);
+                     !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+                    const auto name = it->path().filename().string();
+                    if (it->is_symlink(ec)) {
+                        it.disable_recursion_pending();
+                        continue;
+                    }
+                    if (it->is_directory(ec)) {
+                        const bool skipBuild = !patAllowsBuild && (name == "build" || name.starts_with("build-"));
+                        if (it.depth() >= 63 || name == ".git" || name == ".stria-cache" || skipBuild) {
+                            it.disable_recursion_pending();
+                        }
+                        continue;
+                    }
+                    if (!it->is_regular_file(ec)) {
+                        continue;
+                    }
+                    const auto rel = std::filesystem::relative(it->path(), manifest.rootDir, ec).generic_string();
+                    if (!ec && matchFileGlob(pat, rel) && pathIsStrictlyInside(it->path(), manifest.rootDir)) {
+                        matched.push_back(it->path());
+                    }
+                }
+                std::sort(matched.begin(), matched.end());
+                for (const auto& mp : matched) {
+                    int64_t inNs = 0;
+                    if (getFileMtimeNs(mp, inNs)) {
+                        maxInputNs = std::max(maxInputNs, inNs);
+                    }
+                }
+            }
+        }
+
+        // Enforce root containment on every declared output before stating or creating directories.
+        for (const auto& outRel : entry.outputs) {
+            const auto outPath = manifest.rootDir / outRel;
+            if (!pathIsStrictlyInside(outPath, manifest.rootDir)) {
+                diags.error("E_CODEGEN_OUTPUT", Span{}, "codegen output '" + outRel + "' escapes project root");
+                return false;
+            }
+        }
+
+        // Skip codegen if every output exists and is at least as new as every input.
+        bool allOutputsExist = true;
+        int64_t minOutputNs = std::numeric_limits<int64_t>::max();
+        for (const auto& outRel : entry.outputs) {
+            const auto outPath = manifest.rootDir / outRel;
+            int64_t outNs = 0;
+            if (!getFileMtimeNs(outPath, outNs)) {
+                allOutputsExist = false;
+                break;
+            }
+            minOutputNs = std::min(minOutputNs, outNs);
+        }
+        if (allOutputsExist && minOutputNs >= maxInputNs) {
+            continue;
+        }
+
+        // Create missing parent directories for declared outputs.
+        for (const auto& outRel : entry.outputs) {
+            const auto outPath = manifest.rootDir / outRel;
+            const auto parent = outPath.parent_path();
+            if (!parent.empty()) {
+                std::error_code mkEc;
+                std::filesystem::create_directories(parent, mkEc);
+            }
+        }
+
+        const CodegenSpawnResult spawnRes = spawnCodegenProcess(toolExec, entry.args, manifest.rootDir);
+        if (!spawnRes.spawned) {
+            if (spawnRes.toolNotFound) {
+                diags.error("E_CODEGEN_TOOL", Span{}, "codegen tool '" + entry.tool + "' not found in PATH");
+            } else {
+                diags.error("E_CODEGEN_FAILED", Span{},
+                            "failed to spawn codegen tool '" + entry.tool + "': " + spawnRes.output);
+            }
+            return false;
+        }
+        if (spawnRes.termSignal != 0) {
+            std::string msg =
+                "codegen tool '" + entry.tool + "' terminated by signal " + std::to_string(spawnRes.termSignal);
+            if (!spawnRes.output.empty()) {
+                msg += ":\n" + spawnRes.output;
+            }
+            diags.error("E_CODEGEN_FAILED", Span{}, msg);
+            return false;
+        }
+        if (spawnRes.exitCode != 0) {
+            std::string msg = "codegen tool '" + entry.tool + "' exited with code " + std::to_string(spawnRes.exitCode);
+            if (!spawnRes.output.empty()) {
+                msg += ":\n" + spawnRes.output;
+            }
+            diags.error("E_CODEGEN_FAILED", Span{}, msg);
+            return false;
+        }
+
+        // Verify that the codegen tool created every declared output.
+        for (const auto& outRel : entry.outputs) {
+            const auto outPath = manifest.rootDir / outRel;
+            int64_t outNs = 0;
+            if (!getFileMtimeNs(outPath, outNs)) {
+                diags.error("E_CODEGEN_OUTPUT", Span{},
+                            "codegen tool '" + entry.tool + "' did not produce declared output '" + outRel + "'");
+                return false;
+            }
+        }
     }
     return true;
 }

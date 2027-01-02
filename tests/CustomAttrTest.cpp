@@ -871,8 +871,6 @@ TEST(CustomAttrTest, NegativeDiagnosticsParity)
          "module neg\n@attr(a = 1) struct S { x: i32 }\nfn main() -> i32 { 0 }\n"},
         {"generic_attr_struct", "E_SEMA_ATTR_INVALID",
          "module neg\n@attr struct G[T] { x: i32 }\nfn main() -> i32 { 0 }\n"},
-        {"default_on_non_attr_struct", "E_SEMA_ATTR_INVALID",
-         "module neg\nstruct Normal { x: i32 = 1 }\nfn main() -> i32 { 0 }\n"},
         {"reserved_attr_name", "E_SEMA_ATTR_RESERVED",
          "module neg\n@attr struct flat { x: i32 }\nfn main() -> i32 { 0 }\n"},
         {"flat_on_wrong_target", "E_SEMA_UNKNOWN_ATTR", "module neg\n@flat fn f() {}\nfn main() -> i32 { 0 }\n"},

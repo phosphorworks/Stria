@@ -840,32 +840,37 @@ void printUsage()
 {
     std::cout
         << "Usage:\n"
-        << "  stria check [--incremental] [--cache-stats] [--no-cache] [--offline] [--override <name>=<path>] "
+        << "  stria check [--incremental] [--cache-stats] [--no-cache] [--offline] [--no-codegen] [--override "
+           "<name>=<path>] "
            "[--cache-dir <dir>] [-j <N> | --jobs <N>] [--json] <file.stria | dir | stria.toml>...\n"
         << "  stria emit-c <file.stria | dir | stria.toml> [-o <out.c>] [--lib] [--emit-header <out.h>] "
-           "[--emit-cpp-header <out.hpp>] [--depfile <out.d>] [--symbols] [--offline] [--override <name>=<path>] "
+           "[--emit-cpp-header <out.hpp>] [--depfile <out.d>] [--symbols] [--offline] [--no-codegen] [--override "
+           "<name>=<path>] "
            "[-j <N> | --jobs <N>]\n"
         << "  stria emit-spirv <file.stria | dir | stria.toml> [-o <out_file_or_dir>] [--shader <name>] "
-           "[--target <target>] [--offline] [--override <name>=<path>] [-j <N> | --jobs <N>]\n"
+           "[--target <target>] [--offline] [--no-codegen] [--override <name>=<path>] [-j <N> | --jobs <N>]\n"
         << "  stria build <file.stria | dir | stria.toml> [-o <output>] [--target <target>] "
            "[--emit-obj | --emit-staticlib | --emit-sharedlib] "
            "[--emit <exe|staticlib|cdylib>] [--emit-header <out.h>] [--emit-cpp-header <out.hpp>] [--depfile <out.d>] "
            "[--cc <compiler>] [--cache-dir <dir>] [--incremental] [--cache-stats] [--no-cache] [--keep-c] [--symbols] "
            "[-g | --debug-info] "
-           "[--offline] [--override <name>=<path>] [-j <N> | --jobs <N>]\n"
+           "[--offline] [--no-codegen] [--override <name>=<path>] [-j <N> | --jobs <N>]\n"
         << "  stria build-native <file.stria | dir | stria.toml> -o <output> [--target <target>] "
            "[--emit-obj | --emit-staticlib | --emit-sharedlib] "
            "[--symbols] [-g | --debug-info] [--link <lib>] [--rpath <dir>] [--dynamic-linker <path>] "
            "[--depfile <out.d>] "
-           "[--cache-dir <dir>] [--incremental] [--cache-stats] [--no-cache] [--offline] [--override <name>=<path>] "
+           "[--cache-dir <dir>] [--incremental] [--cache-stats] [--no-cache] [--offline] [--no-codegen] [--override "
+           "<name>=<path>] "
            "[-j <N> | --jobs <N>]\n"
         << "  stria run <file.stria | dir | stria.toml> [--cc <compiler>] [--cache-dir <dir>] [--no-cache] "
-           "[--symbols] [-g | --debug-info] [--offline] [--override <name>=<path>] [-j <N> | --jobs <N>] "
+           "[--symbols] [-g | --debug-info] [--offline] [--no-codegen] [--override <name>=<path>] [-j <N> | --jobs "
+           "<N>] "
            "[-- <args>...]\n"
         << "  stria test <file.stria | dir | stria.toml> [--filter <substr|/regex/> | --filter-regex <regex>] [--list] "
            "[--failed] [--slowest <N>] "
            "[--seed <u64>] [--seeds <N>] [--fuzz <N>] [--replay <last|seed|path>] [--cache-dir <dir>] "
-           "[--no-tests=error|ok|warn] [--cc <compiler>] [--symbols] [--offline] [--override <name>=<path>] "
+           "[--no-tests=error|ok|warn] [--cc <compiler>] [--symbols] [--offline] [--no-codegen] [--override "
+           "<name>=<path>] "
            "[-j <N> | --jobs <N>] [--json]\n"
         << "  stria lock [project_dir] [--offline]\n"
         << "  stria new <dir> [--lib] [--name <pkg>]\n"
@@ -1955,6 +1960,8 @@ int main(int argc, char** argv)
                 noCache = true;
             } else if (arg == "--offline") {
                 loadOpts.offline = true;
+            } else if (arg == "--no-codegen") {
+                loadOpts.noCodegen = true;
             } else if (arg == "--override") {
                 if (i + 1 >= argc) {
                     diags.error("E_CLI_MISSING_VALUE", Stria::Span{}, "missing value for '--override'");
@@ -2207,6 +2214,8 @@ int main(int argc, char** argv)
                 symbols = true;
             } else if (arg == "--offline") {
                 loadOpts.offline = true;
+            } else if (arg == "--no-codegen") {
+                loadOpts.noCodegen = true;
             } else if (arg == "--override") {
                 if (i + 1 >= argc) {
                     std::cerr << "stria emit-c: missing value for '--override'\n";
@@ -2415,6 +2424,8 @@ int main(int argc, char** argv)
                 shaderFilter = std::string(arg.substr(9));
             } else if (arg == "--offline") {
                 loadOpts.offline = true;
+            } else if (arg == "--no-codegen") {
+                loadOpts.noCodegen = true;
             } else if (arg == "--override") {
                 if (i + 1 >= argc) {
                     std::cerr << "stria emit-spirv: missing value for '--override'\n";
@@ -2780,6 +2791,8 @@ int main(int argc, char** argv)
                 cacheStats = true;
             } else if (arg == "--offline") {
                 loadOpts.offline = true;
+            } else if (arg == "--no-codegen") {
+                loadOpts.noCodegen = true;
             } else if (arg == "--override") {
                 if (i + 1 >= argc) {
                     std::cerr << "stria build-native: missing value for '--override'\n";
@@ -3020,6 +3033,8 @@ int main(int argc, char** argv)
                 debugInfo = true;
             } else if (arg == "--offline") {
                 loadOpts.offline = true;
+            } else if (arg == "--no-codegen") {
+                loadOpts.noCodegen = true;
             } else if (arg == "--override") {
                 if (i + 1 >= argc) {
                     std::cerr << "stria " << cmd << ": missing value for '--override'\n";
@@ -3566,6 +3581,8 @@ int main(int argc, char** argv)
                 symbols = true;
             } else if (arg == "--offline") {
                 loadOpts.offline = true;
+            } else if (arg == "--no-codegen") {
+                loadOpts.noCodegen = true;
             } else if (arg == "--override") {
                 if (i + 1 >= argc) {
                     diags.error("E_CLI_MISSING_VALUE", Stria::Span{}, "missing value for '--override'");

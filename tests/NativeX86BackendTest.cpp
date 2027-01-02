@@ -1488,11 +1488,12 @@ fn main() -> i32 needs Alloc {
     EXPECT_FALSE(cRun.stdoutText.empty());
     EXPECT_EQ(natRun.stdoutText, cRun.stdoutText);
 
-    // Also verify structural aggregate > 64B non-place needs_drop == in native ELF64 (rt.memcpy path).
+    // Also verify structural aggregate > 64B non-place equality in native ELF64 (rt.memcpy path).
     constexpr std::string_view kLargeAggSrc = R"(module ast_large_agg_eq
 import std/io as io
 
-struct LargeOwned {
+@flat
+struct LargeFlat {
     a: u64,
     b: u64,
     c: u64,
@@ -1501,23 +1502,23 @@ struct LargeOwned {
     f: u64,
     g: u64,
     h: u64,
-    text: String,
+    tag: u64,
 }
 
-fn eq_large_nonplace_at(i: usize, j: usize, arr: view [LargeOwned], s: LargeOwned) -> u64 {
-    let eq = ({ move s }) == arr[i]
+fn eq_large_nonplace_at(i: usize, j: usize, arr: view [LargeFlat], s: LargeFlat) -> u64 {
+    let eq = ({ s }) == arr[i]
     (if eq { 1000u64 } else { 0u64 }) +% u64.from(j)
 }
 
-fn main() -> i32 needs Alloc {
-    var larges: [LargeOwned; 3] = [
-        LargeOwned.{ a: 1u64, b: 2u64, c: 3u64, d: 4u64, e: 5u64, f: 6u64, g: 7u64, h: 8u64, text: String.from_str("L0") },
-        LargeOwned.{ a: 10u64, b: 20u64, c: 30u64, d: 40u64, e: 50u64, f: 60u64, g: 70u64, h: 80u64, text: String.from_str("L1") },
-        LargeOwned.{ a: 11u64, b: 22u64, c: 33u64, d: 44u64, e: 55u64, f: 66u64, g: 77u64, h: 88u64, text: String.from_str("L2") },
+fn main() -> i32 {
+    var larges: [LargeFlat; 3] = [
+        LargeFlat.{ a: 1u64, b: 2u64, c: 3u64, d: 4u64, e: 5u64, f: 6u64, g: 7u64, h: 8u64, tag: 100u64 },
+        LargeFlat.{ a: 10u64, b: 20u64, c: 30u64, d: 40u64, e: 50u64, f: 60u64, g: 70u64, h: 80u64, tag: 200u64 },
+        LargeFlat.{ a: 11u64, b: 22u64, c: 33u64, d: 44u64, e: 55u64, f: 66u64, g: 77u64, h: 88u64, tag: 300u64 },
     ]
     for k in 0usize..3usize {
-        let probe = LargeOwned.{ a: 10u64, b: 20u64, c: 30u64, d: 40u64, e: 50u64, f: 60u64, g: 70u64, h: 80u64, text: String.from_str("L1") }
-        io.println(eq_large_nonplace_at(k, k +% 4usize, Slice.as_view(larges), move probe))
+        let probe = LargeFlat.{ a: 10u64, b: 20u64, c: 30u64, d: 40u64, e: 50u64, f: 60u64, g: 70u64, h: 80u64, tag: 200u64 }
+        io.println(eq_large_nonplace_at(k, k +% 4usize, Slice.as_view(larges), probe))
     }
     0
 }
