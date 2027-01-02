@@ -3773,20 +3773,74 @@ private:
             const char* fmaxFn = isF32 ? "stria_fmaxf" : "stria_fmax";
             const char* fabsFn = isF32 ? "fabsf" : "fabs";
             const char* fmaFn = isF32 ? "stria_fmaf" : "stria_fma";
-            m_out << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_add(" << vt << " a, " << vt << " b) { "
-                  << vt << " r; for (size_t i = 0; i < " << n << "u; ++i) r.v[i] = a.v[i] + b.v[i]; return r; }\n"
-                  << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_sub(" << vt << " a, " << vt << " b) { "
-                  << vt << " r; for (size_t i = 0; i < " << n << "u; ++i) r.v[i] = a.v[i] - b.v[i]; return r; }\n"
-                  << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_mul(" << vt << " a, " << vt << " b) { "
-                  << vt << " r; for (size_t i = 0; i < " << n << "u; ++i) r.v[i] = a.v[i] * b.v[i]; return r; }\n"
-                  << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_div(" << vt << " a, " << vt << " b) { "
-                  << vt << " r; for (size_t i = 0; i < " << n << "u; ++i) r.v[i] = a.v[i] / b.v[i]; return r; }\n"
-                  << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_scale(" << vt << " a, " << et
-                  << " s) { " << vt << " r; for (size_t i = 0; i < " << n
-                  << "u; ++i) r.v[i] = a.v[i] * s; return r; }\n"
-                  << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_neg(" << vt << " a) { " << vt
-                  << " r; for (size_t i = 0; i < " << n << "u; ++i) r.v[i] = -a.v[i]; return r; }\n"
-                  << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_min(" << vt << " a, " << vt << " b) { "
+            const uint32_t fltTotalBytes = n * (isF32 ? 4U : 8U);
+            const bool fltPow2 = (n >= 2U) && (fltTotalBytes > 0U) && ((fltTotalBytes & (fltTotalBytes - 1U)) == 0U);
+            auto emitFltBinop = [&](const char* opName, const char* opSym) {
+                if (fltPow2) {
+                    m_out << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << opName << "(" << vt << " a, "
+                          << vt << " b) {\n"
+                          << "    " << vt << " r;\n"
+                          << "#if defined(__GNUC__) || defined(__clang__)\n"
+                          << "    __extension__ typedef " << et << " stria_gvf __attribute__((vector_size("
+                          << fltTotalBytes << ")));\n"
+                          << "    stria_gvf va, vb, vr;\n"
+                          << "    memcpy(&va, a.v, sizeof(va));\n"
+                          << "    memcpy(&vb, b.v, sizeof(vb));\n"
+                          << "    vr = va " << opSym << " vb;\n"
+                          << "    memcpy(r.v, &vr, sizeof(vr));\n"
+                          << "#else\n"
+                          << "    for (size_t i = 0; i < " << n << "u; ++i) r.v[i] = a.v[i] " << opSym << " b.v[i];\n"
+                          << "#endif\n"
+                          << "    return r;\n"
+                          << "}\n";
+                } else {
+                    m_out << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << opName << "(" << vt << " a, "
+                          << vt << " b) { " << vt << " r; for (size_t i = 0; i < " << n << "u; ++i) r.v[i] = a.v[i] "
+                          << opSym << " b.v[i]; return r; }\n";
+                }
+            };
+            emitFltBinop("_add", "+");
+            emitFltBinop("_sub", "-");
+            emitFltBinop("_mul", "*");
+            emitFltBinop("_div", "/");
+            if (fltPow2) {
+                m_out << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_scale(" << vt << " a, " << et
+                      << " s) {\n"
+                      << "    " << vt << " r;\n"
+                      << "#if defined(__GNUC__) || defined(__clang__)\n"
+                      << "    __extension__ typedef " << et << " stria_gvf __attribute__((vector_size(" << fltTotalBytes
+                      << ")));\n"
+                      << "    stria_gvf va, vr;\n"
+                      << "    memcpy(&va, a.v, sizeof(va));\n"
+                      << "    vr = va * s;\n"
+                      << "    memcpy(r.v, &vr, sizeof(vr));\n"
+                      << "#else\n"
+                      << "    for (size_t i = 0; i < " << n << "u; ++i) r.v[i] = a.v[i] * s;\n"
+                      << "#endif\n"
+                      << "    return r;\n"
+                      << "}\n"
+                      << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_neg(" << vt << " a) {\n"
+                      << "    " << vt << " r;\n"
+                      << "#if defined(__GNUC__) || defined(__clang__)\n"
+                      << "    __extension__ typedef " << et << " stria_gvf __attribute__((vector_size(" << fltTotalBytes
+                      << ")));\n"
+                      << "    stria_gvf va, vr;\n"
+                      << "    memcpy(&va, a.v, sizeof(va));\n"
+                      << "    vr = -va;\n"
+                      << "    memcpy(r.v, &vr, sizeof(vr));\n"
+                      << "#else\n"
+                      << "    for (size_t i = 0; i < " << n << "u; ++i) r.v[i] = -a.v[i];\n"
+                      << "#endif\n"
+                      << "    return r;\n"
+                      << "}\n";
+            } else {
+                m_out << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_scale(" << vt << " a, " << et
+                      << " s) { " << vt << " r; for (size_t i = 0; i < " << n
+                      << "u; ++i) r.v[i] = a.v[i] * s; return r; }\n"
+                      << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_neg(" << vt << " a) { " << vt
+                      << " r; for (size_t i = 0; i < " << n << "u; ++i) r.v[i] = -a.v[i]; return r; }\n";
+            }
+            m_out << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_min(" << vt << " a, " << vt << " b) { "
                   << vt << " r; for (size_t i = 0; i < " << n << "u; ++i) r.v[i] = " << fminFn
                   << "(a.v[i], b.v[i]); return r; }\n"
                   << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_max(" << vt << " a, " << vt << " b) { "
@@ -4012,36 +4066,131 @@ private:
                       << "    return r;\n"
                       << "}\n";
             };
-            m_out << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_wadd(" << vt << " a, " << vt
-                  << " b) { " << vt << " r; for (size_t i = 0; i < " << n << "u; ++i) r.v[i] = stria_wadd_" << tag
-                  << "(a.v[i], b.v[i]); return r; }\n"
-                  << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_wsub(" << vt << " a, " << vt
-                  << " b) { " << vt << " r; for (size_t i = 0; i < " << n << "u; ++i) r.v[i] = stria_wsub_" << tag
-                  << "(a.v[i], b.v[i]); return r; }\n"
-                  << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_wmul(" << vt << " a, " << vt
-                  << " b) { " << vt << " r; for (size_t i = 0; i < " << n << "u; ++i) r.v[i] = stria_wmul_" << tag
-                  << "(a.v[i], b.v[i]); return r; }\n";
+            const bool useVecBinop = isPow2Bytes && (n >= 2U);
+            auto emitIntWrapBinop = [&](const char* opName, const char* opSym, const char* scalarFn) {
+                if (useVecBinop) {
+                    m_out << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << opName << "(" << vt << " a, "
+                          << vt << " b) {\n"
+                          << "    " << vt << " r;\n"
+                          << "#if defined(__GNUC__) || defined(__clang__)\n"
+                          << "    __extension__ typedef " << uty << " stria_gvu __attribute__((vector_size("
+                          << totalBytes << ")));\n"
+                          << "    stria_gvu va, vb, vr;\n"
+                          << "    memcpy(&va, a.v, sizeof(va));\n"
+                          << "    memcpy(&vb, b.v, sizeof(vb));\n"
+                          << "    vr = va " << opSym << " vb;\n"
+                          << "    memcpy(r.v, &vr, sizeof(vr));\n"
+                          << "#else\n"
+                          << "    for (size_t i = 0; i < " << n << "u; ++i) r.v[i] = " << scalarFn << tag
+                          << "(a.v[i], b.v[i]);\n"
+                          << "#endif\n"
+                          << "    return r;\n"
+                          << "}\n";
+                } else {
+                    m_out << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << opName << "(" << vt << " a, "
+                          << vt << " b) { " << vt << " r; for (size_t i = 0; i < " << n
+                          << "u; ++i) r.v[i] = " << scalarFn << tag << "(a.v[i], b.v[i]); return r; }\n";
+                }
+            };
+            auto emitIntBitBinop = [&](const char* opName, const char* opSym) {
+                if (useVecBinop) {
+                    m_out << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << opName << "(" << vt << " a, "
+                          << vt << " b) {\n"
+                          << "    " << vt << " r;\n"
+                          << "#if defined(__GNUC__) || defined(__clang__)\n"
+                          << "    __extension__ typedef " << uty << " stria_gvu __attribute__((vector_size("
+                          << totalBytes << ")));\n"
+                          << "    stria_gvu va, vb, vr;\n"
+                          << "    memcpy(&va, a.v, sizeof(va));\n"
+                          << "    memcpy(&vb, b.v, sizeof(vb));\n"
+                          << "    vr = va " << opSym << " vb;\n"
+                          << "    memcpy(r.v, &vr, sizeof(vr));\n"
+                          << "#else\n"
+                          << "    for (size_t i = 0; i < " << n << "u; ++i) r.v[i] = (" << et << ")((" << uty
+                          << ")a.v[i] " << opSym << " (" << uty << ")b.v[i]);\n"
+                          << "#endif\n"
+                          << "    return r;\n"
+                          << "}\n";
+                } else {
+                    m_out << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << opName << "(" << vt << " a, "
+                          << vt << " b) { " << vt << " r; for (size_t i = 0; i < " << n << "u; ++i) r.v[i] = (" << et
+                          << ")((" << uty << ")a.v[i] " << opSym << " (" << uty << ")b.v[i]); return r; }\n";
+                }
+            };
+            auto emitIntMinMax = [&](const char* opName, const char* cmpSym) {
+                if (useVecBinop) {
+                    m_out << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << opName << "(" << vt << " a, "
+                          << vt << " b) {\n"
+                          << "    " << vt << " r;\n"
+                          << "#if defined(__GNUC__) || defined(__clang__)\n";
+                    if (!isSigned) {
+                        m_out << "    __extension__ typedef " << uty << " stria_gvu __attribute__((vector_size("
+                              << totalBytes << ")));\n"
+                              << "    stria_gvu va, vb, m, vr;\n"
+                              << "    memcpy(&va, a.v, sizeof(va));\n"
+                              << "    memcpy(&vb, b.v, sizeof(vb));\n"
+                              << "    m = (stria_gvu)(va " << cmpSym << " vb);\n"
+                              << "    vr = (va & m) | (vb & ~m);\n"
+                              << "    memcpy(r.v, &vr, sizeof(vr));\n";
+                    } else {
+                        m_out << "    __extension__ typedef " << et << " stria_gvs __attribute__((vector_size("
+                              << totalBytes << ")));\n"
+                              << "    __extension__ typedef " << uty << " stria_gvu __attribute__((vector_size("
+                              << totalBytes << ")));\n"
+                              << "    stria_gvs sa, sb;\n"
+                              << "    stria_gvu ua, ub, m, ur;\n"
+                              << "    memcpy(&sa, a.v, sizeof(sa));\n"
+                              << "    memcpy(&sb, b.v, sizeof(sb));\n"
+                              << "    memcpy(&ua, &sa, sizeof(ua));\n"
+                              << "    memcpy(&ub, &sb, sizeof(ub));\n"
+                              << "    m = (stria_gvu)(sa " << cmpSym << " sb);\n"
+                              << "    ur = (ua & m) | (ub & ~m);\n"
+                              << "    memcpy(r.v, &ur, sizeof(ur));\n";
+                    }
+                    m_out << "#else\n"
+                          << "    for (size_t i = 0; i < " << n << "u; ++i) r.v[i] = (a.v[i] " << cmpSym
+                          << " b.v[i]) ? a.v[i] : b.v[i];\n"
+                          << "#endif\n"
+                          << "    return r;\n"
+                          << "}\n";
+                } else {
+                    m_out << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << opName << "(" << vt << " a, "
+                          << vt << " b) { " << vt << " r; for (size_t i = 0; i < " << n << "u; ++i) r.v[i] = (a.v[i] "
+                          << cmpSym << " b.v[i]) ? a.v[i] : b.v[i]; return r; }\n";
+                }
+            };
+            emitIntWrapBinop("_wadd", "+", "stria_wadd_");
+            emitIntWrapBinop("_wsub", "-", "stria_wsub_");
+            emitIntWrapBinop("_wmul", "*", "stria_wmul_");
             emitSatFn(/*isSub=*/false);
             emitSatFn(/*isSub=*/true);
-            m_out << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_bitand(" << vt << " a, " << vt
-                  << " b) { " << vt << " r; for (size_t i = 0; i < " << n << "u; ++i) r.v[i] = (" << et << ")((" << uty
-                  << ")a.v[i] & (" << uty << ")b.v[i]); return r; }\n"
-                  << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_bitor(" << vt << " a, " << vt
-                  << " b) { " << vt << " r; for (size_t i = 0; i < " << n << "u; ++i) r.v[i] = (" << et << ")((" << uty
-                  << ")a.v[i] | (" << uty << ")b.v[i]); return r; }\n"
-                  << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_bitxor(" << vt << " a, " << vt
-                  << " b) { " << vt << " r; for (size_t i = 0; i < " << n << "u; ++i) r.v[i] = (" << et << ")((" << uty
-                  << ")a.v[i] ^ (" << uty << ")b.v[i]); return r; }\n"
-                  << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_bitnot(" << vt << " a) { " << vt
-                  << " r; for (size_t i = 0; i < " << n << "u; ++i) r.v[i] = (" << et << ")(~(" << uty
-                  << ")a.v[i]); return r; }\n"
-                  << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_min(" << vt << " a, " << vt << " b) { "
-                  << vt << " r; for (size_t i = 0; i < " << n
-                  << "u; ++i) r.v[i] = (a.v[i] < b.v[i]) ? a.v[i] : b.v[i]; return r; }\n"
-                  << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_max(" << vt << " a, " << vt << " b) { "
-                  << vt << " r; for (size_t i = 0; i < " << n
-                  << "u; ++i) r.v[i] = (a.v[i] > b.v[i]) ? a.v[i] : b.v[i]; return r; }\n"
-                  << "STRIA_MAYBE_UNUSED static inline " << et << " " << vt << "_sum(" << vt << " a) { " << et
+            emitIntBitBinop("_bitand", "&");
+            emitIntBitBinop("_bitor", "|");
+            emitIntBitBinop("_bitxor", "^");
+            if (useVecBinop) {
+                m_out << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_bitnot(" << vt << " a) {\n"
+                      << "    " << vt << " r;\n"
+                      << "#if defined(__GNUC__) || defined(__clang__)\n"
+                      << "    __extension__ typedef " << uty << " stria_gvu __attribute__((vector_size(" << totalBytes
+                      << ")));\n"
+                      << "    stria_gvu va, vr;\n"
+                      << "    memcpy(&va, a.v, sizeof(va));\n"
+                      << "    vr = ~va;\n"
+                      << "    memcpy(r.v, &vr, sizeof(vr));\n"
+                      << "#else\n"
+                      << "    for (size_t i = 0; i < " << n << "u; ++i) r.v[i] = (" << et << ")(~(" << uty
+                      << ")a.v[i]);\n"
+                      << "#endif\n"
+                      << "    return r;\n"
+                      << "}\n";
+            } else {
+                m_out << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_bitnot(" << vt << " a) { " << vt
+                      << " r; for (size_t i = 0; i < " << n << "u; ++i) r.v[i] = (" << et << ")(~(" << uty
+                      << ")a.v[i]); return r; }\n";
+            }
+            emitIntMinMax("_min", "<");
+            emitIntMinMax("_max", ">");
+            m_out << "STRIA_MAYBE_UNUSED static inline " << et << " " << vt << "_sum(" << vt << " a) { " << et
                   << " acc = 0; for (size_t i = 0; i < " << n << "u; ++i) acc = stria_wadd_" << tag
                   << "(acc, a.v[i]); return acc; }\n";
             // Emit hardware-accelerated bitmask extraction for 128-bit and 256-bit integer SIMD vectors.
@@ -4523,71 +4672,85 @@ private:
                 const bool isRotr = (rdir == 1);
                 const char* rname = isRotr ? "_rotr" : "_rotl";
                 const char* scalarFn = isRotr ? "stria_rotr_" : "stria_rotl_";
+                const char* shL = isRotr ? "inv" : "s";
+                const char* shR = isRotr ? "s" : "inv";
                 m_out << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << rname << "(" << vt
                       << " a, uint32_t count) {\n"
                       << "    " << vt << " r;\n"
                       << "    uint32_t s = count & " << shiftMask << "u;\n";
-                if (totalBytes == 16U || totalBytes == 32U) {
-                    m_out << "    uint32_t inv = " << bits << "u - s;\n";
-                    const char* shL = isRotr ? "inv" : "s";
-                    const char* shR = isRotr ? "s" : "inv";
-                    if (totalBytes == 32U) {
-                        m_out << "#if defined(__AVX2__)\n"
-                              << "    __m256i va, vr;\n"
-                              << "    memcpy(&va, a.v, 32u);\n";
-                        if (bits == 8U) {
-                            m_out << "    __m256i ml = _mm256_set1_epi8((char)(uint8_t)(0xFFu << " << shL << "));\n"
-                                  << "    __m256i mr = _mm256_set1_epi8((char)(uint8_t)(0xFFu >> " << shR << "));\n"
-                                  << "    __m256i vl = _mm256_and_si256(_mm256_sll_epi16(va, _mm_cvtsi32_si128((int)"
-                                  << shL << ")), ml);\n"
-                                  << "    __m256i vh = _mm256_and_si256(_mm256_srl_epi16(va, _mm_cvtsi32_si128((int)"
-                                  << shR << ")), mr);\n"
-                                  << "    vr = _mm256_or_si256(vl, vh);\n";
+                if (useVecBinop) {
+                    m_out << "#if defined(__GNUC__) || defined(__clang__)\n"
+                          << "    if (s == 0u) return a;\n"
+                          << "    uint32_t inv = " << bits << "u - s;\n"
+                          << "    __extension__ typedef " << uty << " stria_gvu __attribute__((vector_size("
+                          << totalBytes << ")));\n"
+                          << "    stria_gvu va, vr;\n"
+                          << "    memcpy(&va, a.v, sizeof(va));\n"
+                          << "    vr = (va << " << shL << ") | (va >> " << shR << ");\n"
+                          << "    memcpy(r.v, &vr, sizeof(vr));\n";
+                    if (totalBytes == 16U || totalBytes == 32U) {
+                        if (totalBytes == 32U) {
+                            m_out << "#elif defined(__AVX2__)\n"
+                                  << "    uint32_t inv = " << bits << "u - s;\n"
+                                  << "    __m256i va, vr;\n"
+                                  << "    memcpy(&va, a.v, 32u);\n";
+                            if (bits == 8U) {
+                                m_out
+                                    << "    __m256i ml = _mm256_set1_epi8((char)(uint8_t)(0xFFu << " << shL << "));\n"
+                                    << "    __m256i mr = _mm256_set1_epi8((char)(uint8_t)(0xFFu >> " << shR << "));\n"
+                                    << "    __m256i vl = _mm256_and_si256(_mm256_sll_epi16(va, _mm_cvtsi32_si128((int)"
+                                    << shL << ")), ml);\n"
+                                    << "    __m256i vh = _mm256_and_si256(_mm256_srl_epi16(va, _mm_cvtsi32_si128((int)"
+                                    << shR << ")), mr);\n"
+                                    << "    vr = _mm256_or_si256(vl, vh);\n";
+                            } else {
+                                m_out << "    vr = _mm256_or_si256(" << avxSll << "(va, _mm_cvtsi32_si128((int)" << shL
+                                      << ")), " << avxSrl << "(va, _mm_cvtsi32_si128((int)" << shR << ")));\n";
+                            }
+                            m_out << "    memcpy(r.v, &vr, 32u);\n"
+                                  << "#elif defined(__SSE2__)\n";
                         } else {
-                            m_out << "    vr = _mm256_or_si256(" << avxSll << "(va, _mm_cvtsi32_si128((int)" << shL
-                                  << ")), " << avxSrl << "(va, _mm_cvtsi32_si128((int)" << shR << ")));\n";
+                            m_out << "#elif defined(__SSE2__)\n";
                         }
-                        m_out << "    memcpy(r.v, &vr, 32u);\n"
-                              << "#elif defined(__SSE2__)\n";
-                    } else {
-                        m_out << "#if defined(__SSE2__)\n";
-                    }
-                    m_out << "    __m128i sl = _mm_cvtsi32_si128((int)" << shL << ");\n"
-                          << "    __m128i sr = _mm_cvtsi32_si128((int)" << shR << ");\n";
-                    if (bits == 8U) {
-                        m_out << "    __m128i ml = _mm_set1_epi8((char)(uint8_t)(0xFFu << " << shL << "));\n"
-                              << "    __m128i mr = _mm_set1_epi8((char)(uint8_t)(0xFFu >> " << shR << "));\n";
-                    }
-                    for (uint32_t ci = 0; ci < chunks; ++ci) {
-                        const uint32_t off = ci * elemsPerChunk;
-                        m_out << "    {\n"
-                              << "        __m128i va, vr;\n"
-                              << "        memcpy(&va, a.v + " << off << "u, 16u);\n";
+                        m_out << "    uint32_t inv = " << bits << "u - s;\n"
+                              << "    __m128i sl = _mm_cvtsi32_si128((int)" << shL << ");\n"
+                              << "    __m128i sr = _mm_cvtsi32_si128((int)" << shR << ");\n";
                         if (bits == 8U) {
-                            m_out << "        vr = _mm_or_si128(_mm_and_si128(_mm_sll_epi16(va, sl), ml), "
-                                     "_mm_and_si128(_mm_srl_epi16(va, sr), mr));\n";
-                        } else {
-                            m_out << "        vr = _mm_or_si128(" << sseSll << "(va, sl), " << sseSrl << "(va, sr));\n";
+                            m_out << "    __m128i ml = _mm_set1_epi8((char)(uint8_t)(0xFFu << " << shL << "));\n"
+                                  << "    __m128i mr = _mm_set1_epi8((char)(uint8_t)(0xFFu >> " << shR << "));\n";
                         }
-                        m_out << "        memcpy(r.v + " << off << "u, &vr, 16u);\n"
-                              << "    }\n";
-                    }
-                    m_out << "#elif defined(__ARM_NEON)\n"
-                          << "    " << neonSTy << " sl = " << neonDupS << "((" << neonSCast << ")" << shL << ");\n"
-                          << "    " << neonSTy << " sr = " << neonDupS << "((" << neonSCast << ")(-(int)" << shR
-                          << "));\n";
-                    for (uint32_t ci = 0; ci < chunks; ++ci) {
-                        const uint32_t off = ci * elemsPerChunk;
-                        m_out << "    {\n"
-                              << "        " << neonUTy << " va, vr;\n"
-                              << "        memcpy(&va, a.v + " << off << "u, 16u);\n"
-                              << "        vr = " << neonOrrU << "(" << neonShlU << "(va, sl), " << neonShlU
-                              << "(va, sr));\n"
-                              << "        memcpy(r.v + " << off << "u, &vr, 16u);\n"
-                              << "    }\n";
+                        for (uint32_t ci = 0; ci < chunks; ++ci) {
+                            const uint32_t off = ci * elemsPerChunk;
+                            m_out << "    {\n"
+                                  << "        __m128i va, vr;\n"
+                                  << "        memcpy(&va, a.v + " << off << "u, 16u);\n";
+                            if (bits == 8U) {
+                                m_out << "        vr = _mm_or_si128(_mm_and_si128(_mm_sll_epi16(va, sl), ml), "
+                                         "_mm_and_si128(_mm_srl_epi16(va, sr), mr));\n";
+                            } else {
+                                m_out << "        vr = _mm_or_si128(" << sseSll << "(va, sl), " << sseSrl
+                                      << "(va, sr));\n";
+                            }
+                            m_out << "        memcpy(r.v + " << off << "u, &vr, 16u);\n"
+                                  << "    }\n";
+                        }
+                        m_out << "#elif defined(__ARM_NEON)\n"
+                              << "    uint32_t inv = " << bits << "u - s;\n"
+                              << "    " << neonSTy << " sl = " << neonDupS << "((" << neonSCast << ")" << shL << ");\n"
+                              << "    " << neonSTy << " sr = " << neonDupS << "((" << neonSCast << ")(-(int)" << shR
+                              << "));\n";
+                        for (uint32_t ci = 0; ci < chunks; ++ci) {
+                            const uint32_t off = ci * elemsPerChunk;
+                            m_out << "    {\n"
+                                  << "        " << neonUTy << " va, vr;\n"
+                                  << "        memcpy(&va, a.v + " << off << "u, 16u);\n"
+                                  << "        vr = " << neonOrrU << "(" << neonShlU << "(va, sl), " << neonShlU
+                                  << "(va, sr));\n"
+                                  << "        memcpy(r.v + " << off << "u, &vr, 16u);\n"
+                                  << "    }\n";
+                        }
                     }
                     m_out << "#else\n"
-                          << "    (void)inv;\n"
                           << "    for (size_t i = 0u; i < " << n << "u; ++i) { r.v[i] = " << scalarFn << tag
                           << "(a.v[i], s); }\n"
                           << "#endif\n";
