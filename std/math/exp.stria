@@ -52,19 +52,12 @@ const SINH_COSH_MAX_F64_BITS: u64 = 0x4086_33CE_8FB9_F87Du64
 const TINY_2POW_M54_BITS: u64 = 0x3C90_0000_0000_0000u64
 const TINY_2POW_M28_BITS: u64 = 0x3E30_0000_0000_0000u64
 const BIG_2POW_28_BITS: u64 = 0x41B0_0000_0000_0000u64
-const VELTKAMP_SPLIT_BITS: u64 = 0x41A0_0000_0200_0000u64
 
 fn f64_bits(u: u64) -> f64 {
     bitcast.[f64](u)
 }
 
-// ---- Exact FMA-free double-double primitives ----
-
-fn split_f64(a: f64) -> (f64, f64) {
-    let c = f64_bits(VELTKAMP_SPLIT_BITS) * a
-    let hi = c - (c - a)
-    (hi, a - hi)
-}
+// Double-double arithmetic primitives using exact IEEE-754 FMA.
 
 fn two_sum(a: f64, b: f64) -> (f64, f64) {
     let s = a + b
@@ -75,10 +68,7 @@ fn two_sum(a: f64, b: f64) -> (f64, f64) {
 
 fn two_prod(a: f64, b: f64) -> (f64, f64) {
     let p = a * b
-    let (ah, al) = split_f64(a)
-    let (bh, bl) = split_f64(b)
-    let lo = ((((ah * bh) - p) + (ah * bl)) + (al * bh)) + (al * bl)
-    (p, lo)
+    (p, f64.fma(a, b, -p))
 }
 
 fn dd_add(ah: f64, al: f64, bh: f64, bl: f64) -> (f64, f64) {
@@ -1000,4 +990,30 @@ test "exp log pow cbrt and hyperbolic accuracy and edge cases" {
     assert(scalar.approx_eq_f32(sinh_f32(1.0f32), 1.1752012f32, 1.0e-6f32))
     assert(scalar.approx_eq_f32(cosh_f32(1.0f32), 1.5430806f32, 1.0e-6f32))
     assert(scalar.approx_eq_f32(tanh_f32(1.0f32), 0.7615942f32, 1.0e-6f32))
+}
+
+test "fma two_prod exactness across rounding large and subnormal regimes" {
+    // Exact product error for (1 + 2^-27) * (1 + 2^-27) equals 2^-54.
+    let a = 1.0 + bitcast.[f64](0x3E40_0000_0000_0000u64)
+    let (p1, e1) = two_prod(a, a)
+    assert(p1 == (a * a))
+    assert(e1 == bitcast.[f64](0x3C90_0000_0000_0000u64))
+
+    // Large-magnitude factors remain finite without Veltkamp split overflow.
+    let big = bitcast.[f64](0x7FE0_0000_0000_0001u64)
+    let (p_big, e_big) = two_prod(big, 1.0 + bitcast.[f64](0x3CB0_0000_0000_0000u64))
+    assert(scalar.is_finite(p_big) and scalar.is_finite(e_big))
+    assert(e_big != 0.0)
+
+    // Subnormal and tiny-product pairs produce finite exact zero error when no bits drop.
+    let sub = bitcast.[f64](3u64)
+    let (p_sub, e_sub) = two_prod(sub, 2.0)
+    assert(p_sub == bitcast.[f64](6u64))
+    assert(e_sub == 0.0)
+
+    // High-precision pow, exp, ln, and ln_1p identities hold tightly.
+    assert(scalar.approx_eq(pow(1.0000001, 10000000.0), scalar.E, 1.0e-6))
+    assert(scalar.approx_eq(exp(ln(3.141592653589793)), 3.141592653589793, 1.0e-15))
+    assert(scalar.approx_eq(ln_1p(exp_m1(0.375)), 0.375, 1.0e-15))
+    assert(scalar.approx_eq(pow(2.0, 10.5), 1448.1546878700494, 1.0e-11))
 }

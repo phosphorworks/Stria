@@ -5,6 +5,7 @@ module std/regex
 
 import std/collections/str_map as smap
 import std/mem as mem
+import std/text/str as str
 import std/text/utf8 as utf8
 import std/unicode/case as ucase
 
@@ -207,12 +208,33 @@ struct Inst {
     b: u32,
 }
 
+enum PrefilterKind {
+    None,
+    PrefixBytes,
+    SingleByte,
+    TwoBytes,
+    ByteRange,
+    ByteBitmap,
+}
+
+@flat
+struct PrefilterMeta {
+    is_pure_literal: bool,
+    start_anchor: u8,
+    kind: PrefilterKind,
+    lead_b0: u8,
+    lead_b1: u8,
+    lead_bitmap: [u64; 4],
+}
+
 pub struct Regex {
     insts: Vec[Inst],
     ranges: Vec[CharRange],
     num_groups: usize,
     group_names: smap.StrMap[u32],
     capture_names: Vec[String],
+    prefix_bytes: Vec[u8],
+    prefilter: PrefilterMeta,
 }
 
 enum AstKind {
@@ -1735,11 +1757,722 @@ fn compile_node(
 }
 
 fn decode_step(text: Str, pos: usize) -> StepChar {
+    let b0 = text[pos]
+    if b0 < 0x80u8 {
+        return StepChar.{ cp: u32.from(b0), len: 1usize }
+    }
     let dec = utf8.decode_next(text, pos)
     if dec.ok {
         StepChar.{ cp: dec.codepoint, len: dec.len }
     } else {
         StepChar.{ cp: INVALID_CP, len: 1usize }
+    }
+}
+
+fn push_utf8_cp(inout out: Vec[u8], cp: u32) needs Alloc {
+    if cp < 0x80u32 {
+        Vec.push(inout out, u8.trunc(cp))
+    } else if cp < 0x800u32 {
+        Vec.push(inout out, u8.trunc(0xC0u32 | (cp >> 6u32)))
+        Vec.push(inout out, u8.trunc(0x80u32 | (cp & 0x3Fu32)))
+    } else if cp < 0x10000u32 {
+        Vec.push(inout out, u8.trunc(0xE0u32 | (cp >> 12u32)))
+        Vec.push(inout out, u8.trunc(0x80u32 | ((cp >> 6u32) & 0x3Fu32)))
+        Vec.push(inout out, u8.trunc(0x80u32 | (cp & 0x3Fu32)))
+    } else {
+        Vec.push(inout out, u8.trunc(0xF0u32 | (cp >> 18u32)))
+        Vec.push(inout out, u8.trunc(0x80u32 | ((cp >> 12u32) & 0x3Fu32)))
+        Vec.push(inout out, u8.trunc(0x80u32 | ((cp >> 6u32) & 0x3Fu32)))
+        Vec.push(inout out, u8.trunc(0x80u32 | (cp & 0x3Fu32)))
+    }
+}
+
+fn utf8_lead_byte(cp: u32) -> u8 {
+    if cp < 0x80u32 {
+        u8.trunc(cp)
+    } else if cp < 0x800u32 {
+        u8.trunc(0xC0u32 | (cp >> 6u32))
+    } else if cp < 0x10000u32 {
+        u8.trunc(0xE0u32 | (cp >> 12u32))
+    } else {
+        u8.trunc(0xF0u32 | (cp >> 18u32))
+    }
+}
+
+fn bm_set_byte(inout bm: [u64; 4], b: u8) {
+    let idx = usize.from(b >> 6u8)
+    let bit = 1u64 << u64.from(b & 63u8)
+    bm[idx] = bm[idx] | bit
+}
+
+fn bm_has_byte(bm: [u64; 4], b: u8) -> bool {
+    let idx = usize.from(b >> 6u8)
+    ((bm[idx] >> u64.from(b & 63u8)) & 1u64) != 0u64
+}
+
+fn bm_set_ascii_ci(inout bm: [u64; 4], b: u8) {
+    if (b >= 'a') and (b <= 'z') {
+        bm_set_byte(inout bm, b)
+        bm_set_byte(inout bm, b - 32u8)
+        if b == 'k' {
+            bm_set_byte(inout bm, 0xE2u8)
+        } else if b == 's' {
+            bm_set_byte(inout bm, 0xC5u8)
+        }
+    } else if (b >= 'A') and (b <= 'Z') {
+        bm_set_byte(inout bm, b)
+        bm_set_byte(inout bm, b + 32u8)
+        if b == 'K' {
+            bm_set_byte(inout bm, 0xE2u8)
+        } else if b == 'S' {
+            bm_set_byte(inout bm, 0xC5u8)
+        }
+    } else {
+        bm_set_byte(inout bm, b)
+    }
+}
+
+// Returns true when node can match a zero-length substring.
+fn ast_can_match_empty(in nodes: Vec[AstNode], id: u32) -> bool {
+    let node = nodes[usize.from(id)]
+    match node.kind {
+        .Empty => true,
+        .FlagMod => true,
+        .AnchorStart => true,
+        .AnchorEnd => true,
+        .WordBound => true,
+        .NonWordBound => true,
+        .Char => false,
+        .Any => false,
+        .Class => false,
+        .Group => ast_can_match_empty(in nodes, node.first_child),
+        .Repeat => {
+            if node.cp == 0u32 {
+                true
+            } else {
+                ast_can_match_empty(in nodes, node.first_child)
+            }
+        }
+        .Alt => {
+            var cur = node.first_child
+            loop {
+                if cur == NODE_NONE {
+                    break
+                }
+                if ast_can_match_empty(in nodes, cur) {
+                    return true
+                }
+                cur = nodes[usize.from(cur)].next_sibling
+            }
+            false
+        }
+        .Concat => {
+            var cur = node.first_child
+            loop {
+                if cur == NODE_NONE {
+                    break
+                }
+                if !ast_can_match_empty(in nodes, cur) {
+                    return false
+                }
+                cur = nodes[usize.from(cur)].next_sibling
+            }
+            true
+        }
+    }
+}
+
+// Returns 1 for unconditional start-of-text (^), 2 for multiline line-start ((?m)^), else 0.
+fn ast_extract_start_anchor(in nodes: Vec[AstNode], id: u32) -> u8 {
+    let node = nodes[usize.from(id)]
+    match node.kind {
+        .AnchorStart => if (node.flags & FLAG_MULTI_LINE) != 0u8 { 2u8 } else { 1u8 },
+        .Group => ast_extract_start_anchor(in nodes, node.first_child),
+        .Concat => {
+            var cur = node.first_child
+            loop {
+                if cur == NODE_NONE {
+                    return 0u8
+                }
+                let child = nodes[usize.from(cur)]
+                if (child.kind == AstKind.Empty) or (child.kind == AstKind.FlagMod) {
+                    cur = child.next_sibling
+                    continue
+                }
+                return ast_extract_start_anchor(in nodes, cur)
+            }
+        }
+        .Alt => {
+            var cur = node.first_child
+            if cur == NODE_NONE {
+                return 0u8
+            }
+            var best: u8 = 1u8
+            loop {
+                if cur == NODE_NONE {
+                    break
+                }
+                let sub = ast_extract_start_anchor(in nodes, cur)
+                if sub == 0u8 {
+                    return 0u8
+                }
+                if sub == 2u8 {
+                    best = 2u8
+                }
+                cur = nodes[usize.from(cur)].next_sibling
+            }
+            best
+        }
+        _ => 0u8,
+    }
+}
+
+// Appends exact bytes when node is a fixed case-sensitive literal, returning false otherwise.
+fn ast_extract_pure_literal(in nodes: Vec[AstNode], id: u32, inout out: Vec[u8]) -> bool needs Alloc {
+    let node = nodes[usize.from(id)]
+    match node.kind {
+        .Empty => true,
+        .FlagMod => true,
+        .Char => {
+            if (node.flags & FLAG_CASE_INSENSITIVE) != 0u8 {
+                return false
+            }
+            if (Vec.len(out) + 4usize) > 256usize {
+                return false
+            }
+            push_utf8_cp(inout out, node.cp)
+            true
+        }
+        .Group => ast_extract_pure_literal(in nodes, node.first_child, inout out),
+        .Concat => {
+            var cur = node.first_child
+            loop {
+                if cur == NODE_NONE {
+                    break
+                }
+                if !ast_extract_pure_literal(in nodes, cur, inout out) {
+                    return false
+                }
+                cur = nodes[usize.from(cur)].next_sibling
+            }
+            true
+        }
+        .Repeat => {
+            if (node.aux == REPEAT_INF) or (node.cp != node.aux) or (node.cp > 64u32) {
+                return false
+            }
+            var unit = Vec.[u8].new()
+            if !ast_extract_pure_literal(in nodes, node.first_child, inout unit) {
+                return false
+            }
+            let ulen = Vec.len(unit)
+            let cnt = usize.from(node.cp)
+            if (Vec.len(out) + (ulen * cnt)) > 256usize {
+                return false
+            }
+            for _ in 0usize..cnt {
+                Vec.extend_from_slice(inout out, Vec.as_slice(unit))
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+// Appends a mandatory leading case-sensitive literal prefix, returning true when it consumes the entire node.
+fn ast_extract_prefix(in nodes: Vec[AstNode], id: u32, inout out: Vec[u8]) -> bool needs Alloc {
+    let node = nodes[usize.from(id)]
+    match node.kind {
+        .Empty => true,
+        .FlagMod => true,
+        .AnchorStart => Vec.len(out) == 0usize,
+        .WordBound => Vec.len(out) == 0usize,
+        .NonWordBound => Vec.len(out) == 0usize,
+        .Char => {
+            if (node.flags & FLAG_CASE_INSENSITIVE) != 0u8 {
+                return false
+            }
+            if (Vec.len(out) + 4usize) > 64usize {
+                return false
+            }
+            push_utf8_cp(inout out, node.cp)
+            true
+        }
+        .Group => ast_extract_prefix(in nodes, node.first_child, inout out),
+        .Concat => {
+            var cur = node.first_child
+            loop {
+                if cur == NODE_NONE {
+                    break
+                }
+                if !ast_extract_prefix(in nodes, cur, inout out) {
+                    return false
+                }
+                cur = nodes[usize.from(cur)].next_sibling
+            }
+            true
+        }
+        .Repeat => {
+            if node.cp == 0u32 {
+                return false
+            }
+            var unit = Vec.[u8].new()
+            if !ast_extract_pure_literal(in nodes, node.first_child, inout unit) {
+                if node.cp >= 1u32 {
+                    let _ = ast_extract_prefix(in nodes, node.first_child, inout out)
+                }
+                return false
+            }
+            let ulen = Vec.len(unit)
+            if ulen == 0usize {
+                return false
+            }
+            let min_rep = usize.from(node.cp)
+            for _ in 0usize..min_rep {
+                if (Vec.len(out) + ulen) > 64usize {
+                    return false
+                }
+                Vec.extend_from_slice(inout out, Vec.as_slice(unit))
+            }
+            (node.aux != REPEAT_INF) and (node.cp == node.aux)
+        }
+        _ => false,
+    }
+}
+
+// Collects every possible first UTF-8 byte of a non-empty match of node into bm.
+fn ast_collect_lead_bytes(
+    in nodes: Vec[AstNode],
+    in ranges: Vec[CharRange],
+    id: u32,
+    inout bm: [u64; 4],
+) -> bool {
+    let node = nodes[usize.from(id)]
+    match node.kind {
+        .Empty => true,
+        .FlagMod => true,
+        .AnchorStart => true,
+        .AnchorEnd => true,
+        .WordBound => true,
+        .NonWordBound => true,
+        .Any => false,
+        .Char => {
+            let ci = (node.flags & FLAG_CASE_INSENSITIVE) != 0u8
+            if !ci {
+                bm_set_byte(inout bm, utf8_lead_byte(node.cp))
+                return true
+            }
+            if node.cp < 0x80u32 {
+                bm_set_ascii_ci(inout bm, u8.trunc(node.cp))
+                return true
+            }
+            false
+        }
+        .Class => {
+            if node.flag {
+                return false
+            }
+            let ci = (node.flags & FLAG_CASE_INSENSITIVE) != 0u8
+            let rstart = usize.from(node.cp)
+            let rlen = usize.from(node.aux)
+            for i in 0usize..rlen {
+                let r = ranges[rstart + i]
+                if r.lo >= UNICLASS_TAG_BASE {
+                    return false
+                }
+                if r.hi < 0x80u32 {
+                    var c = r.lo
+                    loop {
+                        if ci {
+                            bm_set_ascii_ci(inout bm, u8.trunc(c))
+                        } else {
+                            bm_set_byte(inout bm, u8.trunc(c))
+                        }
+                        if c == r.hi {
+                            break
+                        }
+                        c = c + 1u32
+                    }
+                } else if (!ci) and ((r.hi - r.lo) <= 256u32) {
+                    var c = r.lo
+                    loop {
+                        bm_set_byte(inout bm, utf8_lead_byte(c))
+                        if c == r.hi {
+                            break
+                        }
+                        c = c + 1u32
+                    }
+                } else {
+                    return false
+                }
+            }
+            true
+        }
+        .Group => ast_collect_lead_bytes(in nodes, in ranges, node.first_child, inout bm),
+        .Repeat => ast_collect_lead_bytes(in nodes, in ranges, node.first_child, inout bm),
+        .Alt => {
+            var cur = node.first_child
+            if cur == NODE_NONE {
+                return false
+            }
+            loop {
+                if cur == NODE_NONE {
+                    break
+                }
+                if !ast_collect_lead_bytes(in nodes, in ranges, cur, inout bm) {
+                    return false
+                }
+                cur = nodes[usize.from(cur)].next_sibling
+            }
+            true
+        }
+        .Concat => {
+            var cur = node.first_child
+            loop {
+                if cur == NODE_NONE {
+                    break
+                }
+                if !ast_collect_lead_bytes(in nodes, in ranges, cur, inout bm) {
+                    return false
+                }
+                if !ast_can_match_empty(in nodes, cur) {
+                    return true
+                }
+                cur = nodes[usize.from(cur)].next_sibling
+            }
+            true
+        }
+    }
+}
+
+fn empty_prefilter() -> PrefilterMeta {
+    PrefilterMeta.{
+        is_pure_literal: false,
+        start_anchor: 0u8,
+        kind: PrefilterKind.None,
+        lead_b0: 0u8,
+        lead_b1: 0u8,
+        lead_bitmap: [0u64, 0u64, 0u64, 0u64],
+    }
+}
+
+fn build_prefilter(
+    in nodes: Vec[AstNode],
+    in ranges: Vec[CharRange],
+    root: u32,
+    inout prefix_bytes: Vec[u8],
+) -> PrefilterMeta needs Alloc {
+    var meta = empty_prefilter()
+    meta.start_anchor = ast_extract_start_anchor(in nodes, root)
+    if ast_can_match_empty(in nodes, root) {
+        return meta
+    }
+    var exact = Vec.[u8].new()
+    if ast_extract_pure_literal(in nodes, root, inout exact) and (Vec.len(exact) > 0usize) {
+        meta.is_pure_literal = true
+        if Vec.len(exact) == 1usize {
+            meta.kind = PrefilterKind.SingleByte
+            meta.lead_b0 = exact[0usize]
+        } else {
+            meta.kind = PrefilterKind.PrefixBytes
+        }
+        prefix_bytes = move exact
+        return meta
+    }
+    var pref = Vec.[u8].new()
+    let _ = ast_extract_prefix(in nodes, root, inout pref)
+    let plen = Vec.len(pref)
+    if plen >= 2usize {
+        meta.kind = PrefilterKind.PrefixBytes
+        prefix_bytes = move pref
+        return meta
+    }
+    if plen == 1usize {
+        meta.kind = PrefilterKind.SingleByte
+        meta.lead_b0 = pref[0usize]
+        prefix_bytes = move pref
+        return meta
+    }
+    var bm: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    if ast_collect_lead_bytes(in nodes, in ranges, root, inout bm) {
+        var count: usize = 0usize
+        var first_b: usize = 0usize
+        var second_b: usize = 0usize
+        var last_b: usize = 0usize
+        for b in 0usize..256usize {
+            if bm_has_byte(bm, u8.trunc(b)) {
+                if count == 0usize {
+                    first_b = b
+                } else if count == 1usize {
+                    second_b = b
+                }
+                last_b = b
+                count = count + 1usize
+            }
+        }
+        if count == 1usize {
+            meta.kind = PrefilterKind.SingleByte
+            meta.lead_b0 = u8.trunc(first_b)
+        } else if count == 2usize {
+            meta.kind = PrefilterKind.TwoBytes
+            meta.lead_b0 = u8.trunc(first_b)
+            meta.lead_b1 = u8.trunc(second_b)
+        } else if (count >= 3usize) and (count <= 128usize) and (((last_b - first_b) + 1usize) == count) {
+            meta.kind = PrefilterKind.ByteRange
+            meta.lead_b0 = u8.trunc(first_b)
+            meta.lead_b1 = u8.trunc(last_b)
+        } else if (count >= 3usize) and (count < 128usize) {
+            meta.kind = PrefilterKind.ByteBitmap
+            meta.lead_bitmap = bm
+        }
+    }
+    meta
+}
+
+// Scans haystack for either b0 or b1 using 16-byte SIMD comparisons.
+fn find_two_bytes_simd(haystack: view [u8], b0: u8, b1: u8) -> Option[usize] {
+    let n = Slice.len(haystack)
+    if n >= 16usize {
+        let v0 = u8x16.splat(b0)
+        let v1 = u8x16.splat(b1)
+        let bias = u8x16.splat(0x7Fu8)
+        let lim = n & (~15usize)
+        var i: usize = 0usize
+        loop {
+            if i >= lim {
+                break
+            }
+            let chunk = u8x16.load(haystack, i)
+            let m0 = vec.bitmask((chunk ^ v0) +| bias) ^ 0xFFFFu32
+            let m1 = vec.bitmask((chunk ^ v1) +| bias) ^ 0xFFFFu32
+            let hit = m0 | m1
+            if hit != 0u32 {
+                return Option.[usize].Some(i +% usize.from(u32.ctz(hit)))
+            }
+            i = i +% 16usize
+        }
+        if lim < n {
+            let tail = n - 16usize
+            let chunk = u8x16.load(haystack, tail)
+            let m0 = vec.bitmask((chunk ^ v0) +| bias) ^ 0xFFFFu32
+            let m1 = vec.bitmask((chunk ^ v1) +| bias) ^ 0xFFFFu32
+            let hit = m0 | m1
+            if hit != 0u32 {
+                return Option.[usize].Some(tail +% usize.from(u32.ctz(hit)))
+            }
+        }
+        return Option.[usize].None
+    }
+    for i in 0usize..n {
+        let b = haystack[i]
+        if (b == b0) or (b == b1) {
+            return Option.[usize].Some(i)
+        }
+    }
+    Option.[usize].None
+}
+
+// Scans haystack for any byte in [lo..=hi] (with hi - lo <= 127) using 16-byte SIMD arithmetic.
+fn find_byte_range_simd(haystack: view [u8], lo: u8, hi: u8) -> Option[usize] {
+    let n = Slice.len(haystack)
+    let span = hi - lo
+    if n >= 16usize {
+        let vlo = u8x16.splat(lo)
+        let vbias = u8x16.splat(127u8 - span)
+        let lim = n & (~15usize)
+        var i: usize = 0usize
+        loop {
+            if i >= lim {
+                break
+            }
+            let d = u8x16.load(haystack, i) -% vlo
+            let hit = vec.bitmask(d +| vbias) ^ 0xFFFFu32
+            if hit != 0u32 {
+                return Option.[usize].Some(i +% usize.from(u32.ctz(hit)))
+            }
+            i = i +% 16usize
+        }
+        if lim < n {
+            let tail = n - 16usize
+            let d = u8x16.load(haystack, tail) -% vlo
+            let hit = vec.bitmask(d +| vbias) ^ 0xFFFFu32
+            if hit != 0u32 {
+                return Option.[usize].Some(tail +% usize.from(u32.ctz(hit)))
+            }
+        }
+        return Option.[usize].None
+    }
+    for i in 0usize..n {
+        let b = haystack[i]
+        if (b >= lo) and (b <= hi) {
+            return Option.[usize].Some(i)
+        }
+    }
+    Option.[usize].None
+}
+
+fn find_literal_from(text: Str, start: usize, needle: view [u8]) -> Option[usize] {
+    let text_len = Slice.len(text)
+    let nlen = Slice.len(needle)
+    if (start > text_len) or (nlen > (text_len - start)) {
+        return Option.[usize].None
+    }
+    let hay = Slice.sub(text, start, text_len)
+    if nlen == 1usize {
+        match mem.find_byte(hay, needle[0usize]) {
+            .Some(rel) => Option.[usize].Some(start + rel),
+            .None => Option.[usize].None,
+        }
+    } else {
+        match str.find(hay, needle) {
+            .Some(rel) => Option.[usize].Some(start + rel),
+            .None => Option.[usize].None,
+        }
+    }
+}
+
+fn match_literal_at(text: Str, start: usize, needle: view [u8]) -> bool {
+    let text_len = Slice.len(text)
+    let nlen = Slice.len(needle)
+    if (start > text_len) or (nlen > (text_len - start)) {
+        return false
+    }
+    mem.eq_bytes(Slice.sub(text, start, start + nlen), needle)
+}
+
+fn prefilter_scan_bytes(in re: Regex, text: Str, pos: usize) -> Option[usize] {
+    let text_len = Slice.len(text)
+    if pos >= text_len {
+        return Option.[usize].None
+    }
+    let sub = Slice.sub(text, pos, text_len)
+    match re.prefilter.kind {
+        .None => Option.[usize].Some(pos),
+        .PrefixBytes => {
+            match str.find(sub, Vec.as_slice(re.prefix_bytes)) {
+                .Some(rel) => Option.[usize].Some(pos + rel),
+                .None => Option.[usize].None,
+            }
+        }
+        .SingleByte => {
+            match mem.find_byte(sub, re.prefilter.lead_b0) {
+                .Some(rel) => Option.[usize].Some(pos + rel),
+                .None => Option.[usize].None,
+            }
+        }
+        .TwoBytes => {
+            match find_two_bytes_simd(sub, re.prefilter.lead_b0, re.prefilter.lead_b1) {
+                .Some(rel) => Option.[usize].Some(pos + rel),
+                .None => Option.[usize].None,
+            }
+        }
+        .ByteRange => {
+            match find_byte_range_simd(sub, re.prefilter.lead_b0, re.prefilter.lead_b1) {
+                .Some(rel) => Option.[usize].Some(pos + rel),
+                .None => Option.[usize].None,
+            }
+        }
+        .ByteBitmap => {
+            var p = pos
+            loop {
+                if p >= text_len {
+                    return Option.[usize].None
+                }
+                if bm_has_byte(re.prefilter.lead_bitmap, text[p]) {
+                    return Option.[usize].Some(p)
+                }
+                p = p + 1usize
+            }
+        }
+    }
+}
+
+fn prefilter_matches_at(in re: Regex, text: Str, pos: usize) -> bool {
+    let text_len = Slice.len(text)
+    if pos >= text_len {
+        return false
+    }
+    match re.prefilter.kind {
+        .None => true,
+        .PrefixBytes => match_literal_at(text, pos, Vec.as_slice(re.prefix_bytes)),
+        .SingleByte => text[pos] == re.prefilter.lead_b0,
+        .TwoBytes => (text[pos] == re.prefilter.lead_b0) or (text[pos] == re.prefilter.lead_b1),
+        .ByteRange => (text[pos] >= re.prefilter.lead_b0) and (text[pos] <= re.prefilter.lead_b1),
+        .ByteBitmap => bm_has_byte(re.prefilter.lead_bitmap, text[pos]),
+    }
+}
+
+// Advances pos to the earliest byte offset >= pos where a match of re can possibly begin.
+fn prefilter_next(in re: Regex, text: Str, pos_in: usize) -> Option[usize] {
+    let text_len = Slice.len(text)
+    let anchor = re.prefilter.start_anchor
+    if anchor == 1u8 {
+        if pos_in > 0usize {
+            return Option.[usize].None
+        }
+        if re.prefilter.kind == PrefilterKind.None {
+            return Option.[usize].Some(0usize)
+        }
+        if prefilter_matches_at(in re, text, 0usize) {
+            Option.[usize].Some(0usize)
+        } else {
+            Option.[usize].None
+        }
+    } else if anchor == 2u8 {
+        if re.prefilter.kind == PrefilterKind.None {
+            if (pos_in == 0usize) or (text[pos_in - 1usize] == '\n') {
+                return Option.[usize].Some(pos_in)
+            }
+            if pos_in >= text_len {
+                return Option.[usize].None
+            }
+            return match mem.find_byte(Slice.sub(text, pos_in, text_len), '\n') {
+                .Some(rel) => Option.[usize].Some(pos_in + rel + 1usize),
+                .None => Option.[usize].None,
+            }
+        }
+        var p = pos_in
+        if (p > 0usize) and (text[p - 1usize] != '\n') {
+            if p >= text_len {
+                return Option.[usize].None
+            }
+            match mem.find_byte(Slice.sub(text, p, text_len), '\n') {
+                .Some(rel) => {
+                    p = p + rel + 1usize
+                }
+                .None => {
+                    return Option.[usize].None
+                }
+            }
+        }
+        loop {
+            match prefilter_scan_bytes(in re, text, p) {
+                .None => {
+                    return Option.[usize].None
+                }
+                .Some(c) => {
+                    if (c == 0usize) or (text[c - 1usize] == '\n') {
+                        return Option.[usize].Some(c)
+                    }
+                    match mem.find_byte(Slice.sub(text, c, text_len), '\n') {
+                        .Some(rel) => {
+                            p = c + rel + 1usize
+                            if p >= text_len {
+                                return Option.[usize].None
+                            }
+                        }
+                        .None => {
+                            return Option.[usize].None
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        if re.prefilter.kind == PrefilterKind.None {
+            return Option.[usize].Some(pos_in)
+        }
+        prefilter_scan_bytes(in re, text, pos_in)
     }
 }
 
@@ -3126,6 +3859,17 @@ fn find_from_with_scratch(
     if start > text_len {
         return Option.[Match].None
     }
+    if re.prefilter.is_pure_literal {
+        let needle = Vec.as_slice(re.prefix_bytes)
+        match find_literal_from(text, start, needle) {
+            .Some(idx) => {
+                return Option.[Match].Some(Match.{ start: idx, end: idx + Slice.len(needle) })
+            }
+            .None => {
+                return Option.[Match].None
+            }
+        }
+    }
     Vec.clear(inout list_a)
     Vec.clear(inout list_b)
     next_gen(inout gen, inout visited)
@@ -3137,6 +3881,17 @@ fn find_from_with_scratch(
 
     loop {
         if !matched {
+            let cur_len = if use_a { Vec.len(list_a) } else { Vec.len(list_b) }
+            if cur_len == 0usize {
+                match prefilter_next(in re, text, pos) {
+                    .None => {
+                        break
+                    }
+                    .Some(cand) => {
+                        pos = cand
+                    }
+                }
+            }
             if use_a {
                 add_find_thread(re, text, 0u32, pos, pos, gen, inout visited, inout stack, inout list_a)
             } else {
@@ -3235,6 +3990,17 @@ fn captures_from_with_scratch(
 
     loop {
         if !matched {
+            let cur_len = if use_a { Vec.len(pcs_a) } else { Vec.len(pcs_b) }
+            if cur_len == 0usize {
+                match prefilter_next(in re, text, pos) {
+                    .None => {
+                        break
+                    }
+                    .Some(cand) => {
+                        pos = cand
+                    }
+                }
+            }
             for s in 0usize..num_slots {
                 work_slots[s] = SLOT_NONE
             }
@@ -3495,12 +4261,17 @@ impl Regex {
         let _ = emit_inst(inout insts, Inst.{ kind: InstKind.Save, a: 1u32, b: 0u32 })?
         let _ = emit_inst(inout insts, Inst.{ kind: InstKind.Match, a: 0u32, b: 0u32 })?
 
+        var prefix_bytes = Vec.[u8].new()
+        let prefilter = build_prefilter(in p.nodes, in ranges, root, inout prefix_bytes)
+
         Self.{
             insts: move insts,
             ranges: move ranges,
             num_groups: p.num_groups,
             group_names: move group_names,
             capture_names: move cap_names,
+            prefix_bytes: move prefix_bytes,
+            prefilter: prefilter,
         }
     }
 
@@ -3544,6 +4315,22 @@ impl Regex {
         if start > text_len {
             return false
         }
+        if re.prefilter.is_pure_literal {
+            match find_literal_from(text, start, Vec.as_slice(re.prefix_bytes)) {
+                .Some(_) => {
+                    return true
+                }
+                .None => {
+                    return false
+                }
+            }
+        }
+        let first_pos = match prefilter_next(in re, text, start) {
+            .None => {
+                return false
+            }
+            .Some(cand) => cand,
+        }
         let num_insts = Vec.len(re.insts)
         var visited = Vec.[u32].new()
         Vec.resize(inout visited, num_insts, 0u32)
@@ -3552,9 +4339,20 @@ impl Regex {
         var list_b = Vec.[u32].with_capacity(num_insts)
         var use_a = true
         var gen: u32 = 1u32
-        var pos = start
+        var pos = first_pos
 
         loop {
+            let cur_len = if use_a { Vec.len(list_a) } else { Vec.len(list_b) }
+            if cur_len == 0usize {
+                match prefilter_next(in re, text, pos) {
+                    .None => {
+                        return false
+                    }
+                    .Some(cand) => {
+                        pos = cand
+                    }
+                }
+            }
             if use_a {
                 if add_match_thread(re, text, 0u32, pos, gen, inout visited, inout stack, inout list_a) {
                     return true
@@ -3589,6 +4387,9 @@ impl Regex {
         let text_len = Slice.len(text)
         if start > text_len {
             return false
+        }
+        if re.prefilter.is_pure_literal {
+            return match_literal_at(text, start, Vec.as_slice(re.prefix_bytes))
         }
         let num_insts = Vec.len(re.insts)
         var visited = Vec.[u32].new()
@@ -3634,6 +4435,13 @@ impl Regex {
     pub fn find_at(in re: Self, text: Str, start: usize) -> Option[Match] needs Alloc {
         let text_len = Slice.len(text)
         if start > text_len {
+            return Option.[Match].None
+        }
+        if re.prefilter.is_pure_literal {
+            let needle = Vec.as_slice(re.prefix_bytes)
+            if match_literal_at(text, start, needle) {
+                return Option.[Match].Some(Match.{ start: start, end: start + Slice.len(needle) })
+            }
             return Option.[Match].None
         }
         let num_insts = Vec.len(re.insts)
@@ -3719,6 +4527,23 @@ impl Regex {
         if start > Slice.len(text) {
             return Option.[Match].None
         }
+        if re.prefilter.is_pure_literal {
+            let needle = Vec.as_slice(re.prefix_bytes)
+            match find_literal_from(text, start, needle) {
+                .Some(idx) => {
+                    return Option.[Match].Some(Match.{ start: idx, end: idx + Slice.len(needle) })
+                }
+                .None => {
+                    return Option.[Match].None
+                }
+            }
+        }
+        let first_pos = match prefilter_next(in re, text, start) {
+            .None => {
+                return Option.[Match].None
+            }
+            .Some(cand) => cand,
+        }
         let num_insts = Vec.len(re.insts)
         var visited = Vec.[u32].new()
         Vec.resize(inout visited, num_insts, 0u32)
@@ -3726,7 +4551,7 @@ impl Regex {
         var list_a = Vec.[FindThread].with_capacity(num_insts)
         var list_b = Vec.[FindThread].with_capacity(num_insts)
         var gen: u32 = 0u32
-        find_from_with_scratch(re, text, start, inout visited, inout stack, inout list_a, inout list_b, inout gen)
+        find_from_with_scratch(re, text, first_pos, inout visited, inout stack, inout list_a, inout list_b, inout gen)
     }
 
     // Finds the first leftmost-first match of re in text.
@@ -3737,6 +4562,24 @@ impl Regex {
     // Invokes f for every non-overlapping match of re in text without allocating a result vector.
     pub fn find_each(in re: Self, text: Str, move f: fn mut(in Match) needs ..) needs Alloc, .. {
         let text_len = Slice.len(text)
+        if re.prefilter.is_pure_literal {
+            let needle = Vec.as_slice(re.prefix_bytes)
+            let nlen = Slice.len(needle)
+            var pos: usize = 0usize
+            loop {
+                match find_literal_from(text, pos, needle) {
+                    .None => {
+                        break
+                    }
+                    .Some(idx) => {
+                        let m = Match.{ start: idx, end: idx + nlen }
+                        f(in m)
+                        pos = m.end
+                    }
+                }
+            }
+            return
+        }
         let num_insts = Vec.len(re.insts)
         var visited = Vec.[u32].new()
         Vec.resize(inout visited, num_insts, 0u32)
@@ -3789,6 +4632,33 @@ impl Regex {
         if start > Slice.len(text) {
             return Option.[Captures].None
         }
+        if re.prefilter.is_pure_literal and (re.num_groups == 1usize) {
+            let needle = Vec.as_slice(re.prefix_bytes)
+            match find_literal_from(text, start, needle) {
+                .None => {
+                    return Option.[Captures].None
+                }
+                .Some(idx) => {
+                    var starts = Vec.[usize].with_capacity(1usize)
+                    var ends = Vec.[usize].with_capacity(1usize)
+                    var matched = Vec.[bool].with_capacity(1usize)
+                    Vec.push(inout starts, idx)
+                    Vec.push(inout ends, idx + Slice.len(needle))
+                    Vec.push(inout matched, true)
+                    return Option.[Captures].Some(Captures.{
+                        starts: move starts,
+                        ends: move ends,
+                        matched: move matched,
+                    })
+                }
+            }
+        }
+        let first_pos = match prefilter_next(in re, text, start) {
+            .None => {
+                return Option.[Captures].None
+            }
+            .Some(cand) => cand,
+        }
         let num_insts = Vec.len(re.insts)
         let num_slots = re.num_groups * 2usize
         var visited = Vec.[u32].new()
@@ -3806,7 +4676,7 @@ impl Regex {
         captures_from_with_scratch(
             re,
             text,
-            start,
+            first_pos,
             inout visited,
             inout stack,
             inout pcs_a,
@@ -4180,6 +5050,8 @@ fn expect_compile_err(pattern: Str, expected: RegexError) needs Alloc {
             num_groups: 0usize,
             group_names: smap.StrMap.[u32].new(),
             capture_names: Vec.[String].new(),
+            prefix_bytes: Vec.[u8].new(),
+            prefilter: empty_prefilter(),
         }
     }
     assert(got_err)
@@ -5558,4 +6430,210 @@ test "regex lazy quantifiers unicode brace escapes and lazy redos immunity" {
             assert(OTHER_ALPHABETIC_RANGES[((i - 1usize) * 2usize) + 1usize] < s)
         }
     }
+}
+
+test "regex prefilters pure literals anchors empty matches unicode and case folding parity" {
+    // Pure literal fast path matches across SIMD boundaries without PikeVM scratch.
+    let re_lit = compile("NEEDLE_42") catch |_| {
+        assert(false)
+        return
+    }
+    assert(re_lit.prefilter.is_pure_literal)
+    assert(re_lit.prefilter.kind == PrefilterKind.PrefixBytes)
+    var hay = String.with_capacity(128usize)
+    for _ in 0usize..40usize {
+        String.push_str(inout hay, "x")
+    }
+    String.push_str(inout hay, "NEEDLE_42_end_NEEDLE_42")
+    let hs = String.as_str(in hay)
+    assert(is_match(in re_lit, hs))
+    assert(is_match_at(in re_lit, hs, 40usize))
+    assert(!is_match_at(in re_lit, hs, 39usize))
+    match find(in re_lit, hs) {
+        .Some(m) => {
+            assert((m.start == 40usize) and (m.end == 49usize))
+        }
+        .None => {
+            assert(false)
+        }
+    }
+    let all_lit = find_all(in re_lit, hs)
+    assert(Vec.len(all_lit) == 2usize)
+    assert((all_lit[1usize].start == 54usize) and (all_lit[1usize].end == 63usize))
+
+    // Literal prefix prefilter with captures, false prefix hits, and exact span extraction.
+    let re_pref = compile("ERR\\(([0-9]+)\\): ([a-z]+)") catch |_| {
+        assert(false)
+        return
+    }
+    assert(!re_pref.prefilter.is_pure_literal)
+    assert(re_pref.prefilter.kind == PrefilterKind.PrefixBytes)
+    let pref_txt = "ok ERR(bad) ERR(77): 999_not_alpha ERR(404): disk tail"
+    match captures(in re_pref, pref_txt) {
+        .Some(c) => {
+            match Captures.get_str(in c, 1usize, pref_txt) {
+                .Some(s) => assert(s == "404"),
+                .None => assert(false),
+            }
+            match Captures.get_str(in c, 2usize, pref_txt) {
+                .Some(s) => assert(s == "disk"),
+                .None => assert(false),
+            }
+        }
+        .None => {
+            assert(false)
+        }
+    }
+
+    // Two-byte alternation prefilter and contiguous byte-range prefilter.
+    let re_two = compile("foo|bar") catch |_| {
+        assert(false)
+        return
+    }
+    assert(re_two.prefilter.kind == PrefilterKind.TwoBytes)
+    match find(in re_two, "zzzzzzzzzzzzzzzzzzzzzzbar_foo") {
+        .Some(m) => {
+            assert((m.start == 22usize) and (m.end == 25usize))
+        }
+        .None => {
+            assert(false)
+        }
+    }
+
+    let re_rng = compile("[0-9]{4}-[0-9]{2}-[0-9]{2}") catch |_| {
+        assert(false)
+        return
+    }
+    assert(re_rng.prefilter.kind == PrefilterKind.ByteRange)
+    match find(in re_rng, "padding without digits until 123 and 2026-04-19 done") {
+        .Some(m) => {
+            assert(match_slice("padding without digits until 123 and 2026-04-19 done", m) == "2026-04-19")
+        }
+        .None => {
+            assert(false)
+        }
+    }
+
+    // Non-contiguous byte bitmap prefilter ([a-f0-9]{6}).
+    let re_bm = compile("[a-f0-9]{6}") catch |_| {
+        assert(false)
+        return
+    }
+    assert(re_bm.prefilter.kind == PrefilterKind.ByteBitmap)
+    match find(in re_bm, "ZZZZZZZZZZZZZZZZZZ deadbeef ZZZZ") {
+        .Some(m) => {
+            assert(match_slice("ZZZZZZZZZZZZZZZZZZ deadbeef ZZZZ", m) == "deadbe")
+        }
+        .None => {
+            assert(false)
+        }
+    }
+
+    // Case-insensitive (?i) prefilter must still match Unicode fold peers U+212A (K) and U+017F (s).
+    let re_ci_k = compile("(?i)kelvin") catch |_| {
+        assert(false)
+        return
+    }
+    assert(is_match(in re_ci_k, "prefix \xE2\x84\xAAelvin suffix"))
+    let re_ci_s = compile("(?i)sun") catch |_| {
+        assert(false)
+        return
+    }
+    assert(is_match(in re_ci_s, "prefix \xC5\xBFun suffix"))
+
+    // Start-of-text (^) and multiline ((?m)^) anchor prefilters.
+    let re_anc = compile("^HEAD:[0-9]+") catch |_| {
+        assert(false)
+        return
+    }
+    assert(re_anc.prefilter.start_anchor == 1u8)
+    assert(is_match(in re_anc, "HEAD:99"))
+    assert(!is_match(in re_anc, "xxHEAD:99"))
+    assert(!is_match_from(in re_anc, "HEAD:99", 1usize))
+
+    let re_ml = compile("(?m)^LINE:[0-9]+") catch |_| {
+        assert(false)
+        return
+    }
+    assert(re_ml.prefilter.start_anchor == 2u8)
+    match find(in re_ml, "mid LINE:1\nsecond\nLINE:22\nend") {
+        .Some(m) => {
+            assert(match_slice("mid LINE:1\nsecond\nLINE:22\nend", m) == "LINE:22")
+        }
+        .None => {
+            assert(false)
+        }
+    }
+
+    // Verify multiline start anchors do not skip a line start immediately after a matched newline byte.
+    let re_ml_nl = compile("(?m)^\\n") catch |_| {
+        assert(false)
+        return
+    }
+    match find(in re_ml_nl, "a\n\n") {
+        .Some(m) => {
+            assert((m.start == 2usize) and (m.end == 3usize))
+        }
+        .None => {
+            assert(false)
+        }
+    }
+    let re_ml_ws = compile("(?m)^\\s") catch |_| {
+        assert(false)
+        return
+    }
+    match find(in re_ml_ws, "a\n\nb") {
+        .Some(m) => {
+            assert((m.start == 2usize) and (m.end == 3usize))
+        }
+        .None => {
+            assert(false)
+        }
+    }
+
+    // Empty-match patterns never install a non-empty prefilter and match at offset 0.
+    let re_empty_star = compile("a*") catch |_| {
+        assert(false)
+        return
+    }
+    assert(re_empty_star.prefilter.kind == PrefilterKind.None)
+    match find(in re_empty_star, "bbb") {
+        .Some(m) => {
+            assert((m.start == 0usize) and (m.end == 0usize))
+        }
+        .None => {
+            assert(false)
+        }
+    }
+    let re_empty_grp = compile("(?:)") catch |_| {
+        assert(false)
+        return
+    }
+    assert(re_empty_grp.prefilter.kind == PrefilterKind.None)
+    assert(is_match(in re_empty_grp, ""))
+    let re_wb = compile("\\bword\\b") catch |_| {
+        assert(false)
+        return
+    }
+    match find(in re_wb, "sword word!") {
+        .Some(m) => {
+            assert((m.start == 6usize) and (m.end == 10usize))
+        }
+        .None => {
+            assert(false)
+        }
+    }
+
+    // UTF-8 literal and Unicode property patterns stay exact.
+    let re_utf8 = compile("caf\xC3\xA9") catch |_| {
+        assert(false)
+        return
+    }
+    assert(re_utf8.prefilter.is_pure_literal)
+    assert(is_match(in re_utf8, "visit the caf\xC3\xA9 today"))
+    let re_uni = compile("\\p{Greek}+") catch |_| {
+        assert(false)
+        return
+    }
+    assert(is_match(in re_uni, "abc \xCE\xB1\xCE\xB2\xCE\xB3 xyz"))
 }
