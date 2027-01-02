@@ -32,6 +32,7 @@ const MASK_R15: u32 = 1u32 << 15u32
 const MASK_CALLER_GP: u32 = MASK_RAX | MASK_RCX | MASK_RDX | MASK_RSI | MASK_RDI | MASK_R8 | MASK_R9 | MASK_R10
 const MASK_CALLEE_GP: u32 = MASK_RBX | MASK_R12 | MASK_R13 | MASK_R14 | MASK_R15
 const MASK_ALL_XMM: u32 = 0xFFFFu32
+const MASK_X64_XMM_POOL: u32 = 0x3FFFu32
 const MASK_XMM012: u32 = (1u32 << 0u32) | (1u32 << 1u32) | (1u32 << 2u32)
 
 // Register bitmasks for AArch64 AAPCS64 (X0..X14 caller-saved, X19..X28 callee-saved, V0..V7/V16..V28 caller-saved, V8..V15 callee-saved).
@@ -41,11 +42,22 @@ const MASK_A64_X28: u32 = 1u32 << 28u32
 const MASK_A64_CALLER_FP: u32 = 0x1FFF00FFu32
 const MASK_A64_CALLEE_FP: u32 = 0x0000FF00u32
 
+struct LoopInfo {
+    blk_depth: Vec[u32],
+    is_hdr: Vec[u8],
+    backedge_src: Vec[u32],
+    backedge_hdr: Vec[u32],
+}
+
 @flat
-struct ClobberPoint {
-    pos: u32,
-    gp_mask: u32,
-    xmm_mask: u32,
+struct SplitCand {
+    vreg: u32,
+    is_case_a: bool,
+    is_param_def: bool,
+    def_inst: u32,
+    anchor_inst: u32,
+    first_use_inst: u32,
+    gain: u32,
 }
 
 @flat
@@ -72,6 +84,26 @@ fn bitset_set(inout bits: Vec[u64], base: usize, v: u32) -> bool {
     }
     bits[w] = old | m
     true
+}
+
+fn bitset_clear(inout bits: Vec[u64], base: usize, v: u32) -> bool {
+    if v == lir.INVALID_VREG { return false }
+    let vi = usize.from(v)
+    let w = base + (vi >> 6usize)
+    let m = 1u64 << u64.from(vi & 63usize)
+    let old = bits[w]
+    if (old & m) == 0u64 {
+        return false
+    }
+    bits[w] = old & (~m)
+    true
+}
+
+fn is_non_cand_xmm(in f: lir.LirFunc, in split_cand: Vec[u8], orig_nv: usize, v: u32) -> bool {
+    if v == lir.INVALID_VREG { return false }
+    let vi = usize.from(v)
+    if vi >= orig_nv { return false }
+    (f.vreg_class[vi] == lir.VCLASS_XMM) and (split_cand[vi] == 0u8)
 }
 
 fn bitset_get(in bits: Vec[u64], base: usize, v: u32) -> bool {
@@ -202,8 +234,763 @@ fn inst_clobbers(arch: u8, in f: lir.LirFunc, ci: usize) -> (u32, u32) {
 }
 
 fn loop_weight_for_depth(depth: u32) -> u64 {
-    let sh = if (depth * 3u32) > 24u32 { 24u32 } else { depth * 3u32 }
-    1u64 << u64.from(sh)
+    if depth == 0u32 { return 1u64 }
+    if depth == 1u32 { return 10u64 }
+    if depth == 2u32 { return 100u64 }
+    if depth == 3u32 { return 1000u64 }
+    10000u64
+}
+
+fn ilog2_u32(v_in: u32) -> u32 {
+    var v = v_in
+    var r: u32 = 0u32
+    loop {
+        if v <= 1u32 { break }
+        v = v >> 1u32
+        r = r + 1u32
+    }
+    r
+}
+
+// Detects natural loops from CFG backedges and computes per-block loop nesting depth.
+fn compute_loop_info(in f: lir.LirFunc) -> LoopInfo needs Alloc {
+    let nb = lir.block_count(f)
+    let rpo_len = Vec.len(f.rpo_order)
+    var blk_depth = Vec.[u32].with_capacity(nb)
+    Vec.resize(inout blk_depth, nb, 0u32)
+    var is_hdr = Vec.[u8].with_capacity(nb)
+    Vec.resize(inout is_hdr, nb, 0u8)
+    var backedge_src = Vec.[u32].new()
+    var backedge_hdr = Vec.[u32].new()
+
+    if rpo_len == 0usize {
+        return LoopInfo.{
+            blk_depth: move blk_depth,
+            is_hdr: move is_hdr,
+            backedge_src: move backedge_src,
+            backedge_hdr: move backedge_hdr,
+        }
+    }
+
+    // Build flat predecessor lists over reachable blocks.
+    var pred_count = Vec.[u32].with_capacity(nb)
+    Vec.resize(inout pred_count, nb, 0u32)
+    for ri in 0usize..rpo_len {
+        let b = f.rpo_order[ri]
+        let ec = lir.blk_out_edge_count(f, b)
+        for ei in 0usize..ec {
+            let e = lir.blk_out_edge_at(f, b, ei)
+            let tgt = usize.from(f.edge_target[usize.from(e)])
+            if tgt < nb {
+                pred_count[tgt] = pred_count[tgt] + 1u32
+            }
+        }
+    }
+    var pred_start = Vec.[u32].with_capacity(nb)
+    Vec.resize(inout pred_start, nb, 0u32)
+    var total_preds: u32 = 0u32
+    for bi in 0usize..nb {
+        pred_start[bi] = total_preds
+        total_preds = total_preds + pred_count[bi]
+    }
+    var pred_pool = Vec.[u32].with_capacity(usize.from(total_preds))
+    Vec.resize(inout pred_pool, usize.from(total_preds), lir.INVALID_BLK)
+    var pred_cur = Vec.[u32].with_capacity(nb)
+    for bi in 0usize..nb {
+        Vec.push(inout pred_cur, pred_start[bi])
+    }
+    for ri in 0usize..rpo_len {
+        let b = f.rpo_order[ri]
+        let ec = lir.blk_out_edge_count(f, b)
+        for ei in 0usize..ec {
+            let e = lir.blk_out_edge_at(f, b, ei)
+            let tgt = usize.from(f.edge_target[usize.from(e)])
+            if tgt < nb {
+                let ppos = pred_cur[tgt]
+                pred_pool[usize.from(ppos)] = b
+                pred_cur[tgt] = ppos + 1u32
+            }
+        }
+    }
+
+    // Collect backedges using dominators when available, or RPO order as a fallback.
+    let have_doms = (nb > 0usize) and (f.blk_idom[0usize] != lir.INVALID_BLK)
+    var unique_hdrs = Vec.[u32].new()
+    for ri in 0usize..rpo_len {
+        let b = f.rpo_order[ri]
+        let bi = usize.from(b)
+        let ec = lir.blk_out_edge_count(f, b)
+        for ei in 0usize..ec {
+            let e = lir.blk_out_edge_at(f, b, ei)
+            let tgt = f.edge_target[usize.from(e)]
+            let ti = usize.from(tgt)
+            if ti >= nb { continue }
+            let is_back = if have_doms {
+                lir.dominates(f, tgt, b)
+            } else {
+                f.blk_rpo_idx[ti] <= f.blk_rpo_idx[bi]
+            }
+            if is_back {
+                Vec.push(inout backedge_src, b)
+                Vec.push(inout backedge_hdr, tgt)
+                if is_hdr[ti] == 0u8 {
+                    is_hdr[ti] = 1u8
+                    Vec.push(inout unique_hdrs, tgt)
+                }
+            }
+        }
+    }
+
+    // Flood-fill each natural loop backward from its backedge sources to its header.
+    let uh_n = Vec.len(unique_hdrs)
+    let be_n = Vec.len(backedge_hdr)
+    if uh_n > 0usize {
+        var in_loop = Vec.[u8].with_capacity(nb)
+        Vec.resize(inout in_loop, nb, 0u8)
+        var work = Vec.[u32].with_capacity(nb)
+        for ui in 0usize..uh_n {
+            let hdr = unique_hdrs[ui]
+            for bi in 0usize..nb { in_loop[bi] = 0u8 }
+            in_loop[usize.from(hdr)] = 1u8
+            Vec.clear(inout work)
+            for bi in 0usize..be_n {
+                if backedge_hdr[bi] == hdr {
+                    let s = backedge_src[bi]
+                    if in_loop[usize.from(s)] == 0u8 {
+                        in_loop[usize.from(s)] = 1u8
+                        Vec.push(inout work, s)
+                    }
+                }
+            }
+            loop {
+                match Vec.pop(inout work) {
+                    .Some(cur) => {
+                        let ci = usize.from(cur)
+                        let ps = usize.from(pred_start[ci])
+                        let pc = usize.from(pred_count[ci])
+                        for pi in 0usize..pc {
+                            let p = pred_pool[ps + pi]
+                            if in_loop[usize.from(p)] == 0u8 {
+                                in_loop[usize.from(p)] = 1u8
+                                Vec.push(inout work, p)
+                            }
+                        }
+                    }
+                    .None => { break }
+                }
+            }
+            for bi in 0usize..nb {
+                if in_loop[bi] != 0u8 {
+                    blk_depth[bi] = blk_depth[bi] + 1u32
+                }
+            }
+        }
+    }
+
+    for bi in 0usize..nb {
+        if f.blk_loop_depth[bi] > blk_depth[bi] {
+            blk_depth[bi] = f.blk_loop_depth[bi]
+        }
+    }
+
+    LoopInfo.{
+        blk_depth: move blk_depth,
+        is_hdr: move is_hdr,
+        backedge_src: move backedge_src,
+        backedge_hdr: move backedge_hdr,
+    }
+}
+
+fn is_iv_step_op(op: u16) -> bool {
+    (op == lir.LI_ADD) or (op == lir.LI_WRAP_ADD) or (op == lir.LI_SUB) or (op == lir.LI_WRAP_SUB) or
+        (op == lir.LI_SAT_ADD) or (op == lir.LI_SAT_SUB) or (op == lir.LI_LEA_SIB) or
+        (op == lir.LI_SHL) or (op == lir.LI_SHR) or (op == lir.LI_FADD) or (op == lir.LI_FSUB)
+}
+
+fn is_xmm_call_barrier(arch: u8, in f: lir.LirFunc, ci: usize) -> bool {
+    let (_, cxmm) = inst_clobbers(arch, f, ci)
+    if arch == ARCH_A64 {
+        return cxmm == MASK_A64_CALLER_FP
+    }
+    cxmm == MASK_ALL_XMM
+}
+
+fn skip_call_ret_tail(in f: lir.LirFunc, call_inst: u32) -> u32 {
+    var anchor = call_inst
+    let n1 = f.inst_next[usize.from(anchor)]
+    if (n1 != lir.INVALID_INST) and (f.inst_op[usize.from(n1)] == lir.LI_CALL_RET2) {
+        anchor = n1
+        let n2 = f.inst_next[usize.from(anchor)]
+        if (n2 != lir.INVALID_INST) and (f.inst_op[usize.from(n2)] == lir.LI_CALL_RET3) {
+            anchor = n2
+        }
+    }
+    anchor
+}
+
+// Inserts a LI_COPY instruction immediately after after_inst inside blk.
+fn insert_copy_after(inout f: lir.LirFunc, blk: u32, after_inst: u32, dst: u32, src: u32) -> u32 needs Alloc {
+    let id = u32.trunc(Vec.len(f.inst_op))
+    let bi = usize.from(blk)
+    let ai = usize.from(after_inst)
+    let nxt = f.inst_next[ai]
+
+    Vec.push(inout f.inst_op, lir.LI_COPY)
+    Vec.push(inout f.inst_dst, dst)
+    Vec.push(inout f.inst_src0, src)
+    Vec.push(inout f.inst_src1, lir.INVALID_VREG)
+    Vec.push(inout f.inst_src2, lir.INVALID_VREG)
+    Vec.push(inout f.inst_imm, 0u64)
+    Vec.push(inout f.inst_aux, 0u32)
+    Vec.push(inout f.inst_flags, 0u8)
+    Vec.push(inout f.inst_blk, blk)
+    Vec.push(inout f.inst_prev, after_inst)
+    Vec.push(inout f.inst_next, nxt)
+    Vec.push(inout f.inst_dead, 0u8)
+
+    f.inst_next[ai] = id
+    if nxt != lir.INVALID_INST {
+        f.inst_prev[usize.from(nxt)] = id
+    } else {
+        f.blk_last_inst[bi] = id
+    }
+    f.blk_inst_count[bi] = f.blk_inst_count[bi] + 1u32
+    f.vreg_def_block[usize.from(dst)] = blk
+    f.vreg_def_inst[usize.from(dst)] = id
+    id
+}
+
+// Inserts a LI_COPY instruction immediately before before_inst inside blk.
+fn insert_copy_before(inout f: lir.LirFunc, blk: u32, before_inst: u32, dst: u32, src: u32) -> u32 needs Alloc {
+    let id = u32.trunc(Vec.len(f.inst_op))
+    let bi = usize.from(blk)
+    let bfi = usize.from(before_inst)
+    let prev = f.inst_prev[bfi]
+
+    Vec.push(inout f.inst_op, lir.LI_COPY)
+    Vec.push(inout f.inst_dst, dst)
+    Vec.push(inout f.inst_src0, src)
+    Vec.push(inout f.inst_src1, lir.INVALID_VREG)
+    Vec.push(inout f.inst_src2, lir.INVALID_VREG)
+    Vec.push(inout f.inst_imm, 0u64)
+    Vec.push(inout f.inst_aux, 0u32)
+    Vec.push(inout f.inst_flags, 0u8)
+    Vec.push(inout f.inst_blk, blk)
+    Vec.push(inout f.inst_prev, prev)
+    Vec.push(inout f.inst_next, before_inst)
+    Vec.push(inout f.inst_dead, 0u8)
+
+    f.inst_prev[bfi] = id
+    if prev != lir.INVALID_INST {
+        f.inst_next[usize.from(prev)] = id
+    } else {
+        f.blk_first_inst[bi] = id
+    }
+    f.blk_inst_count[bi] = f.blk_inst_count[bi] + 1u32
+    f.vreg_def_block[usize.from(dst)] = blk
+    f.vreg_def_inst[usize.from(dst)] = id
+    id
+}
+
+// Counts dynamic uses of v in [start_inst .. end_inst_incl] plus the maximum single-edge use when at block end.
+fn count_vreg_uses_in_span(
+    in f: lir.LirFunc,
+    blk: u32,
+    start_inst: u32,
+    end_inst_incl: u32,
+    v: u32,
+) -> (u32, u32) {
+    var inst_uses: u32 = 0u32
+    var first_use = lir.INVALID_INST
+    var cur = start_inst
+    loop {
+        if cur == lir.INVALID_INST { break }
+        let ci = usize.from(cur)
+        let op = f.inst_op[ci]
+        var u_here: u32 = 0u32
+        if f.inst_src0[ci] == v { u_here = u_here + 1u32 }
+        if (op != lir.LI_SWITCH) and (f.inst_src1[ci] == v) { u_here = u_here + 1u32 }
+        if f.inst_src2[ci] == v { u_here = u_here + 1u32 }
+        if lir.uses_call_desc(op) {
+            let cdi = usize.from(f.inst_aux[ci])
+            let as_ = usize.from(f.call_arg_start[cdi])
+            let ac = usize.from(f.call_arg_count[cdi])
+            for ai in 0usize..ac {
+                if f.call_arg_vreg_pool[as_ + ai] == v {
+                    u_here = u_here + 1u32
+                }
+            }
+        }
+        if u_here > 0u32 {
+            if first_use == lir.INVALID_INST {
+                first_use = cur
+            }
+            inst_uses = inst_uses + u_here
+        }
+        if cur == end_inst_incl { break }
+        cur = f.inst_next[ci]
+    }
+    var max_edge_uses: u32 = 0u32
+    if end_inst_incl == lir.INVALID_INST {
+        let ec = lir.blk_out_edge_count(f, blk)
+        for ei in 0usize..ec {
+            let e = lir.blk_out_edge_at(f, blk, ei)
+            let eidx = usize.from(e)
+            let as_ = usize.from(f.edge_arg_start[eidx])
+            let ac = usize.from(f.edge_arg_count[eidx])
+            var eu: u32 = 0u32
+            for ai in 0usize..ac {
+                if f.edge_arg_vregs[as_ + ai] == v {
+                    eu = eu + 1u32
+                }
+            }
+            if eu > max_edge_uses {
+                max_edge_uses = eu
+            }
+        }
+    }
+    (inst_uses + max_edge_uses, first_use)
+}
+
+// Rewrites uses of old_v to new_v in [start_inst .. end_inst_incl] and outgoing edge arguments at block end.
+fn rewrite_vreg_uses_in_span(
+    inout f: lir.LirFunc,
+    blk: u32,
+    start_inst: u32,
+    end_inst_incl: u32,
+    old_v: u32,
+    new_v: u32,
+) {
+    var cur = start_inst
+    loop {
+        if cur == lir.INVALID_INST { break }
+        let ci = usize.from(cur)
+        let op = f.inst_op[ci]
+        if f.inst_src0[ci] == old_v { f.inst_src0[ci] = new_v }
+        if (op != lir.LI_SWITCH) and (f.inst_src1[ci] == old_v) { f.inst_src1[ci] = new_v }
+        if f.inst_src2[ci] == old_v { f.inst_src2[ci] = new_v }
+        if lir.uses_call_desc(op) {
+            let cdi = usize.from(f.inst_aux[ci])
+            let as_ = usize.from(f.call_arg_start[cdi])
+            let ac = usize.from(f.call_arg_count[cdi])
+            for ai in 0usize..ac {
+                if f.call_arg_vreg_pool[as_ + ai] == old_v {
+                    f.call_arg_vreg_pool[as_ + ai] = new_v
+                }
+            }
+        }
+        if cur == end_inst_incl { break }
+        cur = f.inst_next[ci]
+    }
+    if end_inst_incl == lir.INVALID_INST {
+        let ec = lir.blk_out_edge_count(f, blk)
+        for ei in 0usize..ec {
+            let e = lir.blk_out_edge_at(f, blk, ei)
+            let eidx = usize.from(e)
+            let as_ = usize.from(f.edge_arg_start[eidx])
+            let ac = usize.from(f.edge_arg_count[eidx])
+            for ai in 0usize..ac {
+                if f.edge_arg_vregs[as_ + ai] == old_v {
+                    f.edge_arg_vregs[as_ + ai] = new_v
+                }
+            }
+        }
+    }
+}
+
+fn push_unique_cand(inout list: Vec[u32], v: u32, orig_nv: usize, in split_cand: Vec[u8]) needs Alloc {
+    if (v == lir.INVALID_VREG) or (usize.from(v) >= orig_nv) { return }
+    if split_cand[usize.from(v)] == 0u8 { return }
+    let n = Vec.len(list)
+    for i in 0usize..n {
+        if list[i] == v { return }
+    }
+    Vec.push(inout list, v)
+}
+
+// Splits call-crossing XMM vregs into call-free local register segments using LI_COPY.
+fn split_call_crossing_xmm(
+    inout f: lir.LirFunc,
+    arch: u8,
+    in split_cand: Vec[u8],
+    in live_out: Vec[u64],
+    words: usize,
+) -> bool needs Alloc {
+    let orig_nv = Vec.len(split_cand)
+    var any_cand = false
+    for vi in 1usize..orig_nv {
+        if split_cand[vi] != 0u8 {
+            any_cand = true
+            break
+        }
+    }
+    if !any_cand { return false }
+
+    let base_budget: u32 = if arch == ARCH_A64 { 19u32 } else { 12u32 }
+    let rpo_len = Vec.len(f.rpo_order)
+    var cur_live = Vec.[u64].with_capacity(words)
+    Vec.resize(inout cur_live, words, 0u64)
+    var seg_vregs = Vec.[u32].with_capacity(16usize)
+    var seg_cands = Vec.[SplitCand].with_capacity(16usize)
+    var did_split = false
+
+    for ri in 0usize..rpo_len {
+        let b = f.rpo_order[ri]
+        let bi = usize.from(b)
+
+        // Skip blocks that do not reference any split candidate.
+        var blk_has_cand = false
+        var scan = f.blk_first_inst[bi]
+        loop {
+            if scan == lir.INVALID_INST { break }
+            let ci = usize.from(scan)
+            let op = f.inst_op[ci]
+            let d = f.inst_dst[ci]
+            if (d != lir.INVALID_VREG) and (usize.from(d) < orig_nv) and (split_cand[usize.from(d)] != 0u8) {
+                blk_has_cand = true
+                break
+            }
+            let s0 = f.inst_src0[ci]
+            if (s0 != lir.INVALID_VREG) and (usize.from(s0) < orig_nv) and (split_cand[usize.from(s0)] != 0u8) {
+                blk_has_cand = true
+                break
+            }
+            if op != lir.LI_SWITCH {
+                let s1 = f.inst_src1[ci]
+                if (s1 != lir.INVALID_VREG) and (usize.from(s1) < orig_nv) and (split_cand[usize.from(s1)] != 0u8) {
+                    blk_has_cand = true
+                    break
+                }
+            }
+            let s2 = f.inst_src2[ci]
+            if (s2 != lir.INVALID_VREG) and (usize.from(s2) < orig_nv) and (split_cand[usize.from(s2)] != 0u8) {
+                blk_has_cand = true
+                break
+            }
+            if lir.uses_call_desc(op) {
+                let cdi = usize.from(f.inst_aux[ci])
+                let as_ = usize.from(f.call_arg_start[cdi])
+                let ac = usize.from(f.call_arg_count[cdi])
+                for ai in 0usize..ac {
+                    let av = f.call_arg_vreg_pool[as_ + ai]
+                    if (av != lir.INVALID_VREG) and (usize.from(av) < orig_nv) and (split_cand[usize.from(av)] != 0u8) {
+                        blk_has_cand = true
+                        break
+                    }
+                }
+                if blk_has_cand { break }
+            }
+            scan = f.inst_next[ci]
+        }
+        if !blk_has_cand {
+            let ec = lir.blk_out_edge_count(f, b)
+            for ei in 0usize..ec {
+                let e = lir.blk_out_edge_at(f, b, ei)
+                let eidx = usize.from(e)
+                let as_ = usize.from(f.edge_arg_start[eidx])
+                let ac = usize.from(f.edge_arg_count[eidx])
+                for ai in 0usize..ac {
+                    let av = f.edge_arg_vregs[as_ + ai]
+                    if (av != lir.INVALID_VREG) and (usize.from(av) < orig_nv) and (split_cand[usize.from(av)] != 0u8) {
+                        blk_has_cand = true
+                        break
+                    }
+                }
+                if blk_has_cand { break }
+            }
+        }
+        if !blk_has_cand { continue }
+
+        // Compute peak live non-candidate XMM count across this block in O(1) per instruction.
+        let base = bi * words
+        var live_cnt: u32 = 0u32
+        for w in 0usize..words {
+            let bits_w = live_out[base + w]
+            cur_live[w] = bits_w
+            var bits = bits_w
+            loop {
+                if bits == 0u64 { break }
+                let bit_idx = usize.from(u64.ctz(bits))
+                bits = bits & (bits - 1u64)
+                let vi = (w << 6usize) + bit_idx
+                if (vi == 0usize) or (vi >= orig_nv) { continue }
+                if (f.vreg_class[vi] == lir.VCLASS_XMM) and (split_cand[vi] == 0u8) {
+                    live_cnt = live_cnt + 1u32
+                }
+            }
+        }
+        var max_non_cand_xmm: u32 = live_cnt
+        var bcur = f.blk_last_inst[bi]
+        loop {
+            if bcur == lir.INVALID_INST { break }
+            let ci = usize.from(bcur)
+            let op = f.inst_op[ci]
+            if live_cnt > max_non_cand_xmm {
+                max_non_cand_xmm = live_cnt
+            }
+            let dst_v = f.inst_dst[ci]
+            if bitset_clear(inout cur_live, 0usize, dst_v) and is_non_cand_xmm(f, split_cand, orig_nv, dst_v) {
+                live_cnt = live_cnt - 1u32
+            }
+            let s0_v = f.inst_src0[ci]
+            if bitset_set(inout cur_live, 0usize, s0_v) and is_non_cand_xmm(f, split_cand, orig_nv, s0_v) {
+                live_cnt = live_cnt + 1u32
+            }
+            if op != lir.LI_SWITCH {
+                let s1_v = f.inst_src1[ci]
+                if bitset_set(inout cur_live, 0usize, s1_v) and is_non_cand_xmm(f, split_cand, orig_nv, s1_v) {
+                    live_cnt = live_cnt + 1u32
+                }
+            }
+            let s2_v = f.inst_src2[ci]
+            if bitset_set(inout cur_live, 0usize, s2_v) and is_non_cand_xmm(f, split_cand, orig_nv, s2_v) {
+                live_cnt = live_cnt + 1u32
+            }
+            if lir.uses_call_desc(op) {
+                let cdi = usize.from(f.inst_aux[ci])
+                let as_ = usize.from(f.call_arg_start[cdi])
+                let ac = usize.from(f.call_arg_count[cdi])
+                for ai in 0usize..ac {
+                    let av = f.call_arg_vreg_pool[as_ + ai]
+                    if bitset_set(inout cur_live, 0usize, av) and is_non_cand_xmm(f, split_cand, orig_nv, av) {
+                        live_cnt = live_cnt + 1u32
+                    }
+                }
+            }
+            bcur = f.inst_prev[ci]
+        }
+        if live_cnt > max_non_cand_xmm {
+            max_non_cand_xmm = live_cnt
+        }
+
+        // Partition block b into call-free segments separated by full-XMM-clobbering call barriers.
+        var prev_call_inst = lir.INVALID_INST
+        var seg_start = f.blk_first_inst[bi]
+        loop {
+            if seg_start == lir.INVALID_INST { break }
+            var seg_end = lir.INVALID_INST
+            var has_partial_xmm_clobber = false
+            var cur = seg_start
+            loop {
+                if cur == lir.INVALID_INST { break }
+                let ci = usize.from(cur)
+                if is_xmm_call_barrier(arch, f, ci) {
+                    seg_end = cur
+                    break
+                }
+                let (_, cxmm) = inst_clobbers(arch, f, ci)
+                if cxmm != 0u32 {
+                    has_partial_xmm_clobber = true
+                }
+                cur = f.inst_next[ci]
+            }
+
+            let seg_budget_raw = if has_partial_xmm_clobber and (base_budget > 3u32) {
+                base_budget - 3u32
+            } else {
+                base_budget
+            }
+            let avail_regs: u32 = if seg_budget_raw > max_non_cand_xmm {
+                seg_budget_raw - max_non_cand_xmm
+            } else {
+                0u32
+            }
+
+            if avail_regs > 0u32 {
+                Vec.clear(inout seg_vregs)
+                Vec.clear(inout seg_cands)
+
+                // Collect candidate vregs defined by prev_call_inst or its LI_CALL_RET2/3 tail.
+                if prev_call_inst != lir.INVALID_INST {
+                    let anchor = skip_call_ret_tail(f, prev_call_inst)
+                    var pc_cur = prev_call_inst
+                    loop {
+                        let d = f.inst_dst[usize.from(pc_cur)]
+                        if (d != lir.INVALID_VREG) and (usize.from(d) < orig_nv) and (split_cand[usize.from(d)] != 0u8) {
+                            push_unique_cand(inout seg_vregs, d, orig_nv, split_cand)
+                            let (uses, first_u) = count_vreg_uses_in_span(f, b, seg_start, seg_end, d)
+                            if uses >= 1u32 {
+                                Vec.push(
+                                    inout seg_cands,
+                                    SplitCand.{
+                                        vreg: d,
+                                        is_case_a: true,
+                                        is_param_def: false,
+                                        def_inst: pc_cur,
+                                        anchor_inst: anchor,
+                                        first_use_inst: first_u,
+                                        gain: uses,
+                                    },
+                                )
+                            }
+                        }
+                        if pc_cur == anchor { break }
+                        pc_cur = f.inst_next[usize.from(pc_cur)]
+                    }
+                }
+
+                // Collect candidate vregs defined or used inside [seg_start .. seg_end].
+                var sc = seg_start
+                loop {
+                    if sc == lir.INVALID_INST { break }
+                    let ci = usize.from(sc)
+                    let op = f.inst_op[ci]
+                    // Check non-barrier definitions strictly before seg_end.
+                    if sc != seg_end {
+                        let d = f.inst_dst[ci]
+                        if (d != lir.INVALID_VREG) and (usize.from(d) < orig_nv) and (split_cand[usize.from(d)] != 0u8) {
+                            push_unique_cand(inout seg_vregs, d, orig_nv, split_cand)
+                            let after_d = f.inst_next[ci]
+                            let (uses, first_u) = count_vreg_uses_in_span(f, b, after_d, seg_end, d)
+                            if uses >= 1u32 {
+                                Vec.push(
+                                    inout seg_cands,
+                                    SplitCand.{
+                                        vreg: d,
+                                        is_case_a: true,
+                                        is_param_def: op == lir.LI_PARAM_XMM,
+                                        def_inst: sc,
+                                        anchor_inst: sc,
+                                        first_use_inst: first_u,
+                                        gain: uses,
+                                    },
+                                )
+                            }
+                        }
+                    }
+                    push_unique_cand(inout seg_vregs, f.inst_src0[ci], orig_nv, split_cand)
+                    if op != lir.LI_SWITCH {
+                        push_unique_cand(inout seg_vregs, f.inst_src1[ci], orig_nv, split_cand)
+                    }
+                    push_unique_cand(inout seg_vregs, f.inst_src2[ci], orig_nv, split_cand)
+                    if lir.uses_call_desc(op) {
+                        let cdi = usize.from(f.inst_aux[ci])
+                        let as_ = usize.from(f.call_arg_start[cdi])
+                        let ac = usize.from(f.call_arg_count[cdi])
+                        for ai in 0usize..ac {
+                            push_unique_cand(inout seg_vregs, f.call_arg_vreg_pool[as_ + ai], orig_nv, split_cand)
+                        }
+                    }
+                    if sc == seg_end { break }
+                    sc = f.inst_next[ci]
+                }
+                if seg_end == lir.INVALID_INST {
+                    let ec = lir.blk_out_edge_count(f, b)
+                    for ei in 0usize..ec {
+                        let e = lir.blk_out_edge_at(f, b, ei)
+                        let eidx = usize.from(e)
+                        let as_ = usize.from(f.edge_arg_start[eidx])
+                        let ac = usize.from(f.edge_arg_count[eidx])
+                        for ai in 0usize..ac {
+                            push_unique_cand(inout seg_vregs, f.edge_arg_vregs[as_ + ai], orig_nv, split_cand)
+                        }
+                    }
+                }
+
+                // Add Case B candidates (live-in / non-local defs with >= 2 dynamic uses in this segment).
+                let svn = Vec.len(seg_vregs)
+                for svi in 0usize..svn {
+                    let v = seg_vregs[svi]
+                    var already_a = false
+                    for ci_k in 0usize..Vec.len(seg_cands) {
+                        if seg_cands[ci_k].vreg == v {
+                            already_a = true
+                            break
+                        }
+                    }
+                    if already_a { continue }
+                    let (uses, first_u) = count_vreg_uses_in_span(f, b, seg_start, seg_end, v)
+                    if uses >= 2u32 {
+                        Vec.push(
+                            inout seg_cands,
+                            SplitCand.{
+                                vreg: v,
+                                is_case_a: false,
+                                is_param_def: false,
+                                def_inst: lir.INVALID_INST,
+                                anchor_inst: lir.INVALID_INST,
+                                first_use_inst: first_u,
+                                gain: uses - 1u32,
+                            },
+                        )
+                    }
+                }
+
+                // Sort segment candidates descending by memory loads saved.
+                let scn = Vec.len(seg_cands)
+                for i in 1usize..scn {
+                    let key = seg_cands[i]
+                    var j = i
+                    loop {
+                        if j == 0usize { break }
+                        if seg_cands[j - 1usize].gain >= key.gain { break }
+                        seg_cands[j] = seg_cands[j - 1usize]
+                        j = j - 1usize
+                    }
+                    seg_cands[j] = key
+                }
+
+                let take_n = if scn < usize.from(avail_regs) { scn } else { usize.from(avail_regs) }
+                for k in 0usize..take_n {
+                    let cand = seg_cands[k]
+                    let v = cand.vreg
+                    let vi = usize.from(v)
+                    let vw = f.vreg_width[vi]
+                    let vs = f.vreg_signed[vi] != 0u8
+                    let v_local = lir.new_vreg(inout f, lir.VCLASS_XMM, vw, vs)
+                    if cand.is_case_a {
+                        let di = usize.from(cand.def_inst)
+                        f.inst_dst[di] = v_local
+                        f.vreg_def_block[usize.from(v_local)] = b
+                        f.vreg_def_inst[usize.from(v_local)] = cand.def_inst
+                        var copy_inst = lir.INVALID_INST
+                        if cand.is_param_def {
+                            f.vreg_hint_phys[usize.from(v_local)] = f.vreg_hint_phys[vi]
+                            f.vreg_hint_phys[vi] = lir.PHYS_NONE
+                            copy_inst = lir.insert_inst_after_params(
+                                inout f,
+                                b,
+                                lir.LI_COPY,
+                                v,
+                                v_local,
+                                lir.INVALID_VREG,
+                                lir.INVALID_VREG,
+                                0u64,
+                                0u32,
+                                0u8,
+                            )
+                        } else {
+                            if (prev_call_inst != lir.INVALID_INST) and (cand.def_inst == prev_call_inst) {
+                                f.vreg_hint_phys[usize.from(v_local)] = 0u8
+                                f.vreg_hint_phys[vi] = lir.PHYS_NONE
+                            }
+                            copy_inst = insert_copy_after(inout f, b, cand.anchor_inst, v, v_local)
+                        }
+                        let rw_start = f.inst_next[usize.from(copy_inst)]
+                        rewrite_vreg_uses_in_span(inout f, b, rw_start, seg_end, v, v_local)
+                        did_split = true
+                    } else {
+                        var ins_before = cand.first_use_inst
+                        if ins_before == lir.INVALID_INST {
+                            ins_before = f.blk_last_inst[bi]
+                        }
+                        if ins_before != lir.INVALID_INST {
+                            let _ = insert_copy_before(inout f, b, ins_before, v_local, v)
+                            rewrite_vreg_uses_in_span(inout f, b, cand.first_use_inst, seg_end, v, v_local)
+                            did_split = true
+                        }
+                    }
+                }
+            }
+
+            if seg_end == lir.INVALID_INST { break }
+            prev_call_inst = seg_end
+            let tail = skip_call_ret_tail(f, seg_end)
+            seg_start = f.inst_next[usize.from(tail)]
+        }
+    }
+
+    did_split
 }
 
 fn extend_range(inout s: Vec[u32], inout e: Vec[u32], v: u32, p0: u32, p1: u32) {
@@ -413,570 +1200,723 @@ fn allocate_pool(
 
 // Allocates physical GP and FP registers for the selected target ISA.
 pub fn allocate_registers_for_arch(inout f: lir.LirFunc, arch: u8) needs Alloc {
-    let nv = lir.vreg_count(f)
+    if Vec.len(f.rpo_order) == 0usize {
+        let nv0 = lir.vreg_count(f)
+        f.used_callee_gp_mask = 0u32
+        f.used_callee_fp_mask = 0u32
+        f.spill_frame_bytes = 0u32
+        for vi in 0usize..nv0 {
+            f.vreg_phys[vi] = lir.PHYS_NONE
+            f.vreg_spill_slot[vi] = 0
+            f.vreg_is_remat[vi] = 0u8
+            f.vreg_remat_op[vi] = lir.LI_INVALID
+            f.vreg_remat_imm[vi] = 0u64
+        }
+        return
+    }
+
+    let loop_info = compute_loop_info(f)
+    let call_gp_m = if arch == ARCH_A64 { MASK_A64_CALLER_GP } else { MASK_CALLER_GP }
+    let call_fp_m = if arch == ARCH_A64 { MASK_A64_CALLER_FP } else { MASK_ALL_XMM }
     let nb = lir.block_count(f)
-    let ni = lir.inst_count(f)
-    let rpo_len = Vec.len(f.rpo_order)
+    let have_doms = (nb > 0usize) and (f.blk_idom[0usize] != lir.INVALID_BLK)
 
-    // Reset allocation outputs.
-    f.used_callee_gp_mask = 0u32
-    f.used_callee_fp_mask = 0u32
-    f.spill_frame_bytes = 0u32
-    for vi in 0usize..nv {
-        f.vreg_phys[vi] = lir.PHYS_NONE
-        f.vreg_spill_slot[vi] = 0
-        f.vreg_is_remat[vi] = 0u8
-        f.vreg_remat_op[vi] = lir.LI_INVALID
-        f.vreg_remat_imm[vi] = 0u64
-    }
-    if rpo_len == 0usize { return }
+    for attempt in 0u32..2u32 {
+        let nv = lir.vreg_count(f)
+        let ni = lir.inst_count(f)
+        let rpo_len = Vec.len(f.rpo_order)
 
-    // 1. Linearize RPO instructions into positions and collect fixed-register clobbers.
-    var blk_start_pos = Vec.[u32].with_capacity(nb)
-    Vec.resize(inout blk_start_pos, nb, 0u32)
-    var blk_end_pos = Vec.[u32].with_capacity(nb)
-    Vec.resize(inout blk_end_pos, nb, 0u32)
-    var inst_pos = Vec.[u32].with_capacity(ni)
-    Vec.resize(inout inst_pos, ni, 0u32)
-    var clobbers = Vec.[ClobberPoint].with_capacity(16usize)
+        // Reset allocation outputs.
+        f.used_callee_gp_mask = 0u32
+        f.used_callee_fp_mask = 0u32
+        f.spill_frame_bytes = 0u32
+        for vi in 0usize..nv {
+            f.vreg_phys[vi] = lir.PHYS_NONE
+            f.vreg_spill_slot[vi] = 0
+            f.vreg_is_remat[vi] = 0u8
+            f.vreg_remat_op[vi] = lir.LI_INVALID
+            f.vreg_remat_imm[vi] = 0u64
+        }
 
-    var pos: u32 = 0u32
-    var has_calls = false
-    for ri in 0usize..rpo_len {
-        let b = f.rpo_order[ri]
-        let bi = usize.from(b)
-        blk_start_pos[bi] = pos
-        f.blk_inst_start[bi] = pos
-        pos = pos + 2u32
-        var cur = f.blk_first_inst[bi]
-        loop {
-            if cur == lir.INVALID_INST { break }
-            let ci = usize.from(cur)
-            inst_pos[ci] = pos
-            let op = f.inst_op[ci]
-            if (op == lir.LI_CALL_DIRECT) or (op == lir.LI_VEC_PUSH) or (op == lir.LI_DROP_SLOT) or
-                (op == lir.LI_VEC_RESERVE) or (op == lir.LI_STRING_APPEND) or
-                (op == lir.LI_STRING_PUSH_CHAR) or (op == lir.LI_WITH_ALLOC_ENTER) or
-                (op == lir.LI_WITH_ALLOC_EXIT) or (op == lir.LI_MEMCPY_DYN) or (op == lir.LI_MEMSET_DYN) or
-                (op == lir.LI_MEMCMP_EQ) or (op == lir.LI_FMT_VAL) or (op == lir.LI_BUMP_ARENA_NEW) or
-                (op == lir.LI_TEMP_VEC_RESERVE) or (op == lir.LI_TEMP_VEC_PUSH) or
-                (op == lir.LI_TEMP_APPEND) or (op == lir.LI_TEMP_PUSH_CHAR) or
-                (op == lir.LI_VEC_CONTAINER_OP) or (op == lir.LI_TABLE_OP) or
-                (op == lir.LI_FLOAT_ROUND) or (op == lir.LI_SIMD_ROUND) or (op == lir.LI_IO_PRINT) or (op == lir.LI_SLICE_OP) or
-                (op == lir.LI_CONT_EXT_OP) or (op == lir.LI_MEM_OP) or (op == lir.LI_SYSCALL) or
-                ((op == lir.LI_SYS_OP) and (f.inst_imm[ci] == 0u64)) or (op == lir.LI_ARC_OP) or (op == lir.LI_WEAK_LOCK_OP) or
-                (op == lir.LI_CALL_INDIRECT) or (op == lir.LI_CAP_OP) or (op == lir.LI_FFI_OP) or
-                (op == lir.LI_CABI_CALL) or (op == lir.LI_CONST_MATERIALIZE) or
-                (op == lir.LI_VEC_FOR_CORE) or (op == lir.LI_CONC_OP) or (op == lir.LI_CONC_CALL) or
-                (op == lir.LI_MAT_OP) or (op == lir.LI_MAT_CTOR) or (op == lir.LI_KERNEL_DISPATCH_CPU) or
-                ((op == lir.LI_INT128_OP) and (f.inst_aux[ci] == lir.I128_BINOP)) or
-                ((op == lir.LI_INT_BITOP) and ((f.inst_aux[ci] == lir.BITOP_POPCNT) or (f.inst_aux[ci] == lir.BITOP_REVBITS))) {
-                has_calls = true
-            }
-            let (cgp, cxmm) = inst_clobbers(arch, f, ci)
-            if (cgp != 0u32) or (cxmm != 0u32) {
-                Vec.push(inout clobbers, ClobberPoint.{ pos: pos, gp_mask: cgp, xmm_mask: cxmm })
-            }
-            // Populate ABI hints for parameters and return values.
-            if (op == lir.LI_PARAM_GP) and (f.inst_dst[ci] != lir.INVALID_VREG) {
-                let hr = gp_abi_arg_reg(arch, f.inst_aux[ci])
-                if hr != lir.PHYS_NONE {
-                    f.vreg_hint_phys[usize.from(f.inst_dst[ci])] = hr
-                }
-            } else if (op == lir.LI_PARAM_XMM) and (f.inst_dst[ci] != lir.INVALID_VREG) and (f.inst_aux[ci] < 8u32) {
-                f.vreg_hint_phys[usize.from(f.inst_dst[ci])] = u8.trunc(f.inst_aux[ci])
-            } else if op == lir.LI_RET {
-                let r0 = f.inst_src0[ci]
-                if (r0 != lir.INVALID_VREG) and (f.vreg_hint_phys[usize.from(r0)] == lir.PHYS_NONE) {
-                    if arch == ARCH_A64 {
-                        f.vreg_hint_phys[usize.from(r0)] = 0u8
-                    } else {
-                        f.vreg_hint_phys[usize.from(r0)] = if f.vreg_class[usize.from(r0)] == lir.VCLASS_XMM { x86_64.XMM0 } else { x86_64.RAX }
-                    }
-                }
-                let r1 = f.inst_src1[ci]
-                if (r1 != lir.INVALID_VREG) and (f.vreg_hint_phys[usize.from(r1)] == lir.PHYS_NONE) {
-                    if arch == ARCH_A64 {
-                        f.vreg_hint_phys[usize.from(r1)] = 1u8
-                    } else {
-                        f.vreg_hint_phys[usize.from(r1)] = if f.vreg_class[usize.from(r1)] == lir.VCLASS_XMM { x86_64.XMM1 } else { x86_64.RDX }
-                    }
-                }
-            }
+        // 1. Linearize RPO instructions into positions and populate ABI hints.
+        var blk_start_pos = Vec.[u32].with_capacity(nb)
+        Vec.resize(inout blk_start_pos, nb, 0u32)
+        var blk_end_pos = Vec.[u32].with_capacity(nb)
+        Vec.resize(inout blk_end_pos, nb, 0u32)
+        var inst_pos = Vec.[u32].with_capacity(ni)
+        Vec.resize(inout inst_pos, ni, 0u32)
+
+        var pos: u32 = 0u32
+        var has_calls = false
+        for ri in 0usize..rpo_len {
+            let b = f.rpo_order[ri]
+            let bi = usize.from(b)
+            blk_start_pos[bi] = pos
+            f.blk_inst_start[bi] = pos
             pos = pos + 2u32
-            cur = f.inst_next[ci]
-        }
-        blk_end_pos[bi] = pos
-        pos = pos + 2u32
-    }
-    f.has_calls = has_calls
-
-    // 2. Exact backward dataflow liveness over reachable blocks.
-    let words = (nv + 63usize) >> 6usize
-    let total_words = nb * words
-    var use_bits = Vec.[u64].with_capacity(total_words)
-    Vec.resize(inout use_bits, total_words, 0u64)
-    var def_bits = Vec.[u64].with_capacity(total_words)
-    Vec.resize(inout def_bits, total_words, 0u64)
-    var param_bits = Vec.[u64].with_capacity(total_words)
-    Vec.resize(inout param_bits, total_words, 0u64)
-    var live_in = Vec.[u64].with_capacity(total_words)
-    Vec.resize(inout live_in, total_words, 0u64)
-    var live_out = Vec.[u64].with_capacity(total_words)
-    Vec.resize(inout live_out, total_words, 0u64)
-
-    for ri in 0usize..rpo_len {
-        let b = f.rpo_order[ri]
-        let bi = usize.from(b)
-        let base = bi * words
-        let ps = usize.from(f.blk_param_start[bi])
-        let pc = usize.from(f.blk_param_count[bi])
-        for pi in 0usize..pc {
-            let _ = bitset_set(inout param_bits, base, f.blk_param_vregs[ps + pi])
-        }
-        var cur = f.blk_first_inst[bi]
-        loop {
-            if cur == lir.INVALID_INST { break }
-            let ci = usize.from(cur)
-            let op = f.inst_op[ci]
-            let s0 = f.inst_src0[ci]
-            if (s0 != lir.INVALID_VREG) and (!bitset_get(def_bits, base, s0)) {
-                let _ = bitset_set(inout use_bits, base, s0)
-            }
-            if op != lir.LI_SWITCH {
-                let s1 = f.inst_src1[ci]
-                if (s1 != lir.INVALID_VREG) and (!bitset_get(def_bits, base, s1)) {
-                    let _ = bitset_set(inout use_bits, base, s1)
+            var cur = f.blk_first_inst[bi]
+            loop {
+                if cur == lir.INVALID_INST { break }
+                let ci = usize.from(cur)
+                inst_pos[ci] = pos
+                let op = f.inst_op[ci]
+                if (op == lir.LI_CALL_DIRECT) or (op == lir.LI_VEC_PUSH) or (op == lir.LI_DROP_SLOT) or
+                    (op == lir.LI_VEC_RESERVE) or (op == lir.LI_STRING_APPEND) or
+                    (op == lir.LI_STRING_PUSH_CHAR) or (op == lir.LI_WITH_ALLOC_ENTER) or
+                    (op == lir.LI_WITH_ALLOC_EXIT) or (op == lir.LI_MEMCPY_DYN) or (op == lir.LI_MEMSET_DYN) or
+                    (op == lir.LI_MEMCMP_EQ) or (op == lir.LI_FMT_VAL) or (op == lir.LI_BUMP_ARENA_NEW) or
+                    (op == lir.LI_TEMP_VEC_RESERVE) or (op == lir.LI_TEMP_VEC_PUSH) or
+                    (op == lir.LI_TEMP_APPEND) or (op == lir.LI_TEMP_PUSH_CHAR) or
+                    (op == lir.LI_VEC_CONTAINER_OP) or (op == lir.LI_TABLE_OP) or
+                    (op == lir.LI_FLOAT_ROUND) or (op == lir.LI_SIMD_ROUND) or (op == lir.LI_IO_PRINT) or (op == lir.LI_SLICE_OP) or
+                    (op == lir.LI_CONT_EXT_OP) or (op == lir.LI_MEM_OP) or (op == lir.LI_SYSCALL) or
+                    ((op == lir.LI_SYS_OP) and (f.inst_imm[ci] == 0u64)) or (op == lir.LI_ARC_OP) or (op == lir.LI_WEAK_LOCK_OP) or
+                    (op == lir.LI_CALL_INDIRECT) or (op == lir.LI_CAP_OP) or (op == lir.LI_FFI_OP) or
+                    (op == lir.LI_CABI_CALL) or (op == lir.LI_CONST_MATERIALIZE) or
+                    (op == lir.LI_VEC_FOR_CORE) or (op == lir.LI_CONC_OP) or (op == lir.LI_CONC_CALL) or
+                    (op == lir.LI_MAT_OP) or (op == lir.LI_MAT_CTOR) or (op == lir.LI_KERNEL_DISPATCH_CPU) or
+                    ((op == lir.LI_INT128_OP) and (f.inst_aux[ci] == lir.I128_BINOP)) or
+                    ((op == lir.LI_INT_BITOP) and ((f.inst_aux[ci] == lir.BITOP_POPCNT) or (f.inst_aux[ci] == lir.BITOP_REVBITS))) {
+                    has_calls = true
                 }
-            }
-            let s2 = f.inst_src2[ci]
-            if (s2 != lir.INVALID_VREG) and (!bitset_get(def_bits, base, s2)) {
-                let _ = bitset_set(inout use_bits, base, s2)
-            }
-            if lir.uses_call_desc(op) {
-                let cdi = usize.from(f.inst_aux[ci])
-                let as_ = usize.from(f.call_arg_start[cdi])
-                let ac = usize.from(f.call_arg_count[cdi])
-                for ai in 0usize..ac {
-                    let av = f.call_arg_vreg_pool[as_ + ai]
-                    if (av != lir.INVALID_VREG) and (!bitset_get(def_bits, base, av)) {
-                        let _ = bitset_set(inout use_bits, base, av)
+                // Populate ABI hints for parameters and return values.
+                if (op == lir.LI_PARAM_GP) and (f.inst_dst[ci] != lir.INVALID_VREG) {
+                    let hr = gp_abi_arg_reg(arch, f.inst_aux[ci])
+                    if hr != lir.PHYS_NONE {
+                        f.vreg_hint_phys[usize.from(f.inst_dst[ci])] = hr
+                    }
+                } else if (op == lir.LI_PARAM_XMM) and (f.inst_dst[ci] != lir.INVALID_VREG) and (f.inst_aux[ci] < 8u32) {
+                    f.vreg_hint_phys[usize.from(f.inst_dst[ci])] = u8.trunc(f.inst_aux[ci])
+                } else if op == lir.LI_RET {
+                    let r0 = f.inst_src0[ci]
+                    if (r0 != lir.INVALID_VREG) and (f.vreg_hint_phys[usize.from(r0)] == lir.PHYS_NONE) {
+                        if arch == ARCH_A64 {
+                            f.vreg_hint_phys[usize.from(r0)] = 0u8
+                        } else {
+                            f.vreg_hint_phys[usize.from(r0)] = if f.vreg_class[usize.from(r0)] == lir.VCLASS_XMM { x86_64.XMM0 } else { x86_64.RAX }
+                        }
+                    }
+                    let r1 = f.inst_src1[ci]
+                    if (r1 != lir.INVALID_VREG) and (f.vreg_hint_phys[usize.from(r1)] == lir.PHYS_NONE) {
+                        if arch == ARCH_A64 {
+                            f.vreg_hint_phys[usize.from(r1)] = 1u8
+                        } else {
+                            f.vreg_hint_phys[usize.from(r1)] = if f.vreg_class[usize.from(r1)] == lir.VCLASS_XMM { x86_64.XMM1 } else { x86_64.RDX }
+                        }
                     }
                 }
+                pos = pos + 2u32
+                cur = f.inst_next[ci]
             }
-            let dst = f.inst_dst[ci]
-            if dst != lir.INVALID_VREG {
-                let _ = bitset_set(inout def_bits, base, dst)
-            }
-            cur = f.inst_next[ci]
+            blk_end_pos[bi] = pos
+            pos = pos + 2u32
         }
-        for w in 0usize..words {
-            live_in[base + w] = use_bits[base + w]
-        }
-    }
+        f.has_calls = has_calls
 
-    var changed = true
-    loop {
-        if !changed { break }
-        changed = false
-        var ri = rpo_len
-        loop {
-            if ri == 0usize { break }
-            ri = ri - 1usize
+        // 2. Exact backward dataflow liveness over reachable blocks.
+        let words = (nv + 63usize) >> 6usize
+        let total_words = nb * words
+        var use_bits = Vec.[u64].with_capacity(total_words)
+        Vec.resize(inout use_bits, total_words, 0u64)
+        var def_bits = Vec.[u64].with_capacity(total_words)
+        Vec.resize(inout def_bits, total_words, 0u64)
+        var param_bits = Vec.[u64].with_capacity(total_words)
+        Vec.resize(inout param_bits, total_words, 0u64)
+        var live_in = Vec.[u64].with_capacity(total_words)
+        Vec.resize(inout live_in, total_words, 0u64)
+        var live_out = Vec.[u64].with_capacity(total_words)
+        Vec.resize(inout live_out, total_words, 0u64)
+
+        for ri in 0usize..rpo_len {
             let b = f.rpo_order[ri]
             let bi = usize.from(b)
             let base = bi * words
+            let ps = usize.from(f.blk_param_start[bi])
+            let pc = usize.from(f.blk_param_count[bi])
+            for pi in 0usize..pc {
+                let _ = bitset_set(inout param_bits, base, f.blk_param_vregs[ps + pi])
+            }
+            var cur = f.blk_first_inst[bi]
+            loop {
+                if cur == lir.INVALID_INST { break }
+                let ci = usize.from(cur)
+                let op = f.inst_op[ci]
+                let s0 = f.inst_src0[ci]
+                if (s0 != lir.INVALID_VREG) and (!bitset_get(def_bits, base, s0)) {
+                    let _ = bitset_set(inout use_bits, base, s0)
+                }
+                if op != lir.LI_SWITCH {
+                    let s1 = f.inst_src1[ci]
+                    if (s1 != lir.INVALID_VREG) and (!bitset_get(def_bits, base, s1)) {
+                        let _ = bitset_set(inout use_bits, base, s1)
+                    }
+                }
+                let s2 = f.inst_src2[ci]
+                if (s2 != lir.INVALID_VREG) and (!bitset_get(def_bits, base, s2)) {
+                    let _ = bitset_set(inout use_bits, base, s2)
+                }
+                if lir.uses_call_desc(op) {
+                    let cdi = usize.from(f.inst_aux[ci])
+                    let as_ = usize.from(f.call_arg_start[cdi])
+                    let ac = usize.from(f.call_arg_count[cdi])
+                    for ai in 0usize..ac {
+                        let av = f.call_arg_vreg_pool[as_ + ai]
+                        if (av != lir.INVALID_VREG) and (!bitset_get(def_bits, base, av)) {
+                            let _ = bitset_set(inout use_bits, base, av)
+                        }
+                    }
+                }
+                let dst = f.inst_dst[ci]
+                if dst != lir.INVALID_VREG {
+                    let _ = bitset_set(inout def_bits, base, dst)
+                }
+                cur = f.inst_next[ci]
+            }
+            for w in 0usize..words {
+                live_in[base + w] = use_bits[base + w]
+            }
+        }
 
-            // live_out[b] = union over outgoing edges e of ((live_in[tgt] \ params(tgt)) U edge_args(e)).
+        var changed = true
+        loop {
+            if !changed { break }
+            changed = false
+            var ri = rpo_len
+            loop {
+                if ri == 0usize { break }
+                ri = ri - 1usize
+                let b = f.rpo_order[ri]
+                let bi = usize.from(b)
+                let base = bi * words
+
+                // live_out[b] = union over outgoing edges e of ((live_in[tgt] \ params(tgt)) U edge_args(e)).
+                let ec = lir.blk_out_edge_count(f, b)
+                for ei in 0usize..ec {
+                    let e = lir.blk_out_edge_at(f, b, ei)
+                    let eidx = usize.from(e)
+                    let tgt = usize.from(f.edge_target[eidx])
+                    let tbase = tgt * words
+                    for w in 0usize..words {
+                        let add_bits = live_in[tbase + w] & (~param_bits[tbase + w])
+                        let old_o = live_out[base + w]
+                        let new_o = old_o | add_bits
+                        if new_o != old_o {
+                            live_out[base + w] = new_o
+                            changed = true
+                        }
+                    }
+                    let as_ = usize.from(f.edge_arg_start[eidx])
+                    let ac = usize.from(f.edge_arg_count[eidx])
+                    for ai in 0usize..ac {
+                        if bitset_set(inout live_out, base, f.edge_arg_vregs[as_ + ai]) {
+                            changed = true
+                        }
+                    }
+                }
+
+                // live_in[b] = use[b] U (live_out[b] \ def_insts[b]).
+                for w in 0usize..words {
+                    let old_i = live_in[base + w]
+                    let new_i = old_i | (live_out[base + w] & (~def_bits[base + w]))
+                    if new_i != old_i {
+                        live_in[base + w] = new_i
+                        changed = true
+                    }
+                }
+            }
+        }
+
+        // 2b. Exact per-instruction backward clobber liveness (avoids false clobbers across CFG lifetime holes).
+        var exact_forbid_gp = Vec.[u32].with_capacity(nv)
+        Vec.resize(inout exact_forbid_gp, nv, 0u32)
+        var exact_forbid_xmm = Vec.[u32].with_capacity(nv)
+        Vec.resize(inout exact_forbid_xmm, nv, 0u32)
+        var vreg_crosses_call = Vec.[u8].with_capacity(nv)
+        Vec.resize(inout vreg_crosses_call, nv, 0u8)
+        var cur_live = Vec.[u64].with_capacity(words)
+        Vec.resize(inout cur_live, words, 0u64)
+
+        for ri in 0usize..rpo_len {
+            let b = f.rpo_order[ri]
+            let bi = usize.from(b)
+            let base = bi * words
+            for w in 0usize..words {
+                cur_live[w] = live_out[base + w]
+            }
+            var cur = f.blk_last_inst[bi]
+            loop {
+                if cur == lir.INVALID_INST { break }
+                let ci = usize.from(cur)
+                let op = f.inst_op[ci]
+                let _ = bitset_clear(inout cur_live, 0usize, f.inst_dst[ci])
+                let (cgp, cxmm) = inst_clobbers(arch, f, ci)
+                if (cgp != 0u32) or (cxmm != 0u32) {
+                    let is_call = (cgp == call_gp_m) and (cxmm == call_fp_m)
+                    for w in 0usize..words {
+                        var bits = cur_live[w]
+                        loop {
+                            if bits == 0u64 { break }
+                            let bit_idx = usize.from(u64.ctz(bits))
+                            bits = bits & (bits - 1u64)
+                            let vi = (w << 6usize) + bit_idx
+                            if (vi == 0usize) or (vi >= nv) { continue }
+                            if f.vreg_class[vi] == lir.VCLASS_GP {
+                                exact_forbid_gp[vi] = exact_forbid_gp[vi] | cgp
+                            } else {
+                                exact_forbid_xmm[vi] = exact_forbid_xmm[vi] | cxmm
+                            }
+                            if is_call {
+                                vreg_crosses_call[vi] = 1u8
+                            }
+                        }
+                    }
+                }
+                let _ = bitset_set(inout cur_live, 0usize, f.inst_src0[ci])
+                if op != lir.LI_SWITCH {
+                    let _ = bitset_set(inout cur_live, 0usize, f.inst_src1[ci])
+                }
+                let _ = bitset_set(inout cur_live, 0usize, f.inst_src2[ci])
+                if lir.uses_call_desc(op) {
+                    let cdi = usize.from(f.inst_aux[ci])
+                    let as_ = usize.from(f.call_arg_start[cdi])
+                    let ac = usize.from(f.call_arg_count[cdi])
+                    for ai in 0usize..ac {
+                        let _ = bitset_set(inout cur_live, 0usize, f.call_arg_vreg_pool[as_ + ai])
+                    }
+                }
+                cur = f.inst_prev[ci]
+            }
+        }
+
+        // 2c. On x86-64 SysV (all XMM caller-saved), split call-crossing XMMs into call-free local segments.
+        if (attempt == 0u32) and (arch == ARCH_X64) {
+            var split_cand = Vec.[u8].with_capacity(nv)
+            Vec.resize(inout split_cand, nv, 0u8)
+            for vi in 1usize..nv {
+                if (f.vreg_class[vi] == lir.VCLASS_XMM) and (f.vreg_width[vi] != lir.VWIDTH_256) and
+                    ((exact_forbid_xmm[vi] & MASK_X64_XMM_POOL) == MASK_X64_XMM_POOL) {
+                    let di = f.vreg_def_inst[vi]
+                    var is_const_f = false
+                    if (di != lir.INVALID_INST) and (f.inst_dead[usize.from(di)] == 0u8) {
+                        let dop = f.inst_op[usize.from(di)]
+                        if (dop == lir.LI_CONST_F32) or (dop == lir.LI_CONST_F64) {
+                            is_const_f = true
+                        }
+                    }
+                    if !is_const_f {
+                        split_cand[vi] = 1u8
+                    }
+                }
+            }
+            if split_call_crossing_xmm(inout f, arch, split_cand, live_out, words) {
+                continue
+            }
+        }
+
+        // 3. Build exact live intervals, loop-weighted spill costs, and loop-carried IV flags.
+        var iv_start = Vec.[u32].with_capacity(nv)
+        Vec.resize(inout iv_start, nv, INVALID_POS)
+        var iv_end = Vec.[u32].with_capacity(nv)
+        Vec.resize(inout iv_end, nv, 0u32)
+        var iv_weight = Vec.[u64].with_capacity(nv)
+        Vec.resize(inout iv_weight, nv, 0u64)
+        var vreg_loop_phi_depth = Vec.[u32].with_capacity(nv)
+        Vec.resize(inout vreg_loop_phi_depth, nv, 0u32)
+        var vreg_is_iv = Vec.[u8].with_capacity(nv)
+        Vec.resize(inout vreg_is_iv, nv, 0u8)
+
+        for ri in 0usize..rpo_len {
+            let b = f.rpo_order[ri]
+            let bi = usize.from(b)
+            let base = bi * words
+            let bs = blk_start_pos[bi]
+            let be = blk_end_pos[bi]
+            let dw = loop_weight_for_depth(loop_info.blk_depth[bi])
+
+            let ps = usize.from(f.blk_param_start[bi])
+            let pc = usize.from(f.blk_param_count[bi])
+            for pi in 0usize..pc {
+                let pv = f.blk_param_vregs[ps + pi]
+                extend_range(inout iv_start, inout iv_end, pv, bs, bs + 1u32)
+                iv_weight[usize.from(pv)] = iv_weight[usize.from(pv)] +% dw
+            }
+
+            // Extend live-in and live-out ranges across block spans.
+            for w in 0usize..words {
+                let li_w = live_in[base + w]
+                let lo_w = live_out[base + w]
+                var both = li_w | lo_w
+                loop {
+                    if both == 0u64 { break }
+                    let bit_idx = usize.from(u64.ctz(both))
+                    both = both & (both - 1u64)
+                    let vi = (w << 6usize) + bit_idx
+                    if (vi == 0usize) or (vi >= nv) { continue }
+                    let v = u32.trunc(vi)
+                    let in_b = (li_w & (1u64 << u64.from(bit_idx))) != 0u64
+                    let out_b = (lo_w & (1u64 << u64.from(bit_idx))) != 0u64
+                    if in_b and out_b {
+                        extend_range(inout iv_start, inout iv_end, v, bs, be)
+                    } else if in_b {
+                        extend_range(inout iv_start, inout iv_end, v, bs, bs + 1u32)
+                    } else if out_b {
+                        if be > iv_end[vi] {
+                            iv_end[vi] = be
+                        }
+                    }
+                }
+            }
+
+            var cur = f.blk_first_inst[bi]
+            loop {
+                if cur == lir.INVALID_INST { break }
+                let ci = usize.from(cur)
+                let p = inst_pos[ci]
+                let op = f.inst_op[ci]
+                let dst = f.inst_dst[ci]
+                if dst != lir.INVALID_VREG {
+                    let def_p = if (op == lir.LI_PARAM_GP) or (op == lir.LI_PARAM_XMM) {
+                        0u32
+                    } else if (op == lir.LI_CALL_RET2) and (p >= 2u32) {
+                        p - 2u32
+                    } else if (op == lir.LI_CALL_RET3) and (p >= 4u32) {
+                        p - 4u32
+                    } else {
+                        p
+                    }
+                    extend_range(inout iv_start, inout iv_end, dst, def_p, def_p + 1u32)
+                    iv_weight[usize.from(dst)] = iv_weight[usize.from(dst)] +% dw
+                }
+                let s0 = f.inst_src0[ci]
+                if s0 != lir.INVALID_VREG {
+                    extend_range(inout iv_start, inout iv_end, s0, p, p)
+                    iv_weight[usize.from(s0)] = iv_weight[usize.from(s0)] +% dw
+                }
+                if op != lir.LI_SWITCH {
+                    let s1 = f.inst_src1[ci]
+                    if s1 != lir.INVALID_VREG {
+                        extend_range(inout iv_start, inout iv_end, s1, p, p)
+                        iv_weight[usize.from(s1)] = iv_weight[usize.from(s1)] +% dw
+                    }
+                }
+                let s2 = f.inst_src2[ci]
+                if s2 != lir.INVALID_VREG {
+                    extend_range(inout iv_start, inout iv_end, s2, p, p)
+                    iv_weight[usize.from(s2)] = iv_weight[usize.from(s2)] +% dw
+                }
+                if lir.uses_call_desc(op) {
+                    let cdi = usize.from(f.inst_aux[ci])
+                    let as_ = usize.from(f.call_arg_start[cdi])
+                    let ac = usize.from(f.call_arg_count[cdi])
+                    for ai in 0usize..ac {
+                        let av = f.call_arg_vreg_pool[as_ + ai]
+                        if av != lir.INVALID_VREG {
+                            extend_range(inout iv_start, inout iv_end, av, p, p)
+                            iv_weight[usize.from(av)] = iv_weight[usize.from(av)] +% dw
+                        }
+                    }
+                }
+                cur = f.inst_next[ci]
+            }
+
             let ec = lir.blk_out_edge_count(f, b)
             for ei in 0usize..ec {
                 let e = lir.blk_out_edge_at(f, b, ei)
                 let eidx = usize.from(e)
-                let tgt = usize.from(f.edge_target[eidx])
-                let tbase = tgt * words
-                for w in 0usize..words {
-                    let add_bits = live_in[tbase + w] & (~param_bits[tbase + w])
-                    let old_o = live_out[base + w]
-                    let new_o = old_o | add_bits
-                    if new_o != old_o {
-                        live_out[base + w] = new_o
-                        changed = true
-                    }
-                }
+                let tgt = f.edge_target[eidx]
+                let ti = usize.from(tgt)
+                let is_back = (ti < nb) and (loop_info.is_hdr[ti] != 0u8) and (if have_doms {
+                    lir.dominates(f, tgt, b)
+                    } else {
+                        f.blk_rpo_idx[ti] <= f.blk_rpo_idx[bi]
+                })
                 let as_ = usize.from(f.edge_arg_start[eidx])
                 let ac = usize.from(f.edge_arg_count[eidx])
                 for ai in 0usize..ac {
-                    if bitset_set(inout live_out, base, f.edge_arg_vregs[as_ + ai]) {
-                        changed = true
-                    }
-                }
-            }
-
-            // live_in[b] = use[b] U (live_out[b] \ def_insts[b]).
-            for w in 0usize..words {
-                let old_i = live_in[base + w]
-                let new_i = old_i | (live_out[base + w] & (~def_bits[base + w]))
-                if new_i != old_i {
-                    live_in[base + w] = new_i
-                    changed = true
-                }
-            }
-        }
-    }
-
-    // 3. Build exact live intervals and loop-weighted spill priorities.
-    var iv_start = Vec.[u32].with_capacity(nv)
-    Vec.resize(inout iv_start, nv, INVALID_POS)
-    var iv_end = Vec.[u32].with_capacity(nv)
-    Vec.resize(inout iv_end, nv, 0u32)
-    var iv_weight = Vec.[u64].with_capacity(nv)
-    Vec.resize(inout iv_weight, nv, 0u64)
-
-    for ri in 0usize..rpo_len {
-        let b = f.rpo_order[ri]
-        let bi = usize.from(b)
-        let base = bi * words
-        let bs = blk_start_pos[bi]
-        let be = blk_end_pos[bi]
-        let dw = loop_weight_for_depth(f.blk_loop_depth[bi])
-
-        let ps = usize.from(f.blk_param_start[bi])
-        let pc = usize.from(f.blk_param_count[bi])
-        for pi in 0usize..pc {
-            let pv = f.blk_param_vregs[ps + pi]
-            extend_range(inout iv_start, inout iv_end, pv, bs, bs + 1u32)
-            iv_weight[usize.from(pv)] = iv_weight[usize.from(pv)] +% dw
-        }
-
-        // Extend live-in and live-out ranges across block spans.
-        for w in 0usize..words {
-            let li_w = live_in[base + w]
-            let lo_w = live_out[base + w]
-            var both = li_w | lo_w
-            loop {
-                if both == 0u64 { break }
-                let bit_idx = usize.from(u64.ctz(both))
-                both = both & (both - 1u64)
-                let vi = (w << 6usize) + bit_idx
-                if (vi == 0usize) or (vi >= nv) { continue }
-                let v = u32.trunc(vi)
-                let in_b = (li_w & (1u64 << u64.from(bit_idx))) != 0u64
-                let out_b = (lo_w & (1u64 << u64.from(bit_idx))) != 0u64
-                if in_b and out_b {
-                    extend_range(inout iv_start, inout iv_end, v, bs, be)
-                } else if in_b {
-                    extend_range(inout iv_start, inout iv_end, v, bs, bs + 1u32)
-                } else if out_b {
-                    if be > iv_end[vi] {
-                        iv_end[vi] = be
-                    }
-                }
-            }
-        }
-
-        var cur = f.blk_first_inst[bi]
-        loop {
-            if cur == lir.INVALID_INST { break }
-            let ci = usize.from(cur)
-            let p = inst_pos[ci]
-            let op = f.inst_op[ci]
-            let dst = f.inst_dst[ci]
-            if dst != lir.INVALID_VREG {
-                let def_p = if (op == lir.LI_PARAM_GP) or (op == lir.LI_PARAM_XMM) {
-                    0u32
-                } else if (op == lir.LI_CALL_RET2) and (p >= 2u32) {
-                    p - 2u32
-                } else if (op == lir.LI_CALL_RET3) and (p >= 4u32) {
-                    p - 4u32
-                } else {
-                    p
-                }
-                extend_range(inout iv_start, inout iv_end, dst, def_p, def_p + 1u32)
-                iv_weight[usize.from(dst)] = iv_weight[usize.from(dst)] +% dw
-            }
-            let s0 = f.inst_src0[ci]
-            if s0 != lir.INVALID_VREG {
-                extend_range(inout iv_start, inout iv_end, s0, p, p)
-                iv_weight[usize.from(s0)] = iv_weight[usize.from(s0)] +% dw
-            }
-            if op != lir.LI_SWITCH {
-                let s1 = f.inst_src1[ci]
-                if s1 != lir.INVALID_VREG {
-                    extend_range(inout iv_start, inout iv_end, s1, p, p)
-                    iv_weight[usize.from(s1)] = iv_weight[usize.from(s1)] +% dw
-                }
-            }
-            let s2 = f.inst_src2[ci]
-            if s2 != lir.INVALID_VREG {
-                extend_range(inout iv_start, inout iv_end, s2, p, p)
-                iv_weight[usize.from(s2)] = iv_weight[usize.from(s2)] +% dw
-            }
-            if lir.uses_call_desc(op) {
-                let cdi = usize.from(f.inst_aux[ci])
-                let as_ = usize.from(f.call_arg_start[cdi])
-                let ac = usize.from(f.call_arg_count[cdi])
-                for ai in 0usize..ac {
-                    let av = f.call_arg_vreg_pool[as_ + ai]
+                    let av = f.edge_arg_vregs[as_ + ai]
                     if av != lir.INVALID_VREG {
-                        extend_range(inout iv_start, inout iv_end, av, p, p)
+                        extend_range(inout iv_start, inout iv_end, av, be, be)
                         iv_weight[usize.from(av)] = iv_weight[usize.from(av)] +% dw
                     }
                 }
-            }
-            cur = f.inst_next[ci]
-        }
-
-        let ec = lir.blk_out_edge_count(f, b)
-        for ei in 0usize..ec {
-            let e = lir.blk_out_edge_at(f, b, ei)
-            let eidx = usize.from(e)
-            let as_ = usize.from(f.edge_arg_start[eidx])
-            let ac = usize.from(f.edge_arg_count[eidx])
-            for ai in 0usize..ac {
-                let av = f.edge_arg_vregs[as_ + ai]
-                if av != lir.INVALID_VREG {
-                    extend_range(inout iv_start, inout iv_end, av, be, be)
-                    iv_weight[usize.from(av)] = iv_weight[usize.from(av)] +% dw
-                }
-            }
-        }
-    }
-
-    // 4. Separate intervals into GP and XMM lists with clobber masks and remat flags.
-    var next_spill_bytes: u32 = 0u32
-    var gp_ivs = Vec.[LiveInterval].with_capacity(nv)
-    var xmm_ivs = Vec.[LiveInterval].with_capacity(nv)
-    let cn = Vec.len(clobbers)
-    for vi in 1usize..nv {
-        let s = iv_start[vi]
-        if s == INVALID_POS { continue }
-        if (arch == ARCH_A64) and (f.vreg_width[vi] == lir.VWIDTH_256) {
-            // AArch64 NEON registers are 128-bit, so back 256-bit vectors in 32-byte stack slots.
-            spill_or_remat_vreg(inout f, u32.trunc(vi), false, inout next_spill_bytes)
-            continue
-        }
-        var e = iv_end[vi]
-        if e <= s { e = s + 1u32 }
-        let is_gp = f.vreg_class[vi] == lir.VCLASS_GP
-        var forbid: u32 = if is_gp and f.uses_scratch {
-            if arch == ARCH_X64 { MASK_R15 } else { MASK_A64_X28 }
-        } else {
-            0u32
-        }
-        var crosses_call = false
-        let call_gp_m = if arch == ARCH_A64 { MASK_A64_CALLER_GP } else { MASK_CALLER_GP }
-        let call_fp_m = if arch == ARCH_A64 { MASK_A64_CALLER_FP } else { MASK_ALL_XMM }
-        for ci in 0usize..cn {
-            let cp = clobbers[ci]
-            if (s < cp.pos) and (cp.pos < e) {
-                if is_gp {
-                    forbid = forbid | cp.gp_mask
-                } else {
-                    forbid = forbid | cp.xmm_mask
-                }
-                if (cp.gp_mask == call_gp_m) and (cp.xmm_mask == call_fp_m) {
-                    crosses_call = true
-                }
-            }
-        }
-        var remat = false
-        let di = f.vreg_def_inst[vi]
-        if (di != lir.INVALID_INST) and (f.inst_dead[usize.from(di)] == 0u8) {
-            let dop = f.inst_op[usize.from(di)]
-            if (dop == lir.LI_CONST_I) or (dop == lir.LI_CONST_F32) or (dop == lir.LI_CONST_F64) {
-                remat = true
-                // Eagerly rematerialize integer constants and single-use depth-0 float constants.
-                // Retain multi-use float constants in free XMM registers to avoid repeated memory loads.
-                let eager_limit: u64 = if dop == lir.LI_CONST_I { 4u64 } else { 2u64 }
-                if (iv_weight[vi] <= eager_limit) and (f.blk_loop_depth[usize.from(f.inst_blk[usize.from(di)])] == 0u32) {
-                    f.vreg_phys[vi] = lir.PHYS_NONE
-                    f.vreg_is_remat[vi] = 1u8
-                    f.vreg_remat_op[vi] = dop
-                    f.vreg_remat_imm[vi] = f.inst_imm[usize.from(di)]
-                    f.vreg_spill_slot[vi] = 0
-                    continue
-                }
-            }
-        }
-        var w = iv_weight[vi]
-        if remat and (w > 1u64) {
-            w = w >> 2u64
-            if w == 0u64 { w = 1u64 }
-        }
-        let iv = LiveInterval.{
-            vreg: u32.trunc(vi),
-            start_pos: s,
-            end_pos: e,
-            weight: w,
-            forbid_mask: forbid,
-            hint_phys: f.vreg_hint_phys[vi],
-            phys: lir.PHYS_NONE,
-            is_remat_cand: remat,
-            crosses_call: crosses_call,
-        }
-        if is_gp {
-            Vec.push(inout gp_ivs, iv)
-        } else {
-            Vec.push(inout xmm_ivs, iv)
-        }
-    }
-
-    // Record copy, edge-arg, and two-address coalescing peer hints and non-commutative RHS avoidances.
-    var peer_vreg = Vec.[u32].with_capacity(nv)
-    var peer_pri = Vec.[u32].with_capacity(nv)
-    var avoid_vreg = Vec.[u32].with_capacity(nv)
-    Vec.resize(inout peer_vreg, nv, lir.INVALID_VREG)
-    Vec.resize(inout peer_pri, nv, 0u32)
-    Vec.resize(inout avoid_vreg, nv, lir.INVALID_VREG)
-    for ri in 0usize..rpo_len {
-        let b = f.rpo_order[ri]
-        let bi = usize.from(b)
-        let depth = f.blk_loop_depth[bi]
-        var cur = f.blk_first_inst[bi]
-        loop {
-            if cur == lir.INVALID_INST { break }
-            let ci = usize.from(cur)
-            let op = f.inst_op[ci]
-            let dv = f.inst_dst[ci]
-            let sv = f.inst_src0[ci]
-            let s1 = f.inst_src1[ci]
-            if (op == lir.LI_COPY) and (dv != lir.INVALID_VREG) and (sv != lir.INVALID_VREG) and (dv != sv) {
-                let ds = iv_start[usize.from(dv)]
-                let ss = iv_start[usize.from(sv)]
-                let se = iv_end[usize.from(sv)]
-                if (ss != INVALID_POS) and (ds != INVALID_POS) and (ss < ds) {
-                    let non_ov = if se <= ds { 16u32 } else { 0u32 }
-                    let pri = non_ov + ((depth + 1u32) * 2u32)
-                    if pri > peer_pri[usize.from(dv)] {
-                        peer_vreg[usize.from(dv)] = sv
-                        peer_pri[usize.from(dv)] = pri
+                if is_back {
+                    let hdr_d = loop_info.blk_depth[ti]
+                    let tps = usize.from(f.blk_param_start[ti])
+                    let tpc = usize.from(f.blk_param_count[ti])
+                    let n_pair = if ac < tpc { ac } else { tpc }
+                    for ai in 0usize..n_pair {
+                        let av = f.edge_arg_vregs[as_ + ai]
+                        let pv = f.blk_param_vregs[tps + ai]
+                        if (av == lir.INVALID_VREG) or (pv == lir.INVALID_VREG) or (av == pv) { continue }
+                        let pvi = usize.from(pv)
+                        if hdr_d > vreg_loop_phi_depth[pvi] {
+                            vreg_loop_phi_depth[pvi] = hdr_d
+                        }
+                        let adi = f.vreg_def_inst[usize.from(av)]
+                        if (adi != lir.INVALID_INST) and (f.inst_dead[usize.from(adi)] == 0u8) {
+                            let adii = usize.from(adi)
+                            if is_iv_step_op(f.inst_op[adii]) and ((f.inst_src0[adii] == pv) or (f.inst_src1[adii] == pv)) {
+                                vreg_is_iv[pvi] = 1u8
+                            }
+                        }
                     }
                 }
-            } else if (dv != lir.INVALID_VREG) and
-                ((op == lir.LI_SUB) or (op == lir.LI_WRAP_SUB) or (op == lir.LI_FSUB) or (op == lir.LI_FDIV) or
-                    (op == lir.LI_SHL) or (op == lir.LI_SHR) or
-                    ((op == lir.LI_SIMD_BINOP) and
-                        ((f.inst_aux[ci] == lir.SBOP_SUB) or (f.inst_aux[ci] == lir.SBOP_DIV) or (f.inst_aux[ci] == lir.SBOP_SAT_SUB)))) {
-                if (sv != lir.INVALID_VREG) and (sv != dv) {
+            }
+        }
+
+        // 4. Separate intervals into GP and XMM lists with exact clobber masks, remat flags, and normalized spill costs.
+        var next_spill_bytes: u32 = 0u32
+        var gp_ivs = Vec.[LiveInterval].with_capacity(nv)
+        var xmm_ivs = Vec.[LiveInterval].with_capacity(nv)
+        for vi in 1usize..nv {
+            let s = iv_start[vi]
+            if s == INVALID_POS { continue }
+            if (arch == ARCH_A64) and (f.vreg_width[vi] == lir.VWIDTH_256) {
+                // AArch64 NEON registers are 128-bit, so back 256-bit vectors in 32-byte stack slots.
+                spill_or_remat_vreg(inout f, u32.trunc(vi), false, inout next_spill_bytes)
+                continue
+            }
+            var e = iv_end[vi]
+            if e <= s { e = s + 1u32 }
+            let is_gp = f.vreg_class[vi] == lir.VCLASS_GP
+            var forbid: u32 = if is_gp { exact_forbid_gp[vi] } else { exact_forbid_xmm[vi] }
+            if is_gp and f.uses_scratch {
+                forbid = forbid | (if arch == ARCH_X64 { MASK_R15 } else { MASK_A64_X28 })
+            }
+            let crosses_call = vreg_crosses_call[vi] != 0u8
+            var remat = false
+            let di = f.vreg_def_inst[vi]
+            if (di != lir.INVALID_INST) and (f.inst_dead[usize.from(di)] == 0u8) {
+                let dop = f.inst_op[usize.from(di)]
+                if (dop == lir.LI_CONST_I) or (dop == lir.LI_CONST_F32) or (dop == lir.LI_CONST_F64) {
+                    remat = true
+                    // Eagerly rematerialize integer constants and single-use depth-0 float constants.
+                    // Retain multi-use float constants in free XMM registers to avoid repeated memory loads.
+                    let eager_limit: u64 = if dop == lir.LI_CONST_I { 4u64 } else { 2u64 }
+                    if (iv_weight[vi] <= eager_limit) and (loop_info.blk_depth[usize.from(f.inst_blk[usize.from(di)])] == 0u32) {
+                        f.vreg_phys[vi] = lir.PHYS_NONE
+                        f.vreg_is_remat[vi] = 1u8
+                        f.vreg_remat_op[vi] = dop
+                        f.vreg_remat_imm[vi] = f.inst_imm[usize.from(di)]
+                        f.vreg_spill_slot[vi] = 0
+                        continue
+                    }
+                }
+            }
+            var w = iv_weight[vi]
+            let phi_d = vreg_loop_phi_depth[vi]
+            if phi_d > 0u32 {
+                let pdw = loop_weight_for_depth(phi_d)
+                w = w +% (pdw * 2u64)
+                if vreg_is_iv[vi] != 0u8 {
+                    w = w +% (pdw * 4u64)
+                }
+            }
+            if remat and (w > 1u64) {
+                w = w >> 2u64
+                if w == 0u64 { w = 1u64 }
+            }
+            // Normalize spill cost by damped live-range length so longer equal-cost ranges spill first.
+            let span = if e > s { e - s } else { 1u32 }
+            let inst_span_raw = (span + 1u32) >> 1u32
+            let inst_span = if inst_span_raw == 0u32 { 1u32 } else { inst_span_raw }
+            let lg = ilog2_u32(inst_span)
+            var norm_w = (w * 64u64) / u64.from(32u32 + lg)
+            if norm_w == 0u64 { norm_w = 1u64 }
+
+            let iv = LiveInterval.{
+                vreg: u32.trunc(vi),
+                start_pos: s,
+                end_pos: e,
+                weight: norm_w,
+                forbid_mask: forbid,
+                hint_phys: f.vreg_hint_phys[vi],
+                phys: lir.PHYS_NONE,
+                is_remat_cand: remat,
+                crosses_call: crosses_call,
+            }
+            if is_gp {
+                Vec.push(inout gp_ivs, iv)
+            } else {
+                Vec.push(inout xmm_ivs, iv)
+            }
+        }
+
+        // Record copy, edge-arg, and two-address coalescing peer hints and non-commutative RHS avoidances.
+        var peer_vreg = Vec.[u32].with_capacity(nv)
+        var peer_pri = Vec.[u32].with_capacity(nv)
+        var avoid_vreg = Vec.[u32].with_capacity(nv)
+        Vec.resize(inout peer_vreg, nv, lir.INVALID_VREG)
+        Vec.resize(inout peer_pri, nv, 0u32)
+        Vec.resize(inout avoid_vreg, nv, lir.INVALID_VREG)
+        for ri in 0usize..rpo_len {
+            let b = f.rpo_order[ri]
+            let bi = usize.from(b)
+            let depth = loop_info.blk_depth[bi]
+            var cur = f.blk_first_inst[bi]
+            loop {
+                if cur == lir.INVALID_INST { break }
+                let ci = usize.from(cur)
+                let op = f.inst_op[ci]
+                let dv = f.inst_dst[ci]
+                let sv = f.inst_src0[ci]
+                let s1 = f.inst_src1[ci]
+                if (op == lir.LI_COPY) and (dv != lir.INVALID_VREG) and (sv != lir.INVALID_VREG) and (dv != sv) {
                     let ds = iv_start[usize.from(dv)]
                     let ss = iv_start[usize.from(sv)]
                     let se = iv_end[usize.from(sv)]
-                    if (ss != INVALID_POS) and (ds != INVALID_POS) and (ss < ds) and (se <= ds) {
-                        let pri = 16u32 + (depth + 1u32)
+                    if (ss != INVALID_POS) and (ds != INVALID_POS) and (ss < ds) {
+                        let non_ov = if se <= ds { 16u32 } else { 0u32 }
+                        let pri = non_ov + ((depth + 1u32) * 2u32)
                         if pri > peer_pri[usize.from(dv)] {
                             peer_vreg[usize.from(dv)] = sv
                             peer_pri[usize.from(dv)] = pri
                         }
                     }
-                }
-                if (arch == ARCH_X64) and (s1 != lir.INVALID_VREG) and (s1 != sv) and (s1 != dv) and
-                    (f.vreg_width[usize.from(dv)] != lir.VWIDTH_256) {
-                    avoid_vreg[usize.from(dv)] = s1
-                }
-            } else if (dv != lir.INVALID_VREG) and ((op == lir.LI_SIMD_FMA) or (op == lir.LI_FFMA)) {
-                let s2 = f.inst_src2[ci]
-                if (s2 != lir.INVALID_VREG) and (s2 != dv) {
-                    let ds = iv_start[usize.from(dv)]
-                    let ss = iv_start[usize.from(s2)]
-                    let se = iv_end[usize.from(s2)]
-                    if (ss != INVALID_POS) and (ds != INVALID_POS) and (ss < ds) and (se <= ds) {
-                        let pri = 16u32 + (depth + 1u32)
-                        if pri > peer_pri[usize.from(dv)] {
-                            peer_vreg[usize.from(dv)] = s2
-                            peer_pri[usize.from(dv)] = pri
+                } else if (dv != lir.INVALID_VREG) and
+                    ((op == lir.LI_SUB) or (op == lir.LI_WRAP_SUB) or (op == lir.LI_FSUB) or (op == lir.LI_FDIV) or
+                        (op == lir.LI_SHL) or (op == lir.LI_SHR) or
+                        ((op == lir.LI_SIMD_BINOP) and
+                            ((f.inst_aux[ci] == lir.SBOP_SUB) or (f.inst_aux[ci] == lir.SBOP_DIV) or (f.inst_aux[ci] == lir.SBOP_SAT_SUB)))) {
+                    if (sv != lir.INVALID_VREG) and (sv != dv) {
+                        let ds = iv_start[usize.from(dv)]
+                        let ss = iv_start[usize.from(sv)]
+                        let se = iv_end[usize.from(sv)]
+                        if (ss != INVALID_POS) and (ds != INVALID_POS) and (ss < ds) and (se <= ds) {
+                            let pri = 16u32 + (depth + 1u32)
+                            if pri > peer_pri[usize.from(dv)] {
+                                peer_vreg[usize.from(dv)] = sv
+                                peer_pri[usize.from(dv)] = pri
+                            }
+                        }
+                    }
+                    if (arch == ARCH_X64) and (s1 != lir.INVALID_VREG) and (s1 != sv) and (s1 != dv) and
+                        (f.vreg_width[usize.from(dv)] != lir.VWIDTH_256) {
+                        avoid_vreg[usize.from(dv)] = s1
+                    }
+                } else if (dv != lir.INVALID_VREG) and ((op == lir.LI_SIMD_FMA) or (op == lir.LI_FFMA)) {
+                    let s2 = f.inst_src2[ci]
+                    if (s2 != lir.INVALID_VREG) and (s2 != dv) {
+                        let ds = iv_start[usize.from(dv)]
+                        let ss = iv_start[usize.from(s2)]
+                        let se = iv_end[usize.from(s2)]
+                        if (ss != INVALID_POS) and (ds != INVALID_POS) and (ss < ds) and (se <= ds) {
+                            let pri = 16u32 + (depth + 1u32)
+                            if pri > peer_pri[usize.from(dv)] {
+                                peer_vreg[usize.from(dv)] = s2
+                                peer_pri[usize.from(dv)] = pri
+                            }
+                        }
+                    }
+                    if (arch == ARCH_X64) and (sv != lir.INVALID_VREG) and (sv != s2) and (sv != dv) {
+                        avoid_vreg[usize.from(dv)] = sv
+                    }
+                } else if (dv != lir.INVALID_VREG) and
+                    ((op == lir.LI_ADD) or (op == lir.LI_WRAP_ADD) or (op == lir.LI_FADD) or (op == lir.LI_FMUL) or
+                        (op == lir.LI_BIT_AND) or (op == lir.LI_BIT_OR) or (op == lir.LI_BIT_XOR) or
+                        (op == lir.LI_SIMD_BINOP) or (op == lir.LI_SIMD_UNOP)) {
+                    if (sv != lir.INVALID_VREG) and (sv != dv) {
+                        let ds = iv_start[usize.from(dv)]
+                        let ss = iv_start[usize.from(sv)]
+                        let se = iv_end[usize.from(sv)]
+                        if (ss != INVALID_POS) and (ds != INVALID_POS) and (ss < ds) and (se <= ds) {
+                            let pri = 16u32 + (depth + 1u32)
+                            if pri > peer_pri[usize.from(dv)] {
+                                peer_vreg[usize.from(dv)] = sv
+                                peer_pri[usize.from(dv)] = pri
+                            }
                         }
                     }
                 }
-                if (arch == ARCH_X64) and (sv != lir.INVALID_VREG) and (sv != s2) and (sv != dv) {
-                    avoid_vreg[usize.from(dv)] = sv
-                }
-            } else if (dv != lir.INVALID_VREG) and
-                ((op == lir.LI_ADD) or (op == lir.LI_WRAP_ADD) or (op == lir.LI_FADD) or (op == lir.LI_FMUL) or
-                    (op == lir.LI_BIT_AND) or (op == lir.LI_BIT_OR) or (op == lir.LI_BIT_XOR) or
-                    (op == lir.LI_SIMD_BINOP) or (op == lir.LI_SIMD_UNOP)) {
-                if (sv != lir.INVALID_VREG) and (sv != dv) {
-                    let ds = iv_start[usize.from(dv)]
-                    let ss = iv_start[usize.from(sv)]
-                    let se = iv_end[usize.from(sv)]
-                    if (ss != INVALID_POS) and (ds != INVALID_POS) and (ss < ds) and (se <= ds) {
-                        let pri = 16u32 + (depth + 1u32)
-                        if pri > peer_pri[usize.from(dv)] {
-                            peer_vreg[usize.from(dv)] = sv
-                            peer_pri[usize.from(dv)] = pri
+                cur = f.inst_next[ci]
+            }
+            let ec = lir.blk_out_edge_count(f, b)
+            for ei in 0usize..ec {
+                let e = lir.blk_out_edge_at(f, b, ei)
+                let eidx = usize.from(e)
+                let tgt = f.edge_target[eidx]
+                let ti = usize.from(tgt)
+                let is_back = f.blk_rpo_idx[ti] <= f.blk_rpo_idx[bi]
+                let base_pri = ((depth + 1u32) * 2u32) + (if is_back { 2u32 } else { 0u32 })
+                let as_ = usize.from(f.edge_arg_start[eidx])
+                let ac = usize.from(f.edge_arg_count[eidx])
+                let ps = usize.from(f.blk_param_start[ti])
+                let pc = usize.from(f.blk_param_count[ti])
+                let n_pair = if ac < pc { ac } else { pc }
+                for ai in 0usize..n_pair {
+                    let av = f.edge_arg_vregs[as_ + ai]
+                    let pv = f.blk_param_vregs[ps + ai]
+                    if (av == lir.INVALID_VREG) or (pv == lir.INVALID_VREG) or (av == pv) { continue }
+                    let sa = iv_start[usize.from(av)]
+                    let ea = iv_end[usize.from(av)]
+                    let sp = iv_start[usize.from(pv)]
+                    let ep = iv_end[usize.from(pv)]
+                    if (sa == INVALID_POS) or (sp == INVALID_POS) { continue }
+                    if sa < sp {
+                        let pri = base_pri + (if ea <= sp { 16u32 } else { 0u32 })
+                        if pri > peer_pri[usize.from(pv)] {
+                            peer_vreg[usize.from(pv)] = av
+                            peer_pri[usize.from(pv)] = pri
+                        }
+                    } else if sp < sa {
+                        let pri = base_pri + (if ep <= sa { 16u32 } else { 0u32 })
+                        if pri > peer_pri[usize.from(av)] {
+                            peer_vreg[usize.from(av)] = pv
+                            peer_pri[usize.from(av)] = pri
                         }
                     }
                 }
             }
-            cur = f.inst_next[ci]
         }
-        let ec = lir.blk_out_edge_count(f, b)
-        for ei in 0usize..ec {
-            let e = lir.blk_out_edge_at(f, b, ei)
-            let eidx = usize.from(e)
-            let tgt = f.edge_target[eidx]
-            let ti = usize.from(tgt)
-            let is_back = f.blk_rpo_idx[ti] <= f.blk_rpo_idx[bi]
-            let base_pri = ((depth + 1u32) * 2u32) + (if is_back { 2u32 } else { 0u32 })
-            let as_ = usize.from(f.edge_arg_start[eidx])
-            let ac = usize.from(f.edge_arg_count[eidx])
-            let ps = usize.from(f.blk_param_start[ti])
-            let pc = usize.from(f.blk_param_count[ti])
-            let n_pair = if ac < pc { ac } else { pc }
-            for ai in 0usize..n_pair {
-                let av = f.edge_arg_vregs[as_ + ai]
-                let pv = f.blk_param_vregs[ps + ai]
-                if (av == lir.INVALID_VREG) or (pv == lir.INVALID_VREG) or (av == pv) { continue }
-                let sa = iv_start[usize.from(av)]
-                let ea = iv_end[usize.from(av)]
-                let sp = iv_start[usize.from(pv)]
-                let ep = iv_end[usize.from(pv)]
-                if (sa == INVALID_POS) or (sp == INVALID_POS) { continue }
-                if sa < sp {
-                    let pri = base_pri + (if ea <= sp { 16u32 } else { 0u32 })
-                    if pri > peer_pri[usize.from(pv)] {
-                        peer_vreg[usize.from(pv)] = av
-                        peer_pri[usize.from(pv)] = pri
-                    }
-                } else if sp < sa {
-                    let pri = base_pri + (if ep <= sa { 16u32 } else { 0u32 })
-                    if pri > peer_pri[usize.from(av)] {
-                        peer_vreg[usize.from(av)] = pv
-                        peer_pri[usize.from(av)] = pri
-                    }
-                }
-            }
-        }
-    }
 
-    if arch == ARCH_A64 {
-        // 25 allocatable AArch64 GP registers (X15..X17 reserved scratch, X18 platform-reserved, X29..X31 FP/LR/SP).
-        var a64_gp_pool: [u8; 25] = [
-            0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8,
-            19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8, 26u8, 27u8, 28u8,
-        ]
-        // 29 allocatable AArch64 FP registers (V29..V31 reserved scratch, V8..V15 callee-saved placed after caller-saved).
-        var a64_fp_pool: [u8; 29] = [
-            0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8,
-            16u8, 17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8, 26u8, 27u8, 28u8,
-            8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8,
-        ]
-        allocate_pool(inout f, inout gp_ivs, peer_vreg, avoid_vreg, Slice.as_view(a64_gp_pool), true, MASK_A64_CALLEE_GP, inout next_spill_bytes)
-        allocate_pool(inout f, inout xmm_ivs, peer_vreg, avoid_vreg, Slice.as_view(a64_fp_pool), false, MASK_A64_CALLEE_FP, inout next_spill_bytes)
-    } else {
-        // 12 allocatable x86-64 GP registers with R10 and R11 reserved as scratch. Caller-saved registers come first.
-        var gp_pool: [u8; 12] = [
-            x86_64.RAX, x86_64.RCX, x86_64.RDX, x86_64.RSI, x86_64.RDI, x86_64.R8, x86_64.R9,
-            x86_64.RBX, x86_64.R12, x86_64.R13, x86_64.R14, x86_64.R15,
-        ]
-        // 14 allocatable XMM registers (XMM14 and XMM15 reserved as scratch).
-        var xmm_pool: [u8; 14] = [
-            x86_64.XMM0, x86_64.XMM1, x86_64.XMM2, x86_64.XMM3, x86_64.XMM4, x86_64.XMM5, x86_64.XMM6,
-            x86_64.XMM7, x86_64.XMM8, x86_64.XMM9, x86_64.XMM10, x86_64.XMM11, x86_64.XMM12, x86_64.XMM13,
-        ]
-        allocate_pool(inout f, inout gp_ivs, peer_vreg, avoid_vreg, Slice.as_view(gp_pool), true, MASK_CALLEE_GP, inout next_spill_bytes)
-        allocate_pool(inout f, inout xmm_ivs, peer_vreg, avoid_vreg, Slice.as_view(xmm_pool), false, 0u32, inout next_spill_bytes)
+        if arch == ARCH_A64 {
+            // 25 allocatable AArch64 GP registers (X15..X17 reserved scratch, X18 platform-reserved, X29..X31 FP/LR/SP).
+            var a64_gp_pool: [u8; 25] = [
+                0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8,
+                19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8, 26u8, 27u8, 28u8,
+            ]
+            // 29 allocatable AArch64 FP registers (V29..V31 reserved scratch, V8..V15 callee-saved placed after caller-saved).
+            var a64_fp_pool: [u8; 29] = [
+                0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8,
+                16u8, 17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8, 26u8, 27u8, 28u8,
+                8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8,
+            ]
+            allocate_pool(inout f, inout gp_ivs, peer_vreg, avoid_vreg, Slice.as_view(a64_gp_pool), true, MASK_A64_CALLEE_GP, inout next_spill_bytes)
+            allocate_pool(inout f, inout xmm_ivs, peer_vreg, avoid_vreg, Slice.as_view(a64_fp_pool), false, MASK_A64_CALLEE_FP, inout next_spill_bytes)
+        } else {
+            // 12 allocatable x86-64 GP registers with R10 and R11 reserved as scratch. Caller-saved registers come first.
+            var gp_pool: [u8; 12] = [
+                x86_64.RAX, x86_64.RCX, x86_64.RDX, x86_64.RSI, x86_64.RDI, x86_64.R8, x86_64.R9,
+                x86_64.RBX, x86_64.R12, x86_64.R13, x86_64.R14, x86_64.R15,
+            ]
+            // 14 allocatable XMM registers (XMM14 and XMM15 reserved as scratch).
+            var xmm_pool: [u8; 14] = [
+                x86_64.XMM0, x86_64.XMM1, x86_64.XMM2, x86_64.XMM3, x86_64.XMM4, x86_64.XMM5, x86_64.XMM6,
+                x86_64.XMM7, x86_64.XMM8, x86_64.XMM9, x86_64.XMM10, x86_64.XMM11, x86_64.XMM12, x86_64.XMM13,
+            ]
+            allocate_pool(inout f, inout gp_ivs, peer_vreg, avoid_vreg, Slice.as_view(gp_pool), true, MASK_CALLEE_GP, inout next_spill_bytes)
+            allocate_pool(inout f, inout xmm_ivs, peer_vreg, avoid_vreg, Slice.as_view(xmm_pool), false, 0u32, inout next_spill_bytes)
+        }
+        f.spill_frame_bytes = next_spill_bytes
+
+        // On AArch64, split only call-crossing FP vregs that overflowed callee-saved V8..V15 and spilled.
+        if (attempt == 0u32) and (arch == ARCH_A64) {
+            var a64_split_cand = Vec.[u8].with_capacity(nv)
+            Vec.resize(inout a64_split_cand, nv, 0u8)
+            var has_a64_overflow = false
+            for vi in 1usize..nv {
+                if (f.vreg_class[vi] == lir.VCLASS_XMM) and (f.vreg_width[vi] != lir.VWIDTH_256) and
+                    (vreg_crosses_call[vi] != 0u8) and (f.vreg_phys[vi] == lir.PHYS_NONE) and (f.vreg_is_remat[vi] == 0u8) {
+                    a64_split_cand[vi] = 1u8
+                    has_a64_overflow = true
+                }
+            }
+            if has_a64_overflow and split_call_crossing_xmm(inout f, arch, a64_split_cand, live_out, words) {
+                continue
+            }
+        }
+        break
     }
-    f.spill_frame_bytes = next_spill_bytes
 }
 
 // Allocates physical x86-64 GP and XMM registers, rematerialization flags, and spill slots for f.
@@ -1260,4 +2200,382 @@ test "linear scan regalloc reserves X28 on AArch64 when uses_scratch is true" {
     }
     assert((f.used_callee_gp_mask & MASK_A64_X28) == 0u32)
     assert(f.used_callee_gp_mask != 0u32)
+}
+
+test "loop-depth weighted regalloc keeps inner-loop induction variable in GP register under pressure" {
+    var f = lir.new_func(0u32, lir.LIR_RET_DEFAULT)
+    let entry = lir.new_block(inout f, 0u32)
+    let outer_hdr = lir.new_block(inout f, 0u32)
+    let inner_hdr = lir.new_block(inout f, 0u32)
+    let inner_body = lir.new_block(inout f, 0u32)
+    let outer_latch = lir.new_block(inout f, 0u32)
+    let exit_blk = lir.new_block(inout f, 0u32)
+
+    let p_n = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let _ = lir.append_inst(inout f, entry, lir.LI_PARAM_GP, p_n, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let c0 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let c1 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let _ = lir.append_inst(inout f, entry, lir.LI_CONST_I, c0, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_CONST_I, c1, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 1u64, 0u32, 0u8)
+
+    // Create 13 cold depth-0 values live across the entire nested loop (> 12 x86-64 GP registers).
+    var cold_vals = Vec.[u32].with_capacity(13usize)
+    var prev_cold = p_n
+    for _ in 0usize..13usize {
+        let cv = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+        let _ = lir.append_inst(inout f, entry, lir.LI_WRAP_ADD, cv, prev_cold, c1, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+        Vec.push(inout cold_vals, cv)
+        prev_cold = cv
+    }
+
+    // Outer loop header carries counter x and accumulator out_acc.
+    let x_phi = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let out_acc = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    var outer_params: [u32; 2] = [x_phi, out_acc]
+    lir.set_block_params(inout f, outer_hdr, Slice.as_view(outer_params))
+
+    // Inner loop header carries induction variable y and accumulator in_acc.
+    let y_phi = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let in_acc = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    var inner_params: [u32; 2] = [y_phi, in_acc]
+    lir.set_block_params(inout f, inner_hdr, Slice.as_view(inner_params))
+
+    // Entry -> outer_hdr(0, 0).
+    var entry_args: [u32; 2] = [c0, c0]
+    let e_entry = lir.add_edge(inout f, outer_hdr, Slice.as_view(entry_args))
+    let _ = lir.append_inst(inout f, entry, lir.LI_JMP, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, e_entry, 0u8)
+
+    // Branch from outer_hdr to inner_hdr(0, out_acc) when x < p_n, otherwise jump to exit_blk.
+    var to_inner_args: [u32; 2] = [c0, out_acc]
+    let e_to_inner = lir.add_edge(inout f, inner_hdr, Slice.as_view(to_inner_args))
+    var empty_u32 = Vec.[u32].new()
+    let e_to_exit = lir.add_edge(inout f, exit_blk, Vec.as_slice(empty_u32))
+    let _ = lir.append_inst(inout f, outer_hdr, lir.LI_BR_CMP, lir.INVALID_VREG, x_phi, p_n, lir.INVALID_VREG, u64.from(e_to_exit), e_to_inner, lir.CMP_LT)
+
+    // Branch from inner_hdr to inner_body when y < p_n, otherwise jump to outer_latch.
+    let e_to_body = lir.add_edge(inout f, inner_body, Vec.as_slice(empty_u32))
+    let e_to_latch = lir.add_edge(inout f, outer_latch, Vec.as_slice(empty_u32))
+    let _ = lir.append_inst(inout f, inner_hdr, lir.LI_BR_CMP, lir.INVALID_VREG, y_phi, p_n, lir.INVALID_VREG, u64.from(e_to_latch), e_to_body, lir.CMP_LT)
+
+    // Update in_acc and induction variable y_next in inner_body, then jump back to inner_hdr.
+    let acc_step = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let y_next = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let _ = lir.append_inst(inout f, inner_body, lir.LI_WRAP_ADD, acc_step, in_acc, y_phi, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, inner_body, lir.LI_WRAP_ADD, y_next, y_phi, c1, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    var inner_back_args: [u32; 2] = [y_next, acc_step]
+    let e_inner_back = lir.add_edge(inout f, inner_hdr, Slice.as_view(inner_back_args))
+    let _ = lir.append_inst(inout f, inner_body, lir.LI_JMP, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, e_inner_back, 0u8)
+
+    // Increment x_phi into x_next in outer_latch and jump back to outer_hdr(x_next, in_acc).
+    let x_next = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let _ = lir.append_inst(inout f, outer_latch, lir.LI_WRAP_ADD, x_next, x_phi, c1, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    var outer_back_args: [u32; 2] = [x_next, in_acc]
+    let e_outer_back = lir.add_edge(inout f, outer_hdr, Slice.as_view(outer_back_args))
+    let _ = lir.append_inst(inout f, outer_latch, lir.LI_JMP, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, e_outer_back, 0u8)
+
+    // Exit block folds all 13 cold depth-0 values into out_acc so they remain live across the loops.
+    var final_v = out_acc
+    for k in 0usize..Vec.len(cold_vals) {
+        let nxt = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+        let _ = lir.append_inst(inout f, exit_blk, lir.LI_WRAP_ADD, nxt, final_v, cold_vals[k], lir.INVALID_VREG, 0u64, 0u32, 0u8)
+        final_v = nxt
+    }
+    let _ = lir.append_inst(inout f, exit_blk, lir.LI_RET, lir.INVALID_VREG, final_v, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+
+    let _ = lir_opt.compute_cfg_and_doms(inout f)
+    allocate_registers(inout f)
+    assert(lir.verify_lir(f))
+
+    // Inner-loop induction variable and inner accumulator must remain in physical GP registers.
+    assert(f.vreg_phys[usize.from(y_phi)] != lir.PHYS_NONE)
+    assert(f.vreg_spill_slot[usize.from(y_phi)] == 0)
+    assert(f.vreg_phys[usize.from(in_acc)] != lir.PHYS_NONE)
+    assert(f.vreg_spill_slot[usize.from(in_acc)] == 0)
+
+    // Cold outer depth-0 values must absorb the spills instead.
+    var cold_spills: usize = 0usize
+    for k in 0usize..Vec.len(cold_vals) {
+        if f.vreg_spill_slot[usize.from(cold_vals[k])] < 0 {
+            cold_spills = cold_spills + 1usize
+        }
+    }
+    assert(cold_spills >= 3usize)
+    assert(f.spill_frame_bytes > 0u32)
+}
+
+test "call-crossing XMM def-segment splitting keeps hot uses in XMM register on x86-64" {
+    var f = lir.new_func(0u32, lir.LIR_RET_DEFAULT)
+    let entry = lir.new_block(inout f, 0u32)
+
+    let pa = lir.new_vreg(inout f, lir.VCLASS_XMM, 64u8, false)
+    let pb = lir.new_vreg(inout f, lir.VCLASS_XMM, 64u8, false)
+    let _ = lir.append_inst(inout f, entry, lir.LI_PARAM_XMM, pa, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_PARAM_XMM, pb, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 1u32, 0u8)
+
+    // Compute q = pa / pb, use q three times for q*q*q, then cross a call and use q again.
+    let q = lir.new_vreg(inout f, lir.VCLASS_XMM, 64u8, false)
+    let q2 = lir.new_vreg(inout f, lir.VCLASS_XMM, 64u8, false)
+    let q3 = lir.new_vreg(inout f, lir.VCLASS_XMM, 64u8, false)
+    let _ = lir.append_inst(inout f, entry, lir.LI_FDIV, q, pa, pb, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let mul1_inst = lir.append_inst(inout f, entry, lir.LI_FMUL, q2, q, q, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let mul2_inst = lir.append_inst(inout f, entry, lir.LI_FMUL, q3, q2, q, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+
+    var call_args: [u32; 1] = [q3]
+    var call_kinds: [u8; 1] = [lir.CARG_F64]
+    let cdi = lir.add_call_desc(inout f, 1u32, lir.LIR_RET_DEFAULT, Slice.as_view(call_args), Slice.as_view(call_kinds))
+    let cres = lir.new_vreg(inout f, lir.VCLASS_XMM, 64u8, false)
+    let _ = lir.append_inst(inout f, entry, lir.LI_CALL_DIRECT, cres, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, cdi, 0u8)
+
+    let out_v = lir.new_vreg(inout f, lir.VCLASS_XMM, 64u8, false)
+    let post_add = lir.append_inst(inout f, entry, lir.LI_FADD, out_v, cres, q, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_RET, lir.INVALID_VREG, out_v, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+
+    let _ = lir_opt.compute_cfg_and_doms(inout f)
+    allocate_registers(inout f)
+    assert(lir.verify_lir(f))
+
+    // Original q must spill across the SysV call to preserve ABI safety.
+    assert(f.vreg_phys[usize.from(q)] == lir.PHYS_NONE)
+    assert(f.vreg_spill_slot[usize.from(q)] < 0)
+
+    // Pre-call q*q*q must read a split local vreg allocated to a physical XMM register.
+    let q_loc = f.inst_src0[usize.from(mul1_inst)]
+    assert(q_loc != q)
+    assert(f.inst_src1[usize.from(mul1_inst)] == q_loc)
+    assert(f.inst_src1[usize.from(mul2_inst)] == q_loc)
+    assert(f.vreg_phys[usize.from(q_loc)] != lir.PHYS_NONE)
+
+    // Post-call use must still read the spilled original q.
+    assert(f.inst_src1[usize.from(post_add)] == q)
+}
+
+test "call-crossing XMM use-segment splitting reloads once for multi-use post-call block" {
+    var f = lir.new_func(0u32, lir.LIR_RET_DEFAULT)
+    let entry = lir.new_block(inout f, 0u32)
+
+    let px = lir.new_vreg(inout f, lir.VCLASS_XMM, 64u8, false)
+    let _ = lir.append_inst(inout f, entry, lir.LI_PARAM_XMM, px, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+
+    var empty_args = Vec.[u32].new()
+    var empty_kinds = Vec.[u8].new()
+    let cdi1 = lir.add_call_desc(inout f, 1u32, lir.LIR_RET_DEFAULT, Vec.as_slice(empty_args), Vec.as_slice(empty_kinds))
+    let c1_res = lir.new_vreg(inout f, lir.VCLASS_XMM, 64u8, false)
+    let _ = lir.append_inst(inout f, entry, lir.LI_CALL_DIRECT, c1_res, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, cdi1, 0u8)
+
+    // Between call 1 and call 2, use px three times.
+    let m1 = lir.new_vreg(inout f, lir.VCLASS_XMM, 64u8, false)
+    let m2 = lir.new_vreg(inout f, lir.VCLASS_XMM, 64u8, false)
+    let u1_inst = lir.append_inst(inout f, entry, lir.LI_FMUL, m1, px, px, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let u2_inst = lir.append_inst(inout f, entry, lir.LI_FADD, m2, m1, px, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+
+    var call2_args: [u32; 1] = [m2]
+    var call2_kinds: [u8; 1] = [lir.CARG_F64]
+    let cdi2 = lir.add_call_desc(inout f, 2u32, lir.LIR_RET_DEFAULT, Slice.as_view(call2_args), Slice.as_view(call2_kinds))
+    let c2_res = lir.new_vreg(inout f, lir.VCLASS_XMM, 64u8, false)
+    let _ = lir.append_inst(inout f, entry, lir.LI_CALL_DIRECT, c2_res, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, cdi2, 0u8)
+
+    let out_v = lir.new_vreg(inout f, lir.VCLASS_XMM, 64u8, false)
+    let final_add = lir.append_inst(inout f, entry, lir.LI_FADD, out_v, c2_res, px, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_RET, lir.INVALID_VREG, out_v, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+
+    let _ = lir_opt.compute_cfg_and_doms(inout f)
+    allocate_registers(inout f)
+    assert(lir.verify_lir(f))
+
+    // px must remain spilled across both calls.
+    assert(f.vreg_phys[usize.from(px)] == lir.PHYS_NONE)
+    assert(f.vreg_spill_slot[usize.from(px)] < 0)
+
+    // Uses between call 1 and call 2 must share a register-allocated local reload vreg.
+    let mid_loc = f.inst_src0[usize.from(u1_inst)]
+    assert(mid_loc != px)
+    assert(f.inst_src1[usize.from(u1_inst)] == mid_loc)
+    assert(f.inst_src1[usize.from(u2_inst)] == mid_loc)
+    assert(f.vreg_phys[usize.from(mid_loc)] != lir.PHYS_NONE)
+
+    // Final use after call 2 must still read spilled px.
+    assert(f.inst_src1[usize.from(final_add)] == px)
+}
+
+test "diamond CFG exact clobber liveness avoids false XMM spills across sibling branch calls" {
+    var f = lir.new_func(0u32, lir.LIR_RET_DEFAULT)
+    let entry = lir.new_block(inout f, 0u32)
+    let then_blk = lir.new_block(inout f, 0u32)
+    let else_blk = lir.new_block(inout f, 0u32)
+
+    let cond = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let pa = lir.new_vreg(inout f, lir.VCLASS_XMM, 64u8, false)
+    let pb = lir.new_vreg(inout f, lir.VCLASS_XMM, 64u8, false)
+    let _ = lir.append_inst(inout f, entry, lir.LI_PARAM_GP, cond, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_PARAM_XMM, pa, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_PARAM_XMM, pb, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 1u32, 0u8)
+
+    let vx = lir.new_vreg(inout f, lir.VCLASS_XMM, 64u8, false)
+    let vy = lir.new_vreg(inout f, lir.VCLASS_XMM, 64u8, false)
+    let _ = lir.append_inst(inout f, entry, lir.LI_FADD, vx, pa, pb, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_FMUL, vy, pa, pb, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+
+    var empty_u32 = Vec.[u32].new()
+    let e_then = lir.add_edge(inout f, then_blk, Vec.as_slice(empty_u32))
+    let e_else = lir.add_edge(inout f, else_blk, Vec.as_slice(empty_u32))
+    let _ = lir.append_inst(inout f, entry, lir.LI_BR_COND, lir.INVALID_VREG, cond, lir.INVALID_VREG, lir.INVALID_VREG, u64.from(e_else), e_then, 0u8)
+
+    // then_blk issues a call and returns immediately, while vx and vy are dead there.
+    var empty_kinds = Vec.[u8].new()
+    let cdi = lir.add_call_desc(inout f, 1u32, lir.LIR_RET_DEFAULT, Vec.as_slice(empty_u32), Vec.as_slice(empty_kinds))
+    let cres = lir.new_vreg(inout f, lir.VCLASS_XMM, 64u8, false)
+    let _ = lir.append_inst(inout f, then_blk, lir.LI_CALL_DIRECT, cres, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, cdi, 0u8)
+    let _ = lir.append_inst(inout f, then_blk, lir.LI_RET, lir.INVALID_VREG, cres, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+
+    // else_blk uses vx and vy with no calls at all.
+    let esum = lir.new_vreg(inout f, lir.VCLASS_XMM, 64u8, false)
+    let _ = lir.append_inst(inout f, else_blk, lir.LI_FADD, esum, vx, vy, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, else_blk, lir.LI_RET, lir.INVALID_VREG, esum, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+
+    let _ = lir_opt.compute_cfg_and_doms(inout f)
+    allocate_registers(inout f)
+    assert(lir.verify_lir(f))
+
+    // Neither vx nor vy crosses the sibling call, so both must remain in XMM registers with zero spills.
+    assert(f.vreg_phys[usize.from(vx)] != lir.PHYS_NONE)
+    assert(f.vreg_phys[usize.from(vy)] != lir.PHYS_NONE)
+    assert(f.spill_frame_bytes == 0u32)
+}
+
+test "loop with call preserves call-crossing XMM across backedge and splits hot local uses" {
+    var f = lir.new_func(0u32, lir.LIR_RET_DEFAULT)
+    let entry = lir.new_block(inout f, 0u32)
+    let hdr = lir.new_block(inout f, 0u32)
+    let body = lir.new_block(inout f, 0u32)
+    let exit_blk = lir.new_block(inout f, 0u32)
+
+    let p_n = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let p_init = lir.new_vreg(inout f, lir.VCLASS_XMM, 64u8, false)
+    let _ = lir.append_inst(inout f, entry, lir.LI_PARAM_GP, p_n, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_PARAM_XMM, p_init, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let c0 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let c1 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let _ = lir.append_inst(inout f, entry, lir.LI_CONST_I, c0, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_CONST_I, c1, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 1u64, 0u32, 0u8)
+
+    let i_phi = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let acc_phi = lir.new_vreg(inout f, lir.VCLASS_XMM, 64u8, false)
+    var hdr_params: [u32; 2] = [i_phi, acc_phi]
+    lir.set_block_params(inout f, hdr, Slice.as_view(hdr_params))
+
+    var e_init_args: [u32; 2] = [c0, p_init]
+    let e_init = lir.add_edge(inout f, hdr, Slice.as_view(e_init_args))
+    let _ = lir.append_inst(inout f, entry, lir.LI_JMP, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, e_init, 0u8)
+
+    var empty_u32 = Vec.[u32].new()
+    let e_body = lir.add_edge(inout f, body, Vec.as_slice(empty_u32))
+    let e_exit = lir.add_edge(inout f, exit_blk, Vec.as_slice(empty_u32))
+    let _ = lir.append_inst(inout f, hdr, lir.LI_BR_CMP, lir.INVALID_VREG, i_phi, p_n, lir.INVALID_VREG, u64.from(e_exit), e_body, lir.CMP_LT)
+
+    // Body uses acc_phi three times before calling a helper, then adds call result to acc_phi.
+    let t1 = lir.new_vreg(inout f, lir.VCLASS_XMM, 64u8, false)
+    let t2 = lir.new_vreg(inout f, lir.VCLASS_XMM, 64u8, false)
+    let b_mul1 = lir.append_inst(inout f, body, lir.LI_FMUL, t1, acc_phi, acc_phi, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let b_mul2 = lir.append_inst(inout f, body, lir.LI_FADD, t2, t1, acc_phi, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    var call_args: [u32; 1] = [t2]
+    var call_kinds: [u8; 1] = [lir.CARG_F64]
+    let cdi = lir.add_call_desc(inout f, 1u32, lir.LIR_RET_DEFAULT, Slice.as_view(call_args), Slice.as_view(call_kinds))
+    let cres = lir.new_vreg(inout f, lir.VCLASS_XMM, 64u8, false)
+    let _ = lir.append_inst(inout f, body, lir.LI_CALL_DIRECT, cres, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, cdi, 0u8)
+    let acc_next = lir.new_vreg(inout f, lir.VCLASS_XMM, 64u8, false)
+    let post_add = lir.append_inst(inout f, body, lir.LI_FADD, acc_next, acc_phi, cres, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let i_next = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let _ = lir.append_inst(inout f, body, lir.LI_WRAP_ADD, i_next, i_phi, c1, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    var back_args: [u32; 2] = [i_next, acc_next]
+    let e_back = lir.add_edge(inout f, hdr, Slice.as_view(back_args))
+    let _ = lir.append_inst(inout f, body, lir.LI_JMP, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, e_back, 0u8)
+
+    let _ = lir.append_inst(inout f, exit_blk, lir.LI_RET, lir.INVALID_VREG, acc_phi, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+
+    let _ = lir_opt.compute_cfg_and_doms(inout f)
+    allocate_registers(inout f)
+    assert(lir.verify_lir(f))
+
+    // Loop counter i_phi stays in a callee-saved GP register across the call.
+    assert(f.vreg_phys[usize.from(i_phi)] != lir.PHYS_NONE)
+    assert((f.used_callee_gp_mask & (1u32 << u32.from(f.vreg_phys[usize.from(i_phi)]))) != 0u32)
+
+    // acc_phi spills across the call, while its pre-call multi-uses use a register-allocated local split vreg.
+    assert(f.vreg_phys[usize.from(acc_phi)] == lir.PHYS_NONE)
+    assert(f.vreg_spill_slot[usize.from(acc_phi)] < 0)
+    let acc_loc = f.inst_src0[usize.from(b_mul1)]
+    assert(acc_loc != acc_phi)
+    assert(f.inst_src1[usize.from(b_mul1)] == acc_loc)
+    assert(f.inst_src1[usize.from(b_mul2)] == acc_loc)
+    assert(f.vreg_phys[usize.from(acc_loc)] != lir.PHYS_NONE)
+    assert(f.inst_src0[usize.from(post_add)] == acc_phi)
+}
+
+test "AArch64 call-crossing FP uses callee-saved V8..V15 first and splits overflow" {
+    var f = lir.new_func(0u32, lir.LIR_RET_DEFAULT)
+    let entry = lir.new_block(inout f, 0u32)
+
+    let fp0 = lir.new_vreg(inout f, lir.VCLASS_XMM, 64u8, false)
+    let _ = lir.append_inst(inout f, entry, lir.LI_PARAM_XMM, fp0, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let c_step = lir.new_vreg(inout f, lir.VCLASS_XMM, 64u8, false)
+    let _ = lir.append_inst(inout f, entry, lir.LI_CONST_F64, c_step, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, bitcast.[u64](1.25), 0u32, 0u8)
+
+    // Build 10 simultaneously live call-crossing f64 values (> 8 callee-saved V8..V15 on AArch64).
+    var cross_vals = Vec.[u32].with_capacity(10usize)
+    var pre_mul_insts = Vec.[u32].with_capacity(10usize)
+    var prev = fp0
+    var pre_acc = fp0
+    for _ in 0usize..10usize {
+        let vk = lir.new_vreg(inout f, lir.VCLASS_XMM, 64u8, false)
+        let _ = lir.append_inst(inout f, entry, lir.LI_FADD, vk, prev, c_step, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+        let sq = lir.new_vreg(inout f, lir.VCLASS_XMM, 64u8, false)
+        let mi = lir.append_inst(inout f, entry, lir.LI_FMUL, sq, vk, vk, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+        let na = lir.new_vreg(inout f, lir.VCLASS_XMM, 64u8, false)
+        let _ = lir.append_inst(inout f, entry, lir.LI_FADD, na, pre_acc, sq, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+        Vec.push(inout cross_vals, vk)
+        Vec.push(inout pre_mul_insts, mi)
+        prev = vk
+        pre_acc = na
+    }
+
+    var call_args: [u32; 1] = [pre_acc]
+    var call_kinds: [u8; 1] = [lir.CARG_F64]
+    let cdi = lir.add_call_desc(inout f, 1u32, lir.LIR_RET_DEFAULT, Slice.as_view(call_args), Slice.as_view(call_kinds))
+    let cres = lir.new_vreg(inout f, lir.VCLASS_XMM, 64u8, false)
+    let _ = lir.append_inst(inout f, entry, lir.LI_CALL_DIRECT, cres, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, cdi, 0u8)
+
+    // Sum all 10 call-crossing values after the call.
+    var post_acc = cres
+    for k in 0usize..Vec.len(cross_vals) {
+        let nxt = lir.new_vreg(inout f, lir.VCLASS_XMM, 64u8, false)
+        let _ = lir.append_inst(inout f, entry, lir.LI_FADD, nxt, post_acc, cross_vals[k], lir.INVALID_VREG, 0u64, 0u32, 0u8)
+        post_acc = nxt
+    }
+    let _ = lir.append_inst(inout f, entry, lir.LI_RET, lir.INVALID_VREG, post_acc, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+
+    let _ = lir_opt.compute_cfg_and_doms(inout f)
+    allocate_registers_for_arch(inout f, ARCH_A64)
+    assert(lir.verify_lir(f))
+
+    // Verify allocation uses all 8 callee-saved V8..V15 registers and splits overflow spills locally.
+    assert(f.used_callee_fp_mask == MASK_A64_CALLEE_FP)
+    var callee_cnt: usize = 0usize
+    var overflow_split_cnt: usize = 0usize
+    for k in 0usize..Vec.len(cross_vals) {
+        let vk = cross_vals[k]
+        let r = f.vreg_phys[usize.from(vk)]
+        if r != lir.PHYS_NONE {
+            assert((r >= 8u8) and (r <= 15u8))
+            callee_cnt = callee_cnt + 1usize
+        } else {
+            assert(f.vreg_spill_slot[usize.from(vk)] < 0)
+            let loc = f.inst_src0[usize.from(pre_mul_insts[k])]
+            assert(loc != vk)
+            let lr = f.vreg_phys[usize.from(loc)]
+            assert((lr != lir.PHYS_NONE) and (lr < 29u8))
+            overflow_split_cnt = overflow_split_cnt + 1usize
+        }
+    }
+    assert(callee_cnt == 8usize)
+    assert(overflow_split_cnt == 2usize)
 }
