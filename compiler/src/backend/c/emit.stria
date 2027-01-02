@@ -3406,6 +3406,118 @@ fn emit_place(
     emit_expr(inout em, pool, sr, rm, sm, strings, id, inout dst, ind, inout diags)
 }
 
+const MOVE_PLACE_NONE: u8 = 0u8
+const MOVE_PLACE_READ_ONLY: u8 = 1u8
+const MOVE_PLACE_ZEROABLE: u8 = 2u8
+
+fn is_read_only_local_borrow(in em: emit_c_model.Emitter, in sr: sema.SemaResult, lid: u32) -> bool {
+    let idx = usize.from(lid)
+    if idx >= sema.local_count(sr) {
+        return false
+    }
+    let loc = sema.local_at(sr, idx)
+    for i in 0usize..Vec.len(em.cur_indfor_caps) {
+        if em.cur_indfor_caps[i] == lid {
+            return (!loc.is_mut) or loc.is_in_borrow or (loc.is_passed_by_ptr and (!loc.is_inout_param))
+        }
+    }
+    for i in 0usize..Vec.len(em.cur_lam_cap_locals) {
+        if em.cur_lam_cap_locals[i] == lid {
+            return em.cur_lam_cap_modes[i] == captures.CAP_MODE_IN
+        }
+    }
+    loc.is_in_borrow or (loc.is_passed_by_ptr and (!loc.is_inout_param))
+}
+
+fn classify_move_place(
+    in em: emit_c_model.Emitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    id: u32,
+) -> u8 needs Alloc {
+    var cur = id
+    loop {
+        if cur == ast.INVALID_NODE { return MOVE_PLACE_NONE }
+        let ci = usize.from(cur)
+        let k = pool.kinds[ci]
+        let tk = emit_c_model.node_tk(sr, cur)
+        if k == ast.NODE_IDENT_EXPR {
+            if tk != sema.TGT_LOCAL { return MOVE_PLACE_NONE }
+            if is_read_only_local_borrow(em, sr, emit_c_model.node_tgt(sr, cur)) {
+                return MOVE_PLACE_READ_ONLY
+            }
+            return MOVE_PLACE_ZEROABLE
+        }
+        if k == ast.NODE_FIELD_EXPR {
+            if (tk == sema.TGT_CONST) or (tk == sema.TGT_OPTION_NONE) or (tk == sema.TGT_ENUM_VARIANT) or
+                (tk == sema.TGT_TABLE_COL_FIELD) or (tk == sema.TGT_ID_NULL) or (tk == sema.TGT_FN_VALUE) or
+                (tk == sema.TGT_NUMERIC_CONST) {
+                return MOVE_PLACE_NONE
+            }
+            let base_ty = emit_c_model.node_ty(sr, pool.a[ci])
+            if emit_c_model.is_strided_std140_field(sr.types, base_ty, pool.names[ci]) {
+                return MOVE_PLACE_NONE
+            }
+            if (types.kind_of(sr.types, base_ty) == types.TK_STRUCT) and
+                (sr.types.structs[usize.from(types.payload_of(sr.types, base_ty))].layout_kind == types.LAYOUT_PACKED) {
+                return MOVE_PLACE_NONE
+            }
+            cur = pool.a[ci]
+        } else if k == ast.NODE_TUPLE_INDEX_EXPR {
+            cur = pool.a[ci]
+        } else if k == ast.NODE_INDEX_EXPR {
+            let base = pool.a[ci]
+            if emit_c_model.node_tk(sr, base) == sema.TGT_TABLE_COL_FIELD {
+                cur = pool.a[usize.from(pool.a[usize.from(base)])]
+            } else if (base != ast.INVALID_NODE) and (pool.kinds[usize.from(base)] == ast.NODE_FIELD_EXPR) and
+                (types.kind_of(sr.types, emit_c_model.node_ty(sr, base)) == types.TK_ARRAY) and
+                emit_c_model.is_strided_std140_field(sr.types, emit_c_model.node_ty(sr, pool.a[usize.from(base)]), pool.names[usize.from(base)]) {
+                var elem_base = sr.types.arrays[usize.from(types.payload_of(sr.types, emit_c_model.node_ty(sr, base)))].elem
+                loop {
+                    if types.kind_of(sr.types, elem_base) != types.TK_DISTINCT { break }
+                    elem_base = sr.types.distincts[usize.from(types.payload_of(sr.types, elem_base))].underlying
+                }
+                if types.kind_of(sr.types, elem_base) == types.TK_MAT2 {
+                    return MOVE_PLACE_NONE
+                }
+                cur = pool.a[usize.from(base)]
+            } else {
+                let base_u = types.unwrap_distinct(sr.types, emit_c_model.node_ty(sr, base))
+                if types.is_matrix(sr.types, base_u) {
+                    return MOVE_PLACE_NONE
+                }
+                if types.kind_of(sr.types, base_u) == types.TK_VIEW_SLICE {
+                    if sr.types.view_slices[usize.from(types.payload_of(sr.types, base_u))].is_mut {
+                        return MOVE_PLACE_ZEROABLE
+                    }
+                    return MOVE_PLACE_READ_ONLY
+                }
+                cur = base
+            }
+        } else {
+            return MOVE_PLACE_NONE
+        }
+    }
+}
+
+fn is_read_only_borrow_place(
+    in em: emit_c_model.Emitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    id: u32,
+) -> bool needs Alloc {
+    classify_move_place(em, pool, sr, id) == MOVE_PLACE_READ_ONLY
+}
+
+fn is_zeroable_move_place(
+    in em: emit_c_model.Emitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    id: u32,
+) -> bool needs Alloc {
+    classify_move_place(em, pool, sr, id) == MOVE_PLACE_ZEROABLE
+}
+
 fn emit_move_or_expr(
     inout em: emit_c_model.Emitter,
     in pool: ast.AstPool,
@@ -3418,19 +3530,38 @@ fn emit_move_or_expr(
     ind: u32,
     inout diags: diag.DiagBag,
 ) -> String needs Alloc {
-    if id == ast.INVALID_NODE { return String.from_str("((stria_unit){0})") }
-    let ty = emit_c_model.node_ty(sr, id)
-    if (pool.kinds[usize.from(id)] == ast.NODE_IDENT_EXPR) and (emit_c_model.node_tk(sr, id) == sema.TGT_LOCAL) and types.needs_drop(sr.types, ty) {
-        let ref_s = emit_c_model.local_ref(em, sr, strings, emit_c_model.node_tgt(sr, id))
+    var cur = id
+    loop {
+        if (cur == ast.INVALID_NODE) or (pool.kinds[usize.from(cur)] != ast.NODE_MOVE_EXPR) { break }
+        cur = pool.a[usize.from(cur)]
+    }
+    if cur == ast.INVALID_NODE { return String.from_str("((stria_unit){0})") }
+    let ty = emit_c_model.node_ty(sr, cur)
+    if types.needs_drop(sr.types, ty) and is_zeroable_move_place(em, pool, sr, cur) {
+        if pool.kinds[usize.from(cur)] == ast.NODE_IDENT_EXPR {
+            let ref_s = emit_c_model.local_ref(em, sr, strings, emit_c_model.node_tgt(sr, cur))
+            let tmp = emit_c_model.fresh_tmp(inout em)
+            let ct = emit_c_model.c_type(sr.types, strings, ty)
+            emit_c_model.push_indent(inout dst, ind)
+            emit_c_model.push_owned(inout dst, String.fmt("{} {} = {};\n", String.as_str(ct), String.as_str(tmp), String.as_str(ref_s)))
+            emit_c_model.push_indent(inout dst, ind)
+            emit_c_model.push_owned(inout dst, String.fmt("memset(&({}), 0, sizeof({}));\n", String.as_str(ref_s), String.as_str(ref_s)))
+            return tmp
+        }
+        let place = emit_place(inout em, pool, sr, rm, sm, strings, cur, inout dst, ind, false, inout diags)
+        if (ty == types.TY_NEVER) or String.is_empty(place) { return String.new() }
+        let ptr = emit_c_model.fresh_tmp(inout em)
         let tmp = emit_c_model.fresh_tmp(inout em)
         let ct = emit_c_model.c_type(sr.types, strings, ty)
         emit_c_model.push_indent(inout dst, ind)
-        emit_c_model.push_owned(inout dst, String.fmt("{} {} = {};\n", String.as_str(ct), String.as_str(tmp), String.as_str(ref_s)))
+        emit_c_model.push_owned(inout dst, String.fmt("{}* {} = &({});\n", String.as_str(ct), String.as_str(ptr), String.as_str(place)))
         emit_c_model.push_indent(inout dst, ind)
-        emit_c_model.push_owned(inout dst, String.fmt("memset(&({}), 0, sizeof({}));\n", String.as_str(ref_s), String.as_str(ref_s)))
+        emit_c_model.push_owned(inout dst, String.fmt("{} {} = *{};\n", String.as_str(ct), String.as_str(tmp), String.as_str(ptr)))
+        emit_c_model.push_indent(inout dst, ind)
+        emit_c_model.push_owned(inout dst, String.fmt("memset({}, 0, sizeof({}));\n", String.as_str(ptr), String.as_str(tmp)))
         return tmp
     }
-    emit_expr(inout em, pool, sr, rm, sm, strings, id, inout dst, ind, inout diags)
+    emit_expr(inout em, pool, sr, rm, sm, strings, cur, inout dst, ind, inout diags)
 }
 
 fn emit_match_expr(
@@ -3450,7 +3581,8 @@ fn emit_match_expr(
     let st = emit_c_model.node_ty(sr, scrut)
     let res_ty = emit_c_model.node_ty(sr, id)
     let has_value = (res_ty != types.TY_UNIT) and (res_ty != types.TY_NEVER)
-    let is_borrow_match = emit_c_model.node_tk(sr, id) == sema.TGT_MATCH_BORROW
+    let is_borrow_match = (emit_c_model.node_tk(sr, id) == sema.TGT_MATCH_BORROW) or
+        (types.needs_drop(sr.types, st) and is_read_only_borrow_place(em, pool, sr, scrut))
     let sct = emit_c_model.c_type(sr.types, strings, st)
 
     var scrut_tmp = String.new()
