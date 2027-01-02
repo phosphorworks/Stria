@@ -241,17 +241,6 @@ fn loop_weight_for_depth(depth: u32) -> u64 {
     10000u64
 }
 
-fn ilog2_u32(v_in: u32) -> u32 {
-    var v = v_in
-    var r: u32 = 0u32
-    loop {
-        if v <= 1u32 { break }
-        v = v >> 1u32
-        r = r + 1u32
-    }
-    r
-}
-
 // Detects natural loops from CFG backedges and computes per-block loop nesting depth.
 fn compute_loop_info(in f: lir.LirFunc) -> LoopInfo needs Alloc {
     let nb = lir.block_count(f)
@@ -1716,13 +1705,25 @@ pub fn allocate_registers_for_arch(inout f: lir.LirFunc, arch: u8) needs Alloc {
                 w = w >> 2u64
                 if w == 0u64 { w = 1u64 }
             }
-            // Normalize spill cost by damped live-range length so longer equal-cost ranges spill first.
+            // Compute Chaitin/Poletto-Sarkar use density over spanned instructions plus a 24-instruction floor.
+            // The floor stops 1-instruction temps from evicting inner-loop IVs or hot pointers.
+            // Long outer-loop ranges still drop sharply so short inner temps keep registers.
+            // Dead definitions (span <= 1) get minimum priority so they never evict live values.
             let span = if e > s { e - s } else { 1u32 }
-            let inst_span_raw = (span + 1u32) >> 1u32
-            let inst_span = if inst_span_raw == 0u32 { 1u32 } else { inst_span_raw }
-            let lg = ilog2_u32(inst_span)
-            var norm_w = (w * 64u64) / u64.from(32u32 + lg)
-            if norm_w == 0u64 { norm_w = 1u64 }
+            var norm_w: u64 = 1u64
+            if span > 1u32 {
+                let inst_span_raw = (span + 1u32) >> 1u32
+                let inst_span = if inst_span_raw == 0u32 { 1u32 } else { inst_span_raw }
+                let denom = u64.from(inst_span) + 24u64
+                let scale: u64 = 4096u64
+                let scaled_w = if w > (0xFFFFFFFFFFFFFFFFu64 / scale) {
+                    0xFFFFFFFFFFFFFFFFu64
+                } else {
+                    w * scale
+                }
+                norm_w = scaled_w / denom
+                if norm_w == 0u64 { norm_w = 1u64 }
+            }
 
             let iv = LiveInterval.{
                 vreg: u32.trunc(vi),
@@ -2578,4 +2579,195 @@ test "AArch64 call-crossing FP uses callee-saved V8..V15 first and splits overfl
     }
     assert(callee_cnt == 8usize)
     assert(overflow_split_cnt == 2usize)
+}
+
+test "use-density regalloc protects inner-loop short temps and IV from long-lived outer values" {
+    var f = lir.new_func(0u32, lir.LIR_RET_DEFAULT)
+    let entry = lir.new_block(inout f, 0u32)
+    let outer_hdr = lir.new_block(inout f, 0u32)
+    let inner_hdr = lir.new_block(inout f, 0u32)
+    let inner_body = lir.new_block(inout f, 0u32)
+    let outer_latch = lir.new_block(inout f, 0u32)
+    let exit_blk = lir.new_block(inout f, 0u32)
+
+    let p_n = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let _ = lir.append_inst(inout f, entry, lir.LI_PARAM_GP, p_n, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let c0 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let c1 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let _ = lir.append_inst(inout f, entry, lir.LI_CONST_I, c0, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, entry, lir.LI_CONST_I, c1, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 1u64, 0u32, 0u8)
+
+    // Create 13 long-lived outer values spanning the entire nested loop (> 12 x86-64 GP registers).
+    var outer_vals = Vec.[u32].with_capacity(13usize)
+    var prev_o = p_n
+    for _ in 0usize..13usize {
+        let ov = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+        let _ = lir.append_inst(inout f, entry, lir.LI_WRAP_ADD, ov, prev_o, c1, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+        Vec.push(inout outer_vals, ov)
+        prev_o = ov
+    }
+
+    let x_phi = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let out_acc = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    var outer_params: [u32; 2] = [x_phi, out_acc]
+    lir.set_block_params(inout f, outer_hdr, Slice.as_view(outer_params))
+
+    let y_phi = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let in_acc = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    var inner_params: [u32; 2] = [y_phi, in_acc]
+    lir.set_block_params(inout f, inner_hdr, Slice.as_view(inner_params))
+
+    var entry_args: [u32; 2] = [c0, c0]
+    let e_entry = lir.add_edge(inout f, outer_hdr, Slice.as_view(entry_args))
+    let _ = lir.append_inst(inout f, entry, lir.LI_JMP, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, e_entry, 0u8)
+
+    // Branch from outer_hdr to inner_hdr when x_phi < p_n, otherwise jump to exit_blk.
+    var to_inner_args: [u32; 2] = [c0, out_acc]
+    let e_to_inner = lir.add_edge(inout f, inner_hdr, Slice.as_view(to_inner_args))
+    var empty_u32 = Vec.[u32].new()
+    let e_to_exit = lir.add_edge(inout f, exit_blk, Vec.as_slice(empty_u32))
+    let _ = lir.append_inst(inout f, outer_hdr, lir.LI_BR_CMP, lir.INVALID_VREG, x_phi, p_n, lir.INVALID_VREG, u64.from(e_to_exit), e_to_inner, lir.CMP_LT)
+
+    // Branch from inner_hdr to inner_body when y_phi < p_n, otherwise jump to outer_latch.
+    let e_to_body = lir.add_edge(inout f, inner_body, Vec.as_slice(empty_u32))
+    let e_to_latch = lir.add_edge(inout f, outer_latch, Vec.as_slice(empty_u32))
+    let _ = lir.append_inst(inout f, inner_hdr, lir.LI_BR_CMP, lir.INVALID_VREG, y_phi, p_n, lir.INVALID_VREG, u64.from(e_to_latch), e_to_body, lir.CMP_LT)
+
+    // Chain 8 short sequential arithmetic temps inside the hot inner loop body.
+    var short_temps = Vec.[u32].with_capacity(8usize)
+    let t0 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let t1 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let t2 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let t3 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let t4 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let t5 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let t6 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let acc_next = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let _ = lir.append_inst(inout f, inner_body, lir.LI_BIT_XOR, t0, in_acc, y_phi, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, inner_body, lir.LI_SHR, t1, t0, c1, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, inner_body, lir.LI_WRAP_ADD, t2, t1, y_phi, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, inner_body, lir.LI_BIT_XOR, t3, t2, c1, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, inner_body, lir.LI_WRAP_ADD, t4, t3, t2, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, inner_body, lir.LI_SHR, t5, t4, c1, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, inner_body, lir.LI_WRAP_ADD, t6, t5, in_acc, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, inner_body, lir.LI_BIT_XOR, acc_next, t6, y_phi, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    Vec.push(inout short_temps, t0)
+    Vec.push(inout short_temps, t1)
+    Vec.push(inout short_temps, t2)
+    Vec.push(inout short_temps, t3)
+    Vec.push(inout short_temps, t4)
+    Vec.push(inout short_temps, t5)
+    Vec.push(inout short_temps, t6)
+    Vec.push(inout short_temps, acc_next)
+
+    let y_next = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let _ = lir.append_inst(inout f, inner_body, lir.LI_WRAP_ADD, y_next, y_phi, c1, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    var inner_back_args: [u32; 2] = [y_next, acc_next]
+    let e_inner_back = lir.add_edge(inout f, inner_hdr, Slice.as_view(inner_back_args))
+    let _ = lir.append_inst(inout f, inner_body, lir.LI_JMP, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, e_inner_back, 0u8)
+
+    // Touch two long-lived outer values in outer_latch so depth-1 outer values also compete.
+    let latch_mix = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let latch_acc = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let _ = lir.append_inst(inout f, outer_latch, lir.LI_WRAP_ADD, latch_mix, in_acc, outer_vals[0usize], lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, outer_latch, lir.LI_WRAP_ADD, latch_acc, latch_mix, outer_vals[1usize], lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let x_next = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let _ = lir.append_inst(inout f, outer_latch, lir.LI_WRAP_ADD, x_next, x_phi, c1, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    var outer_back_args: [u32; 2] = [x_next, latch_acc]
+    let e_outer_back = lir.add_edge(inout f, outer_hdr, Slice.as_view(outer_back_args))
+    let _ = lir.append_inst(inout f, outer_latch, lir.LI_JMP, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, e_outer_back, 0u8)
+
+    // Fold all 13 long-lived outer values in exit_blk so every interval spans both loops.
+    var final_v = out_acc
+    for k in 0usize..Vec.len(outer_vals) {
+        let nxt = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+        let _ = lir.append_inst(inout f, exit_blk, lir.LI_WRAP_ADD, nxt, final_v, outer_vals[k], lir.INVALID_VREG, 0u64, 0u32, 0u8)
+        final_v = nxt
+    }
+    let _ = lir.append_inst(inout f, exit_blk, lir.LI_RET, lir.INVALID_VREG, final_v, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+
+    let _ = lir_opt.compute_cfg_and_doms(inout f)
+    allocate_registers(inout f)
+    assert(lir.verify_lir(f))
+
+    // Every short sequential inner-loop temp and inner loop IV/accumulator must stay in GP registers.
+    assert(f.vreg_phys[usize.from(y_phi)] != lir.PHYS_NONE)
+    assert(f.vreg_spill_slot[usize.from(y_phi)] == 0)
+    assert(f.vreg_phys[usize.from(in_acc)] != lir.PHYS_NONE)
+    assert(f.vreg_spill_slot[usize.from(in_acc)] == 0)
+    for k in 0usize..Vec.len(short_temps) {
+        let ti = usize.from(short_temps[k])
+        assert(f.vreg_phys[ti] != lir.PHYS_NONE)
+        assert(f.vreg_spill_slot[ti] == 0)
+    }
+
+    // Long-lived outer values must absorb the spills instead.
+    var outer_spills: usize = 0usize
+    for k in 0usize..Vec.len(outer_vals) {
+        if f.vreg_spill_slot[usize.from(outer_vals[k])] < 0 {
+            outer_spills = outer_spills + 1usize
+        }
+    }
+    assert(outer_spills >= 4usize)
+    assert(f.spill_frame_bytes > 0u32)
+}
+
+test "use-density regalloc evicts one long-span variable to keep sequential short temps in registers" {
+    var f = lir.new_func(0u32, lir.LIR_RET_DEFAULT)
+    let entry = lir.new_block(inout f, 0u32)
+
+    let p0 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let _ = lir.append_inst(inout f, entry, lir.LI_PARAM_GP, p0, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let c1 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let _ = lir.append_inst(inout f, entry, lir.LI_CONST_I, c1, lir.INVALID_VREG, lir.INVALID_VREG, lir.INVALID_VREG, 1u64, 0u32, 0u8)
+
+    // Fill all 12 x86-64 GP registers with long-lived values that each span the whole block.
+    var long_vals = Vec.[u32].with_capacity(12usize)
+    var prev_l = p0
+    for _ in 0usize..12usize {
+        let lv = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+        let _ = lir.append_inst(inout f, entry, lir.LI_WRAP_ADD, lv, prev_l, c1, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+        Vec.push(inout long_vals, lv)
+        prev_l = lv
+    }
+
+    // Run 16 sequential 1-instruction temps in the middle of the long-lived span.
+    var short_temps = Vec.[u32].with_capacity(16usize)
+    var cur_t = long_vals[0usize]
+    for _ in 0usize..16usize {
+        let nxt_t = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+        let _ = lir.append_inst(inout f, entry, lir.LI_BIT_XOR, nxt_t, cur_t, c1, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+        Vec.push(inout short_temps, nxt_t)
+        cur_t = nxt_t
+    }
+
+    // Consume every long-lived value twice at the tail so each has 3 total occurrences over a wide span.
+    var acc = cur_t
+    for k in 0usize..Vec.len(long_vals) {
+        let s1 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+        let s2 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+        let _ = lir.append_inst(inout f, entry, lir.LI_WRAP_ADD, s1, acc, long_vals[k], lir.INVALID_VREG, 0u64, 0u32, 0u8)
+        let _ = lir.append_inst(inout f, entry, lir.LI_BIT_XOR, s2, s1, long_vals[k], lir.INVALID_VREG, 0u64, 0u32, 0u8)
+        acc = s2
+    }
+    let _ = lir.append_inst(inout f, entry, lir.LI_RET, lir.INVALID_VREG, acc, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+
+    let _ = lir_opt.compute_cfg_and_doms(inout f)
+    allocate_registers(inout f)
+    assert(lir.verify_lir(f))
+
+    // All 16 sequential short temps must reuse freed GP registers with zero spills.
+    for k in 0usize..Vec.len(short_temps) {
+        let ti = usize.from(short_temps[k])
+        assert(f.vreg_phys[ti] != lir.PHYS_NONE)
+        assert(f.vreg_spill_slot[ti] == 0)
+    }
+    // At least one long-span value must spill so the sequential temps reuse its GP register.
+    var long_spills: usize = 0usize
+    for k in 0usize..Vec.len(long_vals) {
+        if f.vreg_spill_slot[usize.from(long_vals[k])] < 0 {
+            long_spills = long_spills + 1usize
+        }
+    }
+    assert(long_spills >= 1usize)
 }
