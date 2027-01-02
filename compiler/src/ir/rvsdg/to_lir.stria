@@ -3477,7 +3477,7 @@ fn gate_check_region(
                         return
                     }
                 } else if aop == 11u32 {
-                    if (ctx.target_os == emit_native_model.TARGET_OS_FREEBSD) or (ic != 2u32) or
+                    if (ic != 2u32) or
                         (types.kind_of(sr.types, u_ty) != types.TK_WEAK_LOCK) or (!is_lir_agg(sr.types, u_ty)) {
                         gc.ok = false
                         return
@@ -3540,8 +3540,7 @@ fn gate_check_region(
                 continue
             }
             if op == rvsdg.OP_WEAK_LOCK {
-                if in_defer or
-                    (ctx.target_os == emit_native_model.TARGET_OS_FREEBSD) or (ic != 2u32) {
+                if in_defer or (ic != 2u32) {
                     gc.ok = false
                     return
                 }
@@ -4100,8 +4099,7 @@ fn gate_check_region(
                     }
                 } else if sub == 4u32 {
                     let tsp_idx = usize.from(g.node_aux2[ci])
-                    if (ctx.allow_par_pool and (ctx.target_os == emit_native_model.TARGET_OS_FREEBSD)) or (ic != 2u32) or
-                        (tsp_idx >= Vec.len(sr.thread_spawns)) {
+                    if (ic != 2u32) or (tsp_idx >= Vec.len(sr.thread_spawns)) {
                         gc.ok = false
                         return
                     }
@@ -4139,7 +4137,7 @@ fn gate_check_region(
                         }
                     }
                 } else {
-                    if (ctx.allow_par_pool and (ctx.target_os == emit_native_model.TARGET_OS_FREEBSD)) or (ic != 2u32) {
+                    if ic != 2u32 {
                         gc.ok = false
                         return
                     }
@@ -4556,6 +4554,11 @@ struct Lowerer {
     // Lexical LIFO cleanup stack (local drops, rvalue temp drops, defer, errdefer, with Alloc).
     cleanups: Vec[CleanupEntry],
     cur_branch_floor: usize,
+    has_temp_drops: bool,
+    temp_plan_pos_of: Vec[u32],
+    temp_drop_head: Vec[u32],
+    temp_drop_next: Vec[u32],
+    temp_drop_nid: Vec[u32],
 
     loop_stack: Vec[ActiveLoop],
     arc_with_stack: Vec[ActiveArcWith],
@@ -4633,6 +4636,44 @@ fn disarm_temp_drop(inout lo: Lowerer, inout f: lir.LirFunc, in tp: types.TypePo
             }
             lo.cleanups[i].active = 0u8
             return
+        }
+    }
+}
+
+fn drop_temp_if_active(
+    inout f: lir.LirFunc,
+    inout lo: Lowerer,
+    in tp: types.TypePool,
+    node_id: u32,
+) needs Alloc {
+    if lo.cur_terminated or (node_id == rvsdg.INVALID_NODE) { return }
+    let floor = lo.cur_branch_floor
+    var i = Vec.len(lo.cleanups)
+    if i <= floor { return }
+    loop {
+        if i <= floor { break }
+        i = i - 1usize
+        if (lo.cleanups[i].kind == CLEANUP_TEMP_DROP) and (lo.cleanups[i].node_id == node_id) and (lo.cleanups[i].active != 0u8) {
+            let c = lo.cleanups[i]
+            if types.needs_drop(tp, c.ty) {
+                if c.buf_aid != 0xFFFF_FFFFu32 {
+                    let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_DROP_SLOT, lir.INVALID_VREG, c.ptr_v, lir.INVALID_VREG, lir.INVALID_VREG, u64.from(c.buf_aid), c.ty, lir.IFLAG_STACK_BUF)
+                } else {
+                    let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_DROP_SLOT, lir.INVALID_VREG, c.ptr_v, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, c.ty, 0u8)
+                }
+            }
+            lo.cleanups[i].active = 0u8
+            break
+        }
+    }
+    loop {
+        let n = Vec.len(lo.cleanups)
+        if n <= floor { break }
+        let last = lo.cleanups[n - 1usize]
+        if (last.kind == CLEANUP_TEMP_DROP) and (last.active == 0u8) {
+            let _ = Vec.pop(inout lo.cleanups)
+        } else {
+            break
         }
     }
 }
@@ -9525,6 +9566,499 @@ fn extract_slice_ptr_len(
     (pv, lv)
 }
 
+fn is_plain_val_type(in tp: types.TypePool, ty: u32) -> bool {
+    let u = emit_native_model.unwrap_distinct(tp, ty)
+    let k = types.kind_of(tp, u)
+    ((k >= types.TK_UNIT) and (k <= types.TK_F64)) or
+        ((k >= types.TK_U16_LE) and (k <= types.TK_I64_BE)) or
+        (k == types.TK_BIT_UINT) or (k == types.TK_SIMD_VEC) or
+        (k == types.TK_ID) or (k == types.TK_I128) or (k == types.TK_U128)
+}
+
+fn is_temp_pin_op(op: u16) -> bool {
+    (op == rvsdg.OP_CPTR_OP) or (op == rvsdg.OP_CFN_OP) or (op == rvsdg.OP_CSTR_OP) or
+        (op == rvsdg.OP_CABI_CALL) or (op == rvsdg.OP_SYS_SYSCALL) or (op == rvsdg.OP_SYS_OP) or
+        (op == rvsdg.OP_MEM_OP) or (op == rvsdg.OP_SYS_ATOMIC_OP) or (op == rvsdg.OP_DEFER) or
+        (op == rvsdg.OP_ERRDEFER) or (op == rvsdg.OP_KERNEL_DISPATCH_CPU) or (op == rvsdg.OP_LAMBDA) or
+        (op == rvsdg.OP_CAP_HANDLER)
+}
+
+fn is_temp_store_op(op: u16) -> bool {
+    (op == rvsdg.OP_LOCAL_STORE) or (op == rvsdg.OP_INDEX_STORE) or (op == rvsdg.OP_VEC_PUSH) or
+        (op == rvsdg.OP_VEC_INSERT) or (op == rvsdg.OP_VEC_EXTEND_SLICE) or (op == rvsdg.OP_VEC_RESIZE) or
+        (op == rvsdg.OP_TABLE_INSERT) or (op == rvsdg.OP_SIMD_STORE) or (op == rvsdg.OP_SLICE_OP) or
+        (op == rvsdg.OP_CONT_EXT_OP) or (op == rvsdg.OP_ARC_OP) or (op == rvsdg.OP_CONC_OP)
+}
+
+fn call_has_mut_non_plain_arg(in g: rvsdg.RvsdgGraph, in tp: types.TypePool, ci: usize, vstart: usize) -> bool {
+    let op = g.node_ops[ci]
+    if (op == rvsdg.OP_CLOSURE_CALL) or (op == rvsdg.OP_CAP_CALL) {
+        return true
+    }
+    if op != rvsdg.OP_CALL {
+        return false
+    }
+    let is_ = usize.from(g.node_input_start[ci])
+    let ic = usize.from(g.node_input_count[ci])
+    if ic <= vstart { return false }
+    for k in vstart..ic {
+        let inp = usize.from(g.input_pool[is_ + k])
+        let iop = g.node_ops[inp]
+        let ity = g.node_types[inp]
+        if (iop == rvsdg.OP_LOCAL_REF) or (iop == rvsdg.OP_FIELD_REF) or (iop == rvsdg.OP_INDEX_REF) {
+            if !is_plain_val_type(tp, ity) {
+                return true
+            }
+        }
+        if types.is_interior_mut(tp, ity) {
+            return true
+        }
+        let u = emit_native_model.unwrap_distinct(tp, ity)
+        let tk = types.kind_of(tp, u)
+        if (tk == types.TK_CPTR) or (tk == types.TK_CFN) or (tk == types.TK_FN_TYPE) or (tk == types.TK_CAP_HANDLER) {
+            return true
+        }
+        if tk == types.TK_VIEW_SLICE {
+            let vs = tp.view_slices[usize.from(types.payload_of(tp, u))]
+            if vs.is_mut and (!is_plain_val_type(tp, vs.elem)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn is_temp_drop_candidate_op(op: u16) -> bool {
+    (op != rvsdg.OP_STATE_TOKEN) and (op != rvsdg.OP_REGION_ARG) and (op != rvsdg.OP_LOCAL_ALLOC) and
+        (op != rvsdg.OP_LOCAL_LOAD) and (op != rvsdg.OP_LOCAL_REF) and (op != rvsdg.OP_INDEX_REF) and
+        (op != rvsdg.OP_FIELD_REF) and (op != rvsdg.OP_LOCAL_STORE) and (op != rvsdg.OP_INDEX_STORE) and
+        (op != rvsdg.OP_DROP_VALUE) and (op != rvsdg.OP_RETURN) and (op != rvsdg.OP_BREAK) and
+        (op != rvsdg.OP_CONTINUE) and (op != rvsdg.OP_FAIL)
+}
+
+fn temp_plan_add_root(
+    inout roots_head: Vec[u32],
+    inout roots_next: Vec[u32],
+    inout roots_cand: Vec[u32],
+    owner_pos: usize,
+    cand_pos: u32,
+) needs Alloc {
+    var e = roots_head[owner_pos]
+    loop {
+        if e == 0xFFFF_FFFFu32 { break }
+        if roots_cand[usize.from(e)] == cand_pos { return }
+        e = roots_next[usize.from(e)]
+    }
+    let ne = u32.trunc(Vec.len(roots_cand))
+    Vec.push(inout roots_cand, cand_pos)
+    Vec.push(inout roots_next, roots_head[owner_pos])
+    roots_head[owner_pos] = ne
+}
+
+fn op_value_input_start(op: u16) -> usize {
+    if (op == rvsdg.OP_CALL) or (op == rvsdg.OP_FMT_CALL) or (op == rvsdg.OP_CLOSURE_CALL) or
+        (op == rvsdg.OP_CAP_CALL) or (op == rvsdg.OP_CABI_CALL) or (op == rvsdg.OP_LOCAL_LOAD) or
+        (op == rvsdg.OP_LOCAL_STORE) or (op == rvsdg.OP_MOVE_LOCAL) or (op == rvsdg.OP_DROP_VALUE) or
+        (op == rvsdg.OP_INDEX_LOAD) or (op == rvsdg.OP_INDEX_STORE) or (op == rvsdg.OP_INDEX_REF) or
+        (op == rvsdg.OP_VEC_AS_SLICE) or (op == rvsdg.OP_VEC_AS_MUT_SLICE) or (op == rvsdg.OP_VEC_LEN) or
+        (op == rvsdg.OP_VEC_CAP) or (op == rvsdg.OP_VEC_NEW) or (op == rvsdg.OP_VEC_WITH_CAP) or
+        (op == rvsdg.OP_VEC_PUSH) or (op == rvsdg.OP_VEC_POP) or (op == rvsdg.OP_VEC_RESERVE) or
+        (op == rvsdg.OP_VEC_CLEAR) or (op == rvsdg.OP_VEC_TRUNCATE) or (op == rvsdg.OP_VEC_RESIZE) or
+        (op == rvsdg.OP_VEC_EXTEND_SLICE) or (op == rvsdg.OP_VEC_INSERT) or (op == rvsdg.OP_VEC_REMOVE) or
+        (op == rvsdg.OP_STRING_LEN) or (op == rvsdg.OP_STRING_AS_STR) or (op == rvsdg.OP_STRING_NEW) or
+        (op == rvsdg.OP_STRING_WITH_CAP) or (op == rvsdg.OP_STRING_FROM_STR) or
+        (op == rvsdg.OP_STRING_PUSH_STR) or (op == rvsdg.OP_STRING_PUSH_CHAR) or
+        (op == rvsdg.OP_STRING_CLEAR) or (op == rvsdg.OP_STRING_CAP) or (op == rvsdg.OP_STRING_RESERVE) or
+        (op == rvsdg.OP_SLICE_SUB) or (op == rvsdg.OP_SLICE_OP) or (op == rvsdg.OP_CONT_EXT_OP) or
+        (op == rvsdg.OP_BUMP_ARENA_NEW) or (op == rvsdg.OP_BUMP_ARENA_RESET) or
+        (op == rvsdg.OP_BUMP_ARENA_QUERY) or (op == rvsdg.OP_TABLE_NEW) or (op == rvsdg.OP_TABLE_QUERY) or
+        (op == rvsdg.OP_TABLE_CLEAR) or (op == rvsdg.OP_TABLE_RESERVE) or (op == rvsdg.OP_TABLE_INSERT) or
+        (op == rvsdg.OP_TABLE_REMOVE) or (op == rvsdg.OP_TABLE_GET) or (op == rvsdg.OP_TABLE_COL) or
+        (op == rvsdg.OP_TABLE_EACH) or (op == rvsdg.OP_TRY) or (op == rvsdg.OP_CATCH) or
+        (op == rvsdg.OP_FAIL) or (op == rvsdg.OP_RETURN) or (op == rvsdg.OP_BREAK) or
+        (op == rvsdg.OP_CONTINUE) or (op == rvsdg.OP_SCOPE) or (op == rvsdg.OP_DEFER) or
+        (op == rvsdg.OP_ERRDEFER) or (op == rvsdg.OP_WITH_ALLOC) or (op == rvsdg.OP_WITH_SCRATCH) or
+        (op == rvsdg.OP_WITH_CAP) or (op == rvsdg.OP_ARC_OP) or (op == rvsdg.OP_ARC_WITH) or
+        (op == rvsdg.OP_WEAK_LOCK) or (op == rvsdg.OP_PAR_SCOPE) or (op == rvsdg.OP_CONC_OP) or
+        (op == rvsdg.OP_ASSERT) or (op == rvsdg.OP_IO_PRINT) or (op == rvsdg.OP_MEM_OP) or
+        (op == rvsdg.OP_RNG_OP) or (op == rvsdg.OP_ATOMIC_OP) or (op == rvsdg.OP_SYS_ATOMIC_OP) or
+        (op == rvsdg.OP_SYS_SYSCALL) or (op == rvsdg.OP_SIMD_LOAD) or (op == rvsdg.OP_SIMD_STORE) or
+        (op == rvsdg.OP_CPTR_OP) or (op == rvsdg.OP_CFN_OP) or (op == rvsdg.OP_CSTR_OP) or
+        (op == rvsdg.OP_KERNEL_DISPATCH_CPU) or (op == rvsdg.OP_INT_DIV_OP) or
+        (op == rvsdg.OP_THETA) {
+        return 1usize
+    }
+    0usize
+}
+
+// Iteratively scans descendant regions for outer temporary uses in O(1) call stack.
+fn temp_plan_scan_subregion(
+    in g: rvsdg.RvsdgGraph,
+    in tp: types.TypePool,
+    start_reg: u32,
+    in pos_of: Vec[u32],
+    base_id: u32,
+    inout roots_head: Vec[u32],
+    inout roots_next: Vec[u32],
+    inout roots_cand: Vec[u32],
+    inout last_use: Vec[u32],
+    inout pinned: Vec[u8],
+    user_pos: u32,
+    init_force_pin: bool,
+    propagate_to_user: bool,
+) needs Alloc {
+    if start_reg == rvsdg.INVALID_REGION { return }
+    var work_regs = Vec.[u32].with_capacity(8usize)
+    var work_pin = Vec.[u8].with_capacity(8usize)
+    Vec.push(inout work_regs, start_reg)
+    Vec.push(inout work_pin, if init_force_pin { 1u8 } else { 0u8 })
+    loop {
+        if Vec.len(work_regs) == 0usize { break }
+        let wi = Vec.len(work_regs) - 1usize
+        let sub_reg = work_regs[wi]
+        let force_pin = work_pin[wi] != 0u8
+        let _ = Vec.pop(inout work_regs)
+        let _ = Vec.pop(inout work_pin)
+        if sub_reg == rvsdg.INVALID_REGION { continue }
+        var cur = g.region_first_node[usize.from(sub_reg)]
+        loop {
+            if cur == rvsdg.INVALID_NODE { break }
+            let ci = usize.from(cur)
+            let op = g.node_ops[ci]
+            let is_ = usize.from(g.node_input_start[ci])
+            let ic = usize.from(g.node_input_count[ci])
+            let vstart = op_value_input_start(op)
+            let pin_all = force_pin or is_temp_pin_op(op)
+            let inner_may_escape = pin_all or is_temp_store_op(op) or
+                (!is_plain_val_type(tp, g.node_types[ci])) or call_has_mut_non_plain_arg(g, tp, ci, vstart)
+            if ic > vstart {
+                for k in vstart..ic {
+                    let inp = g.input_pool[is_ + k]
+                    if inp >= base_id {
+                        let rel = usize.from(inp - base_id)
+                        if rel < Vec.len(pos_of) {
+                            let ip = pos_of[rel]
+                            if ip != 0xFFFF_FFFFu32 {
+                                var e = roots_head[usize.from(ip)]
+                                loop {
+                                    if e == 0xFFFF_FFFFu32 { break }
+                                    let c = roots_cand[usize.from(e)]
+                                    let c_idx = usize.from(c)
+                                    if user_pos > last_use[c_idx] {
+                                        last_use[c_idx] = user_pos
+                                    }
+                                    if inner_may_escape {
+                                        pinned[c_idx] = 1u8
+                                    }
+                                    if propagate_to_user {
+                                        temp_plan_add_root(inout roots_head, inout roots_next, inout roots_cand, usize.from(user_pos), c)
+                                    }
+                                    e = roots_next[usize.from(e)]
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (op == rvsdg.OP_GAMMA) or (op == rvsdg.OP_SWITCH) or (op == rvsdg.OP_WEAK_LOCK) {
+                let greg = g.node_aux[ci]
+                let pred_n = g.region_pred_node[usize.from(greg)]
+                if (pred_n != rvsdg.INVALID_NODE) and (pred_n >= base_id) {
+                    let rel = usize.from(pred_n - base_id)
+                    if rel < Vec.len(pos_of) {
+                        let ip = pos_of[rel]
+                        if ip != 0xFFFF_FFFFu32 {
+                            var e = roots_head[usize.from(ip)]
+                            loop {
+                                if e == 0xFFFF_FFFFu32 { break }
+                                let c = roots_cand[usize.from(e)]
+                                let c_idx = usize.from(c)
+                                if user_pos > last_use[c_idx] { last_use[c_idx] = user_pos }
+                                if inner_may_escape { pinned[c_idx] = 1u8 }
+                                if propagate_to_user {
+                                    temp_plan_add_root(inout roots_head, inout roots_next, inout roots_cand, usize.from(user_pos), c)
+                                }
+                                e = roots_next[usize.from(e)]
+                            }
+                        }
+                    }
+                }
+                let ss = usize.from(g.region_sub_start[usize.from(greg)])
+                let sc = usize.from(g.region_sub_count[usize.from(greg)])
+                let pin_b: u8 = if pin_all { 1u8 } else { 0u8 }
+                for k in 0usize..sc {
+                    Vec.push(inout work_regs, g.subregion_pool[ss + k])
+                    Vec.push(inout work_pin, pin_b)
+                }
+            } else if (op == rvsdg.OP_THETA) or (op == rvsdg.OP_CATCH) or (op == rvsdg.OP_SCOPE) or
+                (op == rvsdg.OP_DEFER) or (op == rvsdg.OP_ERRDEFER) or (op == rvsdg.OP_WITH_ALLOC) or
+                (op == rvsdg.OP_WITH_SCRATCH) or (op == rvsdg.OP_WITH_CAP) or (op == rvsdg.OP_ARC_WITH) or
+                (op == rvsdg.OP_PAR_SCOPE) or (op == rvsdg.OP_TABLE_EACH) {
+                if g.node_aux[ci] != rvsdg.INVALID_REGION {
+                    Vec.push(inout work_regs, g.node_aux[ci])
+                    Vec.push(inout work_pin, if pin_all { 1u8 } else { 0u8 })
+                }
+            }
+            cur = g.node_next_in_region[ci]
+        }
+        let ri = usize.from(sub_reg)
+        let rs = usize.from(g.region_result_start[ri])
+        let rc = usize.from(g.region_result_count[ri])
+        if rc > 1usize {
+            for k in 1usize..rc {
+                let inp = g.port_pool[rs + k]
+                if inp >= base_id {
+                    let rel = usize.from(inp - base_id)
+                    if rel < Vec.len(pos_of) {
+                        let ip = pos_of[rel]
+                        if ip != 0xFFFF_FFFFu32 {
+                            var e = roots_head[usize.from(ip)]
+                            loop {
+                                if e == 0xFFFF_FFFFu32 { break }
+                                let c = roots_cand[usize.from(e)]
+                                let c_idx = usize.from(c)
+                                if user_pos > last_use[c_idx] {
+                                    last_use[c_idx] = user_pos
+                                }
+                                if force_pin {
+                                    pinned[c_idx] = 1u8
+                                }
+                                if propagate_to_user {
+                                    temp_plan_add_root(inout roots_head, inout roots_next, inout roots_cand, usize.from(user_pos), c)
+                                }
+                                e = roots_next[usize.from(e)]
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn plan_region_temp_drops(
+    inout lo: Lowerer,
+    in g: rvsdg.RvsdgGraph,
+    in tp: types.TypePool,
+    reg: u32,
+) needs Alloc {
+    if reg == rvsdg.INVALID_REGION { return }
+    var cand_count: usize = 0usize
+    var node_count: usize = 0usize
+    var scan = g.region_first_node[usize.from(reg)]
+    loop {
+        if scan == rvsdg.INVALID_NODE { break }
+        let si = usize.from(scan)
+        if is_temp_drop_candidate_op(g.node_ops[si]) and types.needs_drop(tp, g.node_types[si]) {
+            cand_count = cand_count + 1usize
+        }
+        node_count = node_count + 1usize
+        scan = g.node_next_in_region[si]
+    }
+    if (cand_count == 0usize) or (node_count == 0usize) { return }
+
+    let base_id = u32.trunc(lo.node_base)
+    let span = Vec.len(lo.node_vkind)
+    if Vec.len(lo.temp_plan_pos_of) < span {
+        Vec.resize(inout lo.temp_plan_pos_of, span, 0xFFFF_FFFFu32)
+    }
+    if Vec.len(lo.temp_drop_head) < span {
+        Vec.resize(inout lo.temp_drop_head, span, 0xFFFF_FFFFu32)
+    }
+    var node_ids = Vec.[u32].with_capacity(node_count)
+    var is_cand = Vec.[u8].with_capacity(node_count)
+    var last_use = Vec.[u32].with_capacity(node_count)
+    var pinned = Vec.[u8].with_capacity(node_count)
+    var roots_head = Vec.[u32].with_capacity(node_count)
+    var roots_next = Vec.[u32].new()
+    var roots_cand = Vec.[u32].new()
+
+    var cur = g.region_first_node[usize.from(reg)]
+    var idx: u32 = 0u32
+    loop {
+        if cur == rvsdg.INVALID_NODE { break }
+        let ci = usize.from(cur)
+        if cur >= base_id {
+            let rel = usize.from(cur - base_id)
+            if rel < span {
+                lo.temp_plan_pos_of[rel] = idx
+                lo.temp_drop_head[rel] = 0xFFFF_FFFFu32
+            }
+        }
+        Vec.push(inout node_ids, cur)
+        let cand = is_temp_drop_candidate_op(g.node_ops[ci]) and types.needs_drop(tp, g.node_types[ci])
+        Vec.push(inout is_cand, if cand { 1u8 } else { 0u8 })
+        Vec.push(inout last_use, idx)
+        Vec.push(inout pinned, 0u8)
+        Vec.push(inout roots_head, 0xFFFF_FFFFu32)
+        if cand {
+            temp_plan_add_root(inout roots_head, inout roots_next, inout roots_cand, usize.from(idx), idx)
+        }
+        idx = idx + 1u32
+        cur = g.node_next_in_region[ci]
+    }
+
+    let has_let_map = Vec.len(lo.let_init_ast) > 0usize
+    let ast_len = Vec.len(g.node_ast_ids)
+    for p in 0usize..node_count {
+        let nid = node_ids[p]
+        let ci = usize.from(nid)
+        let op = g.node_ops[ci]
+        let ty = g.node_types[ci]
+        let is_ = usize.from(g.node_input_start[ci])
+        let ic = usize.from(g.node_input_count[ci])
+        let p_u32 = u32.trunc(p)
+        let vstart = op_value_input_start(op)
+        let pin_all = is_temp_pin_op(op)
+        let mut_call = call_has_mut_non_plain_arg(g, tp, ci, vstart)
+        let pin_derived = is_temp_store_op(op) or mut_call
+        let propagate = (!is_plain_val_type(tp, ty)) and (!is_temp_store_op(op))
+        if ic > vstart {
+            for k in vstart..ic {
+                let inp = g.input_pool[is_ + k]
+                if inp >= base_id {
+                    let rel = usize.from(inp - base_id)
+                    if rel < span {
+                        let ip = lo.temp_plan_pos_of[rel]
+                        if ip != 0xFFFF_FFFFu32 {
+                            var e = roots_head[usize.from(ip)]
+                            loop {
+                                if e == 0xFFFF_FFFFu32 { break }
+                                let c = roots_cand[usize.from(e)]
+                                let c_idx = usize.from(c)
+                                if p_u32 > last_use[c_idx] {
+                                    last_use[c_idx] = p_u32
+                                }
+                                if pin_all or mut_call or (pin_derived and (ip != c)) {
+                                    pinned[c_idx] = 1u8
+                                }
+                                if propagate {
+                                    temp_plan_add_root(inout roots_head, inout roots_next, inout roots_cand, p, c)
+                                }
+                                e = roots_next[usize.from(e)]
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (op == rvsdg.OP_GAMMA) or (op == rvsdg.OP_SWITCH) or (op == rvsdg.OP_WEAK_LOCK) {
+            let greg = g.node_aux[ci]
+            let pred_n = g.region_pred_node[usize.from(greg)]
+            if (pred_n != rvsdg.INVALID_NODE) and (pred_n >= base_id) {
+                let rel = usize.from(pred_n - base_id)
+                if rel < span {
+                    let ip = lo.temp_plan_pos_of[rel]
+                    if ip != 0xFFFF_FFFFu32 {
+                        var e = roots_head[usize.from(ip)]
+                        loop {
+                            if e == 0xFFFF_FFFFu32 { break }
+                            let c = roots_cand[usize.from(e)]
+                            let c_idx = usize.from(c)
+                            if p_u32 > last_use[c_idx] { last_use[c_idx] = p_u32 }
+                            if pin_all { pinned[c_idx] = 1u8 }
+                            if propagate {
+                                temp_plan_add_root(inout roots_head, inout roots_next, inout roots_cand, p, c)
+                            }
+                            e = roots_next[usize.from(e)]
+                        }
+                    }
+                }
+            }
+            let ss = usize.from(g.region_sub_start[usize.from(greg)])
+            let sc = usize.from(g.region_sub_count[usize.from(greg)])
+            for k in 0usize..sc {
+                temp_plan_scan_subregion(g, tp, g.subregion_pool[ss + k], lo.temp_plan_pos_of, base_id, inout roots_head, inout roots_next, inout roots_cand, inout last_use, inout pinned, p_u32, pin_all, propagate)
+            }
+        } else if (op == rvsdg.OP_THETA) or (op == rvsdg.OP_CATCH) or (op == rvsdg.OP_SCOPE) or
+            (op == rvsdg.OP_DEFER) or (op == rvsdg.OP_ERRDEFER) or (op == rvsdg.OP_WITH_ALLOC) or
+            (op == rvsdg.OP_WITH_SCRATCH) or (op == rvsdg.OP_WITH_CAP) or (op == rvsdg.OP_ARC_WITH) or
+            (op == rvsdg.OP_PAR_SCOPE) or (op == rvsdg.OP_TABLE_EACH) {
+            temp_plan_scan_subregion(g, tp, g.node_aux[ci], lo.temp_plan_pos_of, base_id, inout roots_head, inout roots_next, inout roots_cand, inout last_use, inout pinned, p_u32, pin_all, propagate)
+        }
+        if has_let_map and (ci < ast_len) and node_has_let_init_ast(lo, g.node_ast_ids[ci]) {
+            var e = roots_head[p]
+            loop {
+                if e == 0xFFFF_FFFFu32 { break }
+                pinned[usize.from(roots_cand[usize.from(e)])] = 1u8
+                e = roots_next[usize.from(e)]
+            }
+        }
+    }
+
+    let ri = usize.from(reg)
+    let rs = usize.from(g.region_result_start[ri])
+    let rc = usize.from(g.region_result_count[ri])
+    if rc > 1usize {
+        for k in 1usize..rc {
+            let res = g.port_pool[rs + k]
+            if res >= base_id {
+                let rel = usize.from(res - base_id)
+                if rel < span {
+                    let rp = lo.temp_plan_pos_of[rel]
+                    if rp != 0xFFFF_FFFFu32 {
+                        var e = roots_head[usize.from(rp)]
+                        loop {
+                            if e == 0xFFFF_FFFFu32 { break }
+                            pinned[usize.from(roots_cand[usize.from(e)])] = 1u8
+                            e = roots_next[usize.from(e)]
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Clear only the scratch pos_of entries written for this region so nested calls reuse one buffer.
+    for i in 0usize..node_count {
+        let nid = node_ids[i]
+        if nid >= base_id {
+            let rel = usize.from(nid - base_id)
+            if rel < span {
+                lo.temp_plan_pos_of[rel] = 0xFFFF_FFFFu32
+            }
+        }
+    }
+
+    for c in 0usize..node_count {
+        if (is_cand[c] != 0u8) and (pinned[c] == 0u8) {
+            let u_nid = node_ids[usize.from(last_use[c])]
+            if u_nid >= base_id {
+                let u_rel = usize.from(u_nid - base_id)
+                if u_rel < span {
+                    let de = u32.trunc(Vec.len(lo.temp_drop_nid))
+                    let prev_head = lo.temp_drop_head[u_rel]
+                    Vec.push(inout lo.temp_drop_nid, node_ids[c])
+                    Vec.push(inout lo.temp_drop_next, prev_head)
+                    lo.temp_drop_head[u_rel] = de
+                    lo.has_temp_drops = true
+                }
+            }
+        }
+    }
+}
+
+fn emit_planned_temp_drops_for_node(
+    inout f: lir.LirFunc,
+    inout lo: Lowerer,
+    in tp: types.TypePool,
+    node_id: u32,
+) needs Alloc {
+    if (!lo.has_temp_drops) or (node_id == rvsdg.INVALID_NODE) { return }
+    let base_id = u32.trunc(lo.node_base)
+    if node_id < base_id { return }
+    let rel = usize.from(node_id - base_id)
+    if rel >= Vec.len(lo.temp_drop_head) { return }
+    var e = lo.temp_drop_head[rel]
+    loop {
+        if e == 0xFFFF_FFFFu32 { break }
+        let cand_nid = lo.temp_drop_nid[usize.from(e)]
+        let next_e = lo.temp_drop_next[usize.from(e)]
+        drop_temp_if_active(inout f, inout lo, tp, cand_nid)
+        e = next_e
+    }
+}
+
 fn apply_let_init_map(
     inout f: lir.LirFunc,
     inout lo: Lowerer,
@@ -9532,23 +10066,28 @@ fn apply_let_init_map(
     in sr: sema.SemaResult,
     inout prev_node: u32,
 ) needs Alloc {
-    if (Vec.len(lo.let_init_ast) > 0usize) and (prev_node != rvsdg.INVALID_NODE) and (!lo.cur_terminated) {
-        let p_ast = g.node_ast_ids[usize.from(prev_node)]
-        if p_ast != ast.INVALID_NODE {
-            let ln = Vec.len(lo.let_init_ast)
-            for lk in 0usize..ln {
-                if lo.let_init_ast[lk] == p_ast {
-                    let lid = lo.let_init_lid[lk]
-                    let (vk, v0, v1) = get_node_val(lo, prev_node)
-                    set_cur_local_val(inout lo, lid, vk, v0, v1)
-                    if lo.emit_debug_info {
-                        let dp = find_dbg_slot_ptr(lo, lid)
-                        if dp != lir.INVALID_VREG {
-                            emit_store_val_to_mem(inout f, lo.cur_blk, sr.types, sema.local_at(sr, usize.from(lid)).ty, dp, 0u64, vk, v0, v1)
+    if (prev_node != rvsdg.INVALID_NODE) and (!lo.cur_terminated) {
+        if Vec.len(lo.let_init_ast) > 0usize {
+            let p_ast = g.node_ast_ids[usize.from(prev_node)]
+            if p_ast != ast.INVALID_NODE {
+                let ln = Vec.len(lo.let_init_ast)
+                for lk in 0usize..ln {
+                    if lo.let_init_ast[lk] == p_ast {
+                        let lid = lo.let_init_lid[lk]
+                        let (vk, v0, v1) = get_node_val(lo, prev_node)
+                        set_cur_local_val(inout lo, lid, vk, v0, v1)
+                        if lo.emit_debug_info {
+                            let dp = find_dbg_slot_ptr(lo, lid)
+                            if dp != lir.INVALID_VREG {
+                                emit_store_val_to_mem(inout f, lo.cur_blk, sr.types, sema.local_at(sr, usize.from(lid)).ty, dp, 0u64, vk, v0, v1)
+                            }
                         }
                     }
                 }
             }
+        }
+        if lo.has_temp_drops {
+            emit_planned_temp_drops_for_node(inout f, inout lo, sr.types, prev_node)
         }
         prev_node = rvsdg.INVALID_NODE
     }
@@ -14984,6 +15523,9 @@ fn lower_region_structured(
                 } else if val_kind == VAL_PTR {
                     let op_ptr = emit_ptr_add_const(inout f, ok_blk, iv0, res_poff)
                     emit_store_val_to_mem(inout f, ok_blk, sr.types, u_ty, agg_res_ptr, 0u64, VAL_PTR, op_ptr, lir.INVALID_VREG)
+                } else if (ik == VAL_RESULT_SRET) and types.needs_drop(sr.types, callee_ok_ty) {
+                    let op_ptr = emit_ptr_add_const(inout f, ok_blk, iv0, res_poff)
+                    let _ = lir.append_inst(inout f, ok_blk, lir.LI_DROP_SLOT, lir.INVALID_VREG, op_ptr, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, callee_ok_ty, 0u8)
                 }
                 for k in 0usize..wn { Vec.push(inout ok_args, pre_vals[k]) }
                 let e_ok_m = lir.add_edge(inout f, merge_blk, Vec.as_slice(ok_args))
@@ -18920,6 +19462,7 @@ fn lower_region_range(
     in_tail: bool,
 ) needs Alloc {
     if (reg == rvsdg.INVALID_REGION) or lo.cur_terminated or lo.failed { return }
+    plan_region_temp_drops(inout lo, g, sr.types, reg)
     let r_res_val = if g.region_result_count[usize.from(reg)] >= 2u32 {
         g.port_pool[usize.from(g.region_result_start[usize.from(reg)]) + 1usize]
     } else {
@@ -19137,6 +19680,11 @@ fn lower_rvsdg_to_lir_with_gate(
         direct_init_node: rvsdg.INVALID_NODE,
         cleanups: Vec.[CleanupEntry].new(),
         cur_branch_floor: 0usize,
+        has_temp_drops: false,
+        temp_plan_pos_of: Vec.[u32].new(),
+        temp_drop_head: Vec.[u32].new(),
+        temp_drop_next: Vec.[u32].new(),
+        temp_drop_nid: Vec.[u32].new(),
         loop_stack: Vec.[ActiveLoop].new(),
         arc_with_stack: Vec.[ActiveArcWith].new(),
         emit_debug_info: ctx.emit_debug_info,
@@ -20767,6 +21315,11 @@ pub fn build_optimized_lir_for_lambda(
         direct_init_node: rvsdg.INVALID_NODE,
         cleanups: Vec.[CleanupEntry].new(),
         cur_branch_floor: 0usize,
+        has_temp_drops: false,
+        temp_plan_pos_of: Vec.[u32].new(),
+        temp_drop_head: Vec.[u32].new(),
+        temp_drop_next: Vec.[u32].new(),
+        temp_drop_nid: Vec.[u32].new(),
         loop_stack: Vec.[ActiveLoop].new(),
         arc_with_stack: Vec.[ActiveArcWith].new(),
         emit_debug_info: false,
@@ -21269,6 +21822,11 @@ pub fn build_optimized_lir_for_par_thunk(
         direct_init_node: rvsdg.INVALID_NODE,
         cleanups: Vec.[CleanupEntry].new(),
         cur_branch_floor: 0usize,
+        has_temp_drops: false,
+        temp_plan_pos_of: Vec.[u32].new(),
+        temp_drop_head: Vec.[u32].new(),
+        temp_drop_next: Vec.[u32].new(),
+        temp_drop_nid: Vec.[u32].new(),
         loop_stack: Vec.[ActiveLoop].new(),
         arc_with_stack: Vec.[ActiveArcWith].new(),
         emit_debug_info: false,

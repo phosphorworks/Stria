@@ -7731,6 +7731,510 @@ pub fn main() -> i32 needs Alloc {
     }
 }
 
+TEST(NativeLirBackendTest, NativeOwningTemporaryDropsStayBoundedAndLeakFree)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const auto tmpDir = StriaTest::makeUniqueTempDir("stria_lir_temp_drops_");
+    ASSERT_FALSE(tmpDir.empty());
+    const StriaTest::TempDirGuard guard(tmpDir);
+
+    const std::string_view src = R"stria(module temp_drops_parity
+import std/io as io
+import std/mem as mem
+
+struct Boxed {
+    tag: usize,
+    text: String,
+    nums: Vec[u8],
+}
+
+enum EErr {
+    Boom,
+    Msg(String),
+}
+
+fn make_s(n: i64) -> String needs Alloc {
+    String.fmt("str_payload_{}", n)
+}
+
+fn make_v(n: usize) -> Vec[u8] needs Alloc {
+    var v = Vec.[u8].with_capacity(n)
+    for i in 0usize..n {
+        Vec.push(inout v, u8.trunc(i))
+    }
+    v
+}
+
+fn make_box(n: i64) -> Boxed needs Alloc {
+    Boxed.{ tag: usize.trunc(n), text: make_s(n), nums: make_v(8usize) }
+}
+
+fn fallible_s(n: i64, do_fail: bool) -> String needs Alloc fails EErr {
+    if do_fail {
+        fail EErr.Msg(String.fmt("err_payload_{}", n))
+    }
+    String.fmt("ok_payload_{}", n)
+}
+
+fn borrow_s(in s: String) -> usize {
+    String.len(s)
+}
+
+fn borrow_two(in s: String, n: usize) -> usize {
+    let bytes = String.as_bytes(s)
+    var sum: usize = n
+    for i in 0usize..Slice.len(bytes) {
+        sum = sum + usize.from(bytes[i])
+    }
+    sum
+}
+
+fn borrow_two_s(in a: String, in b: String) -> usize {
+    let ba = String.as_bytes(a)
+    let bb = String.as_bytes(b)
+    var sum: usize = 0usize
+    for i in 0usize..Slice.len(ba) {
+        sum = sum + usize.from(ba[i])
+    }
+    for i in 0usize..Slice.len(bb) {
+        sum = sum + usize.from(bb[i])
+    }
+    sum
+}
+
+fn t1_loop_50k() -> usize needs Alloc {
+    var acc: usize = 0usize
+    for i in 0i64..50000i64 {
+        let a = String.len(String.fmt("iter_{}", i))
+        let b = make_box(i).tag
+        let c = borrow_s(in make_box(i).text)
+        let d = if String.fmt("eq_{}", i) == String.fmt("eq_{}", i) { 1usize } else { 0usize }
+        acc = acc + a + (b % 7usize) + c + d
+    }
+    acc
+}
+
+fn t2_discarded_catch() -> usize needs Alloc {
+    var acc: usize = 0usize
+    for i in 0i64..100i64 {
+        let _ = fallible_s(i, false) catch |_| { return 999999usize }
+        let _ = fallible_s(i, true) catch |e| {
+            match e {
+                .Boom => String.from_str("b"),
+                .Msg(m) => {
+                    acc = acc + String.len(m)
+                    String.from_str("x")
+                }
+            }
+        }
+        fallible_s(i, false) catch |_| { return 888888usize }
+        acc = acc + 1usize
+    }
+    acc
+}
+
+fn t3_nested_block_arg() -> usize needs Alloc {
+    var acc: usize = 0usize
+    for i in 0i64..100i64 {
+        let v = borrow_two(in make_s(i), {
+            let n1 = String.len(String.fmt("inner_a_{}", i))
+            let n2 = String.len(String.fmt("inner_b_{}", i))
+            n1 + n2
+        })
+        let w = borrow_two_s(in make_s(i), in make_s(i + 1i64))
+        acc = acc + v + w
+    }
+    acc
+}
+
+fn t4_moved_and_option() -> usize needs Alloc {
+    var v = Vec.[String].with_capacity(16usize)
+    for i in 0i64..16i64 {
+        Vec.push(inout v, make_s(i))
+    }
+    let opt = Option.[String].Some(make_s(99i64))
+    let opt_len = match opt {
+        .Some(s) => String.len(s),
+        .None => 0usize,
+    }
+    var acc = opt_len
+    for i in 0usize..Vec.len(v) {
+        acc = acc + String.len(v[i])
+    }
+    acc
+}
+
+fn t5_straight_line_10() -> usize needs Alloc {
+    let a0 = String.len(String.fmt("line_00000000000000000000000000_{}", 0))
+    let a1 = String.len(String.fmt("line_00000000000000000000000001_{}", 1))
+    let a2 = String.len(String.fmt("line_00000000000000000000000002_{}", 2))
+    let a3 = String.len(String.fmt("line_00000000000000000000000003_{}", 3))
+    let a4 = String.len(String.fmt("line_00000000000000000000000004_{}", 4))
+    let a5 = String.len(String.fmt("line_00000000000000000000000005_{}", 5))
+    let a6 = String.len(String.fmt("line_00000000000000000000000006_{}", 6))
+    let a7 = String.len(String.fmt("line_00000000000000000000000007_{}", 7))
+    let a8 = String.len(String.fmt("line_00000000000000000000000008_{}", 8))
+    let a9 = String.len(String.fmt("line_00000000000000000000000009_{}", 9))
+    a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9
+}
+
+fn t6_cond_short_circuit_and_bounds() -> usize needs Alloc {
+    var acc: usize = 0usize
+    for i in 0usize..String.len(String.fmt("bound_000000000000000000000000000_{}", 1)) {
+        if ((i % 2usize) == 0usize) and (String.len(String.fmt("and_000000000000000000000000_{}", i)) > 5usize) {
+            acc = acc + String.len(String.fmt("body_000000000000000000000000_{}", i))
+        }
+        if ((i % 2usize) == 1usize) or (String.len(String.fmt("or_000000000000000000000000_{}", i)) > 5usize) {
+            acc = acc + 1usize
+        }
+    }
+    acc
+}
+
+struct Holder {
+    total: usize,
+    last_len: usize,
+}
+
+fn accum_inout_scalar(inout acc: usize, in s: String) {
+    let bytes = String.as_bytes(s)
+    for i in 0usize..Slice.len(bytes) {
+        acc = acc + usize.from(bytes[i])
+    }
+}
+
+fn stash_inout_struct(inout h: Holder, in s: String) {
+    h.last_len = String.len(s)
+    h.total = h.total + h.last_len
+}
+
+fn make_opt_s(n: i64) -> Option[String] needs Alloc {
+    if (n % 3i64) == 0i64 {
+        Option.[String].None
+    } else {
+        Option.[String].Some(make_s(n))
+    }
+}
+
+fn t7_subregion_match_and_inout() -> usize needs Alloc {
+    var acc: usize = 0usize
+    var holder = Holder.{ total: 0usize, last_len: 0usize }
+    for i in 0i64..200i64 {
+        let m_len = match make_opt_s(i) {
+            .Some(s) => String.len(s),
+            .None => 0usize,
+        }
+        let branch_s = if (i % 2i64) == 0i64 { make_s(i) } else { make_s(i + 1i64) }
+        let b_len = String.len(branch_s)
+        accum_inout_scalar(inout acc, in make_box(i).text)
+        stash_inout_struct(inout holder, in make_box(i).text)
+        acc = acc + m_len + b_len
+    }
+    acc + holder.total + holder.last_len
+}
+
+fn check_case(name: Str, r: usize, max_peak: usize, in ta: mem.TestingAllocator) needs Alloc {
+    let st = mem.TestingAllocator.stats(in ta)
+    let df = mem.TestingAllocator.double_free_count(in ta)
+    let inf = mem.TestingAllocator.invalid_free_count(in ta)
+    assert(st.live_allocs == 0usize)
+    assert(st.alloc_count == st.free_count)
+    assert(df == 0usize)
+    assert(inf == 0usize)
+    assert(st.peak_bytes <= max_peak)
+    let msg = String.fmt("{}: r={} alloc={} live={}", name, r, st.alloc_count, st.live_allocs)
+    io.println(String.as_str(msg))
+}
+
+fn main() -> i32 needs Alloc {
+    var ta1 = mem.TestingAllocator.new()
+    var r1: usize = 0usize
+    with Alloc = ta1 { r1 = t1_loop_50k() }
+    check_case("t1_50k", r1, 256usize, in ta1)
+
+    var ta2 = mem.TestingAllocator.new()
+    var r2: usize = 0usize
+    with Alloc = ta2 { r2 = t2_discarded_catch() }
+    check_case("t2_catch", r2, 256usize, in ta2)
+
+    var ta3 = mem.TestingAllocator.new()
+    var r3: usize = 0usize
+    with Alloc = ta3 { r3 = t3_nested_block_arg() }
+    check_case("t3_nested", r3, 256usize, in ta3)
+
+    var ta4 = mem.TestingAllocator.new()
+    var r4: usize = 0usize
+    with Alloc = ta4 { r4 = t4_moved_and_option() }
+    check_case("t4_moved", r4, 4096usize, in ta4)
+
+    var ta5 = mem.TestingAllocator.new()
+    var r5: usize = 0usize
+    with Alloc = ta5 { r5 = t5_straight_line_10() }
+    check_case("t5_line10", r5, 256usize, in ta5)
+
+    var ta6 = mem.TestingAllocator.new()
+    var r6: usize = 0usize
+    with Alloc = ta6 { r6 = t6_cond_short_circuit_and_bounds() }
+    check_case("t6_cond", r6, 256usize, in ta6)
+
+    var ta7 = mem.TestingAllocator.new()
+    var r7: usize = 0usize
+    with Alloc = ta7 { r7 = t7_subregion_match_and_inout() }
+    check_case("t7_sub_inout", r7, 256usize, in ta7)
+    0
+}
+)stria";
+
+    assertNativeAndCParity(selfHost->native, guard.path(), "temp_drops_parity", src);
+
+    const auto srcPath = guard.path() / "temp_drops_parity.stria";
+    const auto a64Bin = guard.path() / "temp_drops_parity_a64";
+    const ProcResult bA64 = runCommandWithEnv({selfHost->native.string(), "build-native", "--no-cache", "--target",
+                                               "aarch64-linux-elf", srcPath.string(), "-o", a64Bin.string()},
+                                              {{"STRIA_STD_DIR", stdDirString()}, {"PATH", std::string("")}});
+    ASSERT_EQ(bA64.exitCode, 0) << bA64.stderrText;
+
+    // Verify RegionTempPlan pins temporaries passed to inout Str calls, capturing closures, and if subregions.
+    // Stashed views stay valid across later allocations with zero UAF or leaks.
+    const auto stashSrc = guard.path() / "temp_stash_uaf_guard.stria";
+    const auto stashBin = guard.path() / "temp_stash_uaf_guard_nat";
+    ASSERT_TRUE(StriaTest::writeTextFile(stashSrc, R"stria(module temp_stash_uaf_guard
+import std/io as io
+import std/mem as mem
+
+struct Boxed {
+    tag: usize,
+    text: String,
+}
+
+fn make_box(n: i64) -> Boxed needs Alloc {
+    Boxed.{ tag: usize.trunc(n), text: String.fmt("stash_payload_{}", n) }
+}
+
+fn stash_inout(inout saved: Str, in s: String) {
+    saved = String.as_str(s)
+}
+
+fn sum_bytes(s: Str) -> usize {
+    var acc: usize = 0usize
+    for i in 0usize..Slice.len(s) {
+        acc = acc + usize.from(s[i])
+    }
+    acc
+}
+
+fn run_stash_guards(n: i64) -> usize needs Alloc {
+    var saved1: Str = ""
+    stash_inout(inout saved1, in make_box(n).text)
+    let _clobber1 = String.len(String.fmt("clobber_aaaaaaaaaaaaa_{}", n))
+    let a = sum_bytes(saved1)
+
+    var saved2: Str = ""
+    var mut_clos = |in s: String| {
+        saved2 = String.as_str(s)
+    }
+    mut_clos(in make_box(n + 1i64).text)
+    let _clobber2 = String.len(String.fmt("clobber_bbbbbbbbbbbbb_{}", n))
+    let b = sum_bytes(saved2)
+
+    var c: usize = 0usize
+    if n >= 0i64 {
+        var saved3: Str = ""
+        stash_inout(inout saved3, in make_box(n + 2i64).text)
+        let _clobber3 = String.len(String.fmt("clobber_ccccccccccccc_{}", n))
+        c = sum_bytes(saved3)
+    }
+    a + b + c
+}
+
+fn main() -> i32 needs Alloc {
+    var ta = mem.TestingAllocator.new()
+    var r: usize = 0usize
+    with Alloc = ta {
+        r = run_stash_guards(5i64)
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    let df = mem.TestingAllocator.double_free_count(in ta)
+    let inf = mem.TestingAllocator.invalid_free_count(in ta)
+    assert(st.live_allocs == 0usize)
+    assert(st.alloc_count == st.free_count)
+    assert(df == 0usize)
+    assert(inf == 0usize)
+    let expected = sum_bytes("stash_payload_5") + sum_bytes("stash_payload_6") + sum_bytes("stash_payload_7")
+    assert(r == expected)
+    let msg = String.fmt("stash_ok={} alloc={} live={}", r, st.alloc_count, st.live_allocs)
+    io.println(String.as_str(msg))
+    0
+}
+)stria"));
+    const ProcResult bStash = runCommandWithEnv(
+        {selfHost->native.string(), "build-native", "--no-cache", stashSrc.string(), "-o", stashBin.string()},
+        {{"STRIA_STD_DIR", stdDirString()}, {"PATH", std::string("")}});
+    ASSERT_EQ(bStash.exitCode, 0) << bStash.stderrText;
+    const ProcResult rStash = runCommand({stashBin.string()});
+    ASSERT_EQ(rStash.exitCode, 0) << rStash.stderrText;
+    EXPECT_TRUE(rStash.stderrText.empty()) << rStash.stderrText;
+    EXPECT_NE(rStash.stdoutText.find("stash_ok="), std::string::npos) << rStash.stdoutText;
+}
+
+TEST(NativeLirBackendTest, FreeBsdNativeThreadSpawnJoinAndWeakLock)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const auto tmpDir = StriaTest::makeUniqueTempDir("stria_freebsd_threads_");
+    ASSERT_FALSE(tmpDir.empty());
+    const StriaTest::TempDirGuard guard(tmpDir);
+
+    const auto srcPath = guard.path() / "freebsd_threads.stria";
+    const auto fbsdBin = guard.path() / "freebsd_threads_x64";
+    const auto fbsdA64Bin = guard.path() / "freebsd_threads_a64";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, R"stria(module freebsd_threads
+import std/io as io
+import std/sync/arc as arc
+
+fn main() -> i32 needs Alloc, Threads {
+    let counter = arc.Arc.[Atomic[u64]].new(Atomic.[u64].new(0u64))
+    let c1 = arc.Arc.clone(in counter)
+    let c2 = arc.Arc.clone(in counter)
+    let lock = arc.Arc.[WeakLock[i64]].new(WeakLock.new(0i64))
+    let l1 = arc.Arc.clone(in lock)
+    let l2 = arc.Arc.clone(in lock)
+    let h1 = Thread.spawn(own || -> i64 needs Alloc {
+        let _ = arc.Arc.with_ref.[u64](in c1, |in a| Atomic.fetch_add(in a, 10u64, .seq_cst))
+        for _ in 0..10 {
+            arc.Arc.with_ref.[()](in l1, |in w| {
+                weak_section(w) {
+                } upgrade |inout v| {
+                    v = v + 1i64
+                }
+            })
+        }
+        let s = String.fmt("worker1_{}", 1)
+        i64.trunc(String.len(s))
+    })
+    let h2 = Thread.spawn(own || -> String needs Alloc {
+        let _ = arc.Arc.with_ref.[u64](in c2, |in a| Atomic.fetch_add(in a, 32u64, .seq_cst))
+        for _ in 0..17 {
+            arc.Arc.with_ref.[()](in l2, |in w| {
+                weak_section(w) {
+                } upgrade |inout v| {
+                    v = v + 1i64
+                }
+            })
+        }
+        String.fmt("hello_{}", 2)
+    })
+    let _fin = JoinHandle.is_finished(in h1)
+    let r1 = JoinHandle.join(move h1)
+    let s2 = JoinHandle.join(move h2)
+    let total = arc.Arc.with_ref.[u64](in counter, |in a| Atomic.load(in a, .seq_cst))
+    let lv = arc.Arc.with_ref.[i64](in lock, |in w| {
+        var out: i64 = 0i64
+        weak_section(w) {
+        } upgrade |inout v| {
+            out = v
+        }
+        out
+    })
+    let msg = String.fmt("r1={} s2={} total={} lv={}", r1, String.as_str(s2), total, lv)
+    io.println(String.as_str(msg))
+    0
+}
+)stria"));
+
+    const ProcResult bFbsd = runCommandWithEnv({selfHost->native.string(), "build-native", "--no-cache", "--target",
+                                                "x86_64-freebsd-elf", srcPath.string(), "-o", fbsdBin.string()},
+                                               {{"STRIA_STD_DIR", stdDirString()}, {"PATH", std::string("")}});
+    ASSERT_EQ(bFbsd.exitCode, 0) << bFbsd.stderrText;
+    EXPECT_EQ(bFbsd.stderrText.find("E_EMIT_NATIVE"), std::string::npos) << bFbsd.stderrText;
+
+    // Verify FreeBSD ELF64 header (EI_OSABI = 9, e_machine = 62).
+    std::string elfBytes;
+    ASSERT_TRUE(StriaSelfHost::readFileBytes(fbsdBin, elfBytes));
+    ASSERT_GE(elfBytes.size(), 64U);
+    EXPECT_EQ(static_cast<uint8_t>(elfBytes[0]), 0x7FU);
+    EXPECT_EQ(static_cast<uint8_t>(elfBytes[1]), static_cast<uint8_t>('E'));
+    EXPECT_EQ(static_cast<uint8_t>(elfBytes[2]), static_cast<uint8_t>('L'));
+    EXPECT_EQ(static_cast<uint8_t>(elfBytes[3]), static_cast<uint8_t>('F'));
+    EXPECT_EQ(static_cast<uint8_t>(elfBytes[4]), 2U);
+    EXPECT_EQ(static_cast<uint8_t>(elfBytes[7]), 9U);
+    EXPECT_EQ(static_cast<uint8_t>(elfBytes[18]), 62U);
+
+    // Verify FreeBSD thread syscalls in x86-64 disassembly (thr_new=455, thr_exit=431, _umtx_op=454, thr_self=432,
+    // sysarch=165).
+    if (StriaTest::hasGnuObjdump()) {
+        const std::string disasm = disassembleNativeBinary(fbsdBin);
+        ASSERT_FALSE(disasm.empty());
+        EXPECT_NE(disasm.find("eax,0x1c7"), std::string::npos) << "missing FreeBSD SYS_thr_new (455)";
+        EXPECT_NE(disasm.find("eax,0x1af"), std::string::npos) << "missing FreeBSD SYS_thr_exit (431)";
+        EXPECT_NE(disasm.find("eax,0x1c6"), std::string::npos) << "missing FreeBSD SYS__umtx_op (454)";
+        EXPECT_NE(disasm.find("eax,0x1b0"), std::string::npos) << "missing FreeBSD SYS_thr_self (432)";
+        EXPECT_NE(disasm.find("eax,0xa5"), std::string::npos) << "missing FreeBSD SYS_sysarch (165)";
+        EXPECT_NE(disasm.find("eax,0x1dd"), std::string::npos) << "missing FreeBSD SYS_mmap (477)";
+        EXPECT_NE(disasm.find("eax,0x49"), std::string::npos) << "missing FreeBSD SYS_munmap (73)";
+        EXPECT_NE(disasm.find("eax,0x4a"), std::string::npos) << "missing FreeBSD SYS_mprotect (74)";
+        // Verify stubs save and restore FreeBSD sysretq-zeroed argument registers around SYS_sysarch and SYS_thr_self.
+        const size_t sysarchPos = disasm.find("eax,0xa5");
+        ASSERT_NE(sysarchPos, std::string::npos);
+        const size_t sysarchSyscall = disasm.find("syscall", sysarchPos);
+        ASSERT_NE(sysarchSyscall, std::string::npos);
+        const size_t sysarchStart = sysarchPos > 320U ? sysarchPos - 320U : 0U;
+        const std::string_view sysarchBefore(disasm.data() + sysarchStart, sysarchPos - sysarchStart);
+        const std::string_view sysarchAfter(disasm.data() + sysarchSyscall,
+                                            std::min<size_t>(320U, disasm.size() - sysarchSyscall));
+        EXPECT_NE(sysarchBefore.find("push   r9"), std::string_view::npos) << sysarchBefore;
+        EXPECT_NE(sysarchBefore.find("push   r10"), std::string_view::npos) << sysarchBefore;
+        EXPECT_NE(sysarchAfter.find("pop    r10"), std::string_view::npos) << sysarchAfter;
+        EXPECT_NE(sysarchAfter.find("pop    r9"), std::string_view::npos) << sysarchAfter;
+        const size_t thrSelfPos = disasm.find("eax,0x1b0");
+        ASSERT_NE(thrSelfPos, std::string::npos);
+        const size_t thrSelfSyscall = disasm.find("syscall", thrSelfPos);
+        ASSERT_NE(thrSelfSyscall, std::string::npos);
+        const size_t thrSelfStart = thrSelfPos > 480U ? thrSelfPos - 480U : 0U;
+        const std::string_view thrSelfBefore(disasm.data() + thrSelfStart, thrSelfPos - thrSelfStart);
+        const std::string_view thrSelfAfter(disasm.data() + thrSelfSyscall,
+                                            std::min<size_t>(480U, disasm.size() - thrSelfSyscall));
+        EXPECT_NE(thrSelfBefore.find("push   rdi"), std::string_view::npos) << thrSelfBefore;
+        EXPECT_NE(thrSelfBefore.find("push   rsi"), std::string_view::npos) << thrSelfBefore;
+        EXPECT_NE(thrSelfBefore.find("push   rdx"), std::string_view::npos) << thrSelfBefore;
+        EXPECT_NE(thrSelfBefore.find("push   r8"), std::string_view::npos) << thrSelfBefore;
+        EXPECT_NE(thrSelfBefore.find("push   r9"), std::string_view::npos) << thrSelfBefore;
+        EXPECT_NE(thrSelfBefore.find("push   r10"), std::string_view::npos) << thrSelfBefore;
+        EXPECT_NE(thrSelfAfter.find("pop    r10"), std::string_view::npos) << thrSelfAfter;
+        EXPECT_NE(thrSelfAfter.find("pop    r9"), std::string_view::npos) << thrSelfAfter;
+        EXPECT_NE(thrSelfAfter.find("pop    r8"), std::string_view::npos) << thrSelfAfter;
+        EXPECT_NE(thrSelfAfter.find("pop    rdx"), std::string_view::npos) << thrSelfAfter;
+        EXPECT_NE(thrSelfAfter.find("pop    rsi"), std::string_view::npos) << thrSelfAfter;
+        EXPECT_NE(thrSelfAfter.find("pop    rdi"), std::string_view::npos) << thrSelfAfter;
+    }
+
+    // Verify AArch64 FreeBSD emission succeeds cleanly too.
+    const ProcResult bFbsdA64 = runCommandWithEnv({selfHost->native.string(), "build-native", "--no-cache", "--target",
+                                                   "aarch64-freebsd-elf", srcPath.string(), "-o", fbsdA64Bin.string()},
+                                                  {{"STRIA_STD_DIR", stdDirString()}, {"PATH", std::string("")}});
+    ASSERT_EQ(bFbsdA64.exitCode, 0) << bFbsdA64.stderrText;
+
+#if defined(__FreeBSD__) && defined(__x86_64__)
+    const ProcResult runFbsd = runCommand({fbsdBin.string()});
+    ASSERT_EQ(runFbsd.exitCode, 0) << runFbsd.stderrText;
+    EXPECT_TRUE(runFbsd.stderrText.empty()) << runFbsd.stderrText;
+    EXPECT_EQ(runFbsd.stdoutText, "r1=9 s2=hello_2 total=42 lv=27\n");
+#elif defined(__linux__) && defined(__x86_64__)
+    const auto linuxBin = guard.path() / "freebsd_threads_linux_x64";
+    const ProcResult bLinux = runCommandWithEnv({selfHost->native.string(), "build-native", "--no-cache", "--target",
+                                                 "x86_64-linux-elf", srcPath.string(), "-o", linuxBin.string()},
+                                                {{"STRIA_STD_DIR", stdDirString()}, {"PATH", std::string("")}});
+    ASSERT_EQ(bLinux.exitCode, 0) << bLinux.stderrText;
+    const ProcResult runLinux = runCommand({linuxBin.string()});
+    ASSERT_EQ(runLinux.exitCode, 0) << runLinux.stderrText;
+    EXPECT_TRUE(runLinux.stderrText.empty()) << runLinux.stderrText;
+    EXPECT_EQ(runLinux.stdoutText, "r1=9 s2=hello_2 total=42 lv=27\n");
+#endif
+}
+
 #endif // (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
 
 #if defined(__linux__) && defined(__x86_64__)

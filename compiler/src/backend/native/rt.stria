@@ -78,7 +78,21 @@ const FREEBSD_SYS_WRITE: u32 = 4u32
 
 const FREEBSD_SYS_MUNMAP: u32 = 73u32
 
+const FREEBSD_SYS_MPROTECT: u32 = 74u32
+
+const FREEBSD_SYS_SYSARCH: u32 = 165u32
+
+const FREEBSD_AMD64_SET_FSBASE: u32 = 129u32
+
 const FREEBSD_SYS_SIGACTION: u32 = 416u32
+
+const FREEBSD_SYS_THR_EXIT: u32 = 431u32
+
+const FREEBSD_SYS_THR_SELF: u32 = 432u32
+
+const FREEBSD_SYS__UMTX_OP: u32 = 454u32
+
+const FREEBSD_SYS_THR_NEW: u32 = 455u32
 
 const FREEBSD_SYS_MMAP: u32 = 477u32
 
@@ -86,7 +100,41 @@ const FREEBSD_SYS_GETRANDOM: u32 = 563u32
 
 const FREEBSD_MAP_PRIVATE_ANON: u32 = 4098u32
 
+const FREEBSD_UMTX_OP_WAIT: u32 = 2u32
+
+const FREEBSD_UMTX_OP_WAIT_UINT_PRIVATE: u32 = 15u32
+
+const FREEBSD_UMTX_OP_WAKE_PRIVATE: u32 = 16u32
+
 const FREEBSD_SIGSTOP: i32 = 17
+
+// Loads the current kernel thread ID into RAX while preserving RDI, RSI, RDX, R8, R9, and R10.
+fn emit_get_tid_rax(inout cb: x86_64.CodeBuf, is_freebsd: bool) needs Alloc {
+    if is_freebsd {
+        // FreeBSD/amd64 fast_syscall_common zeroes rdi, rsi, rdx, r8, r9, and r10 on sysretq.
+        x86_64.push_r(inout cb, x86_64.RDI)
+        x86_64.push_r(inout cb, x86_64.RSI)
+        x86_64.push_r(inout cb, x86_64.RDX)
+        x86_64.push_r(inout cb, x86_64.R8)
+        x86_64.push_r(inout cb, x86_64.R9)
+        x86_64.push_r(inout cb, x86_64.R10)
+        x86_64.sub_ri64(inout cb, x86_64.RSP, 8)
+        x86_64.mov_rr64(inout cb, x86_64.RDI, x86_64.RSP)
+        x86_64.mov_ri32(inout cb, x86_64.RAX, FREEBSD_SYS_THR_SELF)
+        x86_64.syscall(inout cb)
+        x86_64.mov_rm64(inout cb, x86_64.RAX, x86_64.RSP, 0)
+        x86_64.add_ri64(inout cb, x86_64.RSP, 8)
+        x86_64.pop_r(inout cb, x86_64.R10)
+        x86_64.pop_r(inout cb, x86_64.R9)
+        x86_64.pop_r(inout cb, x86_64.R8)
+        x86_64.pop_r(inout cb, x86_64.RDX)
+        x86_64.pop_r(inout cb, x86_64.RSI)
+        x86_64.pop_r(inout cb, x86_64.RDI)
+    } else {
+        x86_64.mov_ri32(inout cb, x86_64.RAX, LINUX_SYS_GETTID)
+        x86_64.syscall(inout cb)
+    }
+}
 
 fn program_uses_try_push(in sr: sema.SemaResult) -> bool {
     for i in 0usize..Vec.len(sr.node_target_kinds) {
@@ -124,11 +172,12 @@ fn emit_heap_unlock_raw(inout cb: x86_64.CodeBuf) needs Alloc {
     x86_64.mov_mr32(inout cb, x86_64.R11, 0, x86_64.RDX)
 }
 
-// Emits per-thread slab cache TLS helpers for multi-threaded Linux x86-64 binaries.
+// Emits per-thread slab cache TLS helpers for multi-threaded Linux and FreeBSD x86-64 binaries.
 fn emit_tcache_stubs(inout em: emit_native_model.NativeEmitter) needs Alloc {
     let rt = em.rt
+    let is_freebsd = em.target_os == emit_native_model.TARGET_OS_FREEBSD
     if !em.is_dynamic_elf {
-        // rt.tcache_init_main(): idempotently claims slot[0] and sets main thread %fs base via arch_prctl.
+        // rt.tcache_init_main(): idempotently claims slot[0] and sets main thread %fs base.
         // Preserves all callee-saved registers.
         x86_64.bind_label(inout em.cb, rt.tcache_init_main)
         let tim_loop = x86_64.new_label(inout em.cb)
@@ -158,12 +207,26 @@ fn emit_tcache_stubs(inout em: emit_native_model.NativeEmitter) needs Alloc {
         x86_64.mov_ri32(inout em.cb, x86_64.RAX, 1u32)
         x86_64.mov_mr64(inout em.cb, x86_64.R10, TCACHE_OFF_STATE, x86_64.RAX)
         x86_64.mov_mr64(inout em.cb, x86_64.R10, TCACHE_OFF_SELF, x86_64.R10)
-        x86_64.mov_ri32(inout em.cb, x86_64.RDI, LINUX_ARCH_SET_FS)
-        x86_64.mov_rr64(inout em.cb, x86_64.RSI, x86_64.R10)
-        x86_64.mov_ri32(inout em.cb, x86_64.RAX, LINUX_SYS_ARCH_PRCTL)
-        x86_64.syscall(inout em.cb)
-        x86_64.test_rr64(inout em.cb, x86_64.RAX, x86_64.RAX)
-        x86_64.jcc_label(inout em.cb, x86_64.CC_NE, tim_fail)
+        if is_freebsd {
+            // FreeBSD sysarch(AMD64_SET_FSBASE, &fsbase) reads the 64-bit base from [r10 + 0].
+            // Save R9 and R10 across syscall because FreeBSD sysretq zeroes argument registers. Pop preserves CF.
+            x86_64.push_r(inout em.cb, x86_64.R9)
+            x86_64.push_r(inout em.cb, x86_64.R10)
+            x86_64.mov_ri32(inout em.cb, x86_64.RDI, FREEBSD_AMD64_SET_FSBASE)
+            x86_64.mov_rr64(inout em.cb, x86_64.RSI, x86_64.R10)
+            x86_64.mov_ri32(inout em.cb, x86_64.RAX, FREEBSD_SYS_SYSARCH)
+            x86_64.syscall(inout em.cb)
+            x86_64.pop_r(inout em.cb, x86_64.R10)
+            x86_64.pop_r(inout em.cb, x86_64.R9)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_B, tim_fail)
+        } else {
+            x86_64.mov_ri32(inout em.cb, x86_64.RDI, LINUX_ARCH_SET_FS)
+            x86_64.mov_rr64(inout em.cb, x86_64.RSI, x86_64.R10)
+            x86_64.mov_ri32(inout em.cb, x86_64.RAX, LINUX_SYS_ARCH_PRCTL)
+            x86_64.syscall(inout em.cb)
+            x86_64.test_rr64(inout em.cb, x86_64.RAX, x86_64.RAX)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_NE, tim_fail)
+        }
         x86_64.mfence(inout em.cb)
         x86_64.mov_ri32(inout em.cb, x86_64.RAX, 1u32)
         x86_64.xchg_rm32(inout em.cb, x86_64.RAX, x86_64.R9, 0)
@@ -994,8 +1057,7 @@ pub fn emit_runtime_stubs(inout em: emit_native_model.NativeEmitter, in sr: sema
         x86_64.mov_rr64(inout em.cb, x86_64.RAX, x86_64.R10)
         x86_64.ret(inout em.cb)
         x86_64.bind_label(inout em.cb, tls_mt)
-        x86_64.mov_ri32(inout em.cb, x86_64.RAX, LINUX_SYS_GETTID)
-        x86_64.syscall(inout em.cb)
+        emit_get_tid_rax(inout em.cb, is_freebsd)
         x86_64.mov_rr32(inout em.cb, x86_64.R11, x86_64.RAX)
         x86_64.mov_ri32(inout em.cb, x86_64.RCX, 64u32)
         x86_64.bind_label(inout em.cb, tls_scan)
@@ -1033,12 +1095,7 @@ pub fn emit_runtime_stubs(inout em: emit_native_model.NativeEmitter, in sr: sema
         x86_64.bind_label(inout em.cb, rt.alloc_hook_find)
         let ahf_loop = x86_64.new_label(inout em.cb)
         let ahf_found = x86_64.new_label(inout em.cb)
-        if is_freebsd {
-            x86_64.mov_ri32(inout em.cb, x86_64.RAX, 1u32)
-        } else {
-            x86_64.mov_ri32(inout em.cb, x86_64.RAX, LINUX_SYS_GETTID)
-            x86_64.syscall(inout em.cb)
-        }
+        emit_get_tid_rax(inout em.cb, is_freebsd)
         x86_64.lea_rip_rw(inout em.cb, x86_64.R10, rvsdg_native.BSS_ALLOC_TLS_TABLE_OFF)
         x86_64.mov_ri32(inout em.cb, x86_64.RCX, 64u32)
         x86_64.bind_label(inout em.cb, ahf_loop)
@@ -1061,13 +1118,8 @@ pub fn emit_runtime_stubs(inout em: emit_native_model.NativeEmitter, in sr: sema
         let aha_existing = x86_64.new_label(inout em.cb)
         let aha_claimed = x86_64.new_label(inout em.cb)
         let aha_ret = x86_64.new_label(inout em.cb)
-        if is_freebsd {
-            x86_64.mov_ri32(inout em.cb, x86_64.R8, 1u32)
-        } else {
-            x86_64.mov_ri32(inout em.cb, x86_64.RAX, LINUX_SYS_GETTID)
-            x86_64.syscall(inout em.cb)
-            x86_64.mov_rr64(inout em.cb, x86_64.R8, x86_64.RAX)
-        }
+        emit_get_tid_rax(inout em.cb, is_freebsd)
+        x86_64.mov_rr32(inout em.cb, x86_64.R8, x86_64.RAX)
         x86_64.lea_rip_rw(inout em.cb, x86_64.R10, rvsdg_native.BSS_ALLOC_TLS_TABLE_OFF)
         x86_64.mov_ri32(inout em.cb, x86_64.RCX, 64u32)
         x86_64.bind_label(inout em.cb, aha_scan_exist)
@@ -3079,20 +3131,19 @@ pub fn emit_runtime_stubs(inout em: emit_native_model.NativeEmitter, in sr: sema
         )
     }
 
-    // 28. Concurrency runtime stubs: Thread.spawn/join/drop, WeakLock futex mutex, ArcBox/WeakBox atomics.
+    // 28. Concurrency runtime stubs: Thread.spawn/join/drop, WeakLock mutex, ArcBox/WeakBox atomics.
     // Emit each group only when the program references its types so non-concurrent binaries stay lean.
-    let need_threads = (!is_freebsd) and ((Vec.len(sr.thread_spawns) > 0usize) or (Vec.len(sr.types.join_handle_types) > 0usize))
-    let need_freebsd_thread_drop = is_freebsd and (Vec.len(sr.types.join_handle_types) > 0usize)
-    let need_weak_lock = (!is_freebsd) and (Vec.len(sr.types.weak_lock_types) > 0usize)
+    let need_threads = (Vec.len(sr.thread_spawns) > 0usize) or (Vec.len(sr.types.join_handle_types) > 0usize)
+    let need_weak_lock = Vec.len(sr.types.weak_lock_types) > 0usize
     let need_arc = (Vec.len(sr.types.arc_box_types) > 0usize) or (Vec.len(sr.types.weak_box_types) > 0usize)
-    if need_threads or need_freebsd_thread_drop or need_weak_lock or need_arc {
+    if need_threads or need_weak_lock or need_arc {
         emit_trap_stub(inout em, rt.trap_concurrency, "stria trap: concurrency runtime error\n")
     }
 
     if need_threads {
         if em.is_dynamic_elf {
-            // Dynamic Linux ELF64 routes thread spawn and join through glibc pthread_create and pthread_join.
-            // Every thread gets a valid NPTL TCB (%fs:0), and __libc_single_threaded drops to 0.
+            // Dynamic Linux and FreeBSD ELF64 route thread spawn and join through pthread_create and pthread_join.
+            // Every thread gets a valid C runtime TCB (%fs:0), and single-threaded libc fast paths deactivate.
             let got_pthread_create = emit_native_model.ensure_dyn_import_sym(inout em, "pthread_create")
             let got_pthread_join = emit_native_model.ensure_dyn_import_sym(inout em, "pthread_join")
             let got_attr_init = emit_native_model.ensure_dyn_import_sym(inout em, "pthread_attr_init")
@@ -3122,8 +3173,7 @@ pub fn emit_runtime_stubs(inout em: emit_native_model.NativeEmitter, in sr: sema
                 x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.R10, 0)
                 x86_64.test_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
                 x86_64.jcc_label(inout em.cb, x86_64.CC_NE, ts_tid_ok)
-                x86_64.mov_ri32(inout em.cb, x86_64.RAX, LINUX_SYS_GETTID)
-                x86_64.syscall(inout em.cb)
+                emit_get_tid_rax(inout em.cb, is_freebsd)
                 x86_64.mov_mr32(inout em.cb, x86_64.R10, 0, x86_64.RAX)
                 x86_64.bind_label(inout em.cb, ts_tid_ok)
             }
@@ -3152,7 +3202,8 @@ pub fn emit_runtime_stubs(inout em: emit_native_model.NativeEmitter, in sr: sema
             x86_64.bind_label(inout em.cb, ts_custom_stack)
             x86_64.cmp_ri64(inout em.cb, x86_64.R12, THREAD_MAX_STACK_BYTES)
             x86_64.jcc_label(inout em.cb, x86_64.CC_A, rt.trap_concurrency)
-            x86_64.mov_ri32(inout em.cb, x86_64.RDI, 75u32) // Linux x86-64 _SC_THREAD_STACK_MIN
+            let sc_stack_min = if is_freebsd { 93u32 } else { 75u32 }
+            x86_64.mov_ri32(inout em.cb, x86_64.RDI, sc_stack_min)
             x86_64.call_rip_got(inout em.cb, got_sysconf)
             x86_64.mov_ri32(inout em.cb, x86_64.RCX, THREAD_MIN_STACK_BYTES)
             x86_64.cmp_rr64(inout em.cb, x86_64.RAX, x86_64.RCX)
@@ -3221,8 +3272,7 @@ pub fn emit_runtime_stubs(inout em: emit_native_model.NativeEmitter, in sr: sema
                 let tsc_scan = x86_64.new_label(inout em.cb)
                 let tsc_next = x86_64.new_label(inout em.cb)
                 let tsc_done = x86_64.new_label(inout em.cb)
-                x86_64.mov_ri32(inout em.cb, x86_64.RAX, LINUX_SYS_GETTID)
-                x86_64.syscall(inout em.cb)
+                emit_get_tid_rax(inout em.cb, is_freebsd)
                 x86_64.mov_rr32(inout em.cb, x86_64.R11, x86_64.RAX)
                 x86_64.lea_rip_rw(inout em.cb, x86_64.R10, rvsdg_native.BSS_THREAD_TLS_TABLE_OFF)
                 x86_64.mov_ri32(inout em.cb, x86_64.RCX, 64u32)
@@ -3279,6 +3329,205 @@ pub fn emit_runtime_stubs(inout em: emit_native_model.NativeEmitter, in sr: sema
             x86_64.add_ri64(inout em.cb, x86_64.RSP, 8)
             x86_64.pop_r(inout em.cb, x86_64.RBX)
             x86_64.pop_r(inout em.cb, x86_64.RBP)
+            x86_64.ret(inout em.cb)
+        } else if is_freebsd {
+            // Static zero-libc FreeBSD ELF64 uses raw SYS_thr_new, SYS_thr_exit, and SYS__umtx_op with a 4 KiB guard page.
+            let ts_fb_entry = x86_64.new_label(inout em.cb)
+            let ts_fb_fail_unmap = x86_64.new_label(inout em.cb)
+            let ts_fb_default_stk = x86_64.new_label(inout em.cb)
+            let ts_fb_min_ok = x86_64.new_label(inout em.cb)
+            let ts_fb_stk_ready = x86_64.new_label(inout em.cb)
+
+            // rt.thread_spawn(rdi=node_ptr, rsi=requested_stack_bytes) -> rax=node_ptr
+            x86_64.bind_label(inout em.cb, rt.thread_spawn)
+            x86_64.push_r(inout em.cb, x86_64.RBP)
+            x86_64.mov_rr64(inout em.cb, x86_64.RBP, x86_64.RSP)
+            x86_64.push_r(inout em.cb, x86_64.RBX)
+            x86_64.push_r(inout em.cb, x86_64.R12)
+            x86_64.push_r(inout em.cb, x86_64.R13)
+            x86_64.sub_ri64(inout em.cb, x86_64.RSP, 88) // Reserves 80-byte struct thr_param at [rsp] with 16B alignment.
+            x86_64.mov_rr64(inout em.cb, x86_64.RBX, x86_64.RDI)
+            x86_64.mov_rr64(inout em.cb, x86_64.R12, x86_64.RSI)
+            x86_64.xor_rr32(inout em.cb, x86_64.R13, x86_64.R13)
+            // Compute total_mmap = align_up(max(requested, 64 KiB) or default 2 MiB, 4 KiB) + 4 KiB guard page.
+            x86_64.test_rr64(inout em.cb, x86_64.R12, x86_64.R12)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_E, ts_fb_default_stk)
+            x86_64.cmp_ri64(inout em.cb, x86_64.R12, i32.trunc(THREAD_MIN_STACK_BYTES))
+            x86_64.jcc_label(inout em.cb, x86_64.CC_AE, ts_fb_min_ok)
+            x86_64.mov_ri32(inout em.cb, x86_64.R12, THREAD_MIN_STACK_BYTES)
+            x86_64.bind_label(inout em.cb, ts_fb_min_ok)
+            x86_64.cmp_ri64(inout em.cb, x86_64.R12, THREAD_MAX_STACK_BYTES)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_A, rt.trap_concurrency)
+            x86_64.add_ri64(inout em.cb, x86_64.R12, 4095)
+            x86_64.and_ri64(inout em.cb, x86_64.R12, -4096)
+            x86_64.jmp_label(inout em.cb, ts_fb_stk_ready)
+            x86_64.bind_label(inout em.cb, ts_fb_default_stk)
+            x86_64.mov_ri32(inout em.cb, x86_64.R12, THREAD_DEFAULT_STACK_BYTES)
+            x86_64.bind_label(inout em.cb, ts_fb_stk_ready)
+            x86_64.add_ri64(inout em.cb, x86_64.R12, i32.trunc(THREAD_GUARD_BYTES))
+            // Record main thread TID in TLS slot 0 before marking threads active.
+            if em.need_mt_tls {
+                let ts_tid_ok = x86_64.new_label(inout em.cb)
+                x86_64.lea_rip_rw(inout em.cb, x86_64.R10, rvsdg_native.BSS_THREAD_TLS_TABLE_OFF)
+                x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.R10, 0)
+                x86_64.test_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+                x86_64.jcc_label(inout em.cb, x86_64.CC_NE, ts_tid_ok)
+                emit_get_tid_rax(inout em.cb, true)
+                x86_64.mov_mr32(inout em.cb, x86_64.R10, 0, x86_64.RAX)
+                x86_64.bind_label(inout em.cb, ts_tid_ok)
+            }
+            x86_64.call_label(inout em.cb, rt.tcache_init_main)
+            // Mark heap spinlock active before creating a second thread.
+            x86_64.lea_rip_rw(inout em.cb, x86_64.R11, rvsdg_native.BSS_THREADS_ACTIVE_OFF)
+            x86_64.mov_ri32(inout em.cb, x86_64.RAX, 1u32)
+            x86_64.mov_mr32(inout em.cb, x86_64.R11, 0, x86_64.RAX)
+            x86_64.mfence(inout em.cb)
+            // Allocate stack + 4 KiB PROT_NONE guard page via FreeBSD mmap.
+            x86_64.xor_rr32(inout em.cb, x86_64.RDI, x86_64.RDI)
+            x86_64.mov_rr64(inout em.cb, x86_64.RSI, x86_64.R12)
+            x86_64.mov_ri32(inout em.cb, x86_64.RDX, 3u32)
+            x86_64.mov_ri32(inout em.cb, x86_64.R10, FREEBSD_MAP_PRIVATE_ANON)
+            x86_64.mov_ri64(inout em.cb, x86_64.R8, 0xFFFFFFFFFFFFFFFFu64)
+            x86_64.xor_rr32(inout em.cb, x86_64.R9, x86_64.R9)
+            x86_64.mov_ri32(inout em.cb, x86_64.RAX, FREEBSD_SYS_MMAP)
+            x86_64.syscall(inout em.cb)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_B, rt.trap_concurrency)
+            x86_64.mov_mr64(inout em.cb, x86_64.RBX, 8, x86_64.RAX)
+            x86_64.mov_mr64(inout em.cb, x86_64.RBX, 16, x86_64.R12)
+            x86_64.mov_rr64(inout em.cb, x86_64.RDI, x86_64.RAX)
+            x86_64.mov_ri32(inout em.cb, x86_64.RSI, THREAD_GUARD_BYTES)
+            x86_64.xor_rr32(inout em.cb, x86_64.RDX, x86_64.RDX)
+            x86_64.mov_ri32(inout em.cb, x86_64.RAX, FREEBSD_SYS_MPROTECT)
+            x86_64.syscall(inout em.cb)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_B, ts_fb_fail_unmap)
+            // Zero 8-byte kernel exit_state word at [rbx + 0] before spawning.
+            x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+            x86_64.mov_mr64(inout em.cb, x86_64.RBX, 0, x86_64.RAX)
+            x86_64.call_label(inout em.cb, rt.tcache_claim_slot)
+            x86_64.mov_rr64(inout em.cb, x86_64.R13, x86_64.RAX)
+            // Populate 80-byte FreeBSD struct thr_param at [rsp].
+            x86_64.lea_rip_label(inout em.cb, x86_64.RAX, ts_fb_entry)
+            x86_64.mov_mr64(inout em.cb, x86_64.RSP, 0, x86_64.RAX)
+            x86_64.mov_mr64(inout em.cb, x86_64.RSP, 8, x86_64.RBX)
+            x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBX, 8)
+            x86_64.add_ri64(inout em.cb, x86_64.RAX, i32.trunc(THREAD_GUARD_BYTES))
+            x86_64.mov_mr64(inout em.cb, x86_64.RSP, 16, x86_64.RAX)
+            x86_64.mov_rr64(inout em.cb, x86_64.RAX, x86_64.R12)
+            x86_64.sub_ri64(inout em.cb, x86_64.RAX, i32.trunc(THREAD_GUARD_BYTES))
+            x86_64.mov_mr64(inout em.cb, x86_64.RSP, 24, x86_64.RAX)
+            x86_64.mov_mr64(inout em.cb, x86_64.RSP, 32, x86_64.R13)
+            x86_64.mov_ri32(inout em.cb, x86_64.RAX, u32.trunc(TCACHE_SLOT_STRIDE))
+            x86_64.mov_mr64(inout em.cb, x86_64.RSP, 40, x86_64.RAX)
+            x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+            x86_64.mov_mr64(inout em.cb, x86_64.RSP, 48, x86_64.RAX)
+            x86_64.mov_mr64(inout em.cb, x86_64.RSP, 56, x86_64.RAX)
+            x86_64.mov_mr64(inout em.cb, x86_64.RSP, 64, x86_64.RAX)
+            x86_64.mov_mr64(inout em.cb, x86_64.RSP, 72, x86_64.RAX)
+            // Invoke SYS_thr_new(&thr_param, 80).
+            x86_64.mov_rr64(inout em.cb, x86_64.RDI, x86_64.RSP)
+            x86_64.mov_ri32(inout em.cb, x86_64.RSI, 80u32)
+            x86_64.mov_ri32(inout em.cb, x86_64.RAX, FREEBSD_SYS_THR_NEW)
+            x86_64.syscall(inout em.cb)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_B, ts_fb_fail_unmap)
+            x86_64.mov_rr64(inout em.cb, x86_64.RAX, x86_64.RBX)
+            x86_64.add_ri64(inout em.cb, x86_64.RSP, 88)
+            x86_64.pop_r(inout em.cb, x86_64.R13)
+            x86_64.pop_r(inout em.cb, x86_64.R12)
+            x86_64.pop_r(inout em.cb, x86_64.RBX)
+            x86_64.pop_r(inout em.cb, x86_64.RBP)
+            x86_64.ret(inout em.cb)
+
+            x86_64.bind_label(inout em.cb, ts_fb_fail_unmap)
+            let ts_fb_skip_rel = x86_64.new_label(inout em.cb)
+            x86_64.test_rr64(inout em.cb, x86_64.R13, x86_64.R13)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_E, ts_fb_skip_rel)
+            x86_64.lea_rip_rw(inout em.cb, x86_64.R11, rvsdg_native.BSS_TCACHE_FALLBACK_TLS_OFF)
+            x86_64.cmp_rr64(inout em.cb, x86_64.R13, x86_64.R11)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_E, ts_fb_skip_rel)
+            x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+            x86_64.mov_mr64(inout em.cb, x86_64.R13, TCACHE_OFF_SELF, x86_64.RAX)
+            x86_64.xchg_rm64(inout em.cb, x86_64.RAX, x86_64.R13, TCACHE_OFF_STATE)
+            x86_64.bind_label(inout em.cb, ts_fb_skip_rel)
+            x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBX, 8)
+            x86_64.mov_rm64(inout em.cb, x86_64.RSI, x86_64.RBX, 16)
+            x86_64.mov_ri32(inout em.cb, x86_64.RAX, FREEBSD_SYS_MUNMAP)
+            x86_64.syscall(inout em.cb)
+            x86_64.jmp_label(inout em.cb, rt.trap_concurrency)
+
+            // FreeBSD thr_new child entry: void ts_fb_entry(void* node_ptr).
+            x86_64.align_code(inout em.cb, 16u32)
+            x86_64.bind_label(inout em.cb, ts_fb_entry)
+            x86_64.xor_rr32(inout em.cb, x86_64.RBP, x86_64.RBP)
+            x86_64.push_r(inout em.cb, x86_64.RBX) // Align stack to 16 bytes before calls.
+            x86_64.mov_rr64(inout em.cb, x86_64.RBX, x86_64.RDI)
+            x86_64.xor_rr32(inout em.cb, x86_64.R15, x86_64.R15)
+            x86_64.mov_rr64(inout em.cb, x86_64.RDI, x86_64.RBX)
+            x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBX, 24)
+            x86_64.call_r(inout em.cb, x86_64.RAX)
+            if em.need_mt_tls {
+                let tsc_scan = x86_64.new_label(inout em.cb)
+                let tsc_next = x86_64.new_label(inout em.cb)
+                let tsc_done = x86_64.new_label(inout em.cb)
+                emit_get_tid_rax(inout em.cb, true)
+                x86_64.mov_rr32(inout em.cb, x86_64.R11, x86_64.RAX)
+                x86_64.lea_rip_rw(inout em.cb, x86_64.R10, rvsdg_native.BSS_THREAD_TLS_TABLE_OFF)
+                x86_64.mov_ri32(inout em.cb, x86_64.RCX, 64u32)
+                x86_64.bind_label(inout em.cb, tsc_scan)
+                x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.R10, 0)
+                x86_64.cmp_rr32(inout em.cb, x86_64.RAX, x86_64.R11)
+                x86_64.jcc_label(inout em.cb, x86_64.CC_NE, tsc_next)
+                x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+                x86_64.mov_mr64(inout em.cb, x86_64.R10, 8, x86_64.RAX)
+                x86_64.mov_mr64(inout em.cb, x86_64.R10, 16, x86_64.RAX)
+                x86_64.mov_mr64(inout em.cb, x86_64.R10, 24, x86_64.RAX)
+                x86_64.xchg_rm32(inout em.cb, x86_64.RAX, x86_64.R10, 0)
+                x86_64.jmp_label(inout em.cb, tsc_done)
+                x86_64.bind_label(inout em.cb, tsc_next)
+                x86_64.add_ri64(inout em.cb, x86_64.R10, 32)
+                x86_64.dec_r64(inout em.cb, x86_64.RCX)
+                x86_64.jcc_label(inout em.cb, x86_64.CC_NE, tsc_scan)
+                x86_64.bind_label(inout em.cb, tsc_done)
+            }
+            x86_64.call_label(inout em.cb, rt.tcache_flush_and_release)
+            // Atomically mark exit_state = 1 and wake joiners inside the FreeBSD kernel.
+            x86_64.mov_rr64(inout em.cb, x86_64.RDI, x86_64.RBX)
+            x86_64.mov_ri32(inout em.cb, x86_64.RAX, FREEBSD_SYS_THR_EXIT)
+            x86_64.syscall(inout em.cb)
+            x86_64.jmp_label(inout em.cb, rt.trap_concurrency)
+
+            // rt.thread_join(rdi=node_ptr) -> rax=node_ptr (waits via UMTX_OP_WAIT, unmaps stack, frees env).
+            x86_64.bind_label(inout em.cb, rt.thread_join)
+            x86_64.push_r(inout em.cb, x86_64.RBX)
+            x86_64.test_rr64(inout em.cb, x86_64.RDI, x86_64.RDI)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_E, rt.trap_concurrency)
+            x86_64.mov_rr64(inout em.cb, x86_64.RBX, x86_64.RDI)
+            let tj_fb_wait = x86_64.new_label(inout em.cb)
+            let tj_fb_joined = x86_64.new_label(inout em.cb)
+            let tj_fb_no_env = x86_64.new_label(inout em.cb)
+            x86_64.bind_label(inout em.cb, tj_fb_wait)
+            x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBX, 0)
+            x86_64.test_rr64(inout em.cb, x86_64.RAX, x86_64.RAX)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_NE, tj_fb_joined)
+            x86_64.mov_rr64(inout em.cb, x86_64.RDI, x86_64.RBX)
+            x86_64.mov_ri32(inout em.cb, x86_64.RSI, FREEBSD_UMTX_OP_WAIT)
+            x86_64.xor_rr32(inout em.cb, x86_64.RDX, x86_64.RDX)
+            x86_64.xor_rr32(inout em.cb, x86_64.R10, x86_64.R10)
+            x86_64.xor_rr32(inout em.cb, x86_64.R8, x86_64.R8)
+            x86_64.mov_ri32(inout em.cb, x86_64.RAX, FREEBSD_SYS__UMTX_OP)
+            x86_64.syscall(inout em.cb)
+            x86_64.jmp_label(inout em.cb, tj_fb_wait)
+            x86_64.bind_label(inout em.cb, tj_fb_joined)
+            x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBX, 8)
+            x86_64.mov_rm64(inout em.cb, x86_64.RSI, x86_64.RBX, 16)
+            x86_64.mov_ri32(inout em.cb, x86_64.RAX, FREEBSD_SYS_MUNMAP)
+            x86_64.syscall(inout em.cb)
+            x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBX, 32)
+            x86_64.test_rr64(inout em.cb, x86_64.RDI, x86_64.RDI)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_E, tj_fb_no_env)
+            x86_64.call_label(inout em.cb, rt.free)
+            x86_64.bind_label(inout em.cb, tj_fb_no_env)
+            x86_64.mov_rr64(inout em.cb, x86_64.RAX, x86_64.RBX)
+            x86_64.pop_r(inout em.cb, x86_64.RBX)
             x86_64.ret(inout em.cb)
         } else {
             // Static zero-libc ELF64 mode: raw SYS_clone + futex with page-aligned custom stack size + 4 KiB guard page.
@@ -3497,27 +3746,20 @@ pub fn emit_runtime_stubs(inout em: emit_native_model.NativeEmitter, in sr: sema
         let tif_yes = x86_64.new_label(inout em.cb)
         x86_64.test_rr64(inout em.cb, x86_64.RDI, x86_64.RDI)
         x86_64.jcc_label(inout em.cb, x86_64.CC_E, tif_yes)
-        x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.RDI, 4)
+        let fin_off: i32 = if is_freebsd and (!em.is_dynamic_elf) { 0 } else { 4 }
+        x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.RDI, fin_off)
         x86_64.ret(inout em.cb)
         x86_64.bind_label(inout em.cb, tif_yes)
         x86_64.mov_ri32(inout em.cb, x86_64.RAX, 1u32)
         x86_64.ret(inout em.cb)
     }
 
-    if need_freebsd_thread_drop {
-        x86_64.bind_label(inout em.cb, rt.thread_drop)
-        let td_fb_done = x86_64.new_label(inout em.cb)
-        x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RDI, 0)
-        x86_64.test_rr64(inout em.cb, x86_64.RAX, x86_64.RAX)
-        x86_64.jcc_label(inout em.cb, x86_64.CC_E, td_fb_done)
-        x86_64.jmp_label(inout em.cb, rt.trap_concurrency)
-        x86_64.bind_label(inout em.cb, td_fb_done)
-        x86_64.ret(inout em.cb)
-    }
-
     if need_weak_lock {
-        // rt.weak_lock_lock(rdi=inner_ptr): 3-state futex mutex (0=unlocked, 1=locked, 2=contended)
+        // rt.weak_lock_lock(rdi=inner_ptr): 3-state futex/umtx mutex (0=unlocked, 1=locked, 2=contended)
         // with owner TID at [rdi+4] to fail fast on same-thread re-entrancy.
+        let wl_wait_op = if is_freebsd { FREEBSD_UMTX_OP_WAIT_UINT_PRIVATE } else { FUTEX_WAIT_PRIVATE }
+        let wl_wake_op = if is_freebsd { FREEBSD_UMTX_OP_WAKE_PRIVATE } else { FUTEX_WAKE_PRIVATE }
+        let wl_sys_nr = if is_freebsd { FREEBSD_SYS__UMTX_OP } else { LINUX_SYS_FUTEX }
         x86_64.bind_label(inout em.cb, rt.weak_lock_lock)
         let wl_acq = x86_64.new_label(inout em.cb)
         let wl_slow = x86_64.new_label(inout em.cb)
@@ -3525,8 +3767,7 @@ pub fn emit_runtime_stubs(inout em: emit_native_model.NativeEmitter, in sr: sema
         let wl_park = x86_64.new_label(inout em.cb)
         x86_64.test_rr64(inout em.cb, x86_64.RDI, x86_64.RDI)
         x86_64.jcc_label(inout em.cb, x86_64.CC_E, rt.trap_concurrency)
-        x86_64.mov_ri32(inout em.cb, x86_64.RAX, LINUX_SYS_GETTID)
-        x86_64.syscall(inout em.cb)
+        emit_get_tid_rax(inout em.cb, is_freebsd)
         x86_64.mov_rr64(inout em.cb, x86_64.R8, x86_64.RAX)
         x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
         x86_64.mov_ri32(inout em.cb, x86_64.RDX, 1u32)
@@ -3551,12 +3792,12 @@ pub fn emit_runtime_stubs(inout em: emit_native_model.NativeEmitter, in sr: sema
         x86_64.jcc_label(inout em.cb, x86_64.CC_E, wl_acq)
         x86_64.push_r(inout em.cb, x86_64.RDI)
         x86_64.push_r(inout em.cb, x86_64.R8)
-        x86_64.mov_ri32(inout em.cb, x86_64.RSI, FUTEX_WAIT_PRIVATE)
+        x86_64.mov_ri32(inout em.cb, x86_64.RSI, wl_wait_op)
         x86_64.mov_ri32(inout em.cb, x86_64.RDX, 2u32)
         x86_64.xor_rr32(inout em.cb, x86_64.R10, x86_64.R10)
         x86_64.xor_rr32(inout em.cb, x86_64.R8, x86_64.R8)
         x86_64.xor_rr32(inout em.cb, x86_64.R9, x86_64.R9)
-        x86_64.mov_ri32(inout em.cb, x86_64.RAX, LINUX_SYS_FUTEX)
+        x86_64.mov_ri32(inout em.cb, x86_64.RAX, wl_sys_nr)
         x86_64.syscall(inout em.cb)
         x86_64.pop_r(inout em.cb, x86_64.R8)
         x86_64.pop_r(inout em.cb, x86_64.RDI)
@@ -3578,12 +3819,12 @@ pub fn emit_runtime_stubs(inout em: emit_native_model.NativeEmitter, in sr: sema
         x86_64.jcc_label(inout em.cb, x86_64.CC_E, wlu_done)
         x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
         x86_64.mov_mr32(inout em.cb, x86_64.RDI, 0, x86_64.RAX)
-        x86_64.mov_ri32(inout em.cb, x86_64.RSI, FUTEX_WAKE_PRIVATE)
+        x86_64.mov_ri32(inout em.cb, x86_64.RSI, wl_wake_op)
         x86_64.mov_ri32(inout em.cb, x86_64.RDX, 1u32)
         x86_64.xor_rr32(inout em.cb, x86_64.R10, x86_64.R10)
         x86_64.xor_rr32(inout em.cb, x86_64.R8, x86_64.R8)
         x86_64.xor_rr32(inout em.cb, x86_64.R9, x86_64.R9)
-        x86_64.mov_ri32(inout em.cb, x86_64.RAX, LINUX_SYS_FUTEX)
+        x86_64.mov_ri32(inout em.cb, x86_64.RAX, wl_sys_nr)
         x86_64.syscall(inout em.cb)
         x86_64.bind_label(inout em.cb, wlu_done)
         x86_64.ret(inout em.cb)
@@ -3754,6 +3995,7 @@ fn emit_alloc_stub_body(
     let rt = em.rt
     let map_flags = if is_freebsd { FREEBSD_MAP_PRIVATE_ANON } else { LINUX_MAP_PRIVATE_ANON }
     let sys_mmap = if is_freebsd { FREEBSD_SYS_MMAP } else { LINUX_SYS_MMAP }
+    let sys_munmap = if is_freebsd { FREEBSD_SYS_MUNMAP } else { LINUX_SYS_MUNMAP }
     let alloc_zero = x86_64.new_label(inout em.cb)
     let fail_lbl = if trap_on_oom { rt.trap_alloc } else { alloc_zero }
     let alloc_custom = x86_64.new_label(inout em.cb)
@@ -3858,8 +4100,12 @@ fn emit_alloc_stub_body(
         x86_64.syscall(inout em.cb)
         x86_64.pop_r(inout em.cb, x86_64.R8)
         x86_64.pop_r(inout em.cb, x86_64.RDI)
-        x86_64.cmp_ri64(inout em.cb, x86_64.RAX, -4095)
-        x86_64.jcc_label(inout em.cb, x86_64.CC_AE, fail_lbl)
+        if is_freebsd {
+            x86_64.jcc_label(inout em.cb, x86_64.CC_B, fail_lbl)
+        } else {
+            x86_64.cmp_ri64(inout em.cb, x86_64.RAX, -4095)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_AE, fail_lbl)
+        }
         x86_64.lea_rip_rw(inout em.cb, x86_64.R9, 0u32)
         x86_64.mov_rr64(inout em.cb, x86_64.RDX, x86_64.RAX)
         x86_64.add_ri64(inout em.cb, x86_64.RDX, 2097152)
@@ -4014,8 +4260,12 @@ fn emit_alloc_stub_body(
         x86_64.pop_r(inout em.cb, x86_64.R10)
         x86_64.pop_r(inout em.cb, x86_64.R8)
         x86_64.pop_r(inout em.cb, x86_64.RDI)
-        x86_64.cmp_ri64(inout em.cb, x86_64.RAX, -4095)
-        x86_64.jcc_label(inout em.cb, x86_64.CC_AE, fail_lbl)
+        if is_freebsd {
+            x86_64.jcc_label(inout em.cb, x86_64.CC_B, fail_lbl)
+        } else {
+            x86_64.cmp_ri64(inout em.cb, x86_64.RAX, -4095)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_AE, fail_lbl)
+        }
         x86_64.lea_rm64(inout em.cb, x86_64.RDX, x86_64.RAX, i32.trunc(TCACHE_MMAP_BYTES))
         x86_64.mov_mr64(inout em.cb, x86_64.R10, TCACHE_OFF_SLAB_END, x86_64.RDX)
         x86_64.lea_rm64_sib(inout em.cb, x86_64.RCX, x86_64.RAX, x86_64.R8, 1u8, 0)
@@ -4068,8 +4318,12 @@ fn emit_alloc_stub_body(
         x86_64.syscall(inout em.cb)
         x86_64.pop_r(inout em.cb, x86_64.R8)
         x86_64.pop_r(inout em.cb, x86_64.RDI)
-        x86_64.cmp_ri64(inout em.cb, x86_64.RAX, -4095)
-        x86_64.jcc_label(inout em.cb, x86_64.CC_AE, fail_lbl)
+        if is_freebsd {
+            x86_64.jcc_label(inout em.cb, x86_64.CC_B, fail_lbl)
+        } else {
+            x86_64.cmp_ri64(inout em.cb, x86_64.RAX, -4095)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_AE, fail_lbl)
+        }
         x86_64.mov_rr64(inout em.cb, x86_64.RSI, x86_64.RAX)
         emit_heap_lock_raw(inout em.cb)
         x86_64.lea_rip_rw(inout em.cb, x86_64.R9, 0u32)
@@ -4087,7 +4341,7 @@ fn emit_alloc_stub_body(
         x86_64.push_r(inout em.cb, x86_64.RAX)
         x86_64.mov_rr64(inout em.cb, x86_64.RDI, x86_64.RSI)
         x86_64.mov_ri32(inout em.cb, x86_64.RSI, 2097152u32)
-        x86_64.mov_ri32(inout em.cb, x86_64.RAX, LINUX_SYS_MUNMAP)
+        x86_64.mov_ri32(inout em.cb, x86_64.RAX, sys_munmap)
         x86_64.syscall(inout em.cb)
         x86_64.pop_r(inout em.cb, x86_64.RAX)
         x86_64.ret(inout em.cb)
