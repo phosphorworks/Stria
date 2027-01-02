@@ -10494,6 +10494,70 @@ fn emit_a64_vec_or_temp_push(
     }
 }
 
+fn compute_a64_vreg_use_counts(in f: lir.LirFunc) -> Vec[u32] needs Alloc {
+    let nv = lir.vreg_count(f)
+    var counts = Vec.[u32].new()
+    Vec.resize(inout counts, nv, 0u32)
+    let rpo_len = Vec.len(f.rpo_order)
+    for ri in 0usize..rpo_len {
+        var cur = f.blk_first_inst[usize.from(f.rpo_order[ri])]
+        loop {
+            if cur == lir.INVALID_INST { break }
+            let ci = usize.from(cur)
+            if f.inst_dead[ci] == 0u8 {
+                let s0 = f.inst_src0[ci]
+                let s1 = f.inst_src1[ci]
+                let s2 = f.inst_src2[ci]
+                if (s0 != lir.INVALID_VREG) and (usize.from(s0) < nv) { counts[usize.from(s0)] = counts[usize.from(s0)] +% 1u32 }
+                if (s1 != lir.INVALID_VREG) and (usize.from(s1) < nv) { counts[usize.from(s1)] = counts[usize.from(s1)] +% 1u32 }
+                if (s2 != lir.INVALID_VREG) and (usize.from(s2) < nv) { counts[usize.from(s2)] = counts[usize.from(s2)] +% 1u32 }
+            }
+            cur = f.inst_next[ci]
+        }
+    }
+    for ei in 0usize..Vec.len(f.edge_arg_vregs) {
+        let v = f.edge_arg_vregs[ei]
+        if (v != lir.INVALID_VREG) and (usize.from(v) < nv) { counts[usize.from(v)] = counts[usize.from(v)] +% 1u32 }
+    }
+    for ci in 0usize..Vec.len(f.call_arg_vreg_pool) {
+        let v = f.call_arg_vreg_pool[ci]
+        if (v != lir.INVALID_VREG) and (usize.from(v) < nv) { counts[usize.from(v)] = counts[usize.from(v)] +% 1u32 }
+    }
+    move counts
+}
+
+// Returns the immediately following LI_SELECT instruction id when a single-use LI_CMP or LI_FCMP can fuse into it.
+fn find_a64_fused_select_for_cmp(in f: lir.LirFunc, in use_counts: Vec[u32], cmp_inst: u32) -> u32 {
+    let ci = usize.from(cmp_inst)
+    let op = f.inst_op[ci]
+    if (op != lir.LI_CMP) and (op != lir.LI_FCMP) { return lir.INVALID_INST }
+    let cv = f.inst_dst[ci]
+    if (cv == lir.INVALID_VREG) or (usize.from(cv) >= Vec.len(use_counts)) { return lir.INVALID_INST }
+    if use_counts[usize.from(cv)] != 1u32 { return lir.INVALID_INST }
+    var nxt = f.inst_next[ci]
+    loop {
+        if nxt == lir.INVALID_INST { return lir.INVALID_INST }
+        let ni = usize.from(nxt)
+        if f.inst_dead[ni] != 0u8 {
+            nxt = f.inst_next[ni]
+            continue
+        }
+        let nop = f.inst_op[ni]
+        // Rematerialized constants emit zero machine instructions and cannot overwrite live physical registers.
+        if (nop == lir.LI_CONST_I) or (nop == lir.LI_CONST_F32) or (nop == lir.LI_CONST_F64) {
+            let nd = f.inst_dst[ni]
+            if (nd == lir.INVALID_VREG) or (f.vreg_is_remat[usize.from(nd)] != 0u8) {
+                nxt = f.inst_next[ni]
+                continue
+            }
+        }
+        if (nop == lir.LI_SELECT) and (f.inst_src0[ni] == cv) and (f.inst_src1[ni] != cv) and (f.inst_src2[ni] != cv) {
+            return nxt
+        }
+        return lir.INVALID_INST
+    }
+}
+
 fn emit_lir_inst(
     inout cb: A64CodeBuf,
     inout rt_state: A64LirRuntime,
@@ -10528,6 +10592,7 @@ fn emit_lir_inst(
     in const_mat_offs: Vec[i32],
     is_entry_main: bool,
     is_unit_ret: bool,
+    fused_cmp_inst: u32,
 ) needs Alloc {
     let op = f.inst_op[ci]
     let dst = f.inst_dst[ci]
@@ -10633,6 +10698,35 @@ fn emit_lir_inst(
         let is64 = w == 64u8
         let dr = f.vreg_phys[usize.from(dst)]
         let out_r = if dr != lir.PHYS_NONE { dr } else { SCR2 }
+
+        // Bitmask zero-extension fast path for & 0xFFFFFFFF, & 0xFFFF, and & 0xFF.
+        if op == lir.LI_BIT_AND {
+            let (b_is_c, b_cval) = try_const_i_vreg(f, s1)
+            let (a_is_c, a_cval) = if b_is_c { (false, 0u64) } else { try_const_i_vreg(f, s0) }
+            if b_is_c or a_is_c {
+                let mask_v = if b_is_c { b_cval } else { a_cval }
+                let src_v = if b_is_c { s0 } else { s1 }
+                if (mask_v == 0xFFFF_FFFFu64) and (w == 64u8) {
+                    let sr_r = load_gp_operand(inout cb, f, src_v, SCR0, saved_bytes)
+                    emit_mov_reg(inout cb, out_r, sr_r, false)
+                    store_gp_dst(inout cb, f, dst, out_r, saved_bytes)
+                    return
+                }
+                if (mask_v == 0xFFu64) and (w >= 16u8) {
+                    let sr_r = load_gp_operand(inout cb, f, src_v, SCR0, saved_bytes)
+                    emit_uxtb(inout cb, out_r, sr_r)
+                    store_gp_dst(inout cb, f, dst, out_r, saved_bytes)
+                    return
+                }
+                if (mask_v == 0xFFFFu64) and (w >= 32u8) {
+                    let sr_r = load_gp_operand(inout cb, f, src_v, SCR0, saved_bytes)
+                    emit_uxth(inout cb, out_r, sr_r)
+                    store_gp_dst(inout cb, f, dst, out_r, saved_bytes)
+                    return
+                }
+            }
+        }
+
         let ar = load_gp_operand(inout cb, f, s0, SCR0, saved_bytes)
 
         // Small immediate fast path for unchecked add and sub.
@@ -11239,12 +11333,39 @@ fn emit_lir_inst(
 
     // Conditional select (GP, scalar FP, or 128-bit SIMD). Set NZCV before loading arms because operand loads preserve flags.
     if op == lir.LI_SELECT {
-        let cr = load_gp_operand(inout cb, f, s0, SCR0, saved_bytes)
-        emit_cmp_imm12(inout cb, cr, 0u16, false)
+        var sel_cond = COND_NE
+        if fused_cmp_inst != lir.INVALID_INST {
+            let fci = usize.from(fused_cmp_inst)
+            let fcop = f.inst_op[fci]
+            let fcs0 = f.inst_src0[fci]
+            let fcs1 = f.inst_src1[fci]
+            let fc_aux = u8.trunc(f.inst_aux[fci])
+            if fcop == lir.LI_CMP {
+                let is_signed = (f.inst_flags[fci] & lir.IFLAG_SIGNED) != 0u8
+                let ar = load_gp_operand(inout cb, f, fcs0, SCR0, saved_bytes)
+                let (is_c, cval) = try_const_i_vreg(f, fcs1)
+                if is_c and (cval <= 4095u64) {
+                    emit_cmp_imm12(inout cb, ar, u16.trunc(cval), true)
+                } else {
+                    let br = load_gp_operand(inout cb, f, fcs1, SCR1, saved_bytes)
+                    emit_cmp_reg(inout cb, ar, br, true)
+                }
+                sel_cond = cmp_to_a64_int_cond(fc_aux, is_signed)
+            } else {
+                let cmp_f32 = f.vreg_width[usize.from(fcs0)] == 32u8
+                let ax = load_fp_operand(inout cb, f, fcs0, cmp_f32, VSCR0, saved_bytes)
+                let bx = load_fp_operand(inout cb, f, fcs1, cmp_f32, VSCR1, saved_bytes)
+                emit_fcmp(inout cb, ax, bx, !cmp_f32)
+                sel_cond = cmp_to_a64_fp_cond(fc_aux)
+            }
+        } else {
+            let cr = load_gp_operand(inout cb, f, s0, SCR0, saved_bytes)
+            emit_cmp_imm12(inout cb, cr, 0u16, false)
+        }
         if f.vreg_class[usize.from(dst)] == lir.VCLASS_XMM {
             let w = f.vreg_width[usize.from(dst)]
             if w == lir.VWIDTH_256 {
-                emit_csetm(inout cb, SCR1, COND_NE)
+                emit_csetm(inout cb, SCR1, sel_cond)
                 let t_sl = vreg_slot(f, s1, saved_bytes)
                 let f_sl = vreg_slot(f, s2, saved_bytes)
                 let d_sl = vreg_slot(f, dst, saved_bytes)
@@ -11257,7 +11378,7 @@ fn emit_lir_inst(
                     emit_store_fp_w_off_with(inout cb, VSCR2, FP, d_sl + off, 128u8, SCR0)
                 }
             } else if w == 128u8 {
-                emit_csetm(inout cb, SCR0, COND_NE)
+                emit_csetm(inout cb, SCR0, sel_cond)
                 emit_neon_dup_gp(inout cb, VSCR2, SCR0, 8u32)
                 let tx = load_fp_operand_w(inout cb, f, s1, 128u8, VSCR0, saved_bytes)
                 let fx = load_fp_operand_w(inout cb, f, s2, 128u8, VSCR1, saved_bytes)
@@ -11269,7 +11390,7 @@ fn emit_lir_inst(
                 let fx = load_fp_operand(inout cb, f, s2, is_f32, VSCR1, saved_bytes)
                 let dr = f.vreg_phys[usize.from(dst)]
                 let out_v = if dr != lir.PHYS_NONE { dr } else { VSCR2 }
-                emit_fcsel(inout cb, out_v, tx, fx, COND_NE, !is_f32)
+                emit_fcsel(inout cb, out_v, tx, fx, sel_cond, !is_f32)
                 store_fp_dst(inout cb, f, dst, is_f32, out_v, saved_bytes)
             }
         } else {
@@ -11277,7 +11398,7 @@ fn emit_lir_inst(
             let fr = load_gp_operand_with(inout cb, f, s2, SCR1, SCR2, saved_bytes)
             let dr = f.vreg_phys[usize.from(dst)]
             let out_r = if dr != lir.PHYS_NONE { dr } else { SCR2 }
-            emit_csel(inout cb, out_r, tr, fr, COND_NE, true)
+            emit_csel(inout cb, out_r, tr, fr, sel_cond, true)
             store_gp_dst(inout cb, f, dst, out_r, saved_bytes)
         }
         return
@@ -12943,6 +13064,27 @@ pub fn emit_lir_function(
     var used_trap = false
 
     // 6. Emit basic blocks in RPO order.
+    let vreg_use_counts = compute_a64_vreg_use_counts(f)
+    let total_insts = Vec.len(f.inst_op)
+    var fused_cmp_for_sel = Vec.[u32].new()
+    Vec.resize(inout fused_cmp_for_sel, total_insts, lir.INVALID_INST)
+    var skip_fused_cmp = Vec.[u8].new()
+    Vec.resize(inout skip_fused_cmp, total_insts, 0u8)
+    for ri in 0usize..rpo_len {
+        var scan_i = f.blk_first_inst[usize.from(f.rpo_order[ri])]
+        loop {
+            if scan_i == lir.INVALID_INST { break }
+            let sci = usize.from(scan_i)
+            if f.inst_dead[sci] == 0u8 {
+                let sel_i = find_a64_fused_select_for_cmp(f, vreg_use_counts, scan_i)
+                if sel_i != lir.INVALID_INST {
+                    skip_fused_cmp[sci] = 1u8
+                    fused_cmp_for_sel[usize.from(sel_i)] = scan_i
+                }
+            }
+            scan_i = f.inst_next[sci]
+        }
+    }
     for ri in 0usize..rpo_len {
         let b = f.rpo_order[ri]
         let bi = usize.from(b)
@@ -12952,6 +13094,10 @@ pub fn emit_lir_function(
         loop {
             if cur == lir.INVALID_INST { break }
             let ci = usize.from(cur)
+            if skip_fused_cmp[ci] != 0u8 {
+                cur = f.inst_next[ci]
+                continue
+            }
             let iop = f.inst_op[ci]
             let wrap_q_call = (active_q_call_mask != 0u32) and
                 ((iop == lir.LI_CALL_DIRECT) or (iop == lir.LI_CALL_INDIRECT) or (iop == lir.LI_CABI_CALL) or
@@ -13001,6 +13147,7 @@ pub fn emit_lir_function(
                 const_mat_offs,
                 is_entry_main,
                 is_unit_ret,
+                fused_cmp_for_sel[ci],
             )
             if wrap_q_call {
                 let idst = f.inst_dst[ci]
@@ -19338,4 +19485,131 @@ test "lir_isel_a64 emits long conditional branches and deduplicates veneer islan
     assert(vfx0.label_id == t0)
     assert(vfx1.kind == BR_B26)
     assert(vfx1.label_id == t1)
+}
+
+test "lir_isel_a64 emits disjoint memzero bitmask zext and fused cmp-select csel" {
+    // Disjoint 24-byte memzero emits stp xzr, xzr, [x0] followed by stur xzr, [x0, #16].
+    var cb_z = test_new_cb()
+    emit_zero_const_bytes(inout cb_z, X0, 24u64)
+    assert(Vec.len(cb_z.bytes) == 8usize)
+    assert(test_read_insn(cb_z, 0usize) == 0xA9007C1Fu32)
+    assert(test_read_insn(cb_z, 1usize) == 0xF801001Fu32)
+
+    // Disjoint 40-byte memzero emits two stp xzr, xzr and one stur xzr at offset 32.
+    var cb_z40 = test_new_cb()
+    emit_zero_const_bytes(inout cb_z40, X0, 40u64)
+    assert(Vec.len(cb_z40.bytes) == 12usize)
+    assert(test_read_insn(cb_z40, 0usize) == 0xA9007C1Fu32)
+    assert(test_read_insn(cb_z40, 1usize) == 0xA9017C1Fu32)
+    assert(test_read_insn(cb_z40, 2usize) == 0xF802001Fu32)
+
+    // Bitmask AND 0xFFFFFFFF / 0xFF / 0xFFFF and fused LI_CMP/LI_FCMP -> LI_SELECT.
+    var f = lir.new_func(0u32, lir.LIR_RET_DEFAULT)
+    let b0 = lir.new_block(inout f, 0u32)
+    Vec.push(inout f.rpo_order, b0)
+
+    let vx = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let vy = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let m32 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let m8 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let m16 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let r32 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let r8 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let r16 = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let c_int = lir.new_vreg(inout f, lir.VCLASS_GP, 8u8, false)
+    let sel_int = lir.new_vreg(inout f, lir.VCLASS_GP, 64u8, false)
+    let fx = lir.new_vreg(inout f, lir.VCLASS_XMM, 32u8, false)
+    let fy = lir.new_vreg(inout f, lir.VCLASS_XMM, 32u8, false)
+    let c_fp = lir.new_vreg(inout f, lir.VCLASS_GP, 8u8, false)
+    let sel_fp = lir.new_vreg(inout f, lir.VCLASS_XMM, 32u8, false)
+
+    f.vreg_phys[usize.from(vx)] = X0
+    f.vreg_phys[usize.from(vy)] = X1
+    f.vreg_is_remat[usize.from(m32)] = 1u8
+    f.vreg_remat_op[usize.from(m32)] = lir.LI_CONST_I
+    f.vreg_remat_imm[usize.from(m32)] = 0xFFFF_FFFFu64
+    f.vreg_is_remat[usize.from(m8)] = 1u8
+    f.vreg_remat_op[usize.from(m8)] = lir.LI_CONST_I
+    f.vreg_remat_imm[usize.from(m8)] = 0xFFu64
+    f.vreg_is_remat[usize.from(m16)] = 1u8
+    f.vreg_remat_op[usize.from(m16)] = lir.LI_CONST_I
+    f.vreg_remat_imm[usize.from(m16)] = 0xFFFFu64
+    f.vreg_phys[usize.from(r32)] = X2
+    f.vreg_phys[usize.from(r8)] = X3
+    f.vreg_phys[usize.from(r16)] = X4
+    f.vreg_phys[usize.from(c_int)] = X5
+    f.vreg_phys[usize.from(sel_int)] = X6
+    f.vreg_phys[usize.from(fx)] = V0
+    f.vreg_phys[usize.from(fy)] = V1
+    f.vreg_phys[usize.from(c_fp)] = X7
+    f.vreg_phys[usize.from(sel_fp)] = V2
+
+    let _ = lir.append_inst(inout f, b0, lir.LI_BIT_AND, r32, vx, m32, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, b0, lir.LI_BIT_AND, r8, vx, m8, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, b0, lir.LI_BIT_AND, r16, vx, m16, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, b0, lir.LI_CMP, c_int, vx, vy, lir.INVALID_VREG, 0u64, u32.from(lir.CMP_GE), 0u8)
+    let _ = lir.append_inst(inout f, b0, lir.LI_SELECT, sel_int, c_int, r32, r8, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, b0, lir.LI_FCMP, c_fp, fx, fy, lir.INVALID_VREG, 0u64, u32.from(lir.CMP_LT), 0u8)
+    let _ = lir.append_inst(inout f, b0, lir.LI_SELECT, sel_fp, c_fp, fx, fy, 0u64, 0u32, 0u8)
+    let _ = lir.append_inst(inout f, b0, lir.LI_RET, lir.INVALID_VREG, sel_int, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+
+    let sr = sema_model.make_sema_result(0usize, 0u32)
+    let rm_empty = rvsdg.RvsdgModule.{
+        graph: rvsdg.new_graph(),
+        functions: Vec.[rvsdg.RvsdgFunction].new(),
+        proven_in_bounds_ast: Vec.[u8].new(),
+        total_cse_eliminated: 0u32,
+        total_const_folded: 0u32,
+        total_bce_eliminated: 0u32,
+        total_dce_eliminated: 0u32,
+    }
+    let pool_empty = ast.new()
+    let strings_empty = intern.new()
+    var cb = test_new_cb()
+    var rt_state = test_new_rt(inout cb)
+    var fn_lbls = Vec.[u32].new()
+    Vec.push(inout fn_lbls, new_label(inout cb))
+    let empty_u32 = Vec.[u32].new()
+    emit_lir_function(
+        inout cb,
+        inout rt_state,
+        inout f,
+        pool_empty,
+        sr,
+        rm_empty,
+        strings_empty,
+        Vec.as_slice(fn_lbls),
+        Vec.as_slice(empty_u32),
+        Vec.as_slice(empty_u32),
+        Vec.as_slice(empty_u32),
+        Vec.as_slice(empty_u32),
+        false,
+        false,
+    )
+    assert(!cb.has_encode_error)
+    let n_insns = Vec.len(cb.bytes) / 4usize
+    var saw_mov_w2_w0 = false
+    var saw_uxtb_x3_x0 = false
+    var saw_uxth_x4_x0 = false
+    var saw_csel_hs = false
+    var saw_fcsel_mi = false
+    var saw_cset = false
+    for idx in 0usize..n_insns {
+        let ins = test_read_insn(cb, idx)
+        if ins == 0x2A0003E2u32 { saw_mov_w2_w0 = true }
+        if ins == 0x53001C03u32 { saw_uxtb_x3_x0 = true }
+        if ins == 0x53003C04u32 { saw_uxth_x4_x0 = true }
+        // Match CSEL X6, X2, X3, CS (COND_CS = 2).
+        if ins == 0x9A832046u32 { saw_csel_hs = true }
+        // Match FCSEL S2, S0, S1, MI (COND_MI = 4).
+        if ins == 0x1E214C02u32 { saw_fcsel_mi = true }
+        // Detect any CSET (CSINC Wd, WZR, WZR, inv_cond) instruction.
+        if (ins & 0xFFE00FC0u32) == 0x1A9F07E0u32 { saw_cset = true }
+    }
+    assert(saw_mov_w2_w0)
+    assert(saw_uxtb_x3_x0)
+    assert(saw_uxth_x4_x0)
+    assert(saw_csel_hs)
+    assert(saw_fcsel_mi)
+    assert(!saw_cset)
 }

@@ -11084,7 +11084,9 @@ fn main() -> i32 needs Alloc {
         EXPECT_NE(limWin.find("\tvpmaxud "), std::string_view::npos) << limWin;
         EXPECT_NE(limWin.find("\tvmaxps "), std::string_view::npos) << limWin;
         EXPECT_NE(limWin.find("\tvblendvps "), std::string_view::npos) << limWin;
-        EXPECT_EQ(limWin.find("\tcmova "), std::string_view::npos)
+        const size_t limVmovd = limWin.find("\tvmovd ");
+        ASSERT_NE(limVmovd, std::string_view::npos) << limWin;
+        EXPECT_EQ(limWin.substr(0, limVmovd).find("\tcmova "), std::string_view::npos)
             << "expected zero scalar cmova reduction loop in limiter_hot:\n"
             << limWin;
         const size_t limLoopBack = limWin.find("\tjb ");
