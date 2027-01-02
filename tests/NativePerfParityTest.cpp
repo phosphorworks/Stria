@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <csignal>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -717,6 +718,272 @@ fn main() -> i32 needs Alloc {
     // Stripped binary importing std/os/linux stays small (< 32 KiB) and smaller than the unstripped caller.
     EXPECT_LT(minBytes.size(), 32768U);
     EXPECT_LT(minBytes.size(), reachBytes.size());
+}
+
+TEST(NativePerfParityTest, DeadConcurrencyAndAllocRuntimeStubsAreStrippedWhenUnreachable)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_native_dce_rt_gates");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto stdDir = std::filesystem::path(STRIA_SOURCE_DIR) / "std";
+    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", stdDir.string());
+
+    constexpr std::string_view kBaselineSrc = R"(module dce_rt_base
+import std/os/linux as linux
+
+fn main() -> i32 {
+    let pid = linux.getpid()
+    if pid > 0 { 0 } else { 1 }
+}
+)";
+
+    constexpr std::string_view kDeadHeavySrc = R"(module dce_rt_dead
+import std/mem as mem
+import std/os/linux as linux
+
+table DeadRow {
+    v: i32,
+}
+
+struct DeadSync {
+    lk: WeakLock[i32],
+    arc: ArcBox[i32],
+    wk: WeakBox[i32],
+}
+
+fn dead_concurrency_and_alloc() -> i32 needs Alloc, Threads, Tasks {
+    let lk = WeakLock.new(1)
+    weak_section(lk) {} upgrade |inout g| { g = 2 }
+    let a = ArcBox.new(3)
+    let w = ArcBox.downgrade(in a)
+    let h = Thread.spawn(own || -> i32 { 4 })
+    let j = JoinHandle.join(move h)
+    var v = Vec.[i32].new()
+    let _ = Vec.try_push(inout v, j)
+    var tab = Table.[DeadRow].new(4usize)
+    let _ = Table.push(inout tab, DeadRow.{ v: 5 })
+    Table.par_each(inout tab.col.v, par |idx, inout x| { x = x + 1 })
+    scope |s| {
+        let t = Scope.spawn(inout s, par || -> i32 { 6 })
+        let _ = Task.join(move t)
+    }
+    var arr: [i32; 4] = [1, 2, 3, 4]
+    independent for inout x in arr {
+        x = x + 1
+    }
+    var ta = mem.TestingAllocator.new()
+    with Alloc = ta {
+        var tmp = Vec.[i32].new()
+        Vec.push(inout tmp, 7)
+    }
+    if WeakBox.strong_count(in w) > 0usize { arr[0usize] } else { 0 }
+}
+
+fn main() -> i32 {
+    let pid = linux.getpid()
+    if pid > 0 { 0 } else { 1 }
+}
+)";
+
+    const auto baseSrc = guard.path() / "base.stria";
+    const auto baseBin = guard.path() / "base_bin";
+    const auto deadSrc = guard.path() / "dead.stria";
+    const auto deadBin = guard.path() / "dead_bin";
+    ASSERT_TRUE(StriaTest::writeTextFile(baseSrc, kBaselineSrc));
+    ASSERT_TRUE(StriaTest::writeTextFile(deadSrc, kDeadHeavySrc));
+
+    const auto baseBuild = StriaTest::runCommandWithEnv(
+        {selfHost->native.string(), "build-native", baseSrc.string(), "-o", baseBin.string()},
+        {{"PATH", ""}, {"STRIA_STD_DIR", stdDir.string()}});
+    ASSERT_EQ(baseBuild.exitCode, 0) << baseBuild.stderrText;
+    const auto deadBuild = StriaTest::runCommandWithEnv(
+        {selfHost->native.string(), "build-native", deadSrc.string(), "-o", deadBin.string()},
+        {{"PATH", ""}, {"STRIA_STD_DIR", stdDir.string()}});
+    ASSERT_EQ(deadBuild.exitCode, 0) << deadBuild.stderrText;
+
+    const ProcResult deadRun = runCommand({deadBin.string()});
+    ASSERT_EQ(deadRun.exitCode, 0) << deadRun.stderrText;
+    EXPECT_TRUE(deadRun.stderrText.empty()) << deadRun.stderrText;
+
+    std::string baseBytes;
+    std::string deadBytes;
+    ASSERT_TRUE(readFileBytes(baseBin, baseBytes));
+    ASSERT_TRUE(readFileBytes(deadBin, deadBytes));
+    ASSERT_GE(baseBytes.size(), 64U);
+    ASSERT_GE(deadBytes.size(), 64U);
+
+    const auto readU16Le = [](const std::string& bytes, size_t off) -> uint16_t {
+        return static_cast<uint16_t>(static_cast<uint8_t>(bytes[off])
+                                     | (static_cast<uint16_t>(static_cast<uint8_t>(bytes[off + 1])) << 8U));
+    };
+    const auto readU32Le = [](const std::string& bytes, size_t off) -> uint32_t {
+        return static_cast<uint32_t>(static_cast<uint8_t>(bytes[off]))
+            | (static_cast<uint32_t>(static_cast<uint8_t>(bytes[off + 1])) << 8U)
+            | (static_cast<uint32_t>(static_cast<uint8_t>(bytes[off + 2])) << 16U)
+            | (static_cast<uint32_t>(static_cast<uint8_t>(bytes[off + 3])) << 24U);
+    };
+    const auto readU64Le = [&](const std::string& bytes, size_t off) -> uint64_t {
+        return static_cast<uint64_t>(readU32Le(bytes, off)) | (static_cast<uint64_t>(readU32Le(bytes, off + 4)) << 32U);
+    };
+    const auto elfBssBytes = [&](const std::string& bytes) -> uint64_t {
+        if (bytes.size() < 64U)
+            return 0U;
+        const uint64_t phoff = readU64Le(bytes, 32U);
+        const uint16_t phentsize = readU16Le(bytes, 54U);
+        const uint16_t phnum = readU16Le(bytes, 56U);
+        if (phentsize < 56U || phoff > bytes.size())
+            return 0U;
+        uint64_t totalBss = 0U;
+        for (uint16_t i = 0; i < phnum; ++i) {
+            const uint64_t stride = static_cast<uint64_t>(i) * phentsize;
+            if (stride > bytes.size() || phoff > bytes.size() - stride)
+                break;
+            const size_t off = static_cast<size_t>(phoff + stride);
+            if (bytes.size() - off < 56U)
+                break;
+            if (readU32Le(bytes, off) == 1U) {
+                const uint64_t filesz = readU64Le(bytes, off + 32U);
+                const uint64_t memsz = readU64Le(bytes, off + 40U);
+                if (memsz > filesz)
+                    totalBss += memsz - filesz;
+            }
+        }
+        return totalBss;
+    };
+
+    // Unreachable concurrency, allocator hook, and try_push stubs must stay absent from both .text and .bss.
+    EXPECT_EQ(deadBytes.find("stria trap: concurrency runtime error"), std::string::npos);
+    EXPECT_EQ(deadBytes.size(), baseBytes.size());
+    EXPECT_EQ(elfBssBytes(deadBytes), elfBssBytes(baseBytes));
+}
+
+TEST(NativePerfParityTest, ReachableDropOnlyConcurrencyTypesAndWithAllocRetainRuntimeStubs)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_native_dce_rt_live");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto stdDir = std::filesystem::path(STRIA_SOURCE_DIR) / "std";
+    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", stdDir.string());
+
+    // Drop-only program holds composite concurrency types without calling their constructors or Thread.spawn.
+    constexpr std::string_view kDropOnlySrc = R"(module dce_rt_drop_only
+struct DropBag {
+    wk: Option[WeakBox[i32]],
+    arc: Option[ArcBox[i32]],
+    lk: Option[WeakLock[i32]],
+    hs: Vec[JoinHandle[i32]],
+}
+
+fn drop_bag(bag: DropBag) -> i32 {
+    if Vec.len(in bag.hs) == 0usize { 17 } else { 1 }
+}
+
+fn main() -> i32 needs Alloc {
+    let bag = DropBag.{
+        wk: .None,
+        arc: .None,
+        lk: .None,
+        hs: Vec.[JoinHandle[i32]].new(),
+    }
+    let v = drop_bag(move bag)
+    let msg = String.fmt("drop_only={}", v)
+    io.println(String.as_str(msg))
+    if v == 17 { 0 } else { 1 }
+}
+)";
+
+    // Live helper program exercises WeakLock, ArcBox/WeakBox, Thread.spawn, with Alloc, and Vec.try_push.
+    constexpr std::string_view kLiveHelpersSrc = R"(module dce_rt_live_helpers
+import std/mem as mem
+
+fn run_concurrency() -> i32 needs Alloc, Threads {
+    let lk = WeakLock.new(10)
+    weak_section(lk) {} upgrade |inout g| { g = g + 5 }
+    let a = ArcBox.new(20)
+    let w = ArcBox.downgrade(in a)
+    let h = Thread.spawn(own || -> i32 { 7 })
+    let j = JoinHandle.join(move h)
+    var out: i32 = j
+    weak_section(lk) {} upgrade |inout g| { out = out + g }
+    match WeakBox.upgrade(in w) {
+        .Some(a2) => {
+            ArcBox.with_ref(in a2, |x| { out = out + x })
+        }
+        .None => {}
+    }
+    out
+}
+
+fn run_alloc_and_try_push() -> i32 needs Alloc {
+    var ta = mem.TestingAllocator.new()
+    var sum: i32 = 0
+    with Alloc = ta {
+        var v = Vec.[i32].new()
+        let ok = Vec.try_push(inout v, 11)
+        if ok and (Vec.len(in v) == 1usize) {
+            sum = v[0usize]
+        }
+    }
+    if mem.TestingAllocator.live_count(in ta) == 0usize { sum } else { -1 }
+}
+
+fn main() -> i32 needs Alloc, Threads {
+    let c = run_concurrency()
+    let a = run_alloc_and_try_push()
+    let msg = String.fmt("live={} {}", c, a)
+    io.println(String.as_str(msg))
+    if (c == 42) and (a == 11) { 0 } else { 1 }
+}
+)";
+
+    const auto dropSrc = guard.path() / "drop_only.stria";
+    const auto dropC = guard.path() / "drop_only_c";
+    const auto dropN = guard.path() / "drop_only_n";
+    const auto liveSrc = guard.path() / "live_helpers.stria";
+    const auto liveC = guard.path() / "live_helpers_c";
+    const auto liveN = guard.path() / "live_helpers_n";
+    ASSERT_TRUE(StriaTest::writeTextFile(dropSrc, kDropOnlySrc));
+    ASSERT_TRUE(StriaTest::writeTextFile(liveSrc, kLiveHelpersSrc));
+
+    const ProcResult dropCBuild =
+        runCommand({selfHost->native.string(), "build", "--backend=c", dropSrc.string(), "-o", dropC.string()});
+    ASSERT_EQ(dropCBuild.exitCode, 0) << dropCBuild.stderrText;
+    const auto dropNBuild = StriaTest::runCommandWithEnv(
+        {selfHost->native.string(), "build-native", dropSrc.string(), "-o", dropN.string()},
+        {{"PATH", ""}, {"STRIA_STD_DIR", stdDir.string()}});
+    ASSERT_EQ(dropNBuild.exitCode, 0) << dropNBuild.stderrText;
+    const ProcResult dropCRun = runCommand({dropC.string()});
+    const ProcResult dropNRun = runCommand({dropN.string()});
+    ASSERT_EQ(dropCRun.exitCode, 0) << dropCRun.stderrText;
+    ASSERT_EQ(dropNRun.exitCode, 0) << dropNRun.stderrText;
+    EXPECT_TRUE(dropCRun.stderrText.empty()) << dropCRun.stderrText;
+    EXPECT_TRUE(dropNRun.stderrText.empty()) << dropNRun.stderrText;
+    EXPECT_EQ(dropNRun.stdoutText, dropCRun.stdoutText);
+
+    const ProcResult liveCBuild =
+        runCommand({selfHost->native.string(), "build", "--backend=c", liveSrc.string(), "-o", liveC.string()});
+    ASSERT_EQ(liveCBuild.exitCode, 0) << liveCBuild.stderrText;
+    const auto liveNBuild = StriaTest::runCommandWithEnv(
+        {selfHost->native.string(), "build-native", liveSrc.string(), "-o", liveN.string()},
+        {{"PATH", ""}, {"STRIA_STD_DIR", stdDir.string()}});
+    ASSERT_EQ(liveNBuild.exitCode, 0) << liveNBuild.stderrText;
+    const ProcResult liveCRun = runCommand({liveC.string()});
+    const ProcResult liveNRun = runCommand({liveN.string()});
+    ASSERT_EQ(liveCRun.exitCode, 0) << liveCRun.stderrText;
+    ASSERT_EQ(liveNRun.exitCode, 0) << liveNRun.stderrText;
+    EXPECT_TRUE(liveCRun.stderrText.empty()) << liveCRun.stderrText;
+    EXPECT_TRUE(liveNRun.stderrText.empty()) << liveNRun.stderrText;
+    EXPECT_EQ(liveNRun.stdoutText, liveCRun.stdoutText);
 }
 
 TEST(NativePerfParityTest, LinuxVdsoClockAndAuxvAndSyscallFallback)
