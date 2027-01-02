@@ -6143,7 +6143,8 @@ fn check_call_expr(
                     (mname == "store") or (mname == "extract") or (mname == "insert") or
                     (mname == "reduce_min") or (mname == "reduce_max") or (mname == "any") or (mname == "all") or
                     (mname == "sqrt") or (mname == "floor") or (mname == "ceil") or (mname == "round") or
-                    (mname == "trunc")) {
+                    (mname == "trunc") or (mname == "shl") or (mname == "shr") or (mname == "rotl") or
+                    (mname == "rotr") or (mname == "shuffle")) {
                 return check_simd_vec_ns_builtin(inout ck, pool, prog, expr, mname, arg_start, arg_count, hint, sp, inout strings, inout diags)
             }
             // Atomic.* / WeakLock.new / Scope.* / Task.join / Thread.spawn / JoinHandle.* / ArcBox.* / WeakBox.* / CPtr.* / CFn.* / CStr.* / Shader.* / Clock.* / Rng.* / Sys.*
@@ -9074,6 +9075,86 @@ fn check_simd_vec_ns_builtin(
         sema_model.check_assignable(ck, elem_hint, val_t, ast.span_of(pool, vale), "'vec.insert' value", strings, inout diags)
         sema_model.set_node(inout ck, expr, vt, sema_model.TGT_SIMD_OP, vt)
         return vt
+    }
+    if (mname == "shl") or (mname == "shr") or (mname == "rotl") or (mname == "rotr") {
+        if arg_count != 2u32 {
+            diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "SIMD shift op takes 2 arguments")
+            for ai in 0u32..arg_count {
+                let _ = check_expr(inout ck, pool, prog, pool.a[usize.from(sema_model.list_item(pool, arg_start, ai))], types.TY_ERROR, inout strings, inout diags)
+            }
+            return types.TY_ERROR
+        }
+        let v_arg = sema_model.list_item(pool, arg_start, 0u32)
+        let cnt_arg = sema_model.list_item(pool, arg_start, 1u32)
+        if (pool.flags[usize.from(v_arg)] & ast.FLAG_INOUT) != 0u32 {
+            diag.error(inout diags, "E_SEMA_INOUT_UNEXPECTED", ast.span_of(pool, v_arg), "SIMD shift does not take 'inout'")
+        }
+        if (pool.flags[usize.from(cnt_arg)] & ast.FLAG_INOUT) != 0u32 {
+            diag.error(inout diags, "E_SEMA_INOUT_UNEXPECTED", ast.span_of(pool, cnt_arg), "SIMD shift does not take 'inout'")
+        }
+        let ve = pool.a[usize.from(v_arg)]
+        let ce = pool.a[usize.from(cnt_arg)]
+        let vt = check_expr(inout ck, pool, prog, ve, hint, inout strings, inout diags)
+        let ct = check_expr(inout ck, pool, prog, ce, types.TY_U32, inout strings, inout diags)
+        sema_model.check_assignable(ck, types.TY_U32, ct, ast.span_of(pool, ce), "SIMD shift count", strings, inout diags)
+        if (vt == types.TY_NEVER) or (ct == types.TY_NEVER) {
+            sema_model.set_node_ty(inout ck, expr, types.TY_NEVER)
+            return types.TY_NEVER
+        }
+        if vt == types.TY_ERROR { return types.TY_ERROR }
+        if (!types.is_simd_vec(ck.out[0usize].types, vt)) or (!types.is_int(ck.out[0usize].types, ck.out[0usize].types.simd_vecs[usize.from(types.payload_of(ck.out[0usize].types, vt))].elem)) {
+            diag.error(inout diags, "E_SEMA_SIMD_INVALID", ast.span_of(pool, ve), "SIMD shift requires an integer SIMD vector")
+            return types.TY_ERROR
+        }
+        sema_model.set_node(inout ck, expr, vt, sema_model.TGT_SIMD_OP, vt)
+        return vt
+    }
+    if mname == "shuffle" {
+        if arg_count != 2u32 {
+            diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "'vec.shuffle' takes 2 arguments")
+            for ai in 0u32..arg_count {
+                let _ = check_expr(inout ck, pool, prog, pool.a[usize.from(sema_model.list_item(pool, arg_start, ai))], types.TY_ERROR, inout strings, inout diags)
+            }
+            return types.TY_ERROR
+        }
+        let t_arg = sema_model.list_item(pool, arg_start, 0u32)
+        let i_arg = sema_model.list_item(pool, arg_start, 1u32)
+        if (pool.flags[usize.from(t_arg)] & ast.FLAG_INOUT) != 0u32 {
+            diag.error(inout diags, "E_SEMA_INOUT_UNEXPECTED", ast.span_of(pool, t_arg), "'vec.shuffle' does not take 'inout'")
+        }
+        if (pool.flags[usize.from(i_arg)] & ast.FLAG_INOUT) != 0u32 {
+            diag.error(inout diags, "E_SEMA_INOUT_UNEXPECTED", ast.span_of(pool, i_arg), "'vec.shuffle' does not take 'inout'")
+        }
+        let te = pool.a[usize.from(t_arg)]
+        let ie = pool.a[usize.from(i_arg)]
+        let tt = check_expr(inout ck, pool, prog, te, hint, inout strings, inout diags)
+        var idx_hint = types.TY_ERROR
+        if (tt != types.TY_ERROR) and (tt != types.TY_NEVER) and types.is_simd_vec(ck.out[0usize].types, tt) {
+            let tsv = ck.out[0usize].types.simd_vecs[usize.from(types.payload_of(ck.out[0usize].types, tt))]
+            if (tsv.lanes == 16u32) or (tsv.lanes == 32u32) {
+                idx_hint = types.intern_simd_vec(inout ck.out[0usize].types, types.TY_U8, tsv.lanes)
+            }
+        }
+        let it = check_expr(inout ck, pool, prog, ie, idx_hint, inout strings, inout diags)
+        if (tt == types.TY_NEVER) or (it == types.TY_NEVER) {
+            sema_model.set_node_ty(inout ck, expr, types.TY_NEVER)
+            return types.TY_NEVER
+        }
+        if tt == types.TY_ERROR { return types.TY_ERROR }
+        if !types.is_simd_vec(ck.out[0usize].types, tt) {
+            diag.error(inout diags, "E_SEMA_SIMD_INVALID", ast.span_of(pool, te), "'vec.shuffle' requires u8x16, i8x16, vec[u8, 32], or vec[i8, 32]")
+            return types.TY_ERROR
+        }
+        let tsv = ck.out[0usize].types.simd_vecs[usize.from(types.payload_of(ck.out[0usize].types, tt))]
+        let tek = types.kind_of(ck.out[0usize].types, tsv.elem)
+        if ((tek != types.TK_U8) and (tek != types.TK_I8)) or ((tsv.lanes != 16u32) and (tsv.lanes != 32u32)) {
+            diag.error(inout diags, "E_SEMA_SIMD_INVALID", ast.span_of(pool, te), "'vec.shuffle' requires u8x16, i8x16, vec[u8, 32], or vec[i8, 32]")
+            return types.TY_ERROR
+        }
+        let want_idx = types.intern_simd_vec(inout ck.out[0usize].types, types.TY_U8, tsv.lanes)
+        sema_model.check_assignable(ck, want_idx, it, ast.span_of(pool, ie), "'vec.shuffle' indices", strings, inout diags)
+        sema_model.set_node(inout ck, expr, tt, sema_model.TGT_SIMD_OP, tt)
+        return tt
     }
     if (mname == "min") or (mname == "max") or (mname == "dot") {
         if arg_count != 2u32 {

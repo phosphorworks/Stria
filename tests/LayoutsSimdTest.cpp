@@ -13,6 +13,8 @@
 #include <gtest/gtest.h>
 
 #include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -719,6 +721,56 @@ fn main() {
 )");
         EXPECT_TRUE(rBitmaskFloat.hasCode("E_SEMA_SIMD_INVALID"))
             << rBitmaskFloat.diags.renderHuman(rBitmaskFloat.sources);
+
+        const auto rShiftFloat = checkLayoutsSimdSource(R"(
+module m
+fn main() {
+    let a = f32x4.splat(1.0)
+    let _ = vec.shl(a, 1u32)
+}
+)");
+        EXPECT_TRUE(rShiftFloat.hasCode("E_SEMA_SIMD_INVALID")) << rShiftFloat.diags.renderHuman(rShiftFloat.sources);
+
+        const auto rRotFloat = checkLayoutsSimdSource(R"(
+module m
+fn main() {
+    let a = f64x2.splat(1.0)
+    let _ = vec.rotl(a, 1u32)
+}
+)");
+        EXPECT_TRUE(rRotFloat.hasCode("E_SEMA_SIMD_INVALID")) << rRotFloat.diags.renderHuman(rRotFloat.sources);
+
+        const auto rShiftBadCnt = checkLayoutsSimdSource(R"(
+module m
+fn main() {
+    let a = u32x4.splat(1u32)
+    let _ = vec.shr(a, 1i32)
+}
+)");
+        EXPECT_TRUE(rShiftBadCnt.hasCode("E_SEMA_TYPE_MISMATCH"))
+            << rShiftBadCnt.diags.renderHuman(rShiftBadCnt.sources);
+
+        const auto rShuffleBadTbl = checkLayoutsSimdSource(R"(
+module m
+fn main() {
+    let a = u32x4.splat(1u32)
+    let idx = u8x16.splat(0u8)
+    let _ = vec.shuffle(a, idx)
+}
+)");
+        EXPECT_TRUE(rShuffleBadTbl.hasCode("E_SEMA_SIMD_INVALID"))
+            << rShuffleBadTbl.diags.renderHuman(rShuffleBadTbl.sources);
+
+        const auto rShuffleBadIdx = checkLayoutsSimdSource(R"(
+module m
+fn main() {
+    let a = u8x16.splat(1u8)
+    let idx = i8x16.splat(0i8)
+    let _ = vec.shuffle(a, idx)
+}
+)");
+        EXPECT_TRUE(rShuffleBadIdx.hasCode("E_SEMA_TYPE_MISMATCH"))
+            << rShuffleBadIdx.diags.renderHuman(rShuffleBadIdx.sources);
     }
 
     // 2. E_SEMA_SIMD_TRAPPING_OP on integer SIMD +, -, *, /, %, unary -.
@@ -1825,6 +1877,125 @@ if (got !== 26792) {
         ASSERT_EQ(natRun.exitCode, 0) << natRun.stderrText;
         EXPECT_TRUE(natRun.stderrText.empty()) << natRun.stderrText;
         EXPECT_EQ(natRun.stdoutText, expectedStdout);
+    }
+#endif
+}
+
+TEST(LayoutsSimdTest, Wasm32SimdShiftsRotatesAndShuffleParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_simd_shift_shuf_wasm");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto wasmSrcPath = guard.path() / "simd_shift_shuf_wasm.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(wasmSrcPath, R"(
+module simd_shift_shuf_wasm
+
+pub fn check_wasm_simd(rt0: u32) -> i32 {
+    let v8 = u8x16.new(0x01u8, 0x81u8, 0xA5u8, 0xF0u8, 0x12u8, 0x34u8, 0x56u8, 0x78u8,
+                       0x9Au8, 0xBCu8, 0xDEu8, 0xFFu8, 0x00u8, 0x0Fu8, 0x55u8, 0xAAu8)
+    if vec.shl(v8, 0u32 +% rt0)[1] != 0x81u8 { return 1 }
+    if (vec.shl(v8, 3u32 +% rt0)[0] != 0x08u8) or (vec.shl(v8, 3u32 +% rt0)[1] != 0x08u8) { return 2 }
+    if vec.shl(v8, 11u32 +% rt0)[0] != 0x08u8 { return 3 }
+    if vec.shr(v8, 4u32 +% rt0)[3] != 0x0Fu8 { return 4 }
+    if (vec.rotl(v8, 3u32 +% rt0)[1] != 0x0Cu8) or (vec.rotl(v8, 11u32 +% rt0)[1] != 0x0Cu8) { return 5 }
+    if (vec.rotr(v8, 3u32 +% rt0)[0] != 0x20u8) or (vec.rotr(v8, 0u32 +% rt0)[2] != 0xA5u8) { return 6 }
+
+    let si8 = i8x16.new(-64i8, 64i8, -128i8, -1i8, -2i8, 2i8, 0i8, 127i8,
+                        -32i8, 32i8, -16i8, 16i8, -8i8, 8i8, -4i8, 4i8)
+    if (vec.shr(si8, 2u32 +% rt0)[0] != -16i8) or (vec.shr(si8, 2u32 +% rt0)[1] != 16i8) { return 7 }
+    if (vec.shr(si8, 10u32 +% rt0)[0] != -16i8) or (vec.shr(si8, 7u32 +% rt0)[2] != -1i8) { return 8 }
+
+    let v16 = u16x8.new(0x8001u16, 0x1234u16, 0x0001u16, 0xABCDu16, 0u16, 0u16, 0u16, 0u16)
+    if (vec.rotl(v16, 4u32 +% rt0)[0] != 0x0018u16) or (vec.rotl(v16, 20u32 +% rt0)[1] != 0x2341u16) { return 9 }
+    if (vec.rotr(v16, 4u32 +% rt0)[2] != 0x1000u16) or (vec.rotr(v16, 4u32 +% rt0)[3] != 0xDABCu16) { return 10 }
+    let si16 = i16x8.splat(-256i16)
+    if vec.shr(si16, 3u32 +% rt0)[0] != -32i16 { return 11 }
+
+    let v32 = u32x4.new(0x8000_0001u32, 0x1234_5678u32, 0xDEAD_BEEFu32, 0x0000_0001u32)
+    if (vec.shl(v32, 36u32 +% rt0)[3] != 0x0000_0010u32) or (vec.rotl(v32, 4u32 +% rt0)[0] != 0x0000_0018u32) { return 12 }
+    if (vec.rotr(v32, 4u32 +% rt0)[1] != 0x8123_4567u32) or (vec.rotl(v32, 0u32 +% rt0)[2] != 0xDEAD_BEEFu32) { return 13 }
+    let si32 = i32x4.new(-1024i32, 1024i32, -1i32, -2147483647i32 - 1i32)
+    if (vec.shr(si32, 4u32 +% rt0)[0] != -64i32) or (vec.shr(si32, 31u32 +% rt0)[3] != -1i32) { return 14 }
+
+    let v64 = vec.[u64, 2].new(0x8000_0000_0000_0001u64, 0x0123_4567_89AB_CDEFu64)
+    if (vec.rotl(v64, 8u32 +% rt0)[0] != 0x0000_0000_0000_0180u64) or (vec.rotr(v64, 72u32 +% rt0)[1] != 0xEF01_2345_6789_ABCDu64) { return 15 }
+    let si64 = vec.[i64, 2].new(-1024i64, 1024i64)
+    if vec.shr(si64, 3u32 +% rt0)[0] != -128i64 { return 16 }
+
+    let tbl = u8x16.new(11u8, 22u8, 33u8, 44u8, 55u8, 66u8, 77u8, 88u8,
+                        99u8, 110u8, 121u8, 132u8, 143u8, 154u8, 165u8, 176u8)
+    let idx = u8x16.new(15u8, 0u8, 7u8, 16u8, 17u8, 31u8, 64u8, 127u8,
+                        128u8, 129u8, 200u8, 255u8, 1u8, 2u8, 14u8, 13u8)
+    let sh = vec.shuffle(tbl, idx)
+    if (sh[0] != 176u8) or (sh[1] != 11u8) or (sh[2] != 88u8) or (sh[12] != 22u8) or (sh[15] != 154u8) { return 17 }
+    if (sh[3] != 0u8) or (sh[4] != 0u8) or (sh[5] != 0u8) or (sh[6] != 0u8) or (sh[7] != 0u8) { return 18 }
+    if (sh[8] != 0u8) or (sh[9] != 0u8) or (sh[10] != 0u8) or (sh[11] != 0u8) { return 19 }
+
+    let stbl = i8x16.new(-10i8, -20i8, -30i8, -40i8, 1i8, 2i8, 3i8, 4i8,
+                         5i8, 6i8, 7i8, 8i8, 9i8, 10i8, 11i8, -128i8)
+    let ssh = vec.shuffle(stbl, idx)
+    if (ssh[0] != -128i8) or (ssh[1] != -10i8) or (ssh[3] != 0i8) or (ssh[7] != 0i8) or (ssh[8] != 0i8) or (ssh[11] != 0i8) { return 20 }
+    42
+}
+
+pub fn main() -> i32 {
+    check_wasm_simd(0u32)
+}
+)"));
+
+    const auto readBin = [](const std::filesystem::path& p) -> std::string {
+        std::ifstream in(p, std::ios::binary);
+        std::ostringstream ss;
+        ss << in.rdbuf();
+        return ss.str();
+    };
+
+    const auto bootWasmPath = guard.path() / "boot.wasm";
+    const ProcResult bootBuild =
+        runCommand({STRIA_BIN_PATH, "build", wasmSrcPath.string(), "--target=wasm32", "-o", bootWasmPath.string()});
+    ASSERT_EQ(bootBuild.exitCode, 0) << bootBuild.stderrText << bootBuild.stdoutText;
+    EXPECT_TRUE(bootBuild.stderrText.empty()) << bootBuild.stderrText;
+    const std::string bootBytes = readBin(bootWasmPath);
+    ASSERT_FALSE(bootBytes.empty());
+
+    const auto jsPath = guard.path() / "check_simd_wasm.mjs";
+    ASSERT_TRUE(StriaTest::writeTextFile(jsPath, R"(
+import fs from 'node:fs';
+const bytes = fs.readFileSync(process.argv[2]);
+if (!WebAssembly.validate(bytes)) { process.exit(2); }
+const { instance } = await WebAssembly.instantiate(bytes, {});
+const gotMain = instance.exports.main();
+const gotFn = instance.exports.check_wasm_simd(0);
+if (gotMain !== 42 || gotFn !== 42) {
+    console.error('gotMain=' + gotMain + ' gotFn=' + gotFn);
+    process.exit(3);
+}
+)"));
+
+    if (StriaTest::hasExecutableInPath("node")) {
+        const ProcResult nodeRes = runCommand({"node", jsPath.string(), bootWasmPath.string()});
+        ASSERT_EQ(nodeRes.exitCode, 0) << nodeRes.stderrText << nodeRes.stdoutText;
+    }
+
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
+    const auto selfHostNative = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHostNative.has_value()) << selfHostNative.error();
+    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHostNative->stdDir.string());
+
+    const auto gen2WasmPath = guard.path() / "gen2.wasm";
+    const ProcResult gen2Build = runCommand({selfHostNative->native.string(), "build-native", wasmSrcPath.string(),
+                                             "--target=wasm32", "-o", gen2WasmPath.string()});
+    ASSERT_EQ(gen2Build.exitCode, 0) << gen2Build.stderrText << gen2Build.stdoutText;
+    EXPECT_TRUE(gen2Build.stderrText.empty()) << gen2Build.stderrText;
+
+    const std::string gen2Bytes = readBin(gen2WasmPath);
+    EXPECT_EQ(gen2Bytes, bootBytes) << "bootstrap and self-hosted wasm32 outputs diverged";
+
+    if (StriaTest::hasExecutableInPath("node")) {
+        const ProcResult nodeRes = runCommand({"node", jsPath.string(), gen2WasmPath.string()});
+        ASSERT_EQ(nodeRes.exitCode, 0) << nodeRes.stderrText << nodeRes.stdoutText;
     }
 #endif
 }

@@ -3405,6 +3405,88 @@ fn cx_emit_simd_call(
         }
         return true
     }
+    if ((mname == "shl") or (mname == "shr") or (mname == "rotl") or (mname == "rotr")) and (cnt >= 2u32) and ((sv.lanes * esz) <= 16u32) {
+        let ve = pool.a[usize.from(pool.lists[usize.from(st)])]
+        let ce = pool.a[usize.from(pool.lists[usize.from(st + 1u32)])]
+        if !cx_emit_expr(inout cx, pool, sr, strings, ve, true, inout diags) { return false }
+        let tmp = cx_alloc_slot(inout cx, 16u32)
+        x86_64.movdqu_mx(inout cx.cb, x86_64.RBP, tmp, x86_64.XMM0)
+        if !cx_emit_expr(inout cx, pool, sr, strings, ce, true, inout diags) { return false }
+        let bits = esz * 8u32
+        let cnt_slot = cx_alloc_slot(inout cx, 8u32)
+        x86_64.and_ri32(inout cx.cb, x86_64.RAX, i32.trunc(bits - 1u32))
+        x86_64.mov_mr64(inout cx.cb, x86_64.RBP, cnt_slot, x86_64.RAX)
+        for li in 0u32..sv.lanes {
+            let loff = tmp + i32.trunc(li * esz)
+            if esz == 1u32 {
+                if sgn and (mname == "shr") { x86_64.movsx_r64_m8(inout cx.cb, x86_64.RAX, x86_64.RBP, loff) }
+                else { x86_64.movzx_r64_m8(inout cx.cb, x86_64.RAX, x86_64.RBP, loff) }
+            } else if esz == 2u32 {
+                if sgn and (mname == "shr") { x86_64.movsx_r64_m16(inout cx.cb, x86_64.RAX, x86_64.RBP, loff) }
+                else { x86_64.movzx_r64_m16(inout cx.cb, x86_64.RAX, x86_64.RBP, loff) }
+            } else if esz == 4u32 {
+                if sgn and (mname == "shr") { x86_64.movsx_r64_m32(inout cx.cb, x86_64.RAX, x86_64.RBP, loff) }
+                else { x86_64.mov_rm32(inout cx.cb, x86_64.RAX, x86_64.RBP, loff) }
+            } else {
+                x86_64.mov_rm64(inout cx.cb, x86_64.RAX, x86_64.RBP, loff)
+            }
+            x86_64.mov_rm64(inout cx.cb, x86_64.RCX, x86_64.RBP, cnt_slot)
+            if mname == "shl" {
+                x86_64.shl_cl64(inout cx.cb, x86_64.RAX)
+            } else if mname == "shr" {
+                if sgn { x86_64.sar_cl64(inout cx.cb, x86_64.RAX) } else { x86_64.shr_cl64(inout cx.cb, x86_64.RAX) }
+            } else {
+                let done_lbl = x86_64.new_label(inout cx.cb)
+                x86_64.test_rr64(inout cx.cb, x86_64.RCX, x86_64.RCX)
+                x86_64.jcc_label(inout cx.cb, x86_64.CC_E, done_lbl)
+                x86_64.mov_rr64(inout cx.cb, x86_64.R10, x86_64.RAX)
+                if mname == "rotl" {
+                    x86_64.shl_cl64(inout cx.cb, x86_64.RAX)
+                    x86_64.mov_ri32(inout cx.cb, x86_64.R11, bits)
+                    x86_64.sub_rr32(inout cx.cb, x86_64.R11, x86_64.RCX)
+                    x86_64.mov_rr32(inout cx.cb, x86_64.RCX, x86_64.R11)
+                    x86_64.shr_cl64(inout cx.cb, x86_64.R10)
+                } else {
+                    x86_64.shr_cl64(inout cx.cb, x86_64.RAX)
+                    x86_64.mov_ri32(inout cx.cb, x86_64.R11, bits)
+                    x86_64.sub_rr32(inout cx.cb, x86_64.R11, x86_64.RCX)
+                    x86_64.mov_rr32(inout cx.cb, x86_64.RCX, x86_64.R11)
+                    x86_64.shl_cl64(inout cx.cb, x86_64.R10)
+                }
+                x86_64.or_rr64(inout cx.cb, x86_64.RAX, x86_64.R10)
+                x86_64.bind_label(inout cx.cb, done_lbl)
+            }
+            if esz == 1u32 { x86_64.mov_mr8(inout cx.cb, x86_64.RBP, loff, x86_64.RAX) }
+            else if esz == 2u32 { x86_64.mov_mr16(inout cx.cb, x86_64.RBP, loff, x86_64.RAX) }
+            else if esz == 4u32 { x86_64.mov_mr32(inout cx.cb, x86_64.RBP, loff, x86_64.RAX) }
+            else { x86_64.mov_mr64(inout cx.cb, x86_64.RBP, loff, x86_64.RAX) }
+        }
+        x86_64.movdqu_xm(inout cx.cb, x86_64.XMM0, x86_64.RBP, tmp)
+        return true
+    }
+    if (mname == "shuffle") and (cnt >= 2u32) and (sv.lanes == 16u32) {
+        let te = pool.a[usize.from(pool.lists[usize.from(st)])]
+        let ie = pool.a[usize.from(pool.lists[usize.from(st + 1u32)])]
+        if !cx_emit_expr(inout cx, pool, sr, strings, te, true, inout diags) { return false }
+        let tbl_slot = cx_alloc_slot(inout cx, 16u32)
+        x86_64.movdqu_mx(inout cx.cb, x86_64.RBP, tbl_slot, x86_64.XMM0)
+        if !cx_emit_expr(inout cx, pool, sr, strings, ie, true, inout diags) { return false }
+        let idx_slot = cx_alloc_slot(inout cx, 16u32)
+        let out_slot = cx_alloc_slot(inout cx, 16u32)
+        x86_64.movdqu_mx(inout cx.cb, x86_64.RBP, idx_slot, x86_64.XMM0)
+        for li in 0u32..16u32 {
+            x86_64.movzx_r64_m8(inout cx.cb, x86_64.R10, x86_64.RBP, idx_slot + i32.trunc(li))
+            x86_64.xor_rr32(inout cx.cb, x86_64.RAX, x86_64.RAX)
+            x86_64.cmp_ri32(inout cx.cb, x86_64.R10, 16)
+            let skip_lbl = x86_64.new_label(inout cx.cb)
+            x86_64.jcc_label(inout cx.cb, x86_64.CC_AE, skip_lbl)
+            x86_64.movzx_r64_m8_sib(inout cx.cb, x86_64.RAX, x86_64.RBP, x86_64.R10, 1u8, tbl_slot)
+            x86_64.bind_label(inout cx.cb, skip_lbl)
+            x86_64.mov_mr8(inout cx.cb, x86_64.RBP, out_slot + i32.trunc(li), x86_64.RAX)
+        }
+        x86_64.movdqu_xm(inout cx.cb, x86_64.XMM0, x86_64.RBP, out_slot)
+        return true
+    }
     cx.failed = true
     diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, id), "unsupported SSE SIMD intrinsic")
     false

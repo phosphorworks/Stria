@@ -4331,4 +4331,82 @@ TEST(NativeAarch64LirTest, TinyAarch64ElfSizeHasZeroVeneerOverhead)
     ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyDisasmClean(binPath, "aarch64-linux-elf", binDis));
 }
 
+TEST(NativeAarch64LirTest, LirAarch64NeonShiftsRotatesAndShuffleDecodeAudit)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_a64_simd_shift_shuf");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto srcPath = guard.path() / "a64_shift_shuf.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, R"stria(module a64_shift_shuf
+
+pub fn neon_shifts_const(a: u32x4, b: i16x8, c: u8x16) -> u32 {
+    let s1 = vec.shl(a, 7u32)
+    let s2 = vec.shr(b, 3u32)
+    let s3 = vec.rotl(s1, 12u32)
+    let s4 = vec.rotr(c, 5u32)
+    s3[0] +% u32.trunc(s2[0]) +% u32.from(s4[0])
+}
+
+pub fn neon_shifts_runtime(a: u32x4, b: i32x4, n: u32) -> u32 {
+    let s1 = vec.shl(a, n)
+    let s2 = vec.shr(b, n)
+    let s3 = vec.rotl(s1, n)
+    let s4 = vec.rotr(s3, n)
+    s4[0] +% u32.trunc(s2[0])
+}
+
+pub fn neon_shuffle_16_32(t16: u8x16, i16: u8x16, t32: vec[u8, 32], i32v: vec[u8, 32], w: vec[u32, 8], n: u32) -> u32 {
+    let r16 = vec.shuffle(t16, i16)
+    let r32 = vec.shuffle(t32, i32v)
+    let rw = vec.rotl(vec.shl(w, 5u32), n)
+    u32.from(r16[0]) +% u32.from(r32[31]) +% rw[7]
+}
+
+pub fn neon_sub128_rotates(s8: vec[u8, 4], s16: vec[u16, 4], n: u32) -> u32 {
+    let r8c = vec.rotl(s8, 3u32)
+    let r8r = vec.rotr(r8c, n)
+    let r16c = vec.rotl(s16, 4u32)
+    let r16r = vec.rotr(r16c, n)
+    u32.from(r8r[1]) +% u32.from(r16r[0])
+}
+
+pub fn main() -> i32 {
+    let a = u32x4.splat(0x1234_5678u32)
+    let b = i16x8.splat(-100i16)
+    let c = u8x16.splat(0xA5u8)
+    let d = i32x4.splat(-1024i32)
+    let t32 = vec.[u8, 32].splat(7u8)
+    let i32v = vec.[u8, 32].splat(19u8)
+    let w = vec.[u32, 8].splat(9u32)
+    let s8 = vec.[u8, 4].new(0x01u8, 0x81u8, 0xA5u8, 0xF0u8)
+    let s16 = vec.[u16, 4].new(0x8001u16, 0x1234u16, 0x0001u16, 0xABCDu16)
+    let r = neon_shifts_const(a, b, c) +% neon_shifts_runtime(a, d, 11u32) +% neon_shuffle_16_32(c, c, t32, i32v, w, 7u32) +% neon_sub128_rotates(s8, s16, 3u32)
+    i32.trunc(r)
+}
+)stria"));
+
+    const auto binPath = guard.path() / "a64_shift_shuf";
+    ASSERT_NO_FATAL_FAILURE(
+        NativeAarch64LirDetail::compileAarch64(selfHost->native, srcPath, "aarch64-linux-elf", binPath, false));
+    std::string binBytes;
+    ASSERT_NO_FATAL_FAILURE(
+        NativeAarch64LirDetail::verifyAarch64Container(binPath, "aarch64-linux-elf", false, binBytes));
+    std::string binDis;
+    ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyDisasmClean(binPath, "aarch64-linux-elf", binDis));
+    if (!binDis.empty()) {
+        EXPECT_NE(binDis.find("\tshl\t"), std::string::npos);
+        EXPECT_NE(binDis.find("\tushr\t"), std::string::npos);
+        EXPECT_NE(binDis.find("\tsshr\t"), std::string::npos);
+        EXPECT_NE(binDis.find("\tsli\t"), std::string::npos);
+        EXPECT_NE(binDis.find("\tushl\t"), std::string::npos);
+        EXPECT_NE(binDis.find("\tsshl\t"), std::string::npos);
+        EXPECT_NE(binDis.find("\ttbl\t"), std::string::npos);
+    }
+}
+
 #endif // defined(__linux__) && defined(__x86_64__)

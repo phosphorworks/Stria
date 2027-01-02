@@ -5225,7 +5225,9 @@ private:
         if (tk == TargetKind::SimdNew || tk == TargetKind::SimdSplat || tk == TargetKind::SimdLoad
             || tk == TargetKind::SimdStore || tk == TargetKind::SimdMin || tk == TargetKind::SimdMax
             || tk == TargetKind::SimdAbs || tk == TargetKind::SimdDot || tk == TargetKind::SimdFma
-            || tk == TargetKind::SimdSum || tk == TargetKind::SimdBitmask || tk == TargetKind::SimdSelect) {
+            || tk == TargetKind::SimdSum || tk == TargetKind::SimdBitmask || tk == TargetKind::SimdSelect
+            || tk == TargetKind::SimdShl || tk == TargetKind::SimdShr || tk == TargetKind::SimdRotl
+            || tk == TargetKind::SimdRotr || tk == TargetKind::SimdShuffle) {
             return emitSimdCall(id, ty);
         }
 
@@ -8206,6 +8208,71 @@ private:
             }
             localGet(mLoc);
             opSimd(0x52U); // v128.bitselect(a, b, mask)
+            return true;
+        }
+
+        if ((tk == TargetKind::SimdShl || tk == TargetKind::SimdShr || tk == TargetKind::SimdRotl
+             || tk == TargetKind::SimdRotr)
+            && argCount == 2U) {
+            const bool isSigned = m_sema.types.isSignedInt(sv.elem);
+            const uint32_t shlOp = (sv.lanes == 16U) ? 0x6BU
+                : (sv.lanes == 8U)                   ? 0x8BU
+                : (sv.lanes == 4U)                   ? 0xABU
+                                                     : 0xCBU;
+            const uint32_t shrUOp = (sv.lanes == 16U) ? 0x6DU
+                : (sv.lanes == 8U)                    ? 0x8DU
+                : (sv.lanes == 4U)                    ? 0xADU
+                                                      : 0xCDU;
+            const uint32_t shrSOp = (sv.lanes == 16U) ? 0x6CU
+                : (sv.lanes == 8U)                    ? 0x8CU
+                : (sv.lanes == 4U)                    ? 0xACU
+                                                      : 0xCCU;
+            const uint32_t bits = 128U / sv.lanes;
+            if (!emitExpr(m_ast.a[m_ast.listPool[argStart]], true)
+                || !emitExpr(m_ast.a[m_ast.listPool[argStart + 1U]], true)) {
+                return false;
+            }
+            if (tk == TargetKind::SimdShl) {
+                opSimd(shlOp);
+                return true;
+            }
+            if (tk == TargetKind::SimdShr) {
+                opSimd(isSigned ? shrSOp : shrUOp);
+                return true;
+            }
+            const uint32_t cLoc = allocLocal(kValI32);
+            const uint32_t vLoc = allocLocal(kValV128);
+            localSet(cLoc);
+            localSet(vLoc);
+            const bool isRotr = (tk == TargetKind::SimdRotr);
+            localGet(vLoc);
+            if (isRotr) {
+                localGet(cLoc);
+                opSimd(shrUOp);
+                localGet(vLoc);
+                i32Const(static_cast<int32_t>(bits));
+                localGet(cLoc);
+                op(0x6BU); // i32.sub
+                opSimd(shlOp);
+            } else {
+                localGet(cLoc);
+                opSimd(shlOp);
+                localGet(vLoc);
+                i32Const(static_cast<int32_t>(bits));
+                localGet(cLoc);
+                op(0x6BU); // i32.sub
+                opSimd(shrUOp);
+            }
+            opSimd(0x50U); // v128.or
+            return true;
+        }
+
+        if (tk == TargetKind::SimdShuffle && argCount == 2U && sv.lanes == 16U) {
+            if (!emitExpr(m_ast.a[m_ast.listPool[argStart]], true)
+                || !emitExpr(m_ast.a[m_ast.listPool[argStart + 1U]], true)) {
+                return false;
+            }
+            opSimd(0x0EU); // i8x16.swizzle
             return true;
         }
 

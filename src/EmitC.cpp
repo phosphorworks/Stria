@@ -1327,6 +1327,8 @@ private:
         if (!m_sema.types.allSimdVecTypes().empty() || !m_sema.kernels.empty()) {
             m_out << "#if defined(__FMA__) || defined(__AVX2__) || defined(__AVX__)\n"
                   << "#include <immintrin.h>\n"
+                  << "#elif defined(__SSSE3__)\n"
+                  << "#include <tmmintrin.h>\n"
                   << "#elif defined(__SSE2__)\n"
                   << "#include <emmintrin.h>\n"
                   << "#elif defined(__ARM_NEON)\n"
@@ -4283,6 +4285,338 @@ private:
                       << " r; for (size_t i = 0; i < " << n << "u; ++i) { if (a.v[i] == " << signedMinMacroForKind(ek)
                       << ") { r.v[i] = " << signedMaxMacroForKind(ek) << "; } else if (a.v[i] < 0) { r.v[i] = (" << et
                       << ")(-a.v[i]); } else { r.v[i] = a.v[i]; } } return r; }\n";
+            }
+            // Emit hardware-accelerated integer vector shifts, rotates, and byte-table shuffle.
+            const uint32_t shiftMask = bits - 1U;
+            const char* neonUTy = (bits == 8U) ? "uint8x16_t"
+                : (bits == 16U)                ? "uint16x8_t"
+                : (bits == 32U)                ? "uint32x4_t"
+                                               : "uint64x2_t";
+            const char* neonSTy = (bits == 8U) ? "int8x16_t"
+                : (bits == 16U)                ? "int16x8_t"
+                : (bits == 32U)                ? "int32x4_t"
+                                               : "int64x2_t";
+            const char* neonDupS = (bits == 8U) ? "vdupq_n_s8"
+                : (bits == 16U)                 ? "vdupq_n_s16"
+                : (bits == 32U)                 ? "vdupq_n_s32"
+                                                : "vdupq_n_s64";
+            const char* neonSCast = (bits == 8U) ? "int8_t"
+                : (bits == 16U)                  ? "int16_t"
+                : (bits == 32U)                  ? "int32_t"
+                                                 : "int64_t";
+            const char* neonShlU = (bits == 8U) ? "vshlq_u8"
+                : (bits == 16U)                 ? "vshlq_u16"
+                : (bits == 32U)                 ? "vshlq_u32"
+                                                : "vshlq_u64";
+            const char* neonShlS = (bits == 8U) ? "vshlq_s8"
+                : (bits == 16U)                 ? "vshlq_s16"
+                : (bits == 32U)                 ? "vshlq_s32"
+                                                : "vshlq_s64";
+            const char* neonOrrU = (bits == 8U) ? "vorrq_u8"
+                : (bits == 16U)                 ? "vorrq_u16"
+                : (bits == 32U)                 ? "vorrq_u32"
+                                                : "vorrq_u64";
+            const char* sseSll = (bits == 16U) ? "_mm_sll_epi16" : ((bits == 32U) ? "_mm_sll_epi32" : "_mm_sll_epi64");
+            const char* sseSrl = (bits == 16U) ? "_mm_srl_epi16" : ((bits == 32U) ? "_mm_srl_epi32" : "_mm_srl_epi64");
+            const char* sseSra = (bits == 16U) ? "_mm_sra_epi16" : "_mm_sra_epi32";
+            const char* avxSll =
+                (bits == 16U) ? "_mm256_sll_epi16" : ((bits == 32U) ? "_mm256_sll_epi32" : "_mm256_sll_epi64");
+            const char* avxSrl =
+                (bits == 16U) ? "_mm256_srl_epi16" : ((bits == 32U) ? "_mm256_srl_epi32" : "_mm256_srl_epi64");
+            const char* avxSra = (bits == 16U) ? "_mm256_sra_epi16" : "_mm256_sra_epi32";
+            const uint32_t chunks = totalBytes / 16U;
+            const uint32_t elemsPerChunk = 16U / (bits / 8U);
+
+            // _shl
+            m_out << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_shl(" << vt
+                  << " a, uint32_t count) {\n"
+                  << "    " << vt << " r;\n"
+                  << "    uint32_t s = count & " << shiftMask << "u;\n";
+            if (totalBytes == 16U || totalBytes == 32U) {
+                if (totalBytes == 32U) {
+                    m_out << "#if defined(__AVX2__)\n"
+                          << "    __m256i va, vr;\n"
+                          << "    memcpy(&va, a.v, 32u);\n";
+                    if (bits == 8U) {
+                        m_out << "    __m256i m = _mm256_set1_epi8((char)(uint8_t)(0xFFu << s));\n"
+                              << "    vr = _mm256_and_si256(_mm256_sll_epi16(va, _mm_cvtsi32_si128((int)s)), m);\n";
+                    } else {
+                        m_out << "    vr = " << avxSll << "(va, _mm_cvtsi32_si128((int)s));\n";
+                    }
+                    m_out << "    memcpy(r.v, &vr, 32u);\n"
+                          << "#elif defined(__SSE2__)\n";
+                } else {
+                    m_out << "#if defined(__SSE2__)\n";
+                }
+                m_out << "    __m128i sc = _mm_cvtsi32_si128((int)s);\n";
+                if (bits == 8U) {
+                    m_out << "    __m128i m = _mm_set1_epi8((char)(uint8_t)(0xFFu << s));\n";
+                }
+                for (uint32_t ci = 0; ci < chunks; ++ci) {
+                    const uint32_t off = ci * elemsPerChunk;
+                    m_out << "    {\n"
+                          << "        __m128i va, vr;\n"
+                          << "        memcpy(&va, a.v + " << off << "u, 16u);\n";
+                    if (bits == 8U) {
+                        m_out << "        vr = _mm_and_si128(_mm_sll_epi16(va, sc), m);\n";
+                    } else {
+                        m_out << "        vr = " << sseSll << "(va, sc);\n";
+                    }
+                    m_out << "        memcpy(r.v + " << off << "u, &vr, 16u);\n"
+                          << "    }\n";
+                }
+                m_out << "#elif defined(__ARM_NEON)\n"
+                      << "    " << neonSTy << " sc = " << neonDupS << "((" << neonSCast << ")s);\n";
+                for (uint32_t ci = 0; ci < chunks; ++ci) {
+                    const uint32_t off = ci * elemsPerChunk;
+                    m_out << "    {\n"
+                          << "        " << neonUTy << " va, vr;\n"
+                          << "        memcpy(&va, a.v + " << off << "u, 16u);\n"
+                          << "        vr = " << neonShlU << "(va, sc);\n"
+                          << "        memcpy(r.v + " << off << "u, &vr, 16u);\n"
+                          << "    }\n";
+                }
+                m_out << "#else\n"
+                      << "    for (size_t i = 0u; i < " << n << "u; ++i) { r.v[i] = stria_shl_" << tag
+                      << "(a.v[i], (uint64_t)s); }\n"
+                      << "#endif\n";
+            } else {
+                m_out << "    for (size_t i = 0u; i < " << n << "u; ++i) { r.v[i] = stria_shl_" << tag
+                      << "(a.v[i], (uint64_t)s); }\n";
+            }
+            m_out << "    return r;\n}\n";
+
+            // _shr
+            m_out << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_shr(" << vt
+                  << " a, uint32_t count) {\n"
+                  << "    " << vt << " r;\n"
+                  << "    uint32_t s = count & " << shiftMask << "u;\n";
+            if ((totalBytes == 16U || totalBytes == 32U) && (!isSigned || bits != 64U)) {
+                if (totalBytes == 32U) {
+                    m_out << "#if defined(__AVX2__)\n"
+                          << "    __m256i va, vr;\n"
+                          << "    memcpy(&va, a.v, 32u);\n";
+                    if (bits == 8U && !isSigned) {
+                        m_out << "    __m256i m = _mm256_set1_epi8((char)(uint8_t)(0xFFu >> s));\n"
+                              << "    vr = _mm256_and_si256(_mm256_srl_epi16(va, _mm_cvtsi32_si128((int)s)), m);\n";
+                    } else if (bits == 8U && isSigned) {
+                        m_out << "    __m128i sc = _mm_cvtsi32_si128((int)(s + 8u));\n"
+                              << "    __m256i lo = _mm256_sra_epi16(_mm256_unpacklo_epi8(va, va), sc);\n"
+                              << "    __m256i hi = _mm256_sra_epi16(_mm256_unpackhi_epi8(va, va), sc);\n"
+                              << "    vr = _mm256_packs_epi16(lo, hi);\n";
+                    } else {
+                        m_out << "    vr = " << (isSigned ? avxSra : avxSrl) << "(va, _mm_cvtsi32_si128((int)s));\n";
+                    }
+                    m_out << "    memcpy(r.v, &vr, 32u);\n"
+                          << "#elif defined(__SSE2__)\n";
+                } else {
+                    m_out << "#if defined(__SSE2__)\n";
+                }
+                if (bits == 8U && isSigned) {
+                    m_out << "    __m128i sc = _mm_cvtsi32_si128((int)(s + 8u));\n";
+                } else {
+                    m_out << "    __m128i sc = _mm_cvtsi32_si128((int)s);\n";
+                }
+                if (bits == 8U && !isSigned) {
+                    m_out << "    __m128i m = _mm_set1_epi8((char)(uint8_t)(0xFFu >> s));\n";
+                }
+                for (uint32_t ci = 0; ci < chunks; ++ci) {
+                    const uint32_t off = ci * elemsPerChunk;
+                    m_out << "    {\n"
+                          << "        __m128i va, vr;\n"
+                          << "        memcpy(&va, a.v + " << off << "u, 16u);\n";
+                    if (bits == 8U && !isSigned) {
+                        m_out << "        vr = _mm_and_si128(_mm_srl_epi16(va, sc), m);\n";
+                    } else if (bits == 8U && isSigned) {
+                        m_out << "        __m128i lo = _mm_sra_epi16(_mm_unpacklo_epi8(va, va), sc);\n"
+                              << "        __m128i hi = _mm_sra_epi16(_mm_unpackhi_epi8(va, va), sc);\n"
+                              << "        vr = _mm_packs_epi16(lo, hi);\n";
+                    } else {
+                        m_out << "        vr = " << (isSigned ? sseSra : sseSrl) << "(va, sc);\n";
+                    }
+                    m_out << "        memcpy(r.v + " << off << "u, &vr, 16u);\n"
+                          << "    }\n";
+                }
+                m_out << "#elif defined(__ARM_NEON)\n"
+                      << "    " << neonSTy << " sc = " << neonDupS << "(((" << neonSCast << ")(-(int)s)));\n";
+                for (uint32_t ci = 0; ci < chunks; ++ci) {
+                    const uint32_t off = ci * elemsPerChunk;
+                    m_out << "    {\n"
+                          << "        " << (isSigned ? neonSTy : neonUTy) << " va, vr;\n"
+                          << "        memcpy(&va, a.v + " << off << "u, 16u);\n"
+                          << "        vr = " << (isSigned ? neonShlS : neonShlU) << "(va, sc);\n"
+                          << "        memcpy(r.v + " << off << "u, &vr, 16u);\n"
+                          << "    }\n";
+                }
+                m_out << "#else\n"
+                      << "    for (size_t i = 0u; i < " << n << "u; ++i) { r.v[i] = stria_shr_" << tag
+                      << "(a.v[i], (uint64_t)s); }\n"
+                      << "#endif\n";
+            } else if ((totalBytes == 16U || totalBytes == 32U) && isSigned && bits == 64U) {
+                m_out << "#if defined(__ARM_NEON)\n"
+                      << "    int64x2_t sc = vdupq_n_s64(-(int64_t)s);\n";
+                for (uint32_t ci = 0; ci < chunks; ++ci) {
+                    const uint32_t off = ci * elemsPerChunk;
+                    m_out << "    {\n"
+                          << "        int64x2_t va, vr;\n"
+                          << "        memcpy(&va, a.v + " << off << "u, 16u);\n"
+                          << "        vr = vshlq_s64(va, sc);\n"
+                          << "        memcpy(r.v + " << off << "u, &vr, 16u);\n"
+                          << "    }\n";
+                }
+                m_out << "#else\n"
+                      << "    for (size_t i = 0u; i < " << n << "u; ++i) { r.v[i] = stria_shr_" << tag
+                      << "(a.v[i], (uint64_t)s); }\n"
+                      << "#endif\n";
+            } else {
+                m_out << "    for (size_t i = 0u; i < " << n << "u; ++i) { r.v[i] = stria_shr_" << tag
+                      << "(a.v[i], (uint64_t)s); }\n";
+            }
+            m_out << "    return r;\n}\n";
+
+            // _rotl and _rotr
+            for (int rdir = 0; rdir < 2; ++rdir) {
+                const bool isRotr = (rdir == 1);
+                const char* rname = isRotr ? "_rotr" : "_rotl";
+                const char* scalarFn = isRotr ? "stria_rotr_" : "stria_rotl_";
+                m_out << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << rname << "(" << vt
+                      << " a, uint32_t count) {\n"
+                      << "    " << vt << " r;\n"
+                      << "    uint32_t s = count & " << shiftMask << "u;\n";
+                if (totalBytes == 16U || totalBytes == 32U) {
+                    m_out << "    uint32_t inv = " << bits << "u - s;\n";
+                    const char* shL = isRotr ? "inv" : "s";
+                    const char* shR = isRotr ? "s" : "inv";
+                    if (totalBytes == 32U) {
+                        m_out << "#if defined(__AVX2__)\n"
+                              << "    __m256i va, vr;\n"
+                              << "    memcpy(&va, a.v, 32u);\n";
+                        if (bits == 8U) {
+                            m_out << "    __m256i ml = _mm256_set1_epi8((char)(uint8_t)(0xFFu << " << shL << "));\n"
+                                  << "    __m256i mr = _mm256_set1_epi8((char)(uint8_t)(0xFFu >> " << shR << "));\n"
+                                  << "    __m256i vl = _mm256_and_si256(_mm256_sll_epi16(va, _mm_cvtsi32_si128((int)"
+                                  << shL << ")), ml);\n"
+                                  << "    __m256i vh = _mm256_and_si256(_mm256_srl_epi16(va, _mm_cvtsi32_si128((int)"
+                                  << shR << ")), mr);\n"
+                                  << "    vr = _mm256_or_si256(vl, vh);\n";
+                        } else {
+                            m_out << "    vr = _mm256_or_si256(" << avxSll << "(va, _mm_cvtsi32_si128((int)" << shL
+                                  << ")), " << avxSrl << "(va, _mm_cvtsi32_si128((int)" << shR << ")));\n";
+                        }
+                        m_out << "    memcpy(r.v, &vr, 32u);\n"
+                              << "#elif defined(__SSE2__)\n";
+                    } else {
+                        m_out << "#if defined(__SSE2__)\n";
+                    }
+                    m_out << "    __m128i sl = _mm_cvtsi32_si128((int)" << shL << ");\n"
+                          << "    __m128i sr = _mm_cvtsi32_si128((int)" << shR << ");\n";
+                    if (bits == 8U) {
+                        m_out << "    __m128i ml = _mm_set1_epi8((char)(uint8_t)(0xFFu << " << shL << "));\n"
+                              << "    __m128i mr = _mm_set1_epi8((char)(uint8_t)(0xFFu >> " << shR << "));\n";
+                    }
+                    for (uint32_t ci = 0; ci < chunks; ++ci) {
+                        const uint32_t off = ci * elemsPerChunk;
+                        m_out << "    {\n"
+                              << "        __m128i va, vr;\n"
+                              << "        memcpy(&va, a.v + " << off << "u, 16u);\n";
+                        if (bits == 8U) {
+                            m_out << "        vr = _mm_or_si128(_mm_and_si128(_mm_sll_epi16(va, sl), ml), "
+                                     "_mm_and_si128(_mm_srl_epi16(va, sr), mr));\n";
+                        } else {
+                            m_out << "        vr = _mm_or_si128(" << sseSll << "(va, sl), " << sseSrl << "(va, sr));\n";
+                        }
+                        m_out << "        memcpy(r.v + " << off << "u, &vr, 16u);\n"
+                              << "    }\n";
+                    }
+                    m_out << "#elif defined(__ARM_NEON)\n"
+                          << "    " << neonSTy << " sl = " << neonDupS << "((" << neonSCast << ")" << shL << ");\n"
+                          << "    " << neonSTy << " sr = " << neonDupS << "((" << neonSCast << ")(-(int)" << shR
+                          << "));\n";
+                    for (uint32_t ci = 0; ci < chunks; ++ci) {
+                        const uint32_t off = ci * elemsPerChunk;
+                        m_out << "    {\n"
+                              << "        " << neonUTy << " va, vr;\n"
+                              << "        memcpy(&va, a.v + " << off << "u, 16u);\n"
+                              << "        vr = " << neonOrrU << "(" << neonShlU << "(va, sl), " << neonShlU
+                              << "(va, sr));\n"
+                              << "        memcpy(r.v + " << off << "u, &vr, 16u);\n"
+                              << "    }\n";
+                    }
+                    m_out << "#else\n"
+                          << "    (void)inv;\n"
+                          << "    for (size_t i = 0u; i < " << n << "u; ++i) { r.v[i] = " << scalarFn << tag
+                          << "(a.v[i], s); }\n"
+                          << "#endif\n";
+                } else {
+                    m_out << "    for (size_t i = 0u; i < " << n << "u; ++i) { r.v[i] = " << scalarFn << tag
+                          << "(a.v[i], s); }\n";
+                }
+                m_out << "    return r;\n}\n";
+            }
+
+            // _shuffle for 16-byte and 32-byte 8-bit integer vectors.
+            if (bits == 8U && (n == 16U || n == 32U)) {
+                m_out << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_shuffle(" << vt
+                      << " tbl, const uint8_t* idx) {\n"
+                      << "    " << vt << " r;\n";
+                if (n == 16U) {
+                    m_out << "#if defined(__AVX__) || defined(__SSSE3__)\n"
+                          << "    __m128i vt, vi, vr;\n"
+                          << "    memcpy(&vt, tbl.v, 16u);\n"
+                          << "    memcpy(&vi, idx, 16u);\n"
+                          << "    vr = _mm_shuffle_epi8(vt, _mm_adds_epu8(vi, _mm_set1_epi8(0x70)));\n"
+                          << "    memcpy(r.v, &vr, 16u);\n"
+                          << "#elif defined(__aarch64__) && defined(__ARM_NEON)\n"
+                          << "    uint8x16_t vt, vi, vr;\n"
+                          << "    memcpy(&vt, tbl.v, 16u);\n"
+                          << "    memcpy(&vi, idx, 16u);\n"
+                          << "    vr = vqtbl1q_u8(vt, vi);\n"
+                          << "    memcpy(r.v, &vr, 16u);\n"
+                          << "#else\n"
+                          << "    for (size_t i = 0u; i < 16u; ++i) { uint8_t k = idx[i]; r.v[i] = (k < 16u) ? "
+                             "tbl.v[k] : 0; }\n"
+                          << "#endif\n";
+                } else {
+                    m_out << "#if defined(__AVX2__)\n"
+                          << "    __m256i vt, vi, tlo, thi, ilo, ihi, vr;\n"
+                          << "    memcpy(&vt, tbl.v, 32u);\n"
+                          << "    memcpy(&vi, idx, 32u);\n"
+                          << "    tlo = _mm256_permute2x128_si256(vt, vt, 0x00);\n"
+                          << "    thi = _mm256_permute2x128_si256(vt, vt, 0x11);\n"
+                          << "    ilo = _mm256_adds_epu8(vi, _mm256_set1_epi8(0x70));\n"
+                          << "    ihi = _mm256_adds_epu8(_mm256_sub_epi8(vi, _mm256_set1_epi8(16)), "
+                             "_mm256_set1_epi8(0x70));\n"
+                          << "    vr = _mm256_or_si256(_mm256_shuffle_epi8(tlo, ilo), _mm256_shuffle_epi8(thi, ihi));\n"
+                          << "    memcpy(r.v, &vr, 32u);\n"
+                          << "#elif defined(__AVX__) || defined(__SSSE3__)\n"
+                          << "    __m128i t0, t1, i0, i1, c70 = _mm_set1_epi8(0x70), c16 = _mm_set1_epi8(16), r0, r1;\n"
+                          << "    memcpy(&t0, tbl.v, 16u);\n"
+                          << "    memcpy(&t1, (const uint8_t*)tbl.v + 16u, 16u);\n"
+                          << "    memcpy(&i0, idx, 16u);\n"
+                          << "    memcpy(&i1, idx + 16u, 16u);\n"
+                          << "    r0 = _mm_or_si128(_mm_shuffle_epi8(t0, _mm_adds_epu8(i0, c70)), "
+                             "_mm_shuffle_epi8(t1, _mm_adds_epu8(_mm_sub_epi8(i0, c16), c70)));\n"
+                          << "    r1 = _mm_or_si128(_mm_shuffle_epi8(t0, _mm_adds_epu8(i1, c70)), "
+                             "_mm_shuffle_epi8(t1, _mm_adds_epu8(_mm_sub_epi8(i1, c16), c70)));\n"
+                          << "    memcpy(r.v, &r0, 16u);\n"
+                          << "    memcpy((uint8_t*)r.v + 16u, &r1, 16u);\n"
+                          << "#elif defined(__aarch64__) && defined(__ARM_NEON)\n"
+                          << "    uint8x16x2_t vt;\n"
+                          << "    uint8x16_t i0, i1, r0, r1;\n"
+                          << "    memcpy(&vt.val[0], tbl.v, 16u);\n"
+                          << "    memcpy(&vt.val[1], (const uint8_t*)tbl.v + 16u, 16u);\n"
+                          << "    memcpy(&i0, idx, 16u);\n"
+                          << "    memcpy(&i1, idx + 16u, 16u);\n"
+                          << "    r0 = vqtbl2q_u8(vt, i0);\n"
+                          << "    r1 = vqtbl2q_u8(vt, i1);\n"
+                          << "    memcpy(r.v, &r0, 16u);\n"
+                          << "    memcpy((uint8_t*)r.v + 16u, &r1, 16u);\n"
+                          << "#else\n"
+                          << "    for (size_t i = 0u; i < 32u; ++i) { uint8_t k = idx[i]; r.v[i] = (k < 32u) ? "
+                             "tbl.v[k] : 0; }\n"
+                          << "#endif\n";
+                }
+                m_out << "    return r;\n}\n";
             }
             m_out << "\n";
         }
@@ -17221,6 +17555,45 @@ private:
                 return {};
             }
             return cType(static_cast<TypeId>(target)) + "_extract(" + vv + ", " + lv + ")";
+        }
+        if (tk == TargetKind::SimdShl || tk == TargetKind::SimdShr || tk == TargetKind::SimdRotl
+            || tk == TargetKind::SimdRotr) {
+            const NodeId vExpr = m_ast.a[listItem(s, 0)];
+            const NodeId cExpr = m_ast.a[listItem(s, 1)];
+            const std::string vv = emitExpr(vExpr, out, ind);
+            if (m_sema.nodeTypes[vExpr] == kNeverType || vv.empty()) {
+                return {};
+            }
+            const std::string cv = emitExpr(cExpr, out, ind);
+            if (m_sema.nodeTypes[cExpr] == kNeverType || cv.empty()) {
+                return {};
+            }
+            const char* fn = (tk == TargetKind::SimdShl) ? "_shl("
+                : (tk == TargetKind::SimdShr)            ? "_shr("
+                : (tk == TargetKind::SimdRotl)           ? "_rotl("
+                                                         : "_rotr(";
+            return cType(static_cast<TypeId>(target)) + fn + vv + ", " + cv + ")";
+        }
+        if (tk == TargetKind::SimdShuffle) {
+            const NodeId tExpr = m_ast.a[listItem(s, 0)];
+            const NodeId iExpr = m_ast.a[listItem(s, 1)];
+            const std::string tv = emitExpr(tExpr, out, ind);
+            if (m_sema.nodeTypes[tExpr] == kNeverType || tv.empty()) {
+                return {};
+            }
+            const std::string vt = cType(static_cast<TypeId>(target));
+            const std::string tTmp = freshTmp();
+            indent(out, ind);
+            out << vt << " " << tTmp << " = " << tv << ";\n";
+            const std::string iv = emitExpr(iExpr, out, ind);
+            if (m_sema.nodeTypes[iExpr] == kNeverType || iv.empty()) {
+                return {};
+            }
+            const std::string it = cType(m_sema.nodeTypes[iExpr]);
+            const std::string iTmp = freshTmp();
+            indent(out, ind);
+            out << it << " " << iTmp << " = " << iv << ";\n";
+            return vt + "_shuffle(" + tTmp + ", " + iTmp + ".v)";
         }
         if (tk == TargetKind::SimdInsert) {
             const NodeId vExpr = m_ast.a[listItem(s, 0)];
