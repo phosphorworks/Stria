@@ -10623,7 +10623,7 @@ fn emit_lir_inst(
         return
     }
 
-    // Direct call with full Stria internal SysV ABI marshaling.
+    // Direct call with full Stria internal SysV or Win64 ABI marshaling.
     if op == lir.LI_CALL_DIRECT {
         let cdi = usize.from(aux)
         let callee_fi = usize.from(f.call_callee_fi[cdi])
@@ -10638,6 +10638,7 @@ fn emit_lir_inst(
         var stk_slice_slots = Vec.[i32].new()
         var gp_idx: usize = 0usize
         var xmm_idx: usize = 0usize
+        var win_slot: usize = 0usize
         var slice_cur_slot = call_slice_base_slot
 
         var ai: usize = 0usize
@@ -10651,11 +10652,21 @@ fn emit_lir_inst(
                 x86_64.mov_mr64(inout em.cb, x86_64.RBP, slice_cur_slot, pr)
                 let lr = load_gp_operand(inout em, f, len_v, x86_64.R10, saved_bytes)
                 x86_64.mov_mr64(inout em.cb, x86_64.RBP, slice_cur_slot + 8, lr)
-                if gp_idx < 6usize {
-                    // Store pointer to slice descriptor into a temp stack slot or load after moves.
+                if em.is_win64 {
+                    if win_slot < 4usize {
+                        let dst_reg = emit_native_model.win64_gp_arg_reg(win_slot)
+                        Vec.push(inout stk_vregs, u32.from(dst_reg))
+                        Vec.push(inout stk_kinds, 99u8)
+                        Vec.push(inout stk_slice_slots, slice_cur_slot)
+                    } else {
+                        Vec.push(inout stk_vregs, lir.INVALID_VREG)
+                        Vec.push(inout stk_kinds, lir.CARG_SLICE_PTR)
+                        Vec.push(inout stk_slice_slots, slice_cur_slot)
+                    }
+                    win_slot = win_slot + 1usize
+                } else if gp_idx < 6usize {
                     let dst_reg = emit_native_model.gp_arg_reg(gp_idx)
                     gp_idx = gp_idx + 1usize
-                    // Record deferred LEA via a negative-free marker using stk_slice_slots (handled after pmove).
                     Vec.push(inout stk_vregs, u32.from(dst_reg))
                     Vec.push(inout stk_kinds, 99u8)
                     Vec.push(inout stk_slice_slots, slice_cur_slot)
@@ -10670,7 +10681,30 @@ fn emit_lir_inst(
             }
             if (kind == lir.CARG_F32) or (kind == lir.CARG_F64) or (kind == lir.CARG_SIMD128) {
                 let xw: u8 = if kind == lir.CARG_SIMD128 { 128u8 } else if kind == lir.CARG_F32 { 32u8 } else { 64u8 }
-                if xmm_idx < 8usize {
+                if em.is_win64 {
+                    if win_slot < 4usize {
+                        let (sk, sr_r, ss, simm) = vreg_to_src_loc(f, av, saved_bytes)
+                        Vec.push(
+                            inout reg_moves,
+                            GenMove.{
+                                is_xmm: true,
+                                xmm_width: xw,
+                                dst_kind: LOC_REG,
+                                dst_reg: u8.trunc(win_slot),
+                                dst_slot: 0,
+                                src_kind: sk,
+                                src_reg: sr_r,
+                                src_slot: ss,
+                                src_imm: simm,
+                            },
+                        )
+                    } else {
+                        Vec.push(inout stk_vregs, av)
+                        Vec.push(inout stk_kinds, kind)
+                        Vec.push(inout stk_slice_slots, 0)
+                    }
+                    win_slot = win_slot + 1usize
+                } else if xmm_idx < 8usize {
                     let (sk, sr_r, ss, simm) = vreg_to_src_loc(f, av, saved_bytes)
                     Vec.push(
                         inout reg_moves,
@@ -10693,7 +10727,30 @@ fn emit_lir_inst(
                     Vec.push(inout stk_slice_slots, 0)
                 }
             } else {
-                if gp_idx < 6usize {
+                if em.is_win64 {
+                    if win_slot < 4usize {
+                        let (sk, sr_r, ss, simm) = vreg_to_src_loc(f, av, saved_bytes)
+                        Vec.push(
+                            inout reg_moves,
+                            GenMove.{
+                                is_xmm: false,
+                                xmm_width: 0u8,
+                                dst_kind: LOC_REG,
+                                dst_reg: emit_native_model.win64_gp_arg_reg(win_slot),
+                                dst_slot: 0,
+                                src_kind: sk,
+                                src_reg: sr_r,
+                                src_slot: ss,
+                                src_imm: simm,
+                            },
+                        )
+                    } else {
+                        Vec.push(inout stk_vregs, av)
+                        Vec.push(inout stk_kinds, kind)
+                        Vec.push(inout stk_slice_slots, 0)
+                    }
+                    win_slot = win_slot + 1usize
+                } else if gp_idx < 6usize {
                     let (sk, sr_r, ss, simm) = vreg_to_src_loc(f, av, saved_bytes)
                     Vec.push(
                         inout reg_moves,
@@ -10719,7 +10776,7 @@ fn emit_lir_inst(
             ai = ai + 1usize
         }
 
-        // Compute stack argument frame size with 16-byte alignment for overflow 128-bit SIMD args.
+        // Compute stack argument frame size with 16-byte alignment and Win64 32-byte shadow space.
         var stk_bytes: u32 = 0u32
         for si in 0usize..Vec.len(stk_kinds) {
             let sk = stk_kinds[si]
@@ -10730,10 +10787,11 @@ fn emit_lir_inst(
                 stk_bytes = stk_bytes + 8u32
             }
         }
-        let aligned_stk = emit_native_model.align_up_u32(stk_bytes, 16u32)
+        let shadow_bytes: u32 = if em.is_win64 { 32u32 } else { 0u32 }
+        let aligned_stk = emit_native_model.align_up_u32(shadow_bytes + stk_bytes, 16u32)
         if aligned_stk > 0u32 {
             x86_64.sub_ri64(inout em.cb, x86_64.RSP, i32.trunc(aligned_stk))
-            var cur_off_u: u32 = 0u32
+            var cur_off_u: u32 = shadow_bytes
             for si in 0usize..Vec.len(stk_kinds) {
                 let sk = stk_kinds[si]
                 if sk == 99u8 { continue }
@@ -10772,9 +10830,8 @@ fn emit_lir_inst(
             }
         }
 
-        let target_lbl = em.fn_labels[callee_fi]
         if has_simd256 { x86_64.vzeroupper(inout em.cb) }
-        x86_64.call_label(inout em.cb, target_lbl)
+        emit_x64_direct_call_target(inout em, sr, callee_fi)
         if aligned_stk > 0u32 {
             x86_64.add_ri64(inout em.cb, x86_64.RSP, i32.trunc(aligned_stk))
         }
@@ -11218,19 +11275,21 @@ fn emit_lir_inst(
         var reg_moves = Vec.[GenMove].with_capacity(ac)
         var gp_idx: usize = 0usize
         var xmm_idx: usize = 0usize
+        var win_slot: usize = 0usize
         for ai in 0usize..ac {
             let kind = f.call_arg_kind_pool[as_ + ai]
             let av = f.call_arg_vreg_pool[as_ + ai]
             let (sk, sr_r, ss, simm) = vreg_to_src_loc(f, av, saved_bytes)
             if (kind == lir.CARG_F32) or (kind == lir.CARG_F64) or (kind == lir.CARG_SIMD128) {
                 let xw: u8 = if kind == lir.CARG_SIMD128 { 128u8 } else if kind == lir.CARG_F32 { 32u8 } else { 64u8 }
+                let dreg = if em.is_win64 { u8.trunc(win_slot) } else { u8.trunc(xmm_idx) }
                 Vec.push(
                     inout reg_moves,
                     GenMove.{
                         is_xmm: true,
                         xmm_width: xw,
                         dst_kind: LOC_REG,
-                        dst_reg: u8.trunc(xmm_idx),
+                        dst_reg: dreg,
                         dst_slot: 0,
                         src_kind: sk,
                         src_reg: sr_r,
@@ -11239,14 +11298,20 @@ fn emit_lir_inst(
                     },
                 )
                 xmm_idx = xmm_idx + 1usize
+                win_slot = win_slot + 1usize
             } else {
+                let dreg = if em.is_win64 {
+                    emit_native_model.win64_gp_arg_reg(win_slot)
+                } else {
+                    emit_native_model.gp_arg_reg(gp_idx)
+                }
                 Vec.push(
                     inout reg_moves,
                     GenMove.{
                         is_xmm: false,
                         xmm_width: 0u8,
                         dst_kind: LOC_REG,
-                        dst_reg: emit_native_model.gp_arg_reg(gp_idx),
+                        dst_reg: dreg,
                         dst_slot: 0,
                         src_kind: sk,
                         src_reg: sr_r,
@@ -11255,9 +11320,15 @@ fn emit_lir_inst(
                     },
                 )
                 gp_idx = gp_idx + 1usize
+                win_slot = win_slot + 1usize
             }
         }
         emit_gen_parallel_moves(inout em, reg_moves)
+        for xi in 0usize..Vec.len(em.cur_call_saved_xmm_regs) {
+            let xr = em.cur_call_saved_xmm_regs[xi]
+            let xs = em.cur_call_saved_xmm_slots[xi]
+            x86_64.movdqu_xm(inout em.cb, xr, x86_64.RBP, xs)
+        }
         let saved_n = Vec.len(saved_regs)
         if saved_n > 0usize {
             x86_64.lea_rm64(inout em.cb, x86_64.RSP, x86_64.RBP, 0 - saved_bytes)
@@ -11271,9 +11342,26 @@ fn emit_lir_inst(
             x86_64.mov_rr64(inout em.cb, x86_64.RSP, x86_64.RBP)
         }
         x86_64.pop_r(inout em.cb, x86_64.RBP)
-        let callee_lbl = em.fn_labels[callee_fi]
         if has_simd256 { x86_64.vzeroupper(inout em.cb) }
-        x86_64.jmp_label(inout em.cb, callee_lbl)
+        if em.filter_module and (sr.fns[callee_fi].module_id != em.target_module_id) {
+            x86_64.emit_u8(inout em.cb, 0xE9u8)
+            let patch_off = x86_64.pos(em.cb)
+            x86_64.emit_u32(inout em.cb, 0u32)
+            let next_ip = x86_64.pos(em.cb)
+            Vec.push(
+                inout em.extern_relocs,
+                emit_native_model.ExternReloc.{
+                    patch_offset: patch_off,
+                    next_ip_offset: next_ip,
+                    fn_idx: u32.trunc(callee_fi),
+                    is_indirect: false,
+                    is_pc32: false,
+                },
+            )
+        } else {
+            let callee_lbl = em.fn_labels[callee_fi]
+            x86_64.jmp_label(inout em.cb, callee_lbl)
+        }
         return
     }
     if (op >= lir.LI_CLOSURE_MAKE) and (op <= lir.LI_INT128_OP) {
@@ -11291,6 +11379,63 @@ fn emit_lir_inst(
             x86_64.jmp_label(inout em.cb, rt.trap_overflow)
         }
         return
+    }
+}
+
+fn emit_x64_extern_call(inout em: emit_native_model.NativeEmitter, fn_idx: u32) needs Alloc {
+    if em.is_pe_exec {
+        x86_64.emit_u8(inout em.cb, 0xFFu8)
+        x86_64.emit_u8(inout em.cb, 0x15u8)
+        let patch_off = x86_64.pos(em.cb)
+        x86_64.emit_u32(inout em.cb, 0u32)
+        let next_ip = x86_64.pos(em.cb)
+        Vec.push(
+            inout em.extern_relocs,
+            emit_native_model.ExternReloc.{
+                patch_offset: patch_off,
+                next_ip_offset: next_ip,
+                fn_idx: fn_idx,
+                is_indirect: true,
+                is_pc32: false,
+            },
+        )
+    } else {
+        x86_64.emit_u8(inout em.cb, 0xE8u8)
+        let patch_off = x86_64.pos(em.cb)
+        x86_64.emit_u32(inout em.cb, 0u32)
+        let next_ip = x86_64.pos(em.cb)
+        Vec.push(
+            inout em.extern_relocs,
+            emit_native_model.ExternReloc.{
+                patch_offset: patch_off,
+                next_ip_offset: next_ip,
+                fn_idx: fn_idx,
+                is_indirect: false,
+                is_pc32: false,
+            },
+        )
+    }
+}
+
+fn emit_x64_direct_call_target(inout em: emit_native_model.NativeEmitter, in sr: sema.SemaResult, callee_fi: usize) needs Alloc {
+    if em.filter_module and (sr.fns[callee_fi].module_id != em.target_module_id) {
+        x86_64.emit_u8(inout em.cb, 0xE8u8)
+        let patch_off = x86_64.pos(em.cb)
+        x86_64.emit_u32(inout em.cb, 0u32)
+        let next_ip = x86_64.pos(em.cb)
+        Vec.push(
+            inout em.extern_relocs,
+            emit_native_model.ExternReloc.{
+                patch_offset: patch_off,
+                next_ip_offset: next_ip,
+                fn_idx: u32.trunc(callee_fi),
+                is_indirect: false,
+                is_pc32: false,
+            },
+        )
+    } else {
+        let target_lbl = em.fn_labels[callee_fi]
+        x86_64.call_label(inout em.cb, target_lbl)
     }
 }
 
@@ -11318,9 +11463,29 @@ fn emit_lir_closure_cap_ffi_inst(
     if op == lir.LI_CLOSURE_MAKE {
         let cdi = usize.from(aux)
         let target_id = usize.from(f.call_callee_fi[cdi])
-        let lbl = if flags == 0u8 { em.fn_labels[target_id] } else { em.lam_labels[target_id] }
         let cp_r = load_gp_operand(inout em, f, s0, x86_64.R10, saved_bytes)
-        x86_64.lea_rip_label(inout em.cb, x86_64.R11, lbl)
+        if (flags == 0u8) and em.filter_module and (sr.fns[target_id].module_id != em.target_module_id) {
+            // lea r11, [rip + disp32] with PC32 relocation to cross-module function symbol.
+            x86_64.emit_u8(inout em.cb, 0x4Cu8)
+            x86_64.emit_u8(inout em.cb, 0x8Du8)
+            x86_64.emit_u8(inout em.cb, 0x1Du8)
+            let patch_off = x86_64.pos(em.cb)
+            x86_64.emit_u32(inout em.cb, 0u32)
+            let next_ip = x86_64.pos(em.cb)
+            Vec.push(
+                inout em.extern_relocs,
+                emit_native_model.ExternReloc.{
+                    patch_offset: patch_off,
+                    next_ip_offset: next_ip,
+                    fn_idx: u32.trunc(target_id),
+                    is_indirect: false,
+                    is_pc32: true,
+                },
+            )
+        } else {
+            let lbl = if flags == 0u8 { em.fn_labels[target_id] } else { em.lam_labels[target_id] }
+            x86_64.lea_rip_label(inout em.cb, x86_64.R11, lbl)
+        }
         x86_64.mov_mr64(inout em.cb, cp_r, 0, x86_64.R11)
         if s1 != lir.INVALID_VREG {
             let ep_r = load_gp_operand(inout em, f, s1, x86_64.R11, saved_bytes)
@@ -11366,6 +11531,7 @@ fn emit_lir_closure_cap_ffi_inst(
         var stk_slice_slots = Vec.[i32].new()
         var gp_idx: usize = 0usize
         var xmm_idx: usize = 0usize
+        var win_slot: usize = 0usize
         var slice_cur_slot = call_slice_base_slot
 
         var ai: usize = 0usize
@@ -11379,7 +11545,19 @@ fn emit_lir_closure_cap_ffi_inst(
                 x86_64.mov_mr64(inout em.cb, x86_64.RBP, slice_cur_slot, pr)
                 let lr = load_gp_operand(inout em, f, len_v, x86_64.R10, saved_bytes)
                 x86_64.mov_mr64(inout em.cb, x86_64.RBP, slice_cur_slot + 8, lr)
-                if gp_idx < 6usize {
+                if em.is_win64 {
+                    if win_slot < 4usize {
+                        let dst_reg = emit_native_model.win64_gp_arg_reg(win_slot)
+                        Vec.push(inout stk_vregs, u32.from(dst_reg))
+                        Vec.push(inout stk_kinds, 99u8)
+                        Vec.push(inout stk_slice_slots, slice_cur_slot)
+                    } else {
+                        Vec.push(inout stk_vregs, lir.INVALID_VREG)
+                        Vec.push(inout stk_kinds, lir.CARG_SLICE_PTR)
+                        Vec.push(inout stk_slice_slots, slice_cur_slot)
+                    }
+                    win_slot = win_slot + 1usize
+                } else if gp_idx < 6usize {
                     let dst_reg = emit_native_model.gp_arg_reg(gp_idx)
                     gp_idx = gp_idx + 1usize
                     Vec.push(inout stk_vregs, u32.from(dst_reg))
@@ -11396,7 +11574,30 @@ fn emit_lir_closure_cap_ffi_inst(
             }
             if (kind == lir.CARG_F32) or (kind == lir.CARG_F64) or (kind == lir.CARG_SIMD128) {
                 let xw: u8 = if kind == lir.CARG_SIMD128 { 128u8 } else if kind == lir.CARG_F32 { 32u8 } else { 64u8 }
-                if xmm_idx < 8usize {
+                if em.is_win64 {
+                    if win_slot < 4usize {
+                        let (sk, sr_r, ss, simm) = vreg_to_src_loc(f, av, saved_bytes)
+                        Vec.push(
+                            inout reg_moves,
+                            GenMove.{
+                                is_xmm: true,
+                                xmm_width: xw,
+                                dst_kind: LOC_REG,
+                                dst_reg: u8.trunc(win_slot),
+                                dst_slot: 0,
+                                src_kind: sk,
+                                src_reg: sr_r,
+                                src_slot: ss,
+                                src_imm: simm,
+                            },
+                        )
+                    } else {
+                        Vec.push(inout stk_vregs, av)
+                        Vec.push(inout stk_kinds, kind)
+                        Vec.push(inout stk_slice_slots, 0)
+                    }
+                    win_slot = win_slot + 1usize
+                } else if xmm_idx < 8usize {
                     let (sk, sr_r, ss, simm) = vreg_to_src_loc(f, av, saved_bytes)
                     Vec.push(
                         inout reg_moves,
@@ -11419,7 +11620,30 @@ fn emit_lir_closure_cap_ffi_inst(
                     Vec.push(inout stk_slice_slots, 0)
                 }
             } else {
-                if gp_idx < 6usize {
+                if em.is_win64 {
+                    if win_slot < 4usize {
+                        let (sk, sr_r, ss, simm) = vreg_to_src_loc(f, av, saved_bytes)
+                        Vec.push(
+                            inout reg_moves,
+                            GenMove.{
+                                is_xmm: false,
+                                xmm_width: 0u8,
+                                dst_kind: LOC_REG,
+                                dst_reg: emit_native_model.win64_gp_arg_reg(win_slot),
+                                dst_slot: 0,
+                                src_kind: sk,
+                                src_reg: sr_r,
+                                src_slot: ss,
+                                src_imm: simm,
+                            },
+                        )
+                    } else {
+                        Vec.push(inout stk_vregs, av)
+                        Vec.push(inout stk_kinds, kind)
+                        Vec.push(inout stk_slice_slots, 0)
+                    }
+                    win_slot = win_slot + 1usize
+                } else if gp_idx < 6usize {
                     let (sk, sr_r, ss, simm) = vreg_to_src_loc(f, av, saved_bytes)
                     Vec.push(
                         inout reg_moves,
@@ -11455,10 +11679,11 @@ fn emit_lir_closure_cap_ffi_inst(
                 stk_bytes = stk_bytes + 8u32
             }
         }
-        let aligned_stk = emit_native_model.align_up_u32(stk_bytes, 16u32)
+        let shadow_bytes: u32 = if em.is_win64 { 32u32 } else { 0u32 }
+        let aligned_stk = emit_native_model.align_up_u32(shadow_bytes + stk_bytes, 16u32)
         if aligned_stk > 0u32 {
             x86_64.sub_ri64(inout em.cb, x86_64.RSP, i32.trunc(aligned_stk))
-            var cur_off_u: u32 = 0u32
+            var cur_off_u: u32 = shadow_bytes
             for si in 0usize..Vec.len(stk_kinds) {
                 let sk = stk_kinds[si]
                 if sk == 99u8 { continue }
@@ -11777,7 +12002,7 @@ fn emit_lir_closure_cap_ffi_inst(
             }
         }
 
-        // Classify return type per SysV AMD64 ABI.
+        // Classify return type per SysV AMD64 or Win64 ABI.
         var ret_kind: u8 = 0u8
         var ret_agg_cls = emit_native_model.CAbiAggClass.{
             is_mem: false,
@@ -11788,13 +12013,25 @@ fn emit_lir_closure_cap_ffi_inst(
             align: 1u64,
         }
         if s1 != lir.INVALID_VREG {
-            ret_agg_cls = emit_native_model.classify_cabi_agg(sr.types, ret_ty)
-            if ret_agg_cls.size == 0u64 {
-                ret_kind = 0u8
-            } else if ret_agg_cls.is_mem {
-                ret_kind = 4u8
+            if em.is_win64 {
+                let rsz = emit_native_model.type_size(sr.types, ret_ty)
+                ret_agg_cls.size = rsz
+                if rsz == 0u64 {
+                    ret_kind = 0u8
+                } else if (rsz == 1u64) or (rsz == 2u64) or (rsz == 4u64) or (rsz == 8u64) {
+                    ret_kind = 7u8
+                } else {
+                    ret_kind = 4u8
+                }
             } else {
-                ret_kind = 5u8
+                ret_agg_cls = emit_native_model.classify_cabi_agg(sr.types, ret_ty)
+                if ret_agg_cls.size == 0u64 {
+                    ret_kind = 0u8
+                } else if ret_agg_cls.is_mem {
+                    ret_kind = 4u8
+                } else {
+                    ret_kind = 5u8
+                }
             }
         } else if dst != lir.INVALID_VREG {
             if emit_native_model.is_scalar_gp(sr.types, ret_ty) {
@@ -11804,6 +12041,208 @@ fn emit_lir_closure_cap_ffi_inst(
             } else if emit_native_model.is_simd_128(sr.types, ret_ty) {
                 ret_kind = 6u8
             }
+        }
+
+        if em.is_win64 {
+            // Marshal Win64 C-ABI calls in positional RCX/XMM0..R9/XMM3 slots with 32-byte shadow space.
+            var win_reg_slots = Vec.[i32].new()
+            var win_reg_kinds = Vec.[u8].new()
+            var win_reg_idxs = Vec.[usize].new()
+            var win_reg_var = Vec.[u8].new()
+            var stk_slots = Vec.[i32].new()
+            var stk_kinds = Vec.[u8].new()
+            var stk_offs = Vec.[i32].new()
+            var cur_stk_off: u32 = 0u32
+            var win_slot: usize = 0usize
+
+            if ret_kind == 4u8 {
+                Vec.push(inout win_reg_slots, out_ptr_slot)
+                Vec.push(inout win_reg_kinds, 0u8)
+                Vec.push(inout win_reg_idxs, 0usize)
+                Vec.push(inout win_reg_var, 0u8)
+                win_slot = 1usize
+            }
+
+            let va = if is_ind { 0u32 } else { sr.fns[usize.from(target_id)].extern_variadic_after }
+            var pi: usize = 0usize
+            for ai in 0usize..ac {
+                loop {
+                    if pi >= fixed_cnt { break }
+                    let fp_ty = if is_ind {
+                        emit_native_model.unwrap_distinct(sr.types, sr.types.fn_types[ind_fp].param_types[pi])
+                    } else {
+                        emit_native_model.unwrap_distinct(sr.types, sr.fns[usize.from(target_id)].params[pi].ty)
+                    }
+                    let fp_mode: u8 = if is_ind { types.PARAM_IN } else { sr.fns[usize.from(target_id)].params[pi].mode }
+                    if (!types.is_param_passed_by_ptr(sr.types, fp_ty, fp_mode)) and emit_native_model.is_unit_or_never(sr.types, fp_ty) {
+                        pi = pi + 1usize
+                        continue
+                    }
+                    break
+                }
+                let kind = f.call_arg_kind_pool[as_ + ai]
+                let rslot = raw_slots[ai]
+                let is_var = (va > 0u32) and (pi >= usize.from(va))
+                if kind == lir.CARG_GP {
+                    if win_slot < 4usize {
+                        Vec.push(inout win_reg_slots, rslot)
+                        Vec.push(inout win_reg_kinds, 0u8)
+                        Vec.push(inout win_reg_idxs, win_slot)
+                        Vec.push(inout win_reg_var, 0u8)
+                    } else {
+                        Vec.push(inout stk_slots, rslot)
+                        Vec.push(inout stk_kinds, 0u8)
+                        Vec.push(inout stk_offs, i32.trunc(32u32 + cur_stk_off))
+                        cur_stk_off = cur_stk_off + 8u32
+                    }
+                    win_slot = win_slot + 1usize
+                } else if (kind == lir.CARG_F32) or (kind == lir.CARG_F64) {
+                    let fk: u8 = if kind == lir.CARG_F32 { 1u8 } else { 2u8 }
+                    if win_slot < 4usize {
+                        Vec.push(inout win_reg_slots, rslot)
+                        Vec.push(inout win_reg_kinds, fk)
+                        Vec.push(inout win_reg_idxs, win_slot)
+                        Vec.push(inout win_reg_var, if is_var { 1u8 } else { 0u8 })
+                    } else {
+                        Vec.push(inout stk_slots, rslot)
+                        Vec.push(inout stk_kinds, fk)
+                        Vec.push(inout stk_offs, i32.trunc(32u32 + cur_stk_off))
+                        cur_stk_off = cur_stk_off + 8u32
+                    }
+                    win_slot = win_slot + 1usize
+                } else if kind == lir.CARG_SIMD128 {
+                    // Win64 C ABI passes 16-byte __m128 arguments by pointer to a 16-byte aligned copy.
+                    let ptr_sl = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+                    x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, rslot)
+                    x86_64.mov_mr64(inout em.cb, x86_64.RBP, ptr_sl, x86_64.RAX)
+                    if win_slot < 4usize {
+                        Vec.push(inout win_reg_slots, ptr_sl)
+                        Vec.push(inout win_reg_kinds, 0u8)
+                        Vec.push(inout win_reg_idxs, win_slot)
+                        Vec.push(inout win_reg_var, 0u8)
+                    } else {
+                        Vec.push(inout stk_slots, ptr_sl)
+                        Vec.push(inout stk_kinds, 0u8)
+                        Vec.push(inout stk_offs, i32.trunc(32u32 + cur_stk_off))
+                        cur_stk_off = cur_stk_off + 8u32
+                    }
+                    win_slot = win_slot + 1usize
+                } else {
+                    let pty = if is_ind {
+                        emit_native_model.unwrap_distinct(sr.types, sr.types.fn_types[ind_fp].param_types[pi])
+                    } else {
+                        emit_native_model.unwrap_distinct(sr.types, sr.fns[usize.from(target_id)].params[pi].ty)
+                    }
+                    let asz = emit_native_model.type_size(sr.types, pty)
+                    let aal = emit_native_model.type_align(sr.types, pty)
+                    let alloc_sz_raw = emit_native_model.align_up_u64(asz, 8u64)
+                    let alloc_sz = if alloc_sz_raw < 8u64 { 8u64 } else { alloc_sz_raw }
+                    let alloc_al = if aal > 8u64 { aal } else { 8u64 }
+                    let arg_slot = emit_native_model.alloc_slot(inout em, alloc_sz, alloc_al)
+                    if alloc_sz > asz {
+                        x86_64.xor_rr32(inout em.cb, x86_64.RCX, x86_64.RCX)
+                        x86_64.mov_mr64(inout em.cb, x86_64.RBP, arg_slot + i32.trunc(alloc_sz - 8u64), x86_64.RCX)
+                    }
+                    if asz > 0u64 {
+                        x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, rslot)
+                        x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, arg_slot)
+                        emit_native_model.emit_copy_bytes(inout em, x86_64.RDI, x86_64.RAX, asz)
+                    }
+                    let pass_val = (asz == 1u64) or (asz == 2u64) or (asz == 4u64) or (asz == 8u64)
+                    let use_slot = if pass_val {
+                        arg_slot
+                    } else {
+                        let ptr_sl = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+                        x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, arg_slot)
+                        x86_64.mov_mr64(inout em.cb, x86_64.RBP, ptr_sl, x86_64.RAX)
+                        ptr_sl
+                    }
+                    if win_slot < 4usize {
+                        Vec.push(inout win_reg_slots, use_slot)
+                        Vec.push(inout win_reg_kinds, 0u8)
+                        Vec.push(inout win_reg_idxs, win_slot)
+                        Vec.push(inout win_reg_var, 0u8)
+                    } else {
+                        Vec.push(inout stk_slots, use_slot)
+                        Vec.push(inout stk_kinds, 0u8)
+                        Vec.push(inout stk_offs, i32.trunc(32u32 + cur_stk_off))
+                        cur_stk_off = cur_stk_off + 8u32
+                    }
+                    win_slot = win_slot + 1usize
+                }
+                if pi < fixed_cnt { pi = pi + 1usize }
+            }
+
+            let aligned_stk = emit_native_model.align_up_u32(32u32 + cur_stk_off, 16u32)
+            x86_64.sub_ri64(inout em.cb, x86_64.RSP, i32.trunc(aligned_stk))
+            for si in 0usize..Vec.len(stk_slots) {
+                let sk = stk_kinds[si]
+                let sl = stk_slots[si]
+                let soff = stk_offs[si]
+                if sk == 0u8 {
+                    x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, sl)
+                    x86_64.mov_mr64(inout em.cb, x86_64.RSP, soff, x86_64.RAX)
+                } else if sk == 1u8 {
+                    x86_64.movss_xm(inout em.cb, x86_64.XMM14, x86_64.RBP, sl)
+                    x86_64.movss_mx(inout em.cb, x86_64.RSP, soff, x86_64.XMM14)
+                } else if sk == 2u8 {
+                    x86_64.movsd_xm(inout em.cb, x86_64.XMM14, x86_64.RBP, sl)
+                    x86_64.movsd_mx(inout em.cb, x86_64.RSP, soff, x86_64.XMM14)
+                } else {
+                    x86_64.movdqu_xm(inout em.cb, x86_64.XMM14, x86_64.RBP, sl)
+                    x86_64.movdqu_mx(inout em.cb, x86_64.RSP, soff, x86_64.XMM14)
+                }
+            }
+            for ri in 0usize..Vec.len(win_reg_slots) {
+                let rk = win_reg_kinds[ri]
+                let rsl = win_reg_slots[ri]
+                let widx = win_reg_idxs[ri]
+                if rk == 0u8 {
+                    x86_64.mov_rm64(inout em.cb, emit_native_model.win64_gp_arg_reg(widx), x86_64.RBP, rsl)
+                } else if rk == 1u8 {
+                    x86_64.movss_xm(inout em.cb, u8.trunc(widx), x86_64.RBP, rsl)
+                    if win_reg_var[ri] != 0u8 {
+                        x86_64.mov_rm64(inout em.cb, emit_native_model.win64_gp_arg_reg(widx), x86_64.RBP, rsl)
+                    }
+                } else if rk == 2u8 {
+                    x86_64.movsd_xm(inout em.cb, u8.trunc(widx), x86_64.RBP, rsl)
+                    if win_reg_var[ri] != 0u8 {
+                        x86_64.mov_rm64(inout em.cb, emit_native_model.win64_gp_arg_reg(widx), x86_64.RBP, rsl)
+                    }
+                } else {
+                    x86_64.movdqu_xm(inout em.cb, u8.trunc(widx), x86_64.RBP, rsl)
+                }
+            }
+            if has_simd256 { x86_64.vzeroupper(inout em.cb) }
+            if is_ind {
+                x86_64.mov_rm64(inout em.cb, x86_64.R11, x86_64.RBP, fn_ptr_slot)
+                x86_64.test_rr64(inout em.cb, x86_64.R11, x86_64.R11)
+                let null_lbl = emit_native_model.cold_trap_null_cfn(inout em)
+                x86_64.jcc_label(inout em.cb, x86_64.CC_E, null_lbl)
+                x86_64.call_r(inout em.cb, x86_64.R11)
+            } else {
+                emit_x64_extern_call(inout em, target_id)
+            }
+            x86_64.add_ri64(inout em.cb, x86_64.RSP, i32.trunc(aligned_stk))
+
+            if ret_kind == 1u8 {
+                emit_native_model.emit_cabi_extend_gp_rax(inout em, sr.types, ret_ty, true)
+                store_gp_dst(inout em, f, dst, x86_64.RAX, saved_bytes)
+            } else if (ret_kind == 2u8) or (ret_kind == 3u8) or (ret_kind == 6u8) {
+                store_xmm_dst(inout em, f, dst, ret_kind == 2u8, x86_64.XMM0, saved_bytes)
+            } else if ret_kind == 7u8 {
+                x86_64.mov_rm64(inout em.cb, x86_64.R10, x86_64.RBP, out_ptr_slot)
+                if ret_agg_cls.size == 1u64 {
+                    x86_64.mov_mr8(inout em.cb, x86_64.R10, 0, x86_64.RAX)
+                } else if ret_agg_cls.size == 2u64 {
+                    x86_64.mov_mr16(inout em.cb, x86_64.R10, 0, x86_64.RAX)
+                } else if ret_agg_cls.size == 4u64 {
+                    x86_64.mov_mr32(inout em.cb, x86_64.R10, 0, x86_64.RAX)
+                } else {
+                    x86_64.mov_mr64(inout em.cb, x86_64.R10, 0, x86_64.RAX)
+                }
+            }
+            return
         }
 
         var gp_slots = Vec.[i32].new()
@@ -11963,8 +12402,12 @@ fn emit_lir_closure_cap_ffi_inst(
             } else {
                 x86_64.mov_ri32(inout em.cb, x86_64.RAX, xmm_n)
             }
-            let got_index = em.extern_got_index[usize.from(target_id)]
-            x86_64.call_rip_got(inout em.cb, got_index)
+            if em.use_extern_relocs {
+                emit_x64_extern_call(inout em, target_id)
+            } else {
+                let got_index = em.extern_got_index[usize.from(target_id)]
+                x86_64.call_rip_got(inout em.cb, got_index)
+            }
         }
         if aligned_stk > 0u32 {
             x86_64.add_ri64(inout em.cb, x86_64.RSP, i32.trunc(aligned_stk))
@@ -12118,14 +12561,18 @@ fn emit_lir_function_impl(
         em.cur_dbg_pending_prologue_end = false
     }
 
-    // Collect callee-saved GP registers used by the allocator.
-    var saved_regs = Vec.[u8].with_capacity(5usize)
+    // Collect callee-saved GP registers used by the allocator (plus RDI and RSI on Win64).
+    var saved_regs = Vec.[u8].with_capacity(7usize)
     var cand_callee: [u8; 5] = [x86_64.RBX, x86_64.R12, x86_64.R13, x86_64.R14, x86_64.R15]
     for ci in 0usize..5usize {
         let r = cand_callee[ci]
         if (f.used_callee_gp_mask & (1u32 << u32.from(r))) != 0u32 {
             Vec.push(inout saved_regs, r)
         }
+    }
+    if em.is_win64 {
+        Vec.push(inout saved_regs, x86_64.RDI)
+        Vec.push(inout saved_regs, x86_64.RSI)
     }
     let saved_n = Vec.len(saved_regs)
     let saved_bytes = i32.trunc(saved_n * 8usize)
@@ -12139,6 +12586,7 @@ fn emit_lir_function_impl(
     var has_simd_tmp = false
     var has_utf8_push = false
     var has_dynamic_frame = false
+    var uses_xmm14_scratch = false
     var has_env_param = false
     var max_call_slices: u32 = 0u32
     let rpo_len = Vec.len(f.rpo_order)
@@ -12237,6 +12685,14 @@ fn emit_lir_function_impl(
                 ((op == lir.LI_INT128_OP) and (f.inst_aux[ci] >= lir.I128_BINOP)) {
                 has_dynamic_frame = true
             }
+            if ((op == lir.LI_MEMZERO) and (f.inst_imm[ci] >= 16u64) and (f.inst_imm[ci] <= 256u64)) or
+                ((op == lir.LI_MEMCPY) and (f.inst_imm[ci] >= 16u64) and (f.inst_imm[ci] <= 64u64)) or
+                (((op == lir.LI_VEC_PUSH) or (op == lir.LI_TEMP_VEC_PUSH)) and
+                    ((f.inst_flags[ci] & lir.IFLAG_PUSH_BY_PTR) != 0u8) and
+                    (f.inst_imm[ci] >= 16u64) and (f.inst_imm[ci] <= 64u64)) or
+                ((op == lir.LI_SYS_OP) and (f.inst_imm[ci] >= 17u64)) {
+                uses_xmm14_scratch = true
+            }
             if (op == lir.LI_CALL_DIRECT) or (op == lir.LI_CALL_INDIRECT) {
                 let cdi = usize.from(f.inst_aux[ci])
                 let as_ = usize.from(f.call_arg_start[cdi])
@@ -12330,6 +12786,34 @@ fn emit_lir_function_impl(
             frame_bytes = frame_bytes + ((max_call_slices - 1u32) * 16u32)
         }
     }
+    if em.is_win64 {
+        var win_xmm_mask: u32 = 0u32
+        var any_xmm_vreg = false
+        let nv_win = lir.vreg_count(f)
+        for vi in 0usize..nv_win {
+            if f.vreg_class[vi] == lir.VCLASS_XMM {
+                any_xmm_vreg = true
+                let pr = f.vreg_phys[vi]
+                if (pr != lir.PHYS_NONE) and (pr >= x86_64.XMM6) and (pr <= x86_64.XMM15) {
+                    win_xmm_mask = win_xmm_mask | (1u32 << u32.from(pr))
+                }
+            }
+        }
+        if any_xmm_vreg or has_fma or has_simd_fma or has_simd_tmp or has_dynamic_frame {
+            win_xmm_mask = win_xmm_mask | (1u32 << u32.from(x86_64.XMM14)) | (1u32 << u32.from(x86_64.XMM15))
+        }
+        if uses_xmm14_scratch {
+            win_xmm_mask = win_xmm_mask | (1u32 << u32.from(x86_64.XMM14))
+        }
+        for xr in 6u8..16u8 {
+            if (win_xmm_mask & (1u32 << u32.from(xr))) != 0u32 {
+                frame_bytes = emit_native_model.align_up_u32(frame_bytes + 16u32, 16u32)
+                let xsl = 0 - i32.trunc(frame_bytes)
+                Vec.push(inout em.cur_call_saved_xmm_regs, xr)
+                Vec.push(inout em.cur_call_saved_xmm_slots, xsl)
+            }
+        }
+    }
 
     // Dispatch to the portable SSE2 fallback on non-AVX2 CPUs when the function uses 256-bit YMM.
     // Then save rbp and callee-saved GP registers and reserve a 16-byte aligned frame.
@@ -12373,10 +12857,17 @@ fn emit_lir_function_impl(
     if has_env_param {
         x86_64.mov_mr64(inout em.cb, x86_64.RBP, env_save_slot, x86_64.R10)
     }
+    for xi in 0usize..Vec.len(em.cur_call_saved_xmm_regs) {
+        let xr = em.cur_call_saved_xmm_regs[xi]
+        let xs = em.cur_call_saved_xmm_slots[xi]
+        x86_64.movdqu_mx(inout em.cb, x86_64.RBP, xs, xr)
+    }
 
-    // Unpack incoming SysV parameters in one cycle-safe parallel move.
+    // Unpack incoming SysV or Win64 parameters in one cycle-safe parallel move.
     var param_moves = Vec.[GenMove].new()
     var narrow_gp_params = Vec.[u32].new()
+    var win_param_slot: u32 = 0u32
+    var win_param_stk_off: i32 = 0
     var cur0 = f.blk_first_inst[0usize]
     loop {
         if cur0 == lir.INVALID_INST { break }
@@ -12387,32 +12878,50 @@ fn emit_lir_function_impl(
             let di = usize.from(dst)
             let dr = f.vreg_phys[di]
             let dsl = f.vreg_spill_slot[di]
-            if (dr != lir.PHYS_NONE) or (dsl != 0) {
-                let is_xmm = op == lir.LI_PARAM_XMM
-                let xw = if is_xmm { f.vreg_width[di] } else { 0u8 }
-                let abi_idx = f.inst_aux[ci]
-                let stk_off = i32.trunc(f.inst_imm[ci])
-                var sk = LOC_REG
-                var sr_r = lir.PHYS_NONE
-                var ss: i32 = 0
-                if is_xmm {
-                    if abi_idx < 8u32 {
-                        sr_r = u8.trunc(abi_idx)
-                    } else {
-                        sk = LOC_SLOT
-                        ss = 16 + stk_off
-                    }
-                } else if abi_idx == lir.PARAM_ENV_AUX {
-                    sk = LOC_SLOT
-                    ss = env_save_slot
+            let is_xmm = op == lir.LI_PARAM_XMM
+            let xw = if is_xmm { f.vreg_width[di] } else { 0u8 }
+            let abi_idx = f.inst_aux[ci]
+            let stk_off = i32.trunc(f.inst_imm[ci])
+            var sk = LOC_REG
+            var sr_r = lir.PHYS_NONE
+            var ss: i32 = 0
+            if (!is_xmm) and (abi_idx == lir.PARAM_ENV_AUX) {
+                sk = LOC_SLOT
+                ss = env_save_slot
+            } else if em.is_win64 {
+                let slot = win_param_slot
+                win_param_slot = win_param_slot + 1u32
+                if slot < 4u32 {
+                    sr_r = if is_xmm { u8.trunc(slot) } else { emit_native_model.win64_gp_arg_reg(usize.from(slot)) }
                 } else {
-                    if abi_idx < 6u32 {
-                        sr_r = emit_native_model.gp_arg_reg(usize.from(abi_idx))
+                    sk = LOC_SLOT
+                    if is_xmm and (xw == 128u8) {
+                        if (win_param_stk_off & 15) != 0 {
+                            win_param_stk_off = (win_param_stk_off + 15) & (~15)
+                        }
+                        ss = 48 + win_param_stk_off
+                        win_param_stk_off = win_param_stk_off + 16
                     } else {
-                        sk = LOC_SLOT
-                        ss = 16 + stk_off
+                        ss = 48 + win_param_stk_off
+                        win_param_stk_off = win_param_stk_off + 8
                     }
                 }
+            } else if is_xmm {
+                if abi_idx < 8u32 {
+                    sr_r = u8.trunc(abi_idx)
+                } else {
+                    sk = LOC_SLOT
+                    ss = 16 + stk_off
+                }
+            } else {
+                if abi_idx < 6u32 {
+                    sr_r = emit_native_model.gp_arg_reg(usize.from(abi_idx))
+                } else {
+                    sk = LOC_SLOT
+                    ss = 16 + stk_off
+                }
+            }
+            if (dr != lir.PHYS_NONE) or (dsl != 0) {
                 Vec.push(
                     inout param_moves,
                     GenMove.{
@@ -12526,6 +13035,11 @@ fn emit_lir_function_impl(
 
     // Epilogue restores callee-saved registers and tears down the frame.
     x86_64.bind_label(inout em.cb, epilogue_lbl)
+    for xi in 0usize..Vec.len(em.cur_call_saved_xmm_regs) {
+        let xr = em.cur_call_saved_xmm_regs[xi]
+        let xs = em.cur_call_saved_xmm_slots[xi]
+        x86_64.movdqu_xm(inout em.cb, xr, x86_64.RBP, xs)
+    }
     if saved_n > 0usize {
         if has_dynamic_frame or (final_sub > 0u32) {
             x86_64.lea_rm64(inout em.cb, x86_64.RSP, x86_64.RBP, 0 - saved_bytes)
@@ -12636,6 +13150,20 @@ pub fn emit_lir_function_with_label(
     in strings: intern.StringInterner,
     target_lbl: u32,
 ) needs Alloc {
+    if !em.has_start_cpuid {
+        let nv = lir.vreg_count(f)
+        for vi in 0usize..nv {
+            if f.vreg_width[vi] == lir.VWIDTH_256 {
+                f.vreg_phys[vi] = lir.PHYS_NONE
+                if f.vreg_spill_slot[vi] == 0 {
+                    f.spill_frame_bytes = emit_native_model.align_up_u32(f.spill_frame_bytes + 32u32, 16u32)
+                    f.vreg_spill_slot[vi] = 0 - i32.trunc(f.spill_frame_bytes)
+                }
+            }
+        }
+        let _ = emit_lir_function_impl(inout em, inout f, pool, sr, rm, strings, target_lbl, true, false)
+        return
+    }
     let has_avx2_fma = lir.func_has_avx2_fma_ops(f)
     let fb_lbl = emit_lir_function_impl(inout em, inout f, pool, sr, rm, strings, target_lbl, false, has_avx2_fma)
     if fb_lbl != x86_64.INVALID_POS {

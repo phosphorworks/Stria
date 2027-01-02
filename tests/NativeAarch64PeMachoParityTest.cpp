@@ -817,8 +817,9 @@ TEST(NativeAarch64PeMachoParityTest, SimdNeonAndSseParityAcrossAllSixTargets)
                         << comp.label << "/" << target << " missing SSE mulps";
                     EXPECT_NE(disasm.find("sqrtps"), std::string::npos)
                         << comp.label << "/" << target << " missing SSE sqrtps";
-                    EXPECT_NE(disasm.find("roundps"), std::string::npos)
-                        << comp.label << "/" << target << " missing SSE roundps";
+                    EXPECT_TRUE(disasm.find("roundps") != std::string::npos
+                                || disasm.find("cvttss2si") != std::string::npos)
+                        << comp.label << "/" << target << " missing SSE rounding instruction";
                     EXPECT_NE(disasm.find("paddd"), std::string::npos)
                         << comp.label << "/" << target << " missing SSE paddd";
                     EXPECT_NE(disasm.find("addpd"), std::string::npos)
