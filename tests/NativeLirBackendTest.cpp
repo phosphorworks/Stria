@@ -11860,7 +11860,7 @@ pub fn main() -> i32 {
 
     ASSERT_NO_FATAL_FAILURE(assertNativeAndCParity(selfHost->native, guard.path(), "const_enum_arr", src));
 
-    // Verify x86-64 container object emission (cx.stria) succeeds on const enum arrays.
+    // Verify x86-64 object emission succeeds on const enum arrays.
     const auto objSrcPath = guard.path() / "const_enum_arr_obj.stria";
     const auto objPath = guard.path() / "const_enum_arr.o";
     std::string objSrc = "module const_enum_arr_obj\n\n@flat\npub enum IconId {\n";
