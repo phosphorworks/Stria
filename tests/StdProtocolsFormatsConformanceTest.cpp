@@ -20,24 +20,11 @@ using StriaTest::runCommand;
 bool buildThreadedProgram(const std::filesystem::path& cPath, const std::string& compiler,
                           const std::filesystem::path& outBin, std::string& errOut)
 {
-    std::vector<std::string> ccArgs = {
-        compiler,   "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", StriaSelfHost::kSanitizerAwareOptFlag,
+    std::vector<std::string> extraFlags;
 #if !defined(_WIN32)
-        "-pthread",
+    extraFlags.emplace_back("-pthread");
 #endif
-    };
-    StriaSelfHost::addActiveSanitizerFlags(ccArgs);
-    ccArgs.push_back(cPath.string());
-    ccArgs.emplace_back("-o");
-    ccArgs.push_back(outBin.string());
-    ccArgs.emplace_back("-lm");
-
-    const ProcResult ccRes = runCommand(ccArgs);
-    if (ccRes.exitCode != 0 || !ccRes.stderrText.empty()) {
-        errOut = ccRes.stderrText.empty() ? ccRes.stdoutText : ccRes.stderrText;
-        return false;
-    }
-    return true;
+    return StriaSelfHost::buildStandaloneProgramWithFlags(cPath, compiler, outBin, extraFlags, errOut);
 }
 
 std::string stdDirStr()
