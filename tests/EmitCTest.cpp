@@ -11,6 +11,7 @@
 #include <iterator>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -3800,6 +3801,237 @@ fn main() -> i32 needs Alloc {
 #else
     (void)ranSanitized;
 #endif
+#endif
+}
+
+TEST(EmitCTest, SimdBinopsAndRotatesEmitVectorSizeAndPassStrictC11Sanitizers)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto compilers = StriaTest::detectCCompilers();
+    if (compilers.empty()) {
+        GTEST_SKIP() << "No C compiler found";
+    }
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_c11_simd_binops");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+    const auto srcPath = guard.path() / "simd_binops.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, R"stria(module simd_binops
+
+import std/io as io
+
+fn f32_bits(x: f32) -> u32 {
+    bitcast.[u32](x)
+}
+
+fn check_arx_u32x8(a: vec[u32, 8], b: vec[u32, 8]) -> vec[u32, 8] {
+    var x = a +% b
+    var y = vec.rotl(b ^ x, 16u32)
+    x = x -% y
+    y = vec.rotr(y ^ x, 7u32)
+    let z = (x *% y) & (~(a | b))
+    vec.min(vec.max(x, y), z +% vec.[u32, 8].splat(1u32))
+}
+
+fn check_no_fma_f32x4(a: f32x4, b: f32x4, c: f32x4) -> f32x4 {
+    (a * b) + c
+}
+
+fn main() -> i32 {
+    // 1. Signed wrapping arithmetic avoids signed overflow UB across widths.
+    let s32a = i32x4.new(2147483647, -2147483648, -1, 7)
+    let s32b = i32x4.new(1, -1, -2147483648, -3)
+    let s32add = s32a +% s32b
+    let s32sub = s32a -% s32b
+    let s32mul = s32a *% s32b
+    assert((s32add.x == -2147483648) and (s32add.y == 2147483647))
+    assert((s32sub.x == 2147483646) and (s32sub.y == -2147483647))
+    assert((s32mul.z == -2147483648) and (s32mul.w == -21))
+    let s32min = vec.min(s32a, s32b)
+    let s32max = vec.max(s32a, s32b)
+    assert((s32min.x == 1) and (s32min.y == -2147483648) and (s32max.x == 2147483647) and (s32max.y == -1))
+    let s32not = ~s32a
+    assert((s32not.z == 0) and (s32not.w == -8))
+
+    // 2. 256-bit unsigned ARX, bitwise, and edge rotates (0, 7, 16, 32).
+    let u8a = vec.[u32, 8].new(1u32, 2u32, 3u32, 4u32, 0x80000001u32, 0xFFFFFFFFu32, 0x12345678u32, 0u32)
+    let u8b = vec.[u32, 8].new(10u32, 20u32, 30u32, 40u32, 50u32, 1u32, 0x87654321u32, 99u32)
+    let r0 = vec.rotl(u8a, 0u32)
+    let r32 = vec.rotr(u8a, 32u32)
+    assert((r0 == u8a) and (r32 == u8a))
+    let r1 = vec.rotl(u8a, 1u32)
+    assert((vec.extract(r1, 4usize) == 3u32) and (vec.extract(r1, 5usize) == 0xFFFFFFFFu32))
+    let arx = check_arx_u32x8(u8a, u8b)
+    for lane in 0usize..8usize {
+        let la = vec.extract(u8a, lane)
+        let lb = vec.extract(u8b, lane)
+        var sx = la +% lb
+        var sy = u32.rotl(lb ^ sx, 16u32)
+        sx = sx -% sy
+        sy = u32.rotr(sy ^ sx, 7u32)
+        let sz = (sx *% sy) & (~(la | lb))
+        let smax = if sx > sy { sx } else { sy }
+        let sz1 = sz +% 1u32
+        let expected = if smax < sz1 { smax } else { sz1 }
+        assert(vec.extract(arx, lane) == expected)
+    }
+
+    // 3. 8-bit, 16-bit, and 64-bit integer SIMD rotates and bitwise ops.
+    let b16 = u8x16.splat(0x81u8)
+    assert(vec.extract(vec.rotl(b16, 1u32), 0usize) == 0x03u8)
+    assert(vec.extract(vec.rotr(b16, 1u32), 0usize) == 0xC0u8)
+    let w8 = u16x8.splat(0x8001u16)
+    assert(vec.extract(vec.rotl(w8, 4u32), 0usize) == 0x0018u16)
+    let q2 = vec.[u64, 2].new(0x8000_0000_0000_0001u64, 0x0123_4567_89AB_CDEFu64)
+    assert(vec.extract(vec.rotl(q2, 1u32), 0usize) == 3u64)
+
+    // 4. Float SIMD arithmetic, scale, negate (-0.0 sign), and FP_CONTRACT OFF parity.
+    let fa = f32x4.splat(1.0000001f32)
+    let fb = f32x4.splat(1.0000001f32)
+    let fc = f32x4.splat(-1.0000002f32)
+    let fsum = check_no_fma_f32x4(fa, fb, fc)
+    let scalar_ab = 1.0000001f32 * 1.0000001f32
+    let scalar_abc = scalar_ab + -1.0000002f32
+    assert(f32_bits(fsum.x) == f32_bits(scalar_abc))
+    let fz = f32x4.new(0.0f32, -0.0f32, 2.0f32, -4.0f32)
+    let fnz = -fz
+    assert((f32_bits(fnz.x) == 0x80000000u32) and (f32_bits(fnz.y) == 0x00000000u32))
+    let fsc = fz * 2.5f32
+    let fdiv = fsc / f32x4.splat(2.0f32)
+    assert((fdiv.z == 2.5f32) and (fdiv.w == -5.0f32))
+
+    let da = vec.[f64, 4].new(1.5, -2.5, 3.0, -4.0)
+    let db = (da * 2.0) - da
+    assert((db.x == 1.5) and (db.w == -4.0))
+
+    // 5. Non-power-of-two lane count falls back cleanly without vector_size(12).
+    let v3a = f32x3.new(1.0f32, 2.0f32, 3.0f32)
+    let v3b = (v3a + f32x3.splat(4.0f32)) * 2.0f32
+    assert((v3b.x == 10.0f32) and (v3b.z == 14.0f32))
+
+    io.println("simd-binops-ok")
+    0
+}
+)stria"));
+
+    const auto bootCPath = guard.path() / "simd_binops_boot.c";
+    const ProcResult bootEmit = runCommand({STRIA_BIN_PATH, "emit-c", srcPath.string(), "-o", bootCPath.string()});
+    ASSERT_EQ(bootEmit.exitCode, 0) << bootEmit.stderrText;
+    const std::string bootC = readWholeTextFile(bootCPath);
+
+    auto checkVectorMarkers = [](const std::string& cText, const char* label) {
+        EXPECT_NE(cText.find("_wadd("), std::string::npos) << label;
+        EXPECT_NE(cText.find("_bitxor("), std::string::npos) << label;
+        EXPECT_NE(cText.find("_rotl("), std::string::npos) << label;
+        EXPECT_NE(cText.find("stria_gvu __attribute__((vector_size(32)))"), std::string::npos) << label;
+        EXPECT_NE(cText.find("stria_gvu __attribute__((vector_size(16)))"), std::string::npos) << label;
+        EXPECT_NE(cText.find("stria_gvf __attribute__((vector_size(16)))"), std::string::npos) << label;
+        EXPECT_NE(cText.find("stria_gvf __attribute__((vector_size(32)))"), std::string::npos) << label;
+        EXPECT_EQ(cText.find("vector_size(12)"), std::string::npos) << label;
+    };
+    checkVectorMarkers(bootC, "bootstrap");
+
+    std::vector<std::pair<std::string, std::filesystem::path>> emittedFiles;
+    emittedFiles.emplace_back("boot", bootCPath);
+
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const auto stdDir = (std::filesystem::path(STRIA_SOURCE_DIR) / "std").string();
+    const auto selfCPath = guard.path() / "simd_binops_self.c";
+    const ProcResult selfEmit = StriaTest::runCommandWithEnv(
+        {selfHost->native.string(), "emit-c", srcPath.string(), "-o", selfCPath.string()}, {{"STRIA_STD_DIR", stdDir}});
+    ASSERT_EQ(selfEmit.exitCode, 0) << selfEmit.stderrText;
+    const std::string selfC = readWholeTextFile(selfCPath);
+    checkVectorMarkers(selfC, "selfhost");
+
+    auto extractSimdHelpers = [](const std::string& text, const std::string& bodyMarker) -> std::string {
+        const size_t bodyPos = text.find(bodyMarker);
+        if (bodyPos == std::string::npos) {
+            return {};
+        }
+        const size_t structPos = text.rfind("struct ", bodyPos);
+        if (structPos == std::string::npos) {
+            return {};
+        }
+        const size_t nameStart = structPos + std::string("struct ").size();
+        const size_t nameEnd = text.find(' ', nameStart);
+        if (nameEnd == std::string::npos) {
+            return {};
+        }
+        const std::string typeName = text.substr(nameStart, nameEnd - nameStart);
+        const size_t helperStart =
+            text.find("STRIA_MAYBE_UNUSED static inline " + typeName + " " + typeName + "_splat(", bodyPos);
+        if (helperStart == std::string::npos) {
+            return {};
+        }
+        const size_t helperEnd = text.find("\n\n", helperStart);
+        std::string blk = (helperEnd == std::string::npos) ? text.substr(helperStart)
+                                                           : text.substr(helperStart, helperEnd - helperStart);
+        for (size_t pos = 0; (pos = blk.find(typeName, pos)) != std::string::npos;) {
+            blk.replace(pos, typeName.size(), "stria_simd_T");
+            pos += 12U;
+        }
+        return blk;
+    };
+    for (const char* marker :
+         {"_Alignas(32) uint32_t v[8];", "_Alignas(16) int32_t v[4];", "_Alignas(16) float v[4];", "float v[3];"}) {
+        const std::string bootBlk = extractSimdHelpers(bootC, marker);
+        const std::string selfBlk = extractSimdHelpers(selfC, marker);
+        ASSERT_FALSE(bootBlk.empty()) << marker;
+        EXPECT_EQ(bootBlk, selfBlk) << "bootstrap vs selfhost mismatch for " << marker;
+    }
+    emittedFiles.emplace_back("self", selfCPath);
+#endif
+
+    const auto sanProbeC = guard.path() / "simd_san_probe.c";
+    ASSERT_TRUE(StriaTest::writeTextFile(sanProbeC, "int main(void) { return 0; }\n"));
+    bool ranSanitized = false;
+    for (size_t ci = 0; ci < compilers.size(); ++ci) {
+        const std::string& cc = compilers[ci];
+        const auto probeBin = guard.path() / ("simd_san_probe_" + std::to_string(ci));
+        const bool hasAsan = (runCommand({cc, "-std=c11", "-O2", "-fsanitize=address,undefined",
+                                          "-fno-sanitize-recover=all", sanProbeC.string(), "-o", probeBin.string()})
+                                  .exitCode
+                              == 0)
+            && (runCommand({probeBin.string()}).exitCode == 0);
+
+        for (const auto& [tag, cFile] : emittedFiles) {
+            const auto binPath = guard.path() / ("simd_binops_" + tag + "_" + std::to_string(ci) + ".out");
+            std::vector<std::string> cmd = {cc,
+                                            "-std=c11",
+                                            "-O2",
+                                            "-Wall",
+                                            "-Wextra",
+                                            "-Wpedantic",
+                                            "-Werror",
+                                            "-Wstrict-aliasing=2",
+                                            "-Wno-overlength-strings"};
+            if (hasAsan) {
+                cmd.emplace_back("-fsanitize=address,undefined");
+                cmd.emplace_back("-fno-sanitize-recover=all");
+            }
+            cmd.push_back(cFile.string());
+            cmd.emplace_back("-o");
+            cmd.push_back(binPath.string());
+            cmd.emplace_back("-lm");
+            cmd.emplace_back("-pthread");
+
+            const ProcResult ccRes = runCommand(cmd);
+            ASSERT_EQ(ccRes.exitCode, 0) << cc << " (" << tag << "):\n" << ccRes.stderrText;
+            const ProcResult runRes = runCommand({binPath.string()});
+            ASSERT_EQ(runRes.exitCode, 0) << cc << " (" << tag << ") run:\n" << runRes.stderrText;
+            EXPECT_TRUE(runRes.stderrText.empty()) << cc << " (" << tag << ") stderr:\n" << runRes.stderrText;
+            EXPECT_EQ(runRes.stdoutText, "simd-binops-ok\n") << cc << " (" << tag << ")";
+            if (hasAsan) {
+                ranSanitized = true;
+            }
+        }
+    }
+#if defined(__linux__) && defined(__x86_64__)
+    EXPECT_TRUE(ranSanitized) << "expected ASan and UBSan execution on Linux x86-64";
+#else
+    (void)ranSanitized;
 #endif
 }
 
