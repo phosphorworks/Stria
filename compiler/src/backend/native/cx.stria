@@ -5,6 +5,7 @@
 
 module backend/native/cx
 
+import backend/native/data as emit_native_data
 import backend/native/dce as emit_native_dce
 import backend/native/model as emit_native_model
 import backend/native/obj_formats
@@ -402,6 +403,45 @@ fn cx_emit_const_target(inout cx: CxEmitter, in sr: sema.SemaResult, idx: usize,
         x86_64.mov_mr64(inout cx.cb, x86_64.RBP, ssl + 8, x86_64.R11)
         x86_64.lea_rm64(inout cx.cb, x86_64.RAX, x86_64.RBP, ssl)
         return true
+    }
+    if cv.kind == sema.CV_ENUM {
+        let u = emit_native_model.unwrap_distinct(sr.types, ty)
+        if (types.kind_of(sr.types, u) == types.TK_ENUM) and types.enum_has_payload(sr.types, u) {
+            if cv.elem_count > 0u32 { return false }
+            let sz = cx_type_size(sr.types, u)
+            let al = cx_type_align(sr.types, u)
+            let slot = cx_alloc_slot_aligned(inout cx, sz, al)
+            x86_64.lea_rm64(inout cx.cb, x86_64.R8, x86_64.RBP, slot)
+            cx_memzero_const(inout cx, x86_64.R8, sz)
+            x86_64.mov_ri32(inout cx.cb, x86_64.R9, u32.trunc(cv.unsigned_val))
+            x86_64.mov_mr32(inout cx.cb, x86_64.R8, 0, x86_64.R9)
+            x86_64.mov_rr64(inout cx.cb, x86_64.RAX, x86_64.R8)
+            return true
+        }
+        x86_64.mov_ri64(inout cx.cb, x86_64.RAX, emit_native_model.enum_variant_gp_u64(sr.types, ty, u32.trunc(cv.unsigned_val)))
+        return true
+    }
+    let val_idx = sr.consts[usize.from(tgt)].val_idx
+    if ((cv.kind == sema.CV_ARRAY) or (cv.kind == sema.CV_STRUCT) or (cv.kind == sema.CV_TUPLE) or
+        ((cv.kind == sema.CV_ZEROED) and cx_is_aggregate(sr.types, ty))) and
+        !emit_native_data.const_val_has_pointer(sr, val_idx, ty) {
+        var raw = Vec.[u8].new()
+        if emit_native_data.serialize_const_bytes(sr, val_idx, ty, inout raw) {
+            let al = usize.from(cx_type_align(sr.types, ty))
+            if al > 1usize {
+                let rem = Vec.len(cx.rodata) % al
+                if rem != 0usize {
+                    let pad = al - rem
+                    for _ in 0usize..pad {
+                        Vec.push(inout cx.rodata, 0u8)
+                    }
+                }
+            }
+            let ro_off = u32.trunc(Vec.len(cx.rodata))
+            Vec.extend_from_slice(inout cx.rodata, Vec.as_slice(raw))
+            x86_64.lea_rip_rodata(inout cx.cb, x86_64.RAX, ro_off)
+            return true
+        }
     }
     false
 }

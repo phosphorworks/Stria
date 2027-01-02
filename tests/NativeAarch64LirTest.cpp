@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 
 #if defined(__linux__) && defined(__x86_64__)
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -4406,6 +4407,92 @@ pub fn main() -> i32 {
         EXPECT_NE(binDis.find("\tushl\t"), std::string::npos);
         EXPECT_NE(binDis.find("\tsshl\t"), std::string::npos);
         EXPECT_NE(binDis.find("\ttbl\t"), std::string::npos);
+    }
+}
+
+TEST(NativeAarch64LirTest, LargeCfgMatch200AndConstEnumArray184AcrossAarch64Targets)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_a64_large_cfg_enum");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    std::string src = "module a64_large_cfg_enum\n\n";
+    src += "@flat\npub enum IconId {\n";
+    for (int i = 0; i < 184; ++i) {
+        src += "    Icon" + std::to_string(i) + ",\n";
+    }
+    src += "}\n\n";
+    src += "const ALL_ICONS: [IconId; 184] = [\n";
+    for (int i = 0; i < 184; ++i) {
+        src += "    IconId.Icon" + std::to_string(i) + ",\n";
+    }
+    src += "]\n\n";
+    src += "pub fn match_200_usize(idx: usize) -> u32 {\n";
+    src += "    match idx {\n";
+    for (int i = 0; i < 200; ++i) {
+        src += "        " + std::to_string(i) + "usize => " + std::to_string(i * 3 + 1) + "u32,\n";
+    }
+    src += "        _ => 777u32,\n";
+    src += "    }\n}\n\n";
+    src += "pub fn icon_num(id: IconId) -> i32 {\n";
+    src += "    match id {\n";
+    for (int i = 0; i < 184; ++i) {
+        src += "        .Icon" + std::to_string(i) + " => " + std::to_string(i) + ",\n";
+    }
+    src += "    }\n}\n\n";
+    src += "pub fn get_icon(idx: usize) -> IconId {\n    ALL_ICONS[idx]\n}\n\n";
+    src += R"stria(pub fn main() -> i32 {
+    var ok = true
+    if match_200_usize(0usize) != 1u32 { ok = false }
+    if match_200_usize(100usize) != 301u32 { ok = false }
+    if match_200_usize(199usize) != 598u32 { ok = false }
+    if match_200_usize(250usize) != 777u32 { ok = false }
+    if icon_num(ALL_ICONS[0usize]) != 0 { ok = false }
+    if icon_num(ALL_ICONS[92usize]) != 92 { ok = false }
+    if icon_num(ALL_ICONS[183usize]) != 183 { ok = false }
+    var sum: i32 = 0
+    for i in 0usize..184usize {
+        sum = sum + icon_num(get_icon(i))
+    }
+    if sum != 16836 { ok = false }
+    io.println(sum)
+    if ok { 0 } else { 1 }
+}
+)stria";
+
+    const auto srcPath = guard.path() / "a64_large_cfg_enum.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, src));
+
+    const std::array<std::string_view, 3> targets = {"aarch64-linux-elf", "aarch64-freebsd-elf", "aarch64-macos-macho"};
+    for (const std::string_view target : targets) {
+        const std::string stem = std::string("a64_cfg_enum_") + std::string(target);
+        const auto objPath = guard.path() / (stem + ".o");
+        ASSERT_NO_FATAL_FAILURE(
+            NativeAarch64LirDetail::compileAarch64(selfHost->native, srcPath, target, objPath, true));
+        std::string objBytes;
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyAarch64Container(objPath, target, true, objBytes));
+        std::string objDis;
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyDisasmClean(objPath, target, objDis));
+        if (!objDis.empty()) {
+            EXPECT_NE(objDis.find("\tadrp\t"), std::string::npos);
+        }
+
+        const auto binPath = guard.path() / stem;
+        ASSERT_NO_FATAL_FAILURE(
+            NativeAarch64LirDetail::compileAarch64(selfHost->native, srcPath, target, binPath, false));
+        std::string binBytes;
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyAarch64Container(binPath, target, false, binBytes));
+        std::string binDis;
+        ASSERT_NO_FATAL_FAILURE(NativeAarch64LirDetail::verifyDisasmClean(binPath, target, binDis));
+
+        if (target == "aarch64-linux-elf") {
+            ASSERT_NO_FATAL_FAILURE(
+                NativeAarch64LirDetail::verifyGuardedQemuParity(srcPath, binPath, guard.path(), stem));
+        }
     }
 }
 

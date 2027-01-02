@@ -11691,6 +11691,257 @@ fn main(args: view [Str]) -> i32 {
     }
 }
 
+TEST(NativeLirBackendTest, LargeCfgMatch200And250StringChecksParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const auto tmpDir = StriaTest::makeUniqueTempDir("stria_lir_large_cfg_");
+    ASSERT_FALSE(tmpDir.empty());
+    const StriaTest::TempDirGuard guard(tmpDir);
+    const std::string stdDir = (std::filesystem::path(STRIA_SOURCE_DIR) / "std").string();
+
+    std::string src = "module large_cfg_parity\n\n";
+    src += "pub fn match_200_u32(idx: usize) -> u32 {\n";
+    src += "    match idx {\n";
+    for (int i = 0; i < 200; ++i) {
+        src += "        " + std::to_string(i) + "usize => " + std::to_string(i * 7 + 3) + "u32,\n";
+    }
+    src += "        _ => 9999u32,\n";
+    src += "    }\n}\n\n";
+
+    src += "pub fn match_200_str(idx: usize) -> Str {\n";
+    src += "    match idx {\n";
+    for (int i = 0; i < 200; ++i) {
+        src += "        " + std::to_string(i) + "usize => \"arm_" + std::to_string(i) + "\",\n";
+    }
+    src += "        _ => \"default\",\n";
+    src += "    }\n}\n\n";
+
+    src += "pub fn match_25_with_250_str_checks(cat: usize, key: Str) -> i32 {\n";
+    src += "    match cat {\n";
+    int k = 0;
+    for (int arm = 0; arm < 25; ++arm) {
+        src += "        " + std::to_string(arm) + "usize => {\n";
+        for (int j = 0; j < 10; ++j) {
+            src += "            if key == \"k_" + std::to_string(k) + "\" { return " + std::to_string(k + 1) + " }\n";
+            ++k;
+        }
+        src += "            -1\n";
+        src += "        }\n";
+    }
+    src += "        _ => -2,\n";
+    src += "    }\n}\n\n";
+
+    src += "pub fn elseif_250_str(key: Str) -> i32 {\n";
+    for (int i = 0; i < 250; ++i) {
+        src += (i == 0 ? "    if " : "    } else if ");
+        src += "key == \"e_" + std::to_string(i) + "\" {\n";
+        src += "        " + std::to_string(i + 10) + "\n";
+    }
+    src += "    } else {\n        -1\n    }\n}\n\n";
+
+    src += R"stria(pub fn main() -> i32 {
+    var ok = true
+    if match_200_u32(0usize) != 3u32 { ok = false }
+    if match_200_u32(100usize) != 703u32 { ok = false }
+    if match_200_u32(199usize) != 1396u32 { ok = false }
+    if match_200_u32(250usize) != 9999u32 { ok = false }
+    if match_200_str(0usize) != "arm_0" { ok = false }
+    if match_200_str(100usize) != "arm_100" { ok = false }
+    if match_200_str(199usize) != "arm_199" { ok = false }
+    if match_200_str(250usize) != "default" { ok = false }
+    if match_25_with_250_str_checks(0usize, "k_0") != 1 { ok = false }
+    if match_25_with_250_str_checks(12usize, "k_125") != 126 { ok = false }
+    if match_25_with_250_str_checks(24usize, "k_249") != 250 { ok = false }
+    if match_25_with_250_str_checks(24usize, "miss") != -1 { ok = false }
+    if match_25_with_250_str_checks(30usize, "k_0") != -2 { ok = false }
+    if elseif_250_str("e_0") != 10 { ok = false }
+    if elseif_250_str("e_125") != 135 { ok = false }
+    if elseif_250_str("e_249") != 259 { ok = false }
+    if elseif_250_str("none") != -1 { ok = false }
+    var sum: u32 = 0u32
+    for i in 0usize..201usize {
+        sum = sum +% match_200_u32(i)
+    }
+    if sum != 149899u32 { ok = false }
+    io.println(sum)
+    io.println(match_200_str(199usize))
+    if ok { 0 } else { 1 }
+}
+
+test "large cfg native test runner" {
+    assert(match_200_u32(0usize) == 3u32)
+    assert(match_200_u32(199usize) == 1396u32)
+    assert(match_200_u32(250usize) == 9999u32)
+    assert(match_25_with_250_str_checks(24usize, "k_249") == 250)
+    assert(elseif_250_str("e_249") == 259)
+}
+)stria";
+
+    ASSERT_NO_FATAL_FAILURE(assertNativeAndCParity(selfHost->native, guard.path(), "large_cfg_parity", src));
+
+    const auto srcPath = guard.path() / "large_cfg_parity.stria";
+    const ProcResult testRes = runCommandWithEnv({selfHost->native.string(), "test", srcPath.string()},
+                                                 {{"STRIA_STD_DIR", stdDir}, {"STRIA_NO_CACHE", "1"}});
+    ASSERT_EQ(testRes.exitCode, 0) << testRes.stdoutText << testRes.stderrText;
+}
+
+TEST(NativeLirBackendTest, ConstEnumArrayIndexingConstantAndRuntimeParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const auto tmpDir = StriaTest::makeUniqueTempDir("stria_lir_const_enum_arr_");
+    ASSERT_FALSE(tmpDir.empty());
+    const StriaTest::TempDirGuard guard(tmpDir);
+    const std::string stdDir = (std::filesystem::path(STRIA_SOURCE_DIR) / "std").string();
+
+    std::string src = "module const_enum_arr\n\n";
+    src += "@flat\npub enum IconId {\n";
+    for (int i = 0; i < 184; ++i) {
+        src += "    Icon" + std::to_string(i) + ",\n";
+    }
+    src += "}\n\n";
+    src += "const ALL_ICONS: [IconId; 184] = [\n";
+    for (int i = 0; i < 184; ++i) {
+        src += "    IconId.Icon" + std::to_string(i) + ",\n";
+    }
+    src += "]\n\n";
+    src += "const DOT_ICONS: [IconId; 4] = [.Icon0, .Icon92, .Icon183, .Icon1]\n";
+    src += "const PICKED_ICON: IconId = ALL_ICONS[42usize]\n";
+    src += "pub enum PlainTag { Zero, One, Two, Three }\n";
+    src += "const PLAIN_TAGS: [PlainTag; 4] = [PlainTag.Three, PlainTag.One, PlainTag.Zero, PlainTag.Two]\n\n";
+    src += "pub fn icon_num(id: IconId) -> i32 {\n";
+    src += "    match id {\n";
+    for (int i = 0; i < 184; ++i) {
+        src += "        .Icon" + std::to_string(i) + " => " + std::to_string(i) + ",\n";
+    }
+    src += "    }\n}\n\n";
+    src += R"stria(pub fn get_icon(idx: usize) -> IconId {
+    ALL_ICONS[idx]
+}
+
+pub fn get_plain(idx: usize) -> i32 {
+    match PLAIN_TAGS[idx] {
+        .Zero => 0,
+        .One => 10,
+        .Two => 20,
+        .Three => 30,
+    }
+}
+
+pub fn main() -> i32 {
+    var ok = true
+    if icon_num(ALL_ICONS[0usize]) != 0 { ok = false }
+    if icon_num(ALL_ICONS[92usize]) != 92 { ok = false }
+    if icon_num(ALL_ICONS[183usize]) != 183 { ok = false }
+    if icon_num(PICKED_ICON) != 42 { ok = false }
+    if icon_num(DOT_ICONS[0usize]) != 0 { ok = false }
+    if icon_num(DOT_ICONS[1usize]) != 92 { ok = false }
+    if icon_num(DOT_ICONS[2usize]) != 183 { ok = false }
+    if icon_num(DOT_ICONS[3usize]) != 1 { ok = false }
+    var sum: i32 = 0
+    for i in 0usize..184usize {
+        let got = icon_num(get_icon(i))
+        if got != i32.trunc(i) { ok = false }
+        sum = sum + got
+    }
+    if sum != 16836 { ok = false }
+    if get_plain(0usize) != 30 { ok = false }
+    if get_plain(1usize) != 10 { ok = false }
+    if get_plain(2usize) != 0 { ok = false }
+    if get_plain(3usize) != 20 { ok = false }
+    io.println(sum)
+    io.println(icon_num(PICKED_ICON))
+    if ok { 0 } else { 1 }
+}
+)stria";
+
+    ASSERT_NO_FATAL_FAILURE(assertNativeAndCParity(selfHost->native, guard.path(), "const_enum_arr", src));
+
+    // Verify x86-64 container object emission (cx.stria) succeeds on const enum arrays.
+    const auto objSrcPath = guard.path() / "const_enum_arr_obj.stria";
+    const auto objPath = guard.path() / "const_enum_arr.o";
+    std::string objSrc = "module const_enum_arr_obj\n\n@flat\npub enum IconId {\n";
+    for (int i = 0; i < 184; ++i) {
+        objSrc += "    Icon" + std::to_string(i) + ",\n";
+    }
+    objSrc += "}\nconst ALL_ICONS: [IconId; 184] = [\n";
+    for (int i = 0; i < 184; ++i) {
+        objSrc += "    IconId.Icon" + std::to_string(i) + ",\n";
+    }
+    objSrc += "]\nconst PICKED: IconId = ALL_ICONS[42usize]\n";
+    objSrc += "pub fn get_icon(idx: usize) -> IconId { ALL_ICONS[idx] }\n";
+    objSrc += "pub fn main() -> i32 { if get_icon(42usize) == PICKED { 0 } else { 1 } }\n";
+    ASSERT_TRUE(StriaTest::writeTextFile(objSrcPath, objSrc));
+    const ProcResult objRes = runCommandWithEnv({selfHost->native.string(), "build-native", "--no-cache", "--emit-obj",
+                                                 objSrcPath.string(), "-o", objPath.string()},
+                                                {{"STRIA_STD_DIR", stdDir}, {"PATH", std::string("")}});
+    ASSERT_EQ(objRes.exitCode, 0) << objRes.stderrText;
+
+    // Verify imported module-qualified const enum arrays also match between C11 and native.
+    const auto modDir = guard.path() / "mod_proj";
+    std::filesystem::create_directories(modDir);
+    ASSERT_TRUE(
+        StriaTest::writeTextFile(modDir / "stria.toml", "[package]\nname = \"mod_proj\"\nversion = \"0.1.0\"\n"));
+    ASSERT_TRUE(StriaTest::writeTextFile(modDir / "icons.stria", R"stria(module icons
+@flat
+pub enum IconId {
+    Alpha,
+    Beta,
+    Gamma,
+    Delta,
+}
+)stria"));
+    ASSERT_TRUE(StriaTest::writeTextFile(modDir / "main.stria", R"stria(module main
+import icons
+
+const IMP_ICONS: [icons.IconId; 4] = [
+    icons.IconId.Delta,
+    icons.IconId.Alpha,
+    icons.IconId.Gamma,
+    icons.IconId.Beta,
+]
+
+fn code(id: icons.IconId) -> i32 {
+    match id {
+        .Alpha => 1,
+        .Beta => 2,
+        .Gamma => 3,
+        .Delta => 4,
+    }
+}
+
+pub fn pick(i: usize) -> i32 {
+    code(IMP_ICONS[i])
+}
+
+pub fn main() -> i32 {
+    var acc = 0
+    for i in 0usize..4usize {
+        acc = acc * 10 + pick(i)
+    }
+    if (acc == 4132) and (code(IMP_ICONS[2usize]) == 3) { 0 } else { 1 }
+}
+)stria"));
+    const auto modBinNat = guard.path() / "mod_proj_nat";
+    const auto modBinC = guard.path() / "mod_proj_c";
+    const ProcResult buildModNat = runCommandWithEnv({selfHost->native.string(), "build-native", "--no-cache",
+                                                      (modDir / "main.stria").string(), "-o", modBinNat.string()},
+                                                     {{"STRIA_STD_DIR", stdDir}, {"PATH", std::string("")}});
+    ASSERT_EQ(buildModNat.exitCode, 0) << buildModNat.stderrText;
+    const ProcResult buildModC = runCommandWithEnv({selfHost->native.string(), "build", "--no-cache", "--backend", "c",
+                                                    (modDir / "main.stria").string(), "-o", modBinC.string()},
+                                                   {{"STRIA_STD_DIR", stdDir}});
+    ASSERT_EQ(buildModC.exitCode, 0) << buildModC.stderrText;
+    const ProcResult runModNat = runCommand({modBinNat.string()});
+    const ProcResult runModC = runCommand({modBinC.string()});
+    EXPECT_EQ(runModNat.exitCode, 0);
+    EXPECT_EQ(runModC.exitCode, 0);
+    EXPECT_EQ(runModNat.exitCode, runModC.exitCode);
+}
+
 #endif // defined(__linux__) && defined(__x86_64__)
 
 } // namespace NativeLirBackendDetail
