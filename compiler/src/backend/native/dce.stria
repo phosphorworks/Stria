@@ -25,7 +25,13 @@ pub struct DceReachability {
     fns: Vec[u8],
     spirv_fns: Vec[u8],
     has_spirv_kernels: bool,
-    has_thread_or_weak_lock: bool,
+    has_threads: bool,
+    has_weak_lock: bool,
+    has_arc: bool,
+    has_tasks_pool: bool,
+    has_with_alloc: bool,
+    has_try_push: bool,
+    with_alloc_binds: Vec[u8],
     extern_fns: Vec[u8],
     lambdas: Vec[u8],
     consts: Vec[u8],
@@ -37,6 +43,185 @@ struct DceWorklists {
     fns: Vec[usize],
     lambdas: Vec[usize],
     spirv_fns: Vec[usize],
+    seen_types: Vec[u8],
+    type_stack: Vec[u32],
+}
+
+fn mark_caps_reachable(in caps: Vec[u32], inout out: DceReachability) {
+    for i in 0usize..Vec.len(caps) {
+        let cid = caps[i]
+        if cid == sema.CAP_THREADS {
+            out.has_threads = true
+        } else if cid == sema.CAP_TASKS {
+            out.has_tasks_pool = true
+        }
+    }
+}
+
+fn push_type_if_unseen(ty: u32, inout wl: DceWorklists) needs Alloc {
+    if ty == types.TY_ERROR {
+        return
+    }
+    let ti = usize.from(ty)
+    if (ti < Vec.len(wl.seen_types)) and (wl.seen_types[ti] == 0u8) {
+        Vec.push(inout wl.type_stack, ty)
+    }
+}
+
+// Marks runtime concurrency features required by ty and every type it transitively contains.
+fn mark_type_reachable(
+    in tp: types.TypePool,
+    ty: u32,
+    inout out: DceReachability,
+    inout wl: DceWorklists,
+) needs Alloc {
+    if ty == types.TY_ERROR {
+        return
+    }
+    let root_i = usize.from(ty)
+    if (root_i >= Vec.len(wl.seen_types)) or (wl.seen_types[root_i] != 0u8) {
+        return
+    }
+    Vec.push(inout wl.type_stack, ty)
+    loop {
+        let sn = Vec.len(wl.type_stack)
+        if sn == 0usize {
+            break
+        }
+        let cur = wl.type_stack[sn - 1usize]
+        let _ = Vec.pop(inout wl.type_stack)
+        if cur == types.TY_ERROR {
+            continue
+        }
+        let ci = usize.from(cur)
+        if (ci >= Vec.len(wl.seen_types)) or (wl.seen_types[ci] != 0u8) {
+            continue
+        }
+        wl.seen_types[ci] = 1u8
+        let k = types.kind_of(tp, cur)
+        let p = usize.from(types.payload_of(tp, cur))
+        if k == types.TK_JOIN_HANDLE {
+            out.has_threads = true
+            if p < Vec.len(tp.join_handles) {
+                push_type_if_unseen(tp.join_handles[p].ret, inout wl)
+                push_type_if_unseen(tp.join_handles[p].err_ty, inout wl)
+            }
+        } else if k == types.TK_WEAK_LOCK {
+            out.has_weak_lock = true
+            if p < Vec.len(tp.weak_locks) {
+                push_type_if_unseen(tp.weak_locks[p], inout wl)
+            }
+        } else if k == types.TK_ARC_BOX {
+            out.has_arc = true
+            if p < Vec.len(tp.arc_boxes) {
+                push_type_if_unseen(tp.arc_boxes[p], inout wl)
+            }
+        } else if k == types.TK_WEAK_BOX {
+            out.has_arc = true
+            if p < Vec.len(tp.weak_boxes) {
+                push_type_if_unseen(tp.weak_boxes[p], inout wl)
+            }
+        } else if k == types.TK_TASK {
+            out.has_tasks_pool = true
+            if p < Vec.len(tp.tasks) {
+                push_type_if_unseen(tp.tasks[p].ret, inout wl)
+                push_type_if_unseen(tp.tasks[p].err_ty, inout wl)
+            }
+        } else if k == types.TK_SCOPE_HANDLE {
+            out.has_tasks_pool = true
+        } else if k == types.TK_DISTINCT {
+            if p < Vec.len(tp.distincts) {
+                push_type_if_unseen(tp.distincts[p].underlying, inout wl)
+            }
+        } else if k == types.TK_STRUCT {
+            if p < Vec.len(tp.structs) {
+                for fi in 0usize..Vec.len(tp.structs[p].fields) {
+                    push_type_if_unseen(tp.structs[p].fields[fi].ty, inout wl)
+                }
+            }
+        } else if k == types.TK_TABLE {
+            if p < Vec.len(tp.tables) {
+                for ci2 in 0usize..Vec.len(tp.tables[p].cols) {
+                    push_type_if_unseen(tp.tables[p].cols[ci2].ty, inout wl)
+                }
+            }
+        } else if k == types.TK_TABLE_ROW {
+            if p < Vec.len(tp.table_row_targets) {
+                push_type_if_unseen(tp.table_row_targets[p], inout wl)
+            }
+        } else if k == types.TK_ENUM {
+            if p < Vec.len(tp.enums) {
+                for vi in 0usize..Vec.len(tp.enums[p].variants) {
+                    for pi in 0usize..Vec.len(tp.enums[p].variants[vi].payloads) {
+                        push_type_if_unseen(tp.enums[p].variants[vi].payloads[pi], inout wl)
+                    }
+                }
+            }
+        } else if k == types.TK_TUPLE {
+            if p < Vec.len(tp.tuples) {
+                for ei in 0usize..Vec.len(tp.tuples[p].elems) {
+                    push_type_if_unseen(tp.tuples[p].elems[ei], inout wl)
+                }
+            }
+        } else if k == types.TK_ARRAY {
+            if p < Vec.len(tp.arrays) {
+                push_type_if_unseen(tp.arrays[p].elem, inout wl)
+            }
+        } else if k == types.TK_OPTION {
+            if p < Vec.len(tp.options) {
+                push_type_if_unseen(tp.options[p], inout wl)
+            }
+        } else if k == types.TK_VIEW_SLICE {
+            if p < Vec.len(tp.view_slices) {
+                push_type_if_unseen(tp.view_slices[p].elem, inout wl)
+            }
+        } else if k == types.TK_ERROR_UNION {
+            if p < Vec.len(tp.error_unions) {
+                for vi in 0usize..Vec.len(tp.error_unions[p].variants) {
+                    push_type_if_unseen(tp.error_unions[p].variants[vi], inout wl)
+                }
+            }
+        } else if k == types.TK_VEC {
+            if p < Vec.len(tp.vecs) {
+                push_type_if_unseen(tp.vecs[p], inout wl)
+            }
+        } else if k == types.TK_TEMP_VEC {
+            if p < Vec.len(tp.temp_vecs) {
+                push_type_if_unseen(tp.temp_vecs[p], inout wl)
+            }
+        } else if k == types.TK_FN_TYPE {
+            if p < Vec.len(tp.fn_types) {
+                mark_caps_reachable(tp.fn_types[p].needs_caps, inout out)
+                for pi in 0usize..Vec.len(tp.fn_types[p].param_types) {
+                    push_type_if_unseen(tp.fn_types[p].param_types[pi], inout wl)
+                }
+                push_type_if_unseen(tp.fn_types[p].ret_type, inout wl)
+                push_type_if_unseen(tp.fn_types[p].error_type, inout wl)
+            }
+        } else if k == types.TK_CPTR {
+            if p < Vec.len(tp.c_ptrs) {
+                push_type_if_unseen(tp.c_ptrs[p].pointee, inout wl)
+            }
+        } else if k == types.TK_ATOMIC {
+            if p < Vec.len(tp.atomics) {
+                push_type_if_unseen(tp.atomics[p], inout wl)
+            }
+        } else if k == types.TK_UNIFORM {
+            if p < Vec.len(tp.uniforms) {
+                push_type_if_unseen(tp.uniforms[p], inout wl)
+            }
+        }
+    }
+}
+
+fn is_arc_or_weak_target(tk: u8) -> bool {
+    (tk == sema.TGT_ARC_BOX_NEW) or (tk == sema.TGT_ARC_BOX_CLONE) or (tk == sema.TGT_ARC_BOX_DOWNGRADE) or
+        (tk == sema.TGT_ARC_BOX_STRONG_COUNT) or (tk == sema.TGT_ARC_BOX_WEAK_COUNT) or
+        (tk == sema.TGT_ARC_BOX_PTR_EQ) or (tk == sema.TGT_ARC_BOX_TRY_UNWRAP) or
+        (tk == sema.TGT_ARC_BOX_WITH_REF) or (tk == sema.TGT_ARC_BOX_WITH_MUT) or
+        (tk == sema.TGT_WEAK_BOX_NEW) or (tk == sema.TGT_WEAK_BOX_CLONE) or
+        (tk == sema.TGT_WEAK_BOX_UPGRADE) or (tk == sema.TGT_WEAK_BOX_STRONG_COUNT) or
+        (tk == sema.TGT_WEAK_BOX_WEAK_COUNT) or (tk == sema.TGT_WEAK_BOX_PTR_EQ)
 }
 
 fn is_emittable_fn(in sr: sema.SemaResult, fidx: usize) -> bool {
@@ -106,20 +291,28 @@ fn mark_lambda_reachable(in sr: sema.SemaResult, li: usize, inout out: DceReacha
     Vec.push(inout wl.lambdas, li)
 }
 
-fn mark_const_reachable(in sr: sema.SemaResult, ci: usize, inout out: DceReachability) {
+fn mark_const_reachable(in sr: sema.SemaResult, ci: usize, inout out: DceReachability, inout wl: DceWorklists) needs Alloc {
     if (ci < Vec.len(sr.consts)) and (ci < Vec.len(out.consts)) {
         out.consts[ci] = 1u8
+        mark_type_reachable(sr.types, sr.consts[ci].ty, inout out, inout wl)
     }
 }
 
-fn walk_pattern_dce(in pool: ast.AstPool, in sr: sema.SemaResult, pat: u32, inout out: DceReachability) {
+fn walk_pattern_dce(in pool: ast.AstPool, in sr: sema.SemaResult, pat: u32, inout out: DceReachability, inout wl: DceWorklists) needs Alloc {
     if pat == ast.INVALID_NODE {
         return
     }
     let pi = usize.from(pat)
     let pk = pool.kinds[pi]
-    if native_common.node_tk(sr, pat) == sema.TGT_CONST {
-        mark_const_reachable(sr, usize.from(native_common.node_tgt(sr, pat)), inout out)
+    mark_type_reachable(sr.types, native_common.node_ty(sr, pat), inout out, inout wl)
+    let ptk = native_common.node_tk(sr, pat)
+    if ptk == sema.TGT_CONST {
+        mark_const_reachable(sr, usize.from(native_common.node_tgt(sr, pat)), inout out, inout wl)
+    } else if ptk == sema.TGT_LOCAL {
+        let lid = usize.from(native_common.node_tgt(sr, pat))
+        if lid < sema.local_count(sr) {
+            mark_type_reachable(sr.types, sema.local_at(sr, lid).ty, inout out, inout wl)
+        }
     }
     if (pk == ast.NODE_PATTERN_WILD) or (pk == ast.NODE_PATTERN_LIT) {
         return
@@ -129,7 +322,7 @@ fn walk_pattern_dce(in pool: ast.AstPool, in sr: sema.SemaResult, pat: u32, inou
         let ps = pool.a[pi]
         let pc = pool.b[pi]
         for i in 0u32..pc {
-            walk_pattern_dce(pool, sr, native_common.list_item(pool, ps, i), inout out)
+            walk_pattern_dce(pool, sr, native_common.list_item(pool, ps, i), inout out, inout wl)
         }
         return
     }
@@ -139,7 +332,7 @@ fn walk_pattern_dce(in pool: ast.AstPool, in sr: sema.SemaResult, pat: u32, inou
         for i in 0u32..pc {
             let fp = native_common.list_item(pool, ps, i)
             if fp != ast.INVALID_NODE {
-                walk_pattern_dce(pool, sr, pool.a[usize.from(fp)], inout out)
+                walk_pattern_dce(pool, sr, pool.a[usize.from(fp)], inout out, inout wl)
             }
         }
     }
@@ -165,9 +358,20 @@ fn walk_expr_dce(in pool: ast.AstPool, in sr: sema.SemaResult, id: u32, inout ou
     let tk = native_common.node_tk(sr, id)
     let tgt_i = usize.from(native_common.node_tgt(sr, id))
 
-    if (tk == sema.TGT_WEAK_LOCK_NEW) or (tk == sema.TGT_THREAD_SPAWN) or
-        (tk == sema.TGT_JOIN_HANDLE_JOIN) or (tk == sema.TGT_JOIN_HANDLE_IS_FINISHED) {
-        out.has_thread_or_weak_lock = true
+    mark_type_reachable(sr.types, native_common.node_ty(sr, id), inout out, inout wl)
+
+    if (tk == sema.TGT_THREAD_SPAWN) or (tk == sema.TGT_JOIN_HANDLE_JOIN) or
+        (tk == sema.TGT_JOIN_HANDLE_IS_FINISHED) {
+        out.has_threads = true
+    } else if tk == sema.TGT_WEAK_LOCK_NEW {
+        out.has_weak_lock = true
+    } else if is_arc_or_weak_target(tk) {
+        out.has_arc = true
+    } else if (tk == sema.TGT_SCOPE_SPAWN) or (tk == sema.TGT_TASK_JOIN) or
+        (tk == sema.TGT_TABLE_PAR_EACH) {
+        out.has_tasks_pool = true
+    } else if tk == sema.TGT_VEC_TRY_PUSH {
+        out.has_try_push = true
     }
 
     if tk == sema.TGT_FN_VALUE {
@@ -198,7 +402,7 @@ fn walk_expr_dce(in pool: ast.AstPool, in sr: sema.SemaResult, id: u32, inout ou
         mark_lambda_reachable(sr, tgt_i, inout out, inout wl)
     } else if tk == sema.TGT_CONST {
         let ci = tgt_i
-        mark_const_reachable(sr, ci, inout out)
+        mark_const_reachable(sr, ci, inout out, inout wl)
         if ci < Vec.len(sr.consts) {
             let vid = usize.from(sr.consts[ci].val_idx)
             if (vid < Vec.len(sr.const_vals)) and (sr.const_vals[vid].kind == sema.CV_CAP_HANDLER) {
@@ -256,7 +460,7 @@ fn walk_expr_dce(in pool: ast.AstPool, in sr: sema.SemaResult, id: u32, inout ou
         let ac = pool.b[idx]
         for ai in 0u32..ac {
             let arm = native_common.list_item(pool, as_, ai)
-            walk_pattern_dce(pool, sr, pool.a[usize.from(arm)], inout out)
+            walk_pattern_dce(pool, sr, pool.a[usize.from(arm)], inout out, inout wl)
             walk_expr_dce(pool, sr, pool.b[usize.from(arm)], inout out, inout wl)
             walk_node_dce(pool, sr, pool.c[usize.from(arm)], inout out, inout wl)
         }
@@ -285,7 +489,10 @@ fn walk_expr_dce(in pool: ast.AstPool, in sr: sema.SemaResult, id: u32, inout ou
         }
         return
     }
-    if (nk == ast.NODE_TUPLE_EXPR) or (nk == ast.NODE_ARRAY_EXPR) {
+    if (nk == ast.NODE_TUPLE_EXPR) or (nk == ast.NODE_ARRAY_EXPR) or (nk == ast.NODE_RACE_EXPR) {
+        if nk == ast.NODE_RACE_EXPR {
+            out.has_tasks_pool = true
+        }
         let es = pool.a[idx]
         let ec = pool.b[idx]
         for ei in 0u32..ec {
@@ -309,6 +516,8 @@ fn walk_expr_dce(in pool: ast.AstPool, in sr: sema.SemaResult, id: u32, inout ou
             walk_expr_dce(pool, sr, pool.c[idx], inout out, inout wl)
         }
         if ((tk == sema.TGT_TABLE_EACH) or (tk == sema.TGT_TABLE_PAR_EACH)) and (tgt_i < Vec.len(sr.table_eaches)) {
+            mark_type_reachable(sr.types, sr.table_eaches[tgt_i].table_type, inout out, inout wl)
+            mark_type_reachable(sr.types, sr.table_eaches[tgt_i].fn_type, inout out, inout wl)
             walk_expr_dce(pool, sr, sr.table_eaches[tgt_i].table_expr, inout out, inout wl)
             walk_expr_dce(pool, sr, sr.table_eaches[tgt_i].lambda_expr, inout out, inout wl)
         } else {
@@ -334,15 +543,27 @@ fn walk_block_dce(in pool: ast.AstPool, in sr: sema.SemaResult, blk: u32, inout 
         let si = usize.from(node)
         let k = pool.kinds[si]
         if k == ast.NODE_LET_STMT {
-            walk_pattern_dce(pool, sr, pool.a[si], inout out)
+            let ty_node = pool.b[si]
+            if ty_node != ast.INVALID_NODE {
+                mark_type_reachable(sr.types, native_common.node_ty(sr, ty_node), inout out, inout wl)
+            }
+            walk_pattern_dce(pool, sr, pool.a[si], inout out, inout wl)
             walk_expr_dce(pool, sr, pool.c[si], inout out, inout wl)
         } else if k == ast.NODE_VAR_STMT {
+            mark_type_reachable(sr.types, native_common.node_ty(sr, node), inout out, inout wl)
+            let ty_node = pool.a[si]
+            if ty_node != ast.INVALID_NODE {
+                mark_type_reachable(sr.types, native_common.node_ty(sr, ty_node), inout out, inout wl)
+            }
             walk_expr_dce(pool, sr, pool.b[si], inout out, inout wl)
         } else if k == ast.NODE_ASSIGN_STMT {
             walk_expr_dce(pool, sr, pool.a[si], inout out, inout wl)
             walk_expr_dce(pool, sr, pool.b[si], inout out, inout wl)
         } else if k == ast.NODE_FOR_STMT {
-            walk_pattern_dce(pool, sr, pool.a[si], inout out)
+            if (pool.flags[si] & ast.FLAG_INDEPENDENT) != 0u32 {
+                out.has_tasks_pool = true
+            }
+            walk_pattern_dce(pool, sr, pool.a[si], inout out, inout wl)
             walk_expr_dce(pool, sr, pool.b[si], inout out, inout wl)
             walk_block_dce(pool, sr, pool.c[si], inout out, inout wl)
         } else if k == ast.NODE_WITH_STMT {
@@ -353,6 +574,10 @@ fn walk_block_dce(in pool: ast.AstPool, in sr: sema.SemaResult, blk: u32, inout 
                 if (bind != ast.INVALID_NODE) and (native_common.node_tk(sr, bind) == sema.TGT_WITH_ALLOC_BIND) {
                     let bidx = usize.from(native_common.node_tgt(sr, bind))
                     if bidx < Vec.len(sr.with_alloc_binds) {
+                        out.has_with_alloc = true
+                        if bidx < Vec.len(out.with_alloc_binds) {
+                            out.with_alloc_binds[bidx] = 1u8
+                        }
                         let wb = sr.with_alloc_binds[bidx]
                         mark_fn_reachable(sr, usize.from(wb.alloc_fn_idx), true, inout out, inout wl)
                         mark_fn_reachable(sr, usize.from(wb.realloc_fn_idx), true, inout out, inout wl)
@@ -369,9 +594,10 @@ fn walk_block_dce(in pool: ast.AstPool, in sr: sema.SemaResult, blk: u32, inout 
             (k == ast.NODE_DEFER_STMT) or (k == ast.NODE_ERRDEFER_STMT) {
             walk_expr_dce(pool, sr, pool.a[si], inout out, inout wl)
         } else if k == ast.NODE_SCOPE_STMT {
+            out.has_tasks_pool = true
             walk_block_dce(pool, sr, pool.a[si], inout out, inout wl)
         } else if k == ast.NODE_WEAK_STMT {
-            out.has_thread_or_weak_lock = true
+            out.has_weak_lock = true
             walk_expr_dce(pool, sr, pool.a[si], inout out, inout wl)
             walk_block_dce(pool, sr, pool.b[si], inout out, inout wl)
             walk_block_dce(pool, sr, pool.c[si], inout out, inout wl)
@@ -498,12 +724,20 @@ pub fn compute_dce_reachability(
     let fn_count = Vec.len(sr.fns)
     let lam_count = Vec.len(sr.lambdas)
     let const_count = Vec.len(sr.consts)
+    let wab_count = Vec.len(sr.with_alloc_binds)
+    let type_count = Vec.len(sr.types.kinds)
 
     var out = DceReachability.{
         fns: Vec.[u8].with_capacity(fn_count),
         spirv_fns: Vec.[u8].with_capacity(fn_count),
         has_spirv_kernels: false,
-        has_thread_or_weak_lock: false,
+        has_threads: false,
+        has_weak_lock: false,
+        has_arc: false,
+        has_tasks_pool: false,
+        has_with_alloc: false,
+        has_try_push: false,
+        with_alloc_binds: Vec.[u8].with_capacity(wab_count),
         extern_fns: Vec.[u8].with_capacity(fn_count),
         lambdas: Vec.[u8].with_capacity(lam_count),
         consts: Vec.[u8].with_capacity(const_count),
@@ -512,6 +746,7 @@ pub fn compute_dce_reachability(
     }
     Vec.resize(inout out.fns, fn_count, 0u8)
     Vec.resize(inout out.spirv_fns, fn_count, 0u8)
+    Vec.resize(inout out.with_alloc_binds, wab_count, 0u8)
     Vec.resize(inout out.extern_fns, fn_count, 0u8)
     Vec.resize(inout out.lambdas, lam_count, 0u8)
     Vec.resize(inout out.consts, const_count, 0u8)
@@ -522,7 +757,10 @@ pub fn compute_dce_reachability(
         fns: Vec.[usize].with_capacity(64usize),
         lambdas: Vec.[usize].with_capacity(16usize),
         spirv_fns: Vec.[usize].new(),
+        seen_types: Vec.[u8].with_capacity(type_count),
+        type_stack: Vec.[u32].with_capacity(32usize),
     }
+    Vec.resize(inout wl.seen_types, type_count, 0u8)
 
     if (sr.entry_main_fn_idx != sema.INVALID_INDEX) and (usize.from(sr.entry_main_fn_idx) < fn_count) {
         mark_fn_reachable(sr, usize.from(sr.entry_main_fn_idx), true, inout out, inout wl)
@@ -552,6 +790,15 @@ pub fn compute_dce_reachability(
         if fn_cursor < Vec.len(wl.fns) {
             let fi = wl.fns[fn_cursor]
             fn_cursor = fn_cursor + 1usize
+            mark_caps_reachable(sr.fns[fi].needs_caps, inout out)
+            mark_type_reachable(sr.types, sr.fns[fi].return_type, inout out, inout wl)
+            mark_type_reachable(sr.types, sr.fns[fi].error_type, inout out, inout wl)
+            for pi in 0usize..Vec.len(sr.fns[fi].params) {
+                mark_type_reachable(sr.types, sr.fns[fi].params[pi].ty, inout out, inout wl)
+            }
+            for fli in 0usize..Vec.len(sr.fns[fi].fail_types) {
+                mark_type_reachable(sr.types, sr.fns[fi].fail_types[fli], inout out, inout wl)
+            }
             let body = pool.extra[usize.from(sr.fns[fi].decl_node)]
             for ri in 0usize..Vec.len(sr.fns[fi].requires_exprs) {
                 walk_node_dce(pool, sr, sr.fns[fi].requires_exprs[ri], inout out, inout wl)
@@ -565,6 +812,23 @@ pub fn compute_dce_reachability(
         if lam_cursor < Vec.len(wl.lambdas) {
             let li = wl.lambdas[lam_cursor]
             lam_cursor = lam_cursor + 1usize
+            mark_caps_reachable(sr.lambdas[li].needs_caps, inout out)
+            mark_caps_reachable(sr.lambdas[li].captured_caps, inout out)
+            mark_type_reachable(sr.types, sr.lambdas[li].fn_type, inout out, inout wl)
+            mark_type_reachable(sr.types, sr.lambdas[li].return_type, inout out, inout wl)
+            mark_type_reachable(sr.types, sr.lambdas[li].error_type, inout out, inout wl)
+            for pi in 0usize..Vec.len(sr.lambdas[li].params) {
+                mark_type_reachable(sr.types, sr.lambdas[li].params[pi].ty, inout out, inout wl)
+            }
+            for fli in 0usize..Vec.len(sr.lambdas[li].fail_types) {
+                mark_type_reachable(sr.types, sr.lambdas[li].fail_types[fli], inout out, inout wl)
+            }
+            for ci in 0usize..Vec.len(sr.lambdas[li].sema_cap_lids) {
+                let lid = usize.from(sr.lambdas[li].sema_cap_lids[ci])
+                if lid < sema.local_count(sr) {
+                    mark_type_reachable(sr.types, sema.local_at(sr, lid).ty, inout out, inout wl)
+                }
+            }
             let lbody = pool.extra[usize.from(sr.lambdas[li].expr_node)]
             walk_node_dce(pool, sr, lbody, inout out, inout wl)
             continue
@@ -689,4 +953,44 @@ test "emit_native_dce tracks spirv kernel helpers separately from cpu reachabili
         }
     }
     assert(saw_main and saw_live and saw_dead and saw_kern and saw_helper)
+}
+
+test "emit_native_dce omits unreachable concurrency and allocator runtime gates" {
+    let src = "module dce_gates_dead\nstruct DeadSync { lk: WeakLock[i32], arc: ArcBox[i32] }\nfn dead_worker() -> i32 needs Alloc, Threads, Tasks {\n    let lk = WeakLock.new(1)\n    weak_section(lk) {} upgrade |inout g| { g = 2 }\n    let a = ArcBox.new(3)\n    let w = ArcBox.downgrade(in a)\n    let h = Thread.spawn(own || -> i32 { 4 })\n    let _ = JoinHandle.join(move h)\n    var v = Vec.[i32].new()\n    let _ = Vec.try_push(inout v, 5)\n    scope |s| {\n        let t = Scope.spawn(inout s, par || -> i32 { 6 })\n        let _ = Task.join(move t)\n    }\n    if WeakBox.strong_count(in w) > 0usize { 1 } else { 0 }\n}\nfn main() -> i32 { 0 }\n"
+    var sm = source.new()
+    var strings = intern.new()
+    var pool = ast.new()
+    var diags = diag.new()
+    let prog = modules.program_from_single_source("dce_gates_dead.stria", src, true, inout sm, inout strings, inout pool, inout diags)
+    assert(!diag.has_errors(diags))
+    let sr = sema.check_program(inout pool, prog, inout strings, inout diags)
+    assert(!diag.has_errors(diags))
+
+    let dce = compute_dce_reachability(pool, sr, DCE_MODE_EXECUTABLE)
+    assert(!dce.has_threads)
+    assert(!dce.has_weak_lock)
+    assert(!dce.has_arc)
+    assert(!dce.has_tasks_pool)
+    assert(!dce.has_with_alloc)
+    assert(!dce.has_try_push)
+}
+
+test "emit_native_dce tracks transitive reachable drop-only concurrency types" {
+    let src = "module dce_gates_live\nstruct DropBag {\n    w: Option[WeakBox[i32]],\n    lk: Option[WeakLock[i32]],\n    hs: Vec[JoinHandle[i32]],\n}\nfn main() -> i32 needs Alloc {\n    let bag = DropBag.{ w: .None, lk: .None, hs: Vec.[JoinHandle[i32]].new() }\n    if Vec.len(in bag.hs) == 0usize { 0 } else { 1 }\n}\n"
+    var sm = source.new()
+    var strings = intern.new()
+    var pool = ast.new()
+    var diags = diag.new()
+    let prog = modules.program_from_single_source("dce_gates_live.stria", src, true, inout sm, inout strings, inout pool, inout diags)
+    assert(!diag.has_errors(diags))
+    let sr = sema.check_program(inout pool, prog, inout strings, inout diags)
+    assert(!diag.has_errors(diags))
+
+    let dce = compute_dce_reachability(pool, sr, DCE_MODE_EXECUTABLE)
+    assert(dce.has_threads)
+    assert(dce.has_weak_lock)
+    assert(dce.has_arc)
+    assert(!dce.has_tasks_pool)
+    assert(!dce.has_with_alloc)
+    assert(!dce.has_try_push)
 }
