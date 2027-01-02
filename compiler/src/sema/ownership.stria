@@ -58,6 +58,7 @@ pub fn reset_fn_local_state(inout ck: sema_model.Checker) {
     Vec.clear(inout ck.active_pin_is_mut)
     Vec.clear(inout ck.cur_lambda_cap_lids)
     Vec.clear(inout ck.cur_lambda_cap_muts)
+    Vec.clear(inout ck.cur_lambda_captured_caps)
     Vec.clear(inout ck.cap_origin_nodes)
     Vec.clear(inout ck.cap_origin_lids)
     Vec.clear(inout ck.cap_origin_muts)
@@ -1436,8 +1437,64 @@ pub fn min_alloc_origin_depth_of_local(in ck: sema_model.Checker, lid: u32) -> u
     best
 }
 
-pub fn min_alloc_origin_depth_of_expr(in ck: sema_model.Checker, in pool: ast.AstPool, expr: u32) -> u32 {
-    if expr == ast.INVALID_NODE { return 0u32 }
+fn node_ty_of(in ck: sema_model.Checker, n: u32) -> u32 {
+    if (n != ast.INVALID_NODE) and (usize.from(n) < Vec.len(ck.out[0usize].node_types)) {
+        ck.out[0usize].node_types[usize.from(n)]
+    } else {
+        types.TY_ERROR
+    }
+}
+
+fn is_stateless_fn_expr(in ck: sema_model.Checker, in pool: ast.AstPool, expr: u32) -> bool {
+    if (expr == ast.INVALID_NODE) or (usize.from(expr) >= Vec.len(pool.kinds)) {
+        return false
+    }
+    if pool.kinds[usize.from(expr)] == ast.NODE_CALL_EXPR {
+        return false
+    }
+    if usize.from(expr) < Vec.len(ck.out[0usize].node_target_kinds) {
+        let tk = ck.out[0usize].node_target_kinds[usize.from(expr)]
+        if (tk == sema_model.TGT_FN) or (tk == sema_model.TGT_FN_VALUE) {
+            return true
+        }
+    }
+    false
+}
+
+fn resolved_root_local_of(in ck: sema_model.Checker, in pool: ast.AstPool, place: u32) -> u32 {
+    var cur = place
+    var steps: u32 = 0u32
+    loop {
+        if (cur == ast.INVALID_NODE) or (usize.from(cur) >= Vec.len(pool.kinds)) or (steps >= 64u32) {
+            return 0u32
+        }
+        steps = steps + 1u32
+        let nk = pool.kinds[usize.from(cur)]
+        if nk == ast.NODE_IDENT_EXPR {
+            if (usize.from(cur) < Vec.len(ck.out[0usize].node_target_kinds)) and
+                (ck.out[0usize].node_target_kinds[usize.from(cur)] == sema_model.TGT_LOCAL) {
+                return ck.out[0usize].node_targets[usize.from(cur)]
+            }
+            return lookup_local(ck, pool.names[usize.from(cur)])
+        }
+        if (nk == ast.NODE_MOVE_EXPR) or (nk == ast.NODE_FIELD_EXPR) or
+            (nk == ast.NODE_TUPLE_INDEX_EXPR) or (nk == ast.NODE_INDEX_EXPR) {
+            cur = pool.a[usize.from(cur)]
+            continue
+        }
+        return 0u32
+    }
+    0u32
+}
+
+fn min_alloc_origin_depth_of_expr_rec(
+    in ck: sema_model.Checker,
+    in pool: ast.AstPool,
+    expr: u32,
+    cur_depth: u32,
+    rec_depth: u32,
+) -> u32 {
+    if (expr == ast.INVALID_NODE) or (rec_depth >= 64u32) { return 0u32 }
     var cur = expr
     var steps: u32 = 0u32
     loop {
@@ -1446,41 +1503,255 @@ pub fn min_alloc_origin_depth_of_expr(in ck: sema_model.Checker, in pool: ast.As
         cur = pool.a[usize.from(cur)]
         steps = steps + 1u32
     }
-    if cur == ast.INVALID_NODE { return 0u32 }
-    var found = false
-    var best: u32 = 0xFFFFFFFFu32
-    let p = inspect_place(ck, pool, cur)
-    if p.is_place and (p.root_local != 0u32) {
-        let rl = p.root_local
-        let rty = sema_model.local_at(ck.out[0usize], usize.from(rl)).ty
-        let has_exp = (rl >= ck.fn_local_base) and
-            (usize.from(rl - ck.fn_local_base) < Vec.len(ck.local_has_alloc_origin_depth)) and
-            (ck.local_has_alloc_origin_depth[usize.from(rl - ck.fn_local_base)] != 0u8)
-        if has_exp and sema_model.contains_fn_type(ck.out[0usize].types, rty) and
-            (!sema_model.contains_mut_view_of_heap_alloc(ck.out[0usize].types, rty)) {
-            return effective_alloc_depth_of_local(ck, rl)
-        }
-        let d = min_alloc_origin_depth_of_local(ck, rl)
-        if d < best { best = d }
-        found = true
+    if (cur == ast.INVALID_NODE) or (usize.from(cur) >= Vec.len(pool.kinds)) { return 0u32 }
+    if node_ty_of(ck, cur) == types.TY_NEVER {
+        return cur_depth
     }
+
+    var has_origin = false
+    var origin_best = cur_depth
     if usize.from(cur) < Vec.len(ck.node_origin_root) {
         let nr = ck.node_origin_root[usize.from(cur)]
         if nr != 0u32 {
             let d = min_alloc_origin_depth_of_local(ck, nr)
-            if d < best { best = d }
-            found = true
+            if d < origin_best { origin_best = d }
+            has_origin = true
         }
     }
-    if usize.from(expr) < Vec.len(ck.node_origin_root) {
+    if (expr != cur) and (usize.from(expr) < Vec.len(ck.node_origin_root)) {
         let nr = ck.node_origin_root[usize.from(expr)]
         if nr != 0u32 {
             let d = min_alloc_origin_depth_of_local(ck, nr)
-            if d < best { best = d }
-            found = true
+            if d < origin_best { origin_best = d }
+            has_origin = true
         }
     }
-    if found { best } else { 0u32 }
+
+    if is_stateless_fn_expr(ck, pool, cur) {
+        return if origin_best < cur_depth { origin_best } else { cur_depth }
+    }
+
+    let nk = pool.kinds[usize.from(cur)]
+    if nk == ast.NODE_LAMBDA_EXPR {
+        var best = cur_depth
+        if (usize.from(cur) < Vec.len(ck.out[0usize].node_target_kinds)) and
+            (ck.out[0usize].node_target_kinds[usize.from(cur)] == sema_model.TGT_LAMBDA) {
+            let lam_idx = usize.from(ck.out[0usize].node_targets[usize.from(cur)])
+            if lam_idx < Vec.len(ck.out[0usize].lambdas) {
+                let cn = Vec.len(ck.out[0usize].lambdas[lam_idx].sema_cap_lids)
+                for ci in 0usize..cn {
+                    let clid = ck.out[0usize].lambdas[lam_idx].sema_cap_lids[ci]
+                    let cmut = if ci < Vec.len(ck.out[0usize].lambdas[lam_idx].sema_cap_muts) {
+                        ck.out[0usize].lambdas[lam_idx].sema_cap_muts[ci]
+                    } else {
+                        0u8
+                    }
+                    if (clid == 0u32) or (usize.from(clid) >= sema_model.local_count(ck.out[0usize])) {
+                        continue
+                    }
+                    let cap_ty = sema_model.local_at(ck.out[0usize], usize.from(clid)).ty
+                    if sema_model.type_may_carry_alloc_origin(ck.out[0usize].types, cap_ty) or
+                        ((cmut != 0u8) and sema_model.contains_heap_alloc(ck.out[0usize].types, cap_ty)) {
+                        let d = min_alloc_origin_depth_of_local(ck, clid)
+                        if d < best { best = d }
+                    }
+                }
+                let cap_n = Vec.len(ck.out[0usize].lambdas[lam_idx].captured_caps)
+                for ki in 0usize..cap_n {
+                    let cid = ck.out[0usize].lambdas[lam_idx].captured_caps[ki]
+                    if (usize.from(cid) < Vec.len(ck.out[0usize].caps)) and
+                        (!ck.out[0usize].caps[usize.from(cid)].is_builtin) and
+                        (!sema_model.vec_contains_u32(ck.out[0usize].lambdas[lam_idx].needs_caps, cid)) {
+                        let cd = sema_model.cap_scope_depth_of(ck, cid)
+                        if cd < best { best = cd }
+                    }
+                }
+            }
+        }
+        return best
+    }
+    if (nk == ast.NODE_IDENT_EXPR) or (nk == ast.NODE_FIELD_EXPR) or
+        (nk == ast.NODE_TUPLE_INDEX_EXPR) or (nk == ast.NODE_INDEX_EXPR) {
+        let rl = resolved_root_local_of(ck, pool, cur)
+        if rl != 0u32 {
+            let rty = sema_model.local_at(ck.out[0usize], usize.from(rl)).ty
+            let has_exp = (rl >= ck.fn_local_base) and
+                (usize.from(rl - ck.fn_local_base) < Vec.len(ck.local_has_alloc_origin_depth)) and
+                (ck.local_has_alloc_origin_depth[usize.from(rl - ck.fn_local_base)] != 0u8)
+            if has_exp and sema_model.contains_fn_type(ck.out[0usize].types, rty) and
+                (!sema_model.contains_mut_view_of_heap_alloc(ck.out[0usize].types, rty)) {
+                let d = effective_alloc_depth_of_local(ck, rl)
+                return if d < cur_depth { d } else { cur_depth }
+            }
+            let d = min_alloc_origin_depth_of_local(ck, rl)
+            return if d < origin_best { d } else { origin_best }
+        }
+        if nk != ast.NODE_IDENT_EXPR {
+            let bd = min_alloc_origin_depth_of_expr_rec(ck, pool, pool.a[usize.from(cur)], cur_depth, rec_depth + 1u32)
+            return if bd < origin_best { bd } else { origin_best }
+        }
+        return if has_origin { origin_best } else { 0u32 }
+    }
+    if (nk == ast.NODE_TRY_EXPR) or (nk == ast.NODE_TRUST_EXPR) {
+        let d = min_alloc_origin_depth_of_expr_rec(ck, pool, pool.a[usize.from(cur)], cur_depth, rec_depth + 1u32)
+        return if d < origin_best { d } else { origin_best }
+    }
+    if (nk == ast.NODE_CATCH_EXPR) or (nk == ast.NODE_COALESCE_EXPR) {
+        var best = origin_best
+        let lhs = pool.a[usize.from(cur)]
+        let rhs = pool.b[usize.from(cur)]
+        if (lhs != ast.INVALID_NODE) and (node_ty_of(ck, lhs) != types.TY_NEVER) {
+            let d = min_alloc_origin_depth_of_expr_rec(ck, pool, lhs, cur_depth, rec_depth + 1u32)
+            if d < best { best = d }
+        }
+        if (rhs != ast.INVALID_NODE) and (node_ty_of(ck, rhs) != types.TY_NEVER) {
+            let d = min_alloc_origin_depth_of_expr_rec(ck, pool, rhs, cur_depth, rec_depth + 1u32)
+            if d < best { best = d }
+        }
+        return best
+    }
+    if nk == ast.NODE_IF_EXPR {
+        let then_blk = pool.b[usize.from(cur)]
+        let else_node = pool.c[usize.from(cur)]
+        if else_node == ast.INVALID_NODE {
+            return origin_best
+        }
+        var best = origin_best
+        if (then_blk != ast.INVALID_NODE) and (node_ty_of(ck, then_blk) != types.TY_NEVER) {
+            let d = min_alloc_origin_depth_of_expr_rec(ck, pool, then_blk, cur_depth, rec_depth + 1u32)
+            if d < best { best = d }
+        }
+        if node_ty_of(ck, else_node) != types.TY_NEVER {
+            let d = min_alloc_origin_depth_of_expr_rec(ck, pool, else_node, cur_depth, rec_depth + 1u32)
+            if d < best { best = d }
+        }
+        return best
+    }
+    if nk == ast.NODE_MATCH_EXPR {
+        var best = origin_best
+        let s = pool.a[usize.from(cur)]
+        let c = pool.b[usize.from(cur)]
+        for i in 0u32..c {
+            let arm = sema_model.list_item(pool, s, i)
+            if arm == ast.INVALID_NODE { continue }
+            let body = pool.c[usize.from(arm)]
+            if (body != ast.INVALID_NODE) and (node_ty_of(ck, body) != types.TY_NEVER) {
+                let d = min_alloc_origin_depth_of_expr_rec(ck, pool, body, cur_depth, rec_depth + 1u32)
+                if d < best { best = d }
+            }
+        }
+        return best
+    }
+    if nk == ast.NODE_BLOCK {
+        let s = pool.a[usize.from(cur)]
+        let c = pool.b[usize.from(cur)]
+        if c == 0u32 {
+            return origin_best
+        }
+        let last_stmt = sema_model.list_item(pool, s, c - 1u32)
+        if (last_stmt != ast.INVALID_NODE) and (pool.kinds[usize.from(last_stmt)] == ast.NODE_EXPR_STMT) {
+            let d = min_alloc_origin_depth_of_expr_rec(ck, pool, pool.a[usize.from(last_stmt)], cur_depth, rec_depth + 1u32)
+            return if d < origin_best { d } else { origin_best }
+        }
+        if (last_stmt != ast.INVALID_NODE) and (pool.kinds[usize.from(last_stmt)] == ast.NODE_WITH_STMT) {
+            var best = origin_best
+            let bs = pool.a[usize.from(last_stmt)]
+            let bc = pool.b[usize.from(last_stmt)]
+            for bi in 0u32..bc {
+                let bind = sema_model.list_item(pool, bs, bi)
+                if (bind == ast.INVALID_NODE) or (usize.from(bind) >= Vec.len(ck.out[0usize].node_target_kinds)) {
+                    continue
+                }
+                if ck.out[0usize].node_target_kinds[usize.from(bind)] == sema_model.TGT_WITH_ALLOC_BIND {
+                    continue
+                }
+                let cid = ck.out[0usize].node_targets[usize.from(bind)]
+                if (usize.from(cid) < Vec.len(ck.out[0usize].caps)) and ck.out[0usize].caps[usize.from(cid)].is_builtin {
+                    continue
+                }
+                let val_node = pool.a[usize.from(bind)]
+                if val_node != ast.INVALID_NODE {
+                    let vd = min_alloc_origin_depth_of_expr_rec(ck, pool, val_node, cur_depth, rec_depth + 1u32)
+                    if vd < best { best = vd }
+                }
+            }
+            let d = min_alloc_origin_depth_of_expr_rec(ck, pool, pool.c[usize.from(last_stmt)], cur_depth, rec_depth + 1u32)
+            return if d < best { d } else { best }
+        }
+        return origin_best
+    }
+    if nk == ast.NODE_STRUCT_LIT_EXPR {
+        var best = cur_depth
+        let s = pool.a[usize.from(cur)]
+        let c = pool.b[usize.from(cur)]
+        for i in 0u32..c {
+            let fi = sema_model.list_item(pool, s, i)
+            if (fi == ast.INVALID_NODE) or (pool.kinds[usize.from(fi)] != ast.NODE_FIELD_INIT) { continue }
+            let val = pool.a[usize.from(fi)]
+            if sema_model.type_may_carry_alloc_origin(ck.out[0usize].types, node_ty_of(ck, val)) {
+                let d = min_alloc_origin_depth_of_expr_rec(ck, pool, val, cur_depth, rec_depth + 1u32)
+                if d < best { best = d }
+            }
+        }
+        return best
+    }
+    if (nk == ast.NODE_TUPLE_EXPR) or (nk == ast.NODE_ARRAY_EXPR) {
+        var best = cur_depth
+        let s = pool.a[usize.from(cur)]
+        let c = pool.b[usize.from(cur)]
+        for i in 0u32..c {
+            let elem = sema_model.list_item(pool, s, i)
+            if sema_model.type_may_carry_alloc_origin(ck.out[0usize].types, node_ty_of(ck, elem)) {
+                let d = min_alloc_origin_depth_of_expr_rec(ck, pool, elem, cur_depth, rec_depth + 1u32)
+                if d < best { best = d }
+            }
+        }
+        return best
+    }
+    if nk == ast.NODE_DOT_VARIANT_EXPR {
+        return origin_best
+    }
+    if nk == ast.NODE_CALL_EXPR {
+        if usize.from(cur) < Vec.len(ck.out[0usize].node_target_kinds) {
+            if ck.out[0usize].node_target_kinds[usize.from(cur)] == sema_model.TGT_CFN_CALL {
+                return 0u32
+            }
+        }
+        var best = origin_best
+        if (usize.from(cur) < Vec.len(ck.out[0usize].node_target_kinds)) and
+            (ck.out[0usize].node_target_kinds[usize.from(cur)] == sema_model.TGT_CAP_CALL) {
+            let cc_idx = usize.from(ck.out[0usize].node_targets[usize.from(cur)])
+            if cc_idx < Vec.len(ck.out[0usize].cap_calls) {
+                let cid = ck.out[0usize].cap_calls[cc_idx].cap_id
+                if (usize.from(cid) < Vec.len(ck.out[0usize].caps)) and (!ck.out[0usize].caps[usize.from(cid)].is_builtin) {
+                    let cd = sema_model.cap_scope_depth_of(ck, cid)
+                    if cd < best { best = cd }
+                }
+            }
+        }
+        let callee = pool.c[usize.from(cur)]
+        if sema_model.type_may_carry_alloc_origin(ck.out[0usize].types, node_ty_of(ck, callee)) {
+            let d = min_alloc_origin_depth_of_expr_rec(ck, pool, callee, cur_depth, rec_depth + 1u32)
+            if d < best { best = d }
+        }
+        let s = pool.a[usize.from(cur)]
+        let c = pool.b[usize.from(cur)]
+        for i in 0u32..c {
+            let arg_node = sema_model.list_item(pool, s, i)
+            if arg_node == ast.INVALID_NODE { continue }
+            let arg_val = if pool.kinds[usize.from(arg_node)] == ast.NODE_CALL_ARG { pool.a[usize.from(arg_node)] } else { arg_node }
+            if sema_model.type_may_carry_alloc_origin(ck.out[0usize].types, node_ty_of(ck, arg_val)) {
+                let d = min_alloc_origin_depth_of_expr_rec(ck, pool, arg_val, cur_depth, rec_depth + 1u32)
+                if d < best { best = d }
+            }
+        }
+        return best
+    }
+    if has_origin { origin_best } else { 0u32 }
+}
+
+pub fn min_alloc_origin_depth_of_expr(in ck: sema_model.Checker, in pool: ast.AstPool, expr: u32) -> u32 {
+    min_alloc_origin_depth_of_expr_rec(ck, pool, expr, current_scope_depth(ck), 0u32)
 }
 
 pub fn min_alloc_origin_depth_of_place(
