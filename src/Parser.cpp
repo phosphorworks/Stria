@@ -758,12 +758,32 @@ private:
                          body);
     }
 
-    void parseNeedsClause()
+    bool needsCommaContinuesInType() const
+    {
+        if (peek(0) != TokenKind::Comma) {
+            return false;
+        }
+        const TokenKind next = peek(1);
+        if (next == TokenKind::DotDot) {
+            return true;
+        }
+        if (next != TokenKind::Ident) {
+            return false;
+        }
+        uint32_t d = 1;
+        while (peek(d + 1) == TokenKind::Dot && peek(d + 2) == TokenKind::Ident) {
+            d += 2;
+        }
+        const TokenKind after = peek(d + 1);
+        return after != TokenKind::Colon && after != TokenKind::LBracket;
+    }
+
+    void parseNeedsClause(bool inType = false)
     {
         if (!match(TokenKind::KwNeeds)) {
             return;
         }
-        do {
+        while (true) {
             if (check(TokenKind::DotDot)) {
                 const Span sp = curSpan();
                 advance();
@@ -773,7 +793,15 @@ private:
                 const SymId capPath = parseQualifiedPath(sp);
                 m_scratch.push_back(m_ast.add(NodeKind::NeedsItem, sp, capPath));
             }
-        } while (match(TokenKind::Comma));
+            if (inType) {
+                if (!needsCommaContinuesInType()) {
+                    break;
+                }
+                advance();
+            } else if (!match(TokenKind::Comma)) {
+                break;
+            }
+        }
     }
 
     void parseFailsClause()
@@ -1378,7 +1406,7 @@ private:
                 rTy = parseType(true);
             }
             if (!inRetType) {
-                parseNeedsClause();
+                parseNeedsClause(true);
                 parseFailsClause();
             }
             const NodeList list = flushScratch(itemsFrame.mark);

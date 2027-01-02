@@ -611,12 +611,36 @@ fn parse_gen_params_into_scratch(
     let _ = expect_tok(inout st, tokens, inout diags, token.TOK_RBRACKET, "closing generic parameters")
 }
 
+fn needs_comma_continues_in_type(in st: ParserState, in tokens: token.TokenPool) -> bool {
+    if !check(st, tokens, token.TOK_COMMA) {
+        return false
+    }
+    let next = peek(st, tokens, 1u32)
+    if next == token.TOK_DOT_DOT {
+        return true
+    }
+    if next != token.TOK_IDENT {
+        return false
+    }
+    var d: u32 = 1u32
+    loop {
+        if (peek(st, tokens, d + 1u32) == token.TOK_DOT) and (peek(st, tokens, d + 2u32) == token.TOK_IDENT) {
+            d = d + 2u32
+        } else {
+            break
+        }
+    }
+    let after = peek(st, tokens, d + 1u32)
+    (after != token.TOK_COLON) and (after != token.TOK_LBRACKET)
+}
+
 fn parse_needs_clause(
     inout st: ParserState,
     in tokens: token.TokenPool,
     inout strings: intern.StringInterner,
     inout pool: ast.AstPool,
     inout diags: diag.DiagBag,
+    in_type: bool,
 ) needs Alloc {
     if !match_tok(inout st, tokens, token.TOK_KW_NEEDS) {
         return
@@ -632,7 +656,12 @@ fn parse_needs_clause(
             let node = ast.add(inout pool, ast.NODE_NEEDS_ITEM, cap_path.span, cap_path.sym, 0u32, 0u32, 0u32, 0u32, 0u32)
             Vec.push(inout st.scratch, node)
         }
-        if !match_tok(inout st, tokens, token.TOK_COMMA) {
+        if in_type {
+            if !needs_comma_continues_in_type(st, tokens) {
+                break
+            }
+            let _ = advance(inout st, tokens)
+        } else if !match_tok(inout st, tokens, token.TOK_COMMA) {
             break
         }
     }
@@ -757,7 +786,7 @@ fn parse_fn_decl(
         ret_ty = parse_type(inout st, tokens, sm, inout strings, inout pool, inout diags, true)
     }
 
-    parse_needs_clause(inout st, tokens, inout strings, inout pool, inout diags)
+    parse_needs_clause(inout st, tokens, inout strings, inout pool, inout diags, false)
     parse_fails_clause(inout st, tokens, sm, inout strings, inout pool, inout diags)
 
     loop {
@@ -1312,7 +1341,7 @@ fn parse_impl_decl(
             st.group_depth = st.group_depth - 1u32
             let _ = expect_tok(inout st, tokens, inout diags, token.TOK_RPAREN, "closing capability handler parameter list")
         }
-        parse_needs_clause(inout st, tokens, inout strings, inout pool, inout diags)
+        parse_needs_clause(inout st, tokens, inout strings, inout pool, inout diags, false)
         if expect_tok(inout st, tokens, inout diags, token.TOK_LBRACE, "opening capability handler body") {
             loop {
                 if check(st, tokens, token.TOK_RBRACE) or at_eof(st, tokens) {
@@ -1993,7 +2022,7 @@ fn parse_type(
             r_ty = parse_type(inout st, tokens, sm, inout strings, inout pool, inout diags, true)
         }
         if !in_ret_type {
-            parse_needs_clause(inout st, tokens, inout strings, inout pool, inout diags)
+            parse_needs_clause(inout st, tokens, inout strings, inout pool, inout diags, true)
             parse_fails_clause(inout st, tokens, sm, inout strings, inout pool, inout diags)
         }
         let list = flush_scratch(inout st, inout pool, items_mark)
@@ -2717,11 +2746,11 @@ fn parse_lambda(
     var must_be_block = false
     if match_tok(inout st, tokens, token.TOK_ARROW) {
         ret_ty = parse_type(inout st, tokens, sm, inout strings, inout pool, inout diags, true)
-        parse_needs_clause(inout st, tokens, inout strings, inout pool, inout diags)
+        parse_needs_clause(inout st, tokens, inout strings, inout pool, inout diags, false)
         parse_fails_clause(inout st, tokens, sm, inout strings, inout pool, inout diags)
         must_be_block = true
     } else if check(st, tokens, token.TOK_KW_NEEDS) {
-        parse_needs_clause(inout st, tokens, inout strings, inout pool, inout diags)
+        parse_needs_clause(inout st, tokens, inout strings, inout pool, inout diags, false)
         parse_fails_clause(inout st, tokens, sm, inout strings, inout pool, inout diags)
         must_be_block = true
     } else if check(st, tokens, token.TOK_KW_FAILS) {
@@ -4329,4 +4358,39 @@ test "parser reuses scratch stack across nested constructs and recovery" {
     let impl_node = pool.lists[usize.from(pool.a[usize.from(bad_root)] + 2u32)]
     assert(pool.kinds[usize.from(impl_node)] == ast.NODE_IMPL_DECL)
     assert(pool.b[usize.from(impl_node)] == 1u32)
+}
+
+test "parser handles fn type needs clauses inside comma-separated lists" {
+    var sm = source.new()
+    var strings = intern.new()
+    var diags = diag.new()
+    var pool = ast.new()
+
+    let src = "module fn_needs_param\npub struct Hooks {\n    cb: fn() needs Alloc,\n    count: usize,\n}\npub struct SingleHook {\n    cb: fn() needs Alloc, Clock,\n}\npub fn run_tail(\n    body: fn(inout slab.DeclSlab, in tokens.ThemeTokens) needs Alloc,\n) -> i32 {\n    0\n}\npub fn run_mid(\n    body: fn(in i32) needs Alloc, Clock,\n    other: i32,\n    inout out_val: i32,\n) -> i32 {\n    other + out_val\n}\npub fn run_qual(\n    body: fn() needs Alloc, pkg.Cap,\n    other: i32,\n) -> i32 {\n    other\n}\npub type OptCb = Option[fn() needs Alloc,]\npub type PairCb = Pair[fn() needs Alloc, Vec[u8]]\n"
+    let fid = source.add_file_str(inout sm, "fn_needs_param.stria", src)
+    let toks = lexer.lex_file(fid, sm, inout strings, inout diags)
+    let root = parse_file(toks, sm, inout strings, inout pool, inout diags)
+    assert(!diag.has_errors(diags))
+    assert(root != ast.INVALID_NODE)
+
+    var needs_cnt: u32 = 0u32
+    var type_fn_cnt: u32 = 0u32
+    let n = ast.node_count(pool)
+    for id in 1u32..(n + 1u32) {
+        let k = pool.kinds[usize.from(id)]
+        if k == ast.NODE_NEEDS_ITEM {
+            needs_cnt = needs_cnt + 1u32
+        } else if k == ast.NODE_TYPE_FN {
+            type_fn_cnt = type_fn_cnt + 1u32
+        }
+    }
+    assert(type_fn_cnt == 7u32)
+    assert(needs_cnt == 10u32)
+
+    // Declaration-level trailing comma after needs must still fail parsing.
+    diag.clear(inout diags)
+    let bad_fid = source.add_file_str(inout sm, "bad_decl_needs.stria", "module b\nfn f() needs Alloc, {}\n")
+    let bad_toks = lexer.lex_file(bad_fid, sm, inout strings, inout diags)
+    let _ = parse_file(bad_toks, sm, inout strings, inout pool, inout diags)
+    assert(diag.has_errors(diags))
 }
