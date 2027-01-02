@@ -11,6 +11,7 @@
 #include <iterator>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -3800,6 +3801,312 @@ fn main() -> i32 needs Alloc {
 #else
     (void)ranSanitized;
 #endif
+#endif
+}
+
+TEST(EmitCTest, OptionEqualityParityStrictC11AndAsan)
+{
+    const auto compilers = StriaTest::detectCCompilers();
+    if (compilers.empty()) {
+        GTEST_SKIP() << "no C11 compiler found in PATH";
+    }
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto tmpDir = StriaTest::makeUniqueTempDir("stria_opt_eq_");
+    ASSERT_FALSE(tmpDir.empty());
+    const StriaTest::TempDirGuard guard(tmpDir);
+    const std::string stdDir = (std::filesystem::path(STRIA_SOURCE_DIR) / "std").string();
+
+    const std::string src = R"stria(module opt_eq_test
+
+@flat
+enum Color {
+    Red,
+    Green,
+    Blue,
+}
+
+@flat
+@zero_pad
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+type MaybeInt = distinct Option[i32]
+
+fn make_opt_string(s: Str) -> Option[String] needs Alloc {
+    Option.[String].Some(String.from_str(s))
+}
+
+fn next_opt(inout calls: i32, v: i32) -> Option[i32] {
+    calls = calls + 1
+    if v < 0 {
+        Option.[i32].None
+    } else {
+        Option.[i32].Some(v)
+    }
+}
+
+fn touch_non_eq_option() -> usize needs Alloc {
+    var v = Vec.[i32].new()
+    Vec.push(inout v, 1)
+    let ov = Option.[Vec[i32]].Some(move v)
+    match ov {
+        .Some(xs) => Vec.len(xs),
+        .None => 0usize,
+    }
+}
+
+fn main() -> i32 needs Alloc {
+    // Primitive integer options.
+    let i_a = Option.[i32].Some(42)
+    let i_b = Option.[i32].Some(42)
+    let i_c = Option.[i32].Some(7)
+    let i_n = Option.[i32].None
+    assert(i_a == i_b)
+    assert(!(i_a != i_b))
+    assert(i_a != i_c)
+    assert(!(i_a == i_c))
+    assert(i_a != i_n)
+    assert(!(i_a == i_n))
+    assert(i_n == Option.[i32].None)
+    assert(!(i_n != Option.[i32].None))
+
+    // Str options (original reproducer).
+    let s_a = Option.[Str].Some("hello")
+    let s_b = Option.[Str].Some("hello")
+    let s_c = Option.[Str].Some("world")
+    let s_e = Option.[Str].Some("")
+    let s_n = Option.[Str].None
+    assert(s_a == s_b)
+    assert(!(s_a != s_b))
+    assert(s_a != s_c)
+    assert(s_e == Option.[Str].Some(""))
+    assert(s_e != s_n)
+    assert(s_n == Option.[Str].None)
+
+    // Owning Option[String] locals and rvalue temporaries (ASan leak and double-free check).
+    let o_a = Option.[String].Some(String.from_str("heap_allocated_option_string_payload_alpha_1234567890"))
+    let o_b = Option.[String].Some(String.from_str("heap_allocated_option_string_payload_alpha_1234567890"))
+    let o_c = Option.[String].Some(String.from_str("heap_allocated_option_string_payload_beta_0987654321"))
+    let o_n = Option.[String].None
+    assert(o_a == o_b)
+    assert(!(o_a != o_b))
+    assert(o_a != o_c)
+    assert(o_a != o_n)
+    assert(o_n == Option.[String].None)
+    assert(make_opt_string("temporary_heap_string_equality_check_0123456789") == make_opt_string("temporary_heap_string_equality_check_0123456789"))
+    assert(make_opt_string("temporary_heap_string_left_0123456789") != make_opt_string("temporary_heap_string_right_0123456789"))
+    assert(make_opt_string("temporary_heap_string_some_0123456789") != Option.[String].None)
+    assert(Option.[String].None != make_opt_string("temporary_heap_string_some_0123456789"))
+
+    // IEEE-754 float options including -0.0 == 0.0 and NaN != NaN.
+    var zero: f64 = 0.0
+    let nan = zero / zero
+    assert(Option.[f64].Some(1.5) == Option.[f64].Some(1.5))
+    assert(Option.[f64].Some(-0.0) == Option.[f64].Some(0.0))
+    assert(!(Option.[f64].Some(-0.0) != Option.[f64].Some(0.0)))
+    assert(!(Option.[f64].Some(nan) == Option.[f64].Some(nan)))
+    assert(Option.[f64].Some(nan) != Option.[f64].Some(nan))
+    assert(Option.[f64].Some(nan) != Option.[f64].None)
+    assert(Option.[f64].None == Option.[f64].None)
+
+    // Nested Option[Option[T]].
+    let nn = Option.[Option[i32]].None
+    let sn = Option.[Option[i32]].Some(Option.[i32].None)
+    let ss1 = Option.[Option[i32]].Some(Option.[i32].Some(9))
+    let ss2 = Option.[Option[i32]].Some(Option.[i32].Some(9))
+    let ss3 = Option.[Option[i32]].Some(Option.[i32].Some(8))
+    assert(nn == Option.[Option[i32]].None)
+    assert(sn == Option.[Option[i32]].Some(Option.[i32].None))
+    assert(sn != nn)
+    assert(ss1 == ss2)
+    assert(ss1 != ss3)
+    assert(ss1 != sn)
+    assert(Option.[Option[Str]].Some(Option.[Str].Some("nest")) == Option.[Option[Str]].Some(Option.[Str].Some("nest")))
+    assert(Option.[Option[Str]].Some(Option.[Str].Some("nest")) != Option.[Option[Str]].Some(Option.[Str].None))
+
+    // Unit payload Option[()].
+    assert(Option.[()].None == Option.[()].None)
+    assert(Option.[()].Some(()) == Option.[()].Some(()))
+    assert(Option.[()].Some(()) != Option.[()].None)
+
+    // Unit enum, @flat @zero_pad struct, and distinct Option wrappers.
+    assert(Option.[Color].Some(Color.Red) == Option.[Color].Some(Color.Red))
+    assert(Option.[Color].Some(Color.Red) != Option.[Color].Some(Color.Blue))
+    assert(Option.[Color].Some(Color.Red) != Option.[Color].None)
+    assert(Option.[Point].Some(Point.{ x: 3, y: 4 }) == Option.[Point].Some(Point.{ x: 3, y: 4 }))
+    assert(Option.[Point].Some(Point.{ x: 3, y: 4 }) != Option.[Point].Some(Point.{ x: 3, y: 5 }))
+    assert(MaybeInt.new(Option.[i32].Some(5)) == MaybeInt.new(Option.[i32].Some(5)))
+    assert(MaybeInt.new(Option.[i32].Some(5)) != MaybeInt.new(Option.[i32].None))
+
+    // Side-effecting operands evaluate strictly once.
+    var calls: i32 = 0
+    assert(next_opt(inout calls, 10) == next_opt(inout calls, 10))
+    assert(calls == 2)
+    assert(next_opt(inout calls, 10) != next_opt(inout calls, 20))
+    assert(calls == 4)
+    assert(next_opt(inout calls, -1) == next_opt(inout calls, -1))
+    assert(calls == 6)
+
+    // Coexistence with a non-equality-comparable Option[Vec[i32]].
+    assert(touch_non_eq_option() == 1usize)
+    io.println("opt_eq_ok")
+    0
+}
+)stria";
+
+    const auto srcPath = guard.path() / "opt_eq_test.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, src));
+
+    // Verify bootstrap C11 emission, strict C11 compilation, and ASan/UBSan execution.
+    const auto bootCPath = guard.path() / "opt_eq_boot.c";
+    const auto bootBin = guard.path() / "opt_eq_boot.out";
+    const ProcResult bootEmit = StriaTest::runCommandWithEnv(
+        {STRIA_BIN_PATH, "emit-c", srcPath.string(), "-o", bootCPath.string()}, {{"STRIA_STD_DIR", stdDir}});
+    ASSERT_EQ(bootEmit.exitCode, 0) << bootEmit.stderrText;
+    EXPECT_NE(readWholeTextFile(bootCPath).find("_eq(stria_opt_"), std::string::npos);
+
+    // Verify both compilers reject equality on Option containing a non-comparable type.
+    const auto badOptSrc = guard.path() / "bad_opt_eq.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(badOptSrc, R"stria(module bad_opt_eq
+fn main() -> i32 needs Alloc {
+    let a = Option.[Vec[i32]].None
+    let b = Option.[Vec[i32]].None
+    if a == b { 0 } else { 1 }
+}
+)stria"));
+    const ProcResult badCheck =
+        StriaTest::runCommandWithEnv({STRIA_BIN_PATH, "check", badOptSrc.string()}, {{"STRIA_STD_DIR", stdDir}});
+    EXPECT_NE(badCheck.exitCode, 0);
+    EXPECT_NE(badCheck.stderrText.find("cannot compare values"), std::string::npos) << badCheck.stderrText;
+
+    const auto badOpaqueSrc = guard.path() / "bad_opaque_opt_eq.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(badOpaqueSrc, R"stria(module bad_opaque_opt_eq
+@opaque
+struct OpaqueHandle {
+    raw: i32,
+}
+fn main() -> i32 {
+    let a: Option[OpaqueHandle] = Option.[OpaqueHandle].None
+    let b: Option[OpaqueHandle] = Option.[OpaqueHandle].None
+    if a == b { 0 } else { 1 }
+}
+)stria"));
+    const ProcResult badOpaqueBoot =
+        StriaTest::runCommandWithEnv({STRIA_BIN_PATH, "check", badOpaqueSrc.string()}, {{"STRIA_STD_DIR", stdDir}});
+    EXPECT_NE(badOpaqueBoot.exitCode, 0);
+    EXPECT_NE(badOpaqueBoot.stderrText.find("cannot compare values"), std::string::npos) << badOpaqueBoot.stderrText;
+
+    const auto sanProbeC = guard.path() / "san_probe.c";
+    ASSERT_TRUE(StriaTest::writeTextFile(sanProbeC, "int main(void) { return 0; }\n"));
+    const std::string& cc = compilers[0];
+    const auto probeBin = guard.path() / "san_probe";
+    const bool hasAsan = (runCommand({cc, "-std=c11", "-O2", "-fsanitize=address,undefined",
+                                      "-fno-sanitize-recover=all", sanProbeC.string(), "-o", probeBin.string()})
+                              .exitCode
+                          == 0)
+        && (runCommand({probeBin.string()}).exitCode == 0);
+
+    auto compileAndRunC = [&](const std::filesystem::path& cFile, const std::filesystem::path& outBin) {
+        std::vector<std::string> cmd = {cc,        "-std=c11",   "-O2",     "-Wall",
+                                        "-Wextra", "-Wpedantic", "-Werror", "-Wno-overlength-strings"};
+        if (hasAsan) {
+            cmd.emplace_back("-fsanitize=address,undefined");
+            cmd.emplace_back("-fno-sanitize-recover=all");
+        }
+        cmd.push_back(cFile.string());
+        cmd.emplace_back("-o");
+        cmd.push_back(outBin.string());
+        cmd.emplace_back("-lm");
+        cmd.emplace_back("-pthread");
+        const ProcResult ccRes = runCommand(cmd);
+        ASSERT_EQ(ccRes.exitCode, 0) << cFile << ":\n" << ccRes.stderrText;
+        const ProcResult runRes = runCommand({outBin.string()});
+        ASSERT_EQ(runRes.exitCode, 0) << cFile << " run:\n" << runRes.stderrText;
+        EXPECT_TRUE(runRes.stderrText.empty()) << cFile << " stderr:\n" << runRes.stderrText;
+        EXPECT_EQ(runRes.stdoutText, "opt_eq_ok\n") << cFile;
+    };
+
+    ASSERT_NO_FATAL_FAILURE(compileAndRunC(bootCPath, bootBin));
+
+#if defined(__linux__) && defined(__x86_64__)
+    EXPECT_TRUE(hasAsan) << "expected ASan and UBSan execution on Linux x86-64";
+    // Verify self-hosted C11 and self-hosted Native parity on the same source.
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const ProcResult badSelfCheck = StriaTest::runCommandWithEnv(
+        {selfHost->native.string(), "check", badOptSrc.string()}, {{"STRIA_STD_DIR", stdDir}});
+    EXPECT_NE(badSelfCheck.exitCode, 0);
+    EXPECT_NE(badSelfCheck.stderrText.find("cannot compare values"), std::string::npos) << badSelfCheck.stderrText;
+
+    const ProcResult badOpaqueSelf = StriaTest::runCommandWithEnv(
+        {selfHost->native.string(), "check", badOpaqueSrc.string()}, {{"STRIA_STD_DIR", stdDir}});
+    EXPECT_NE(badOpaqueSelf.exitCode, 0);
+    EXPECT_NE(badOpaqueSelf.stderrText.find("cannot compare values"), std::string::npos) << badOpaqueSelf.stderrText;
+
+    const auto selfCPath = guard.path() / "opt_eq_self.c";
+    const auto selfCBin = guard.path() / "opt_eq_self.out";
+    const ProcResult emitRes = StriaTest::runCommandWithEnv(
+        {selfHost->native.string(), "emit-c", srcPath.string(), "-o", selfCPath.string()}, {{"STRIA_STD_DIR", stdDir}});
+    ASSERT_EQ(emitRes.exitCode, 0) << emitRes.stderrText;
+    EXPECT_NE(readWholeTextFile(selfCPath).find("_eq(stria_opt_"), std::string::npos);
+    ASSERT_NO_FATAL_FAILURE(compileAndRunC(selfCPath, selfCBin));
+
+    const auto selfNatBin = guard.path() / "opt_eq_nat";
+    const ProcResult natBuild = StriaTest::runCommandWithEnv(
+        {selfHost->native.string(), "build-native", "--no-cache", srcPath.string(), "-o", selfNatBin.string()},
+        {{"STRIA_STD_DIR", stdDir}, {"PATH", std::string("")}});
+    ASSERT_EQ(natBuild.exitCode, 0) << natBuild.stderrText;
+    const ProcResult natRun = runCommand({selfNatBin.string()});
+    ASSERT_EQ(natRun.exitCode, 0) << natRun.stderrText;
+    EXPECT_TRUE(natRun.stderrText.empty()) << natRun.stderrText;
+    EXPECT_EQ(natRun.stdoutText, "opt_eq_ok\n");
+
+    // Verify Option[@opaque] and Option[@extern("C")] structs compile cleanly without generating _eq.
+    const auto extHdr = guard.path() / "opt_ext.h";
+    const auto extSrc = guard.path() / "opt_ext.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(extHdr, "typedef struct ExtPoint { int x; int y; } ExtPoint;\n"));
+    ASSERT_TRUE(StriaTest::writeTextFile(extSrc, R"stria(module opt_ext
+cimport "opt_ext.h" as ce
+
+@opaque
+struct OpaqueHandle {
+    raw: i32,
+}
+
+fn main() -> i32 {
+    let o: Option[ce.ExtPoint] = Option.[ce.ExtPoint].None
+    let opq: Option[OpaqueHandle] = Option.[OpaqueHandle].None
+    let a = match o {
+        .Some(p) => p.x,
+        .None => 0,
+    }
+    let b = match opq {
+        .Some(_) => 1,
+        .None => 0,
+    }
+    a + b
+}
+)stria"));
+    for (const auto& [label, bin] :
+         std::vector<std::pair<std::string, std::string>>{{"boot", STRIA_BIN_PATH},
+                                                          {"self", selfHost->native.string()}}) {
+        const auto extC = guard.path() / ("opt_ext_" + label + ".c");
+        const auto extOut = guard.path() / ("opt_ext_" + label + ".out");
+        const ProcResult extEmit = StriaTest::runCommandWithEnv({bin, "emit-c", extSrc.string(), "-o", extC.string()},
+                                                                {{"STRIA_STD_DIR", stdDir}});
+        ASSERT_EQ(extEmit.exitCode, 0) << label << ":\n" << extEmit.stderrText;
+        EXPECT_EQ(readWholeTextFile(extC).find("_eq(stria_opt_"), std::string::npos) << label;
+        const ProcResult extCc =
+            runCommand({cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-Wno-overlength-strings",
+                        "-I" + guard.path().string(), extC.string(), "-o", extOut.string(), "-lm", "-pthread"});
+        ASSERT_EQ(extCc.exitCode, 0) << label << ":\n" << extCc.stderrText;
+        const ProcResult extRun = runCommand({extOut.string()});
+        ASSERT_EQ(extRun.exitCode, 0) << label << ":\n" << extRun.stderrText;
+        EXPECT_TRUE(extRun.stderrText.empty()) << label << ":\n" << extRun.stderrText;
+    }
 #endif
 }
 

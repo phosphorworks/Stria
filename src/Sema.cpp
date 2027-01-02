@@ -22647,6 +22647,30 @@ private:
         }
     }
 
+    bool isEqComparable(TypeId ty, uint32_t depth = 0U) const
+    {
+        if (depth >= 32U) {
+            return false;
+        }
+        TypeId eqTy = ty;
+        while (m_out.types.kindOf(eqTy) == TypeKind::Distinct) {
+            eqTy = m_out.types.distinctInfo(eqTy).underlying;
+        }
+        if (m_out.types.kindOf(eqTy) == TypeKind::Option) {
+            const TypeId inner = m_out.types.optionInfo(eqTy).inner;
+            return inner == kUnitType || isEqComparable(inner, depth + 1U);
+        }
+        const bool isUnitEnum = (m_out.types.kindOf(eqTy) == TypeKind::Enum && !enumHasPayload(eqTy));
+        const bool isCPtr = (m_out.types.kindOf(eqTy) == TypeKind::CPtr);
+        const bool isCFn = (m_out.types.kindOf(eqTy) == TypeKind::CFn);
+        const bool isId = (m_out.types.kindOf(eqTy) == TypeKind::Id);
+        const bool isStringLike = (eqTy == kStringType || eqTy == kTempStrType);
+        const bool isFlatStruct = m_out.types.supportsStructEq(eqTy);
+        return m_out.types.isNumeric(eqTy) || m_out.types.isBitUInt(eqTy) || m_out.types.isEndianInt(eqTy)
+            || m_out.types.isSimdVec(eqTy) || m_out.types.isMatrix(eqTy) || eqTy == kBoolType || eqTy == kStrType
+            || isUnitEnum || isCPtr || isCFn || isId || isStringLike || isFlatStruct;
+    }
+
     TypeId checkBinaryExpr(NodeId id, TypeId expected)
     {
         const auto op = static_cast<TokenKind>(m_ast.c[id]);
@@ -22909,19 +22933,11 @@ private:
                 }
             } else if (isCmp) {
                 if (op == TokenKind::EqEq || op == TokenKind::BangEq) {
-                    TypeId eqTy = checkTy;
-                    while (m_out.types.kindOf(eqTy) == TypeKind::Distinct) {
-                        eqTy = m_out.types.distinctInfo(eqTy).underlying;
-                    }
-                    const bool isUnitEnum = (m_out.types.kindOf(eqTy) == TypeKind::Enum && !enumHasPayload(eqTy));
-                    const bool isCPtr = (m_out.types.kindOf(eqTy) == TypeKind::CPtr);
-                    const bool isCFn = (m_out.types.kindOf(eqTy) == TypeKind::CFn);
-                    const bool isId = (m_out.types.kindOf(eqTy) == TypeKind::Id);
-                    const bool isStringLike = (eqTy == kStringType || eqTy == kTempStrType);
-                    const bool isFlatStruct = m_out.types.supportsStructEq(eqTy);
-                    if (!m_out.types.isNumeric(eqTy) && !m_out.types.isBitUInt(eqTy) && !m_out.types.isEndianInt(eqTy)
-                        && !m_out.types.isSimdVec(eqTy) && eqTy != kBoolType && eqTy != kStrType && !isUnitEnum
-                        && !isCPtr && !isCFn && !isId && !isStringLike && !isFlatStruct) {
+                    if (!isEqComparable(checkTy)) {
+                        TypeId eqTy = checkTy;
+                        while (m_out.types.kindOf(eqTy) == TypeKind::Distinct) {
+                            eqTy = m_out.types.distinctInfo(eqTy).underlying;
+                        }
                         const std::string hint = (m_out.types.kindOf(eqTy) == TypeKind::Enum)
                             ? "use `match` to inspect payload enum variants"
                             : ((m_out.types.kindOf(eqTy) == TypeKind::Struct)

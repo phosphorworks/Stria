@@ -3384,11 +3384,85 @@ private:
         return false;
     }
 
+    bool canEmitValueEq(TypeId tid, uint32_t depth = 0) const
+    {
+        if (depth >= 32U) {
+            return false;
+        }
+        const TypeKind k = m_sema.types.kindOf(tid);
+        if (k == TypeKind::Unit || k == TypeKind::Error || k == TypeKind::Never || k == TypeKind::Bool
+            || m_sema.types.isNumeric(tid) || m_sema.types.isBitUInt(tid) || m_sema.types.isEndianInt(tid)
+            || k == TypeKind::SimdVec || m_sema.types.isMatrix(tid) || k == TypeKind::Id || k == TypeKind::CPtr
+            || k == TypeKind::CFn || k == TypeKind::CStr || tid == kStrType || tid == kStringType
+            || tid == kTempStrType) {
+            return true;
+        }
+        if (k == TypeKind::Distinct) {
+            return canEmitValueEq(m_sema.types.distinctInfo(tid).underlying, depth + 1U);
+        }
+        if (k == TypeKind::Option) {
+            return canEmitValueEq(m_sema.types.optionInfo(tid).inner, depth + 1U);
+        }
+        if (k == TypeKind::Enum) {
+            const auto& ei = m_sema.types.enumInfo(tid);
+            if (ei.isOpenExternC) {
+                return true;
+            }
+            for (const auto& v : ei.variants) {
+                for (TypeId pt : v.payloads) {
+                    if (!canEmitValueEq(pt, depth + 1U)) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+        if (k == TypeKind::Array) {
+            return canEmitValueEq(m_sema.types.arrayInfo(tid).elem, depth + 1U);
+        }
+        if (k == TypeKind::Tuple) {
+            for (TypeId elem : m_sema.types.tupleInfo(tid).elems) {
+                if (!canEmitValueEq(elem, depth + 1U)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (k == TypeKind::Struct) {
+            const auto& si = m_sema.types.structInfo(tid);
+            if (si.isUnion || si.isExternC || si.isOpaque || si.isCppOpaque) {
+                return false;
+            }
+            for (const auto& f : si.fields) {
+                if (!canEmitValueEq(f.type, depth + 1U)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
     void emitValueEqCheck(const std::string& aExpr, const std::string& bExpr, TypeId tid, uint32_t ind,
                           uint32_t depth = 0)
     {
         const TypeKind k = m_sema.types.kindOf(tid);
         if (k == TypeKind::Unit || k == TypeKind::Error || k == TypeKind::Never) {
+            return;
+        }
+        if (tid == kStrType) {
+            indent(m_out, ind);
+            m_out << "if (!stria_str_eq(" << aExpr << ", " << bExpr << ")) return false;\n";
+            return;
+        }
+        if (tid == kStringType) {
+            indent(m_out, ind);
+            m_out << "if (!stria_string_eq(" << aExpr << ", " << bExpr << ")) return false;\n";
+            return;
+        }
+        if (tid == kTempStrType) {
+            indent(m_out, ind);
+            m_out << "if (!stria_temp_str_eq(" << aExpr << ", " << bExpr << ")) return false;\n";
             return;
         }
         if (k == TypeKind::Distinct) {
@@ -5086,10 +5160,21 @@ private:
             emitted.insert(tid);
             const TypeId inner = m_sema.types.optionInfo(tid).inner;
             emitTypeDefRecursive(inner, emitted);
-            m_out << "struct " << cType(tid) << " {\n"
+            const std::string ct = cType(tid);
+            m_out << "struct " << ct << " {\n"
                   << "    bool has_value;\n"
                   << "    " << cType(inner) << " value;\n"
                   << "};\n\n";
+            if (canEmitValueEq(inner)) {
+                m_out << "STRIA_MAYBE_UNUSED static inline bool " << ct << "_eq(" << ct << " a, " << ct << " b) {\n"
+                      << "    (void)a; (void)b;\n"
+                      << "    if (a.has_value != b.has_value) return false;\n"
+                      << "    if (a.has_value) {\n";
+                emitValueEqCheck("a.value", "b.value", inner, 2, 0);
+                m_out << "    }\n"
+                      << "    return true;\n"
+                      << "}\n\n";
+            }
         } else if (k == TypeKind::Array) {
             emitted.insert(tid);
             const auto& a = m_sema.types.arrayInfo(tid);
@@ -16436,12 +16521,54 @@ private:
                 cmpR = "(" + cmpR + ").v";
                 cmpTy = m_sema.types.distinctInfo(cmpTy).underlying;
             }
+            const char* neg = (op == TokenKind::EqEq) ? "" : "!";
+            std::string eqExpr;
+            bool handledEq = true;
             if (cmpTy == kStrType) {
-                return (op == TokenKind::EqEq ? "" : "!") + std::string("stria_str_eq(") + cmpL + ", " + cmpR + ")";
+                eqExpr = std::string(neg) + "stria_str_eq(" + cmpL + ", " + cmpR + ")";
+            } else if (cmpTy == kStringType) {
+                eqExpr = std::string(neg) + "stria_string_eq(" + cmpL + ", " + cmpR + ")";
+            } else if (cmpTy == kTempStrType) {
+                eqExpr = std::string(neg) + "stria_temp_str_eq(" + cmpL + ", " + cmpR + ")";
+            } else if (m_sema.types.kindOf(cmpTy) == TypeKind::Id) {
+                const std::string lTmp = freshTmp();
+                const std::string rTmp = freshTmp();
+                indent(out, ind);
+                out << cType(cmpTy) << " " << lTmp << " = " << cmpL << ";\n";
+                indent(out, ind);
+                out << cType(cmpTy) << " " << rTmp << " = " << cmpR << ";\n";
+                if (op == TokenKind::EqEq) {
+                    eqExpr = "(" + lTmp + ".slot == " + rTmp + ".slot && " + lTmp + ".gen == " + rTmp + ".gen)";
+                } else {
+                    eqExpr = "(" + lTmp + ".slot != " + rTmp + ".slot || " + lTmp + ".gen != " + rTmp + ".gen)";
+                }
+            } else if (m_sema.types.kindOf(cmpTy) == TypeKind::SimdVec || m_sema.types.kindOf(cmpTy) == TypeKind::Struct
+                       || m_sema.types.kindOf(cmpTy) == TypeKind::Option || m_sema.types.isMatrix(cmpTy)) {
+                eqExpr = std::string(neg) + cType(cmpTy) + "_eq(" + cmpL + ", " + cmpR + ")";
+            } else if (m_sema.types.kindOf(cmpTy) == TypeKind::Enum) {
+                if (m_sema.types.enumInfo(cmpTy).isOpenExternC) {
+                    eqExpr = "((int64_t)(" + cmpL + ") " + (op == TokenKind::EqEq ? "==" : "!=") + " (int64_t)(" + cmpR
+                        + "))";
+                } else {
+                    eqExpr = "(" + cmpL + ".tag " + (op == TokenKind::EqEq ? "==" : "!=") + " " + cmpR + ".tag)";
+                }
+            } else if (m_sema.types.kindOf(cmpTy) == TypeKind::CPtr || m_sema.types.kindOf(cmpTy) == TypeKind::CFn) {
+                eqExpr = "((" + cmpL + ") " + (op == TokenKind::EqEq ? "==" : "!=") + " (" + cmpR + "))";
+            } else if (m_sema.types.isEndianInt(cmpTy)) {
+                const std::string lTmp = freshTmp();
+                const std::string rTmp = freshTmp();
+                indent(out, ind);
+                out << cType(cmpTy) << " " << lTmp << " = " << cmpL << ";\n";
+                indent(out, ind);
+                out << cType(cmpTy) << " " << rTmp << " = " << cmpR << ";\n";
+                eqExpr = std::string("(memcmp(&") + lTmp + ", &" + rTmp + ", sizeof(" + lTmp + ")) "
+                    + (op == TokenKind::EqEq ? "== 0)" : "!= 0)");
+            } else if (cmpTy != lt || !lhsDropTmp.empty() || !rhsDropTmp.empty()) {
+                eqExpr = "(" + cmpL + " " + (op == TokenKind::EqEq ? "==" : "!=") + " " + cmpR + ")";
+            } else {
+                handledEq = false;
             }
-            if (cmpTy == kStringType) {
-                const std::string eqExpr =
-                    (op == TokenKind::EqEq ? "" : "!") + std::string("stria_string_eq(") + cmpL + ", " + cmpR + ")";
+            if (handledEq) {
                 if (!lhsDropTmp.empty() || !rhsDropTmp.empty()) {
                     const std::string bTmp = freshTmp();
                     indent(out, ind);
@@ -16455,51 +16582,6 @@ private:
                     return bTmp;
                 }
                 return eqExpr;
-            }
-            if (cmpTy == kTempStrType) {
-                return (op == TokenKind::EqEq ? "" : "!") + std::string("stria_temp_str_eq(") + cmpL + ", " + cmpR
-                    + ")";
-            }
-            if (m_sema.types.kindOf(cmpTy) == TypeKind::Id) {
-                const std::string lTmp = freshTmp();
-                const std::string rTmp = freshTmp();
-                indent(out, ind);
-                out << cType(cmpTy) << " " << lTmp << " = " << cmpL << ";\n";
-                indent(out, ind);
-                out << cType(cmpTy) << " " << rTmp << " = " << cmpR << ";\n";
-                if (op == TokenKind::EqEq) {
-                    return "(" + lTmp + ".slot == " + rTmp + ".slot && " + lTmp + ".gen == " + rTmp + ".gen)";
-                }
-                return "(" + lTmp + ".slot != " + rTmp + ".slot || " + lTmp + ".gen != " + rTmp + ".gen)";
-            }
-            if (m_sema.types.kindOf(cmpTy) == TypeKind::SimdVec) {
-                return (op == TokenKind::EqEq ? "" : "!") + cType(cmpTy) + "_eq(" + cmpL + ", " + cmpR + ")";
-            }
-            if (m_sema.types.kindOf(cmpTy) == TypeKind::Struct) {
-                return (op == TokenKind::EqEq ? "" : "!") + cType(cmpTy) + "_eq(" + cmpL + ", " + cmpR + ")";
-            }
-            if (m_sema.types.kindOf(cmpTy) == TypeKind::Enum) {
-                if (m_sema.types.enumInfo(cmpTy).isOpenExternC) {
-                    return "((int64_t)(" + cmpL + ") " + (op == TokenKind::EqEq ? "==" : "!=") + " (int64_t)(" + cmpR
-                        + "))";
-                }
-                return "(" + cmpL + ".tag " + (op == TokenKind::EqEq ? "==" : "!=") + " " + cmpR + ".tag)";
-            }
-            if (m_sema.types.kindOf(cmpTy) == TypeKind::CPtr || m_sema.types.kindOf(cmpTy) == TypeKind::CFn) {
-                return "((" + cmpL + ") " + (op == TokenKind::EqEq ? "==" : "!=") + " (" + cmpR + "))";
-            }
-            if (m_sema.types.isEndianInt(cmpTy)) {
-                const std::string lTmp = freshTmp();
-                const std::string rTmp = freshTmp();
-                indent(out, ind);
-                out << cType(cmpTy) << " " << lTmp << " = " << cmpL << ";\n";
-                indent(out, ind);
-                out << cType(cmpTy) << " " << rTmp << " = " << cmpR << ";\n";
-                return std::string("(memcmp(&") + lTmp + ", &" + rTmp + ", sizeof(" + lTmp + ")) "
-                    + (op == TokenKind::EqEq ? "== 0)" : "!= 0)");
-            }
-            if (cmpTy != lt) {
-                return "(" + cmpL + " " + (op == TokenKind::EqEq ? "==" : "!=") + " " + cmpR + ")";
             }
         }
 
