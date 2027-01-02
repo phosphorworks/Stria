@@ -70,9 +70,52 @@ fn emit_simd_sat_fn(
         } else {
             "_mm_adds_epu16"
         }
+        let avx2_fn = if bits == 8u32 {
+            if is_signed {
+                if is_sub { "_mm256_subs_epi8" } else { "_mm256_adds_epi8" }
+            } else if is_sub {
+                "_mm256_subs_epu8"
+            } else {
+                "_mm256_adds_epu8"
+            }
+        } else if is_signed {
+            if is_sub { "_mm256_subs_epi16" } else { "_mm256_adds_epi16" }
+        } else if is_sub {
+            "_mm256_subs_epu16"
+        } else {
+            "_mm256_adds_epu16"
+        }
+        let neon_ty = if bits == 8u32 {
+            if is_signed { "int8x16_t" } else { "uint8x16_t" }
+        } else if is_signed {
+            "int16x8_t"
+        } else {
+            "uint16x8_t"
+        }
+        let neon_fn = if bits == 8u32 {
+            if is_signed {
+                if is_sub { "vqsubq_s8" } else { "vqaddq_s8" }
+            } else if is_sub {
+                "vqsubq_u8"
+            } else {
+                "vqaddq_u8"
+            }
+        } else if is_signed {
+            if is_sub { "vqsubq_s16" } else { "vqaddq_s16" }
+        } else if is_sub {
+            "vqsubq_u16"
+        } else {
+            "vqaddq_u16"
+        }
         let chunks = total_bytes / 16u32
         let elems_per_chunk = 16u32 / (bits / 8u32)
-        String.push_str(inout out, "#if defined(__SSE2__)\n")
+        if total_bytes == 32u32 {
+            String.push_str(inout out, "#if defined(__AVX2__)\n    {\n        __m256i va, vb, vr;\n        memcpy(&va, a.v, 32u);\n        memcpy(&vb, b.v, 32u);\n        vr = ")
+            String.push_str(inout out, avx2_fn)
+            String.push_str(inout out, "(va, vb);\n        memcpy(r.v, &vr, 32u);\n    }\n#elif defined(__SSE2__)\n")
+        } else {
+            String.push_str(inout out, "#if defined(__SSE2__)\n")
+        }
         for ci in 0u32..chunks {
             let off = ci * elems_per_chunk
             String.push_str(inout out, "    {\n        __m128i va, vb, vr;\n        memcpy(&va, a.v + ")
@@ -81,6 +124,21 @@ fn emit_simd_sat_fn(
             emit_c_model.append_u64_dec(inout out, u64.from(off))
             String.push_str(inout out, "u, 16u);\n        vr = ")
             String.push_str(inout out, sse_fn)
+            String.push_str(inout out, "(va, vb);\n        memcpy(r.v + ")
+            emit_c_model.append_u64_dec(inout out, u64.from(off))
+            String.push_str(inout out, "u, &vr, 16u);\n    }\n")
+        }
+        String.push_str(inout out, "#elif defined(__ARM_NEON)\n")
+        for ci in 0u32..chunks {
+            let off = ci * elems_per_chunk
+            String.push_str(inout out, "    {\n        ")
+            String.push_str(inout out, neon_ty)
+            String.push_str(inout out, " va, vb, vr;\n        memcpy(&va, a.v + ")
+            emit_c_model.append_u64_dec(inout out, u64.from(off))
+            String.push_str(inout out, "u, 16u);\n        memcpy(&vb, b.v + ")
+            emit_c_model.append_u64_dec(inout out, u64.from(off))
+            String.push_str(inout out, "u, 16u);\n        vr = ")
+            String.push_str(inout out, neon_fn)
             String.push_str(inout out, "(va, vb);\n        memcpy(r.v + ")
             emit_c_model.append_u64_dec(inout out, u64.from(off))
             String.push_str(inout out, "u, &vr, 16u);\n    }\n")
@@ -137,6 +195,96 @@ fn emit_simd_sat_fn(
     String.push_str(inout out, "(a.v[i], b.v[i]); }\n#endif\n    return r;\n}\n")
 }
 
+fn emit_simd_bitmask_fn(inout out: String, vt: Str, uty: Str, n: u32, bits: u32) needs Alloc {
+    emit_c_model.push_owned(inout out, String.fmt("STRIA_MAYBE_UNUSED static inline uint32_t {}_bitmask({} a) {{\n", vt, vt))
+    if (bits == 8u32) and (n == 16u32) {
+        String.push_str(inout out, "#if defined(__SSE2__)\n    __m128i v;\n    memcpy(&v, a.v, 16u);\n    return (uint32_t)_mm_movemask_epi8(v);\n")
+        String.push_str(inout out, "#elif defined(__aarch64__) && defined(__ARM_NEON)\n    static const uint8_t w[16] = {1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u, 1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u};\n    uint8x16_t raw;\n    memcpy(&raw, a.v, 16u);\n    uint8x16_t msb = vreinterpretq_u8_s8(vshrq_n_s8(vreinterpretq_s8_u8(raw), 7));\n    uint8x16_t b = vandq_u8(msb, vld1q_u8(w));\n    return (uint32_t)vaddv_u8(vget_low_u8(b)) | ((uint32_t)vaddv_u8(vget_high_u8(b)) << 8u);\n")
+        String.push_str(inout out, "#else\n    uint32_t m = 0u;\n    for (size_t i = 0u; i < 16u; ++i) { m |= ((uint32_t)((((uint8_t)a.v[i]) >> 7u) & 1u)) << i; }\n    return m;\n#endif\n}\n")
+        return
+    }
+    if (bits == 8u32) and (n == 32u32) {
+        String.push_str(inout out, "#if defined(__AVX2__)\n    __m256i v;\n    memcpy(&v, a.v, 32u);\n    return (uint32_t)_mm256_movemask_epi8(v);\n")
+        String.push_str(inout out, "#elif defined(__SSE2__)\n    __m128i lo, hi;\n    memcpy(&lo, a.v, 16u);\n    memcpy(&hi, a.v + 16u, 16u);\n    return (uint32_t)_mm_movemask_epi8(lo) | ((uint32_t)_mm_movemask_epi8(hi) << 16u);\n")
+        String.push_str(inout out, "#elif defined(__aarch64__) && defined(__ARM_NEON)\n    static const uint8_t w[16] = {1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u, 1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u};\n    uint8x16_t r0, r1;\n    memcpy(&r0, a.v, 16u);\n    memcpy(&r1, a.v + 16u, 16u);\n    uint8x16_t wv = vld1q_u8(w);\n    uint8x16_t b0 = vandq_u8(vreinterpretq_u8_s8(vshrq_n_s8(vreinterpretq_s8_u8(r0), 7)), wv);\n    uint8x16_t b1 = vandq_u8(vreinterpretq_u8_s8(vshrq_n_s8(vreinterpretq_s8_u8(r1), 7)), wv);\n    uint32_t lo = (uint32_t)vaddv_u8(vget_low_u8(b0)) | ((uint32_t)vaddv_u8(vget_high_u8(b0)) << 8u);\n    uint32_t hi = (uint32_t)vaddv_u8(vget_low_u8(b1)) | ((uint32_t)vaddv_u8(vget_high_u8(b1)) << 8u);\n    return lo | (hi << 16u);\n")
+        String.push_str(inout out, "#else\n    uint32_t m = 0u;\n    for (size_t i = 0u; i < 32u; ++i) { m |= ((uint32_t)((((uint8_t)a.v[i]) >> 7u) & 1u)) << i; }\n    return m;\n#endif\n}\n")
+        return
+    }
+    if (bits == 16u32) and (n == 8u32) {
+        String.push_str(inout out, "#if defined(__SSE2__)\n    __m128i v;\n    memcpy(&v, a.v, 16u);\n    return (uint32_t)_mm_movemask_epi8(_mm_packs_epi16(v, _mm_setzero_si128()));\n")
+        String.push_str(inout out, "#elif defined(__aarch64__) && defined(__ARM_NEON)\n    static const uint16_t w[8] = {1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u};\n    uint16x8_t raw;\n    memcpy(&raw, a.v, 16u);\n    uint16x8_t msb = vreinterpretq_u16_s16(vshrq_n_s16(vreinterpretq_s16_u16(raw), 15));\n    return (uint32_t)vaddvq_u16(vandq_u16(msb, vld1q_u16(w)));\n")
+        String.push_str(inout out, "#else\n    uint32_t m = 0u;\n    for (size_t i = 0u; i < 8u; ++i) { m |= ((uint32_t)((((uint16_t)a.v[i]) >> 15u) & 1u)) << i; }\n    return m;\n#endif\n}\n")
+        return
+    }
+    if (bits == 16u32) and (n == 16u32) {
+        String.push_str(inout out, "#if defined(__SSE2__)\n    __m128i lo, hi;\n    memcpy(&lo, a.v, 16u);\n    memcpy(&hi, a.v + 8u, 16u);\n    return (uint32_t)_mm_movemask_epi8(_mm_packs_epi16(lo, hi));\n")
+        String.push_str(inout out, "#elif defined(__aarch64__) && defined(__ARM_NEON)\n    static const uint16_t w[8] = {1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u};\n    uint16x8_t r0, r1;\n    memcpy(&r0, a.v, 16u);\n    memcpy(&r1, a.v + 8u, 16u);\n    uint16x8_t wv = vld1q_u16(w);\n    uint32_t lo = (uint32_t)vaddvq_u16(vandq_u16(vreinterpretq_u16_s16(vshrq_n_s16(vreinterpretq_s16_u16(r0), 15)), wv));\n    uint32_t hi = (uint32_t)vaddvq_u16(vandq_u16(vreinterpretq_u16_s16(vshrq_n_s16(vreinterpretq_s16_u16(r1), 15)), wv));\n    return lo | (hi << 8u);\n")
+        String.push_str(inout out, "#else\n    uint32_t m = 0u;\n    for (size_t i = 0u; i < 16u; ++i) { m |= ((uint32_t)((((uint16_t)a.v[i]) >> 15u) & 1u)) << i; }\n    return m;\n#endif\n}\n")
+        return
+    }
+    if (bits == 32u32) and (n == 4u32) {
+        String.push_str(inout out, "#if defined(__SSE2__)\n    __m128 v;\n    memcpy(&v, a.v, 16u);\n    return (uint32_t)_mm_movemask_ps(v);\n")
+        String.push_str(inout out, "#elif defined(__aarch64__) && defined(__ARM_NEON)\n    static const uint32_t w[4] = {1u, 2u, 4u, 8u};\n    uint32x4_t raw;\n    memcpy(&raw, a.v, 16u);\n    uint32x4_t msb = vreinterpretq_u32_s32(vshrq_n_s32(vreinterpretq_s32_u32(raw), 31));\n    return vaddvq_u32(vandq_u32(msb, vld1q_u32(w)));\n")
+        String.push_str(inout out, "#else\n    uint32_t m = 0u;\n    for (size_t i = 0u; i < 4u; ++i) { m |= ((uint32_t)((((uint32_t)a.v[i]) >> 31u) & 1u)) << i; }\n    return m;\n#endif\n}\n")
+        return
+    }
+    if (bits == 32u32) and (n == 8u32) {
+        String.push_str(inout out, "#if defined(__AVX__)\n    __m256 v;\n    memcpy(&v, a.v, 32u);\n    return (uint32_t)_mm256_movemask_ps(v);\n")
+        String.push_str(inout out, "#elif defined(__SSE2__)\n    __m128 lo, hi;\n    memcpy(&lo, a.v, 16u);\n    memcpy(&hi, a.v + 4u, 16u);\n    return (uint32_t)_mm_movemask_ps(lo) | ((uint32_t)_mm_movemask_ps(hi) << 4u);\n")
+        String.push_str(inout out, "#elif defined(__aarch64__) && defined(__ARM_NEON)\n    static const uint32_t w[4] = {1u, 2u, 4u, 8u};\n    uint32x4_t r0, r1;\n    memcpy(&r0, a.v, 16u);\n    memcpy(&r1, a.v + 4u, 16u);\n    uint32x4_t wv = vld1q_u32(w);\n    uint32_t lo = vaddvq_u32(vandq_u32(vreinterpretq_u32_s32(vshrq_n_s32(vreinterpretq_s32_u32(r0), 31)), wv));\n    uint32_t hi = vaddvq_u32(vandq_u32(vreinterpretq_u32_s32(vshrq_n_s32(vreinterpretq_s32_u32(r1), 31)), wv));\n    return lo | (hi << 4u);\n")
+        String.push_str(inout out, "#else\n    uint32_t m = 0u;\n    for (size_t i = 0u; i < 8u; ++i) { m |= ((uint32_t)((((uint32_t)a.v[i]) >> 31u) & 1u)) << i; }\n    return m;\n#endif\n}\n")
+        return
+    }
+    if (bits == 64u32) and (n == 2u32) {
+        String.push_str(inout out, "#if defined(__SSE2__)\n    __m128d v;\n    memcpy(&v, a.v, 16u);\n    return (uint32_t)_mm_movemask_pd(v);\n")
+        String.push_str(inout out, "#else\n    return (uint32_t)(((uint64_t)a.v[0]) >> 63u) | ((uint32_t)(((uint64_t)a.v[1]) >> 63u) << 1u);\n#endif\n}\n")
+        return
+    }
+    if (bits == 64u32) and (n == 4u32) {
+        String.push_str(inout out, "#if defined(__AVX__)\n    __m256d v;\n    memcpy(&v, a.v, 32u);\n    return (uint32_t)_mm256_movemask_pd(v);\n")
+        String.push_str(inout out, "#elif defined(__SSE2__)\n    __m128d lo, hi;\n    memcpy(&lo, a.v, 16u);\n    memcpy(&hi, a.v + 2u, 16u);\n    return (uint32_t)_mm_movemask_pd(lo) | ((uint32_t)_mm_movemask_pd(hi) << 2u);\n")
+        String.push_str(inout out, "#else\n    return (uint32_t)(((uint64_t)a.v[0]) >> 63u) | ((uint32_t)(((uint64_t)a.v[1]) >> 63u) << 1u) | ((uint32_t)(((uint64_t)a.v[2]) >> 63u) << 2u) | ((uint32_t)(((uint64_t)a.v[3]) >> 63u) << 3u);\n#endif\n}\n")
+        return
+    }
+    emit_c_model.push_owned(inout out, String.fmt("    uint32_t m = 0u;\n    for (size_t i = 0u; i < {}u; ++i) {{ m |= ((uint32_t)((({})a.v[i] >> {}u) & 1u)) << i; }}\n    return m;\n}}\n", n, uty, bits - 1u32))
+}
+
+fn emit_simd_any_all_fns(inout out: String, vt: Str, n: u32, bits: u32) needs Alloc {
+    let total_bytes = n * (bits / 8u32)
+    emit_c_model.push_owned(inout out, String.fmt("STRIA_MAYBE_UNUSED static inline bool {}_any({} a) {{\n", vt, vt))
+    if total_bytes == 16u32 {
+        String.push_str(inout out, "#if defined(__SSE2__)\n    __m128i va;\n    memcpy(&va, a.v, 16u);\n    return _mm_movemask_epi8(_mm_cmpeq_epi8(va, _mm_setzero_si128())) != 0xFFFF;\n")
+        String.push_str(inout out, "#elif defined(__aarch64__) && defined(__ARM_NEON)\n    uint8x16_t va;\n    memcpy(&va, a.v, 16u);\n    return vmaxvq_u8(va) != 0u;\n#else\n")
+        emit_c_model.push_owned(inout out, String.fmt("    for (size_t i = 0u; i < {}u; ++i) {{ if (a.v[i] != 0) return true; }}\n    return false;\n#endif\n}}\n", n))
+    } else if total_bytes == 32u32 {
+        String.push_str(inout out, "#if defined(__AVX2__)\n    __m256i va;\n    memcpy(&va, a.v, 32u);\n    return (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(va, _mm256_setzero_si256())) != 0xFFFFFFFFu;\n")
+        String.push_str(inout out, "#elif defined(__SSE2__)\n    __m128i a0, a1;\n    memcpy(&a0, a.v, 16u);\n    memcpy(&a1, (const uint8_t*)a.v + 16u, 16u);\n    return _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_or_si128(a0, a1), _mm_setzero_si128())) != 0xFFFF;\n")
+        String.push_str(inout out, "#elif defined(__aarch64__) && defined(__ARM_NEON)\n    uint8x16_t a0, a1;\n    memcpy(&a0, a.v, 16u);\n    memcpy(&a1, (const uint8_t*)a.v + 16u, 16u);\n    return vmaxvq_u8(vorrq_u8(a0, a1)) != 0u;\n#else\n")
+        emit_c_model.push_owned(inout out, String.fmt("    for (size_t i = 0u; i < {}u; ++i) {{ if (a.v[i] != 0) return true; }}\n    return false;\n#endif\n}}\n", n))
+    } else {
+        emit_c_model.push_owned(inout out, String.fmt("    for (size_t i = 0u; i < {}u; ++i) {{ if (a.v[i] != 0) return true; }}\n    return false;\n}}\n", n))
+    }
+
+    emit_c_model.push_owned(inout out, String.fmt("STRIA_MAYBE_UNUSED static inline bool {}_all({} a) {{\n", vt, vt))
+    if (total_bytes == 16u32) and ((bits == 8u32) or (bits == 16u32) or (bits == 32u32)) {
+        let cmp128 = if bits == 8u32 { "_mm_cmpeq_epi8" } else if bits == 16u32 { "_mm_cmpeq_epi16" } else { "_mm_cmpeq_epi32" }
+        let neon_ty = if bits == 8u32 { "uint8x16_t" } else if bits == 16u32 { "uint16x8_t" } else { "uint32x4_t" }
+        let vminv = if bits == 8u32 { "vminvq_u8" } else if bits == 16u32 { "vminvq_u16" } else { "vminvq_u32" }
+        emit_c_model.push_owned(inout out, String.fmt("#if defined(__SSE2__)\n    __m128i va;\n    memcpy(&va, a.v, 16u);\n    return _mm_movemask_epi8({}(va, _mm_setzero_si128())) == 0;\n#elif defined(__aarch64__) && defined(__ARM_NEON)\n    {} va;\n    memcpy(&va, a.v, 16u);\n    return {}(va) != 0u;\n#else\n    for (size_t i = 0u; i < {}u; ++i) {{ if (a.v[i] == 0) return false; }}\n    return true;\n#endif\n}}\n", cmp128, neon_ty, vminv, n))
+    } else if (total_bytes == 32u32) and ((bits == 8u32) or (bits == 16u32) or (bits == 32u32)) {
+        let cmp256 = if bits == 8u32 { "_mm256_cmpeq_epi8" } else if bits == 16u32 { "_mm256_cmpeq_epi16" } else { "_mm256_cmpeq_epi32" }
+        let cmp128 = if bits == 8u32 { "_mm_cmpeq_epi8" } else if bits == 16u32 { "_mm_cmpeq_epi16" } else { "_mm_cmpeq_epi32" }
+        let neon_ty = if bits == 8u32 { "uint8x16_t" } else if bits == 16u32 { "uint16x8_t" } else { "uint32x4_t" }
+        let vminq = if bits == 8u32 { "vminq_u8" } else if bits == 16u32 { "vminq_u16" } else { "vminq_u32" }
+        let vminv = if bits == 8u32 { "vminvq_u8" } else if bits == 16u32 { "vminvq_u16" } else { "vminvq_u32" }
+        emit_c_model.push_owned(inout out, String.fmt("#if defined(__AVX2__)\n    __m256i va;\n    memcpy(&va, a.v, 32u);\n    return _mm256_movemask_epi8({}(va, _mm256_setzero_si256())) == 0;\n#elif defined(__SSE2__)\n    __m128i a0, a1, z = _mm_setzero_si128();\n    memcpy(&a0, a.v, 16u);\n    memcpy(&a1, (const uint8_t*)a.v + 16u, 16u);\n    return _mm_movemask_epi8(_mm_or_si128({}(a0, z), {}(a1, z))) == 0;\n#elif defined(__aarch64__) && defined(__ARM_NEON)\n    {} a0, a1;\n    memcpy(&a0, a.v, 16u);\n    memcpy(&a1, (const uint8_t*)a.v + 16u, 16u);\n    return {}({}(a0, a1)) != 0u;\n#else\n    for (size_t i = 0u; i < {}u; ++i) {{ if (a.v[i] == 0) return false; }}\n    return true;\n#endif\n}}\n", cmp256, cmp128, cmp128, neon_ty, vminv, vminq, n))
+    } else if (total_bytes == 32u32) and (bits == 64u32) {
+        String.push_str(inout out, "#if defined(__AVX2__)\n    __m256i va;\n    memcpy(&va, a.v, 32u);\n    return _mm256_movemask_epi8(_mm256_cmpeq_epi64(va, _mm256_setzero_si256())) == 0;\n#else\n    return a.v[0] != 0 && a.v[1] != 0 && a.v[2] != 0 && a.v[3] != 0;\n#endif\n}\n")
+    } else {
+        emit_c_model.push_owned(inout out, String.fmt("    for (size_t i = 0u; i < {}u; ++i) {{ if (a.v[i] == 0) return false; }}\n    return true;\n}}\n", n))
+    }
+}
+
 fn emit_simd_helpers(inout em: emit_c_model.Emitter, in tp: types.TypePool, in strings: intern.StringInterner, tid: u32) needs Alloc {
     let p = usize.from(types.payload_of(tp, tid))
     let elem = tp.simd_vecs[p].elem
@@ -162,15 +310,26 @@ fn emit_simd_helpers(inout em: emit_c_model.Emitter, in tp: types.TypePool, in s
     emit_c_model.append_u64_dec(inout em.out, u64.from(n))
     String.push_str(inout em.out, "u; ++i) { r.v[i] = x; }\n    return r;\n}\n")
 
-    String.push_str(inout em.out, "STRIA_MAYBE_UNUSED static inline bool ")
-    String.push_str(inout em.out, vt)
-    String.push_str(inout em.out, "_eq(")
-    String.push_str(inout em.out, vt)
-    String.push_str(inout em.out, " a, ")
-    String.push_str(inout em.out, vt)
-    String.push_str(inout em.out, " b) {\n    for (size_t i = 0; i < ")
-    emit_c_model.append_u64_dec(inout em.out, u64.from(n))
-    String.push_str(inout em.out, "u; ++i) { if (a.v[i] != b.v[i]) return false; }\n    return true;\n}\n")
+    let eq_bits = if (!is_flt) and (ek != types.TK_BOOL) { emit_c_model.elem_bits_for_simd_kind(ek) } else { 0u32 }
+    let eq_bytes = n * (eq_bits / 8u32)
+    if (!is_flt) and (ek != types.TK_BOOL) and ((eq_bytes == 16u32) or (eq_bytes == 32u32)) {
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline bool {}_eq({} a, {} b) {{\n", vt, vt, vt))
+        if eq_bytes == 16u32 {
+            String.push_str(inout em.out, "#if defined(__SSE2__)\n    __m128i va, vb;\n    memcpy(&va, a.v, 16u);\n    memcpy(&vb, b.v, 16u);\n    return _mm_movemask_epi8(_mm_cmpeq_epi8(va, vb)) == 0xFFFF;\n#elif defined(__aarch64__) && defined(__ARM_NEON)\n    uint8x16_t va, vb;\n    memcpy(&va, a.v, 16u);\n    memcpy(&vb, b.v, 16u);\n    return vmaxvq_u8(veorq_u8(va, vb)) == 0u;\n#else\n    return memcmp(a.v, b.v, 16u) == 0;\n#endif\n}\n")
+        } else {
+            String.push_str(inout em.out, "#if defined(__AVX2__)\n    __m256i va, vb;\n    memcpy(&va, a.v, 32u);\n    memcpy(&vb, b.v, 32u);\n    return (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(va, vb)) == 0xFFFFFFFFu;\n#elif defined(__SSE2__)\n    __m128i a0, a1, b0, b1;\n    memcpy(&a0, a.v, 16u);\n    memcpy(&a1, (const uint8_t*)a.v + 16u, 16u);\n    memcpy(&b0, b.v, 16u);\n    memcpy(&b1, (const uint8_t*)b.v + 16u, 16u);\n    return _mm_movemask_epi8(_mm_and_si128(_mm_cmpeq_epi8(a0, b0), _mm_cmpeq_epi8(a1, b1))) == 0xFFFF;\n#elif defined(__aarch64__) && defined(__ARM_NEON)\n    uint8x16_t a0, a1, b0, b1;\n    memcpy(&a0, a.v, 16u);\n    memcpy(&a1, (const uint8_t*)a.v + 16u, 16u);\n    memcpy(&b0, b.v, 16u);\n    memcpy(&b1, (const uint8_t*)b.v + 16u, 16u);\n    return vmaxvq_u8(vorrq_u8(veorq_u8(a0, b0), veorq_u8(a1, b1))) == 0u;\n#else\n    return memcmp(a.v, b.v, 32u) == 0;\n#endif\n}\n")
+        }
+    } else {
+        String.push_str(inout em.out, "STRIA_MAYBE_UNUSED static inline bool ")
+        String.push_str(inout em.out, vt)
+        String.push_str(inout em.out, "_eq(")
+        String.push_str(inout em.out, vt)
+        String.push_str(inout em.out, " a, ")
+        String.push_str(inout em.out, vt)
+        String.push_str(inout em.out, " b) {\n    for (size_t i = 0; i < ")
+        emit_c_model.append_u64_dec(inout em.out, u64.from(n))
+        String.push_str(inout em.out, "u; ++i) { if (a.v[i] != b.v[i]) return false; }\n    return true;\n}\n")
+    }
 
     if ek == types.TK_BOOL {
         emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_not({} a) {{ {} r; for (size_t i = 0; i < {}u; ++i) r.v[i] = !a.v[i]; return r; }}\n", vt, vt, vt, vt, n))
@@ -279,13 +438,12 @@ fn emit_simd_helpers(inout em: emit_c_model.Emitter, in tp: types.TypePool, in s
     emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_min({} a, {} b) {{ {} r; for (size_t i = 0; i < {}u; ++i) r.v[i] = (a.v[i] < b.v[i]) ? a.v[i] : b.v[i]; return r; }}\n", vt, vt, vt, vt, vt, n))
     emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_max({} a, {} b) {{ {} r; for (size_t i = 0; i < {}u; ++i) r.v[i] = (a.v[i] > b.v[i]) ? a.v[i] : b.v[i]; return r; }}\n", vt, vt, vt, vt, vt, n))
     emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_sum({} a) {{ {} acc = 0; for (size_t i = 0; i < {}u; ++i) acc = stria_wadd_{}(acc, a.v[i]); return acc; }}\n", et, vt, vt, et, n, tag))
-    emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline uint32_t {}_bitmask({} a) {{ uint32_t m = 0u; for (size_t i = 0; i < {}u; ++i) {{ {} u = 0; memcpy(&u, &a.v[i], sizeof(u)); m |= ((uint32_t)((u >> {}u) & 1u)) << i; }} return m; }}\n", vt, vt, n, uty, bits - 1u32))
+    emit_simd_bitmask_fn(inout em.out, vt, uty, n, bits)
     emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_extract({} a, size_t lane) {{ if (STRIA_UNLIKELY(lane >= {}u)) {{ stria_trap(\"vec.extract lane out of bounds\"); }} return a.v[lane]; }}\n", et, vt, vt, n))
     emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_insert({} a, size_t lane, {} val) {{ if (STRIA_UNLIKELY(lane >= {}u)) {{ stria_trap(\"vec.insert lane out of bounds\"); }} a.v[lane] = val; return a; }}\n", vt, vt, vt, et, n))
     emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_reduce_min({} a) {{ {} acc = a.v[0]; for (size_t i = 1u; i < {}u; ++i) {{ if (a.v[i] < acc) acc = a.v[i]; }} return acc; }}\n", et, vt, vt, et, n))
     emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_reduce_max({} a) {{ {} acc = a.v[0]; for (size_t i = 1u; i < {}u; ++i) {{ if (a.v[i] > acc) acc = a.v[i]; }} return acc; }}\n", et, vt, vt, et, n))
-    emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline bool {}_any({} a) {{ for (size_t i = 0u; i < {}u; ++i) {{ if (a.v[i] != 0) return true; }} return false; }}\n", vt, vt, n))
-    emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline bool {}_all({} a) {{ for (size_t i = 0u; i < {}u; ++i) {{ if (a.v[i] == 0) return false; }} return true; }}\n", vt, vt, n))
+    emit_simd_any_all_fns(inout em.out, vt, n, bits)
     if is_signed {
         let smin = emit_c_model.signed_min_macro_for_kind(ek)
         let smax = emit_c_model.signed_max_macro_for_kind(ek)

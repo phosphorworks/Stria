@@ -1325,11 +1325,11 @@ private:
                   << "#endif\n";
         }
         if (!m_sema.types.allSimdVecTypes().empty() || !m_sema.kernels.empty()) {
-            m_out << "#if defined(__FMA__)\n"
+            m_out << "#if defined(__FMA__) || defined(__AVX2__) || defined(__AVX__)\n"
                   << "#include <immintrin.h>\n"
                   << "#elif defined(__SSE2__)\n"
                   << "#include <emmintrin.h>\n"
-                  << "#elif defined(__ARM_NEON) && defined(__ARM_FEATURE_FMA)\n"
+                  << "#elif defined(__ARM_NEON)\n"
                   << "#include <arm_neon.h>\n"
                   << "#endif\n";
         }
@@ -3653,10 +3653,58 @@ private:
               << "    for (size_t i = 0; i < " << n << "u; ++i) { r.v[i] = x; }\n"
               << "    return r;\n"
               << "}\n";
-        m_out << "STRIA_MAYBE_UNUSED static inline bool " << vt << "_eq(" << vt << " a, " << vt << " b) {\n"
-              << "    for (size_t i = 0; i < " << n << "u; ++i) { if (a.v[i] != b.v[i]) return false; }\n"
-              << "    return true;\n"
-              << "}\n";
+        const uint32_t eqBits = (!isFlt && ek != TypeKind::Bool) ? elemBitsForSimdKind(ek) : 0U;
+        const uint32_t eqBytes = n * (eqBits / 8U);
+        if (!isFlt && ek != TypeKind::Bool && (eqBytes == 16U || eqBytes == 32U)) {
+            m_out << "STRIA_MAYBE_UNUSED static inline bool " << vt << "_eq(" << vt << " a, " << vt << " b) {\n";
+            if (eqBytes == 16U) {
+                m_out << "#if defined(__SSE2__)\n"
+                      << "    __m128i va, vb;\n"
+                      << "    memcpy(&va, a.v, 16u);\n"
+                      << "    memcpy(&vb, b.v, 16u);\n"
+                      << "    return _mm_movemask_epi8(_mm_cmpeq_epi8(va, vb)) == 0xFFFF;\n"
+                      << "#elif defined(__aarch64__) && defined(__ARM_NEON)\n"
+                      << "    uint8x16_t va, vb;\n"
+                      << "    memcpy(&va, a.v, 16u);\n"
+                      << "    memcpy(&vb, b.v, 16u);\n"
+                      << "    return vmaxvq_u8(veorq_u8(va, vb)) == 0u;\n"
+                      << "#else\n"
+                      << "    return memcmp(a.v, b.v, 16u) == 0;\n"
+                      << "#endif\n"
+                      << "}\n";
+            } else {
+                m_out
+                    << "#if defined(__AVX2__)\n"
+                    << "    __m256i va, vb;\n"
+                    << "    memcpy(&va, a.v, 32u);\n"
+                    << "    memcpy(&vb, b.v, 32u);\n"
+                    << "    return (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(va, vb)) == 0xFFFFFFFFu;\n"
+                    << "#elif defined(__SSE2__)\n"
+                    << "    __m128i a0, a1, b0, b1;\n"
+                    << "    memcpy(&a0, a.v, 16u);\n"
+                    << "    memcpy(&a1, (const uint8_t*)a.v + 16u, 16u);\n"
+                    << "    memcpy(&b0, b.v, 16u);\n"
+                    << "    memcpy(&b1, (const uint8_t*)b.v + 16u, 16u);\n"
+                    << "    return _mm_movemask_epi8(_mm_and_si128(_mm_cmpeq_epi8(a0, b0), _mm_cmpeq_epi8(a1, b1))) == "
+                       "0xFFFF;\n"
+                    << "#elif defined(__aarch64__) && defined(__ARM_NEON)\n"
+                    << "    uint8x16_t a0, a1, b0, b1;\n"
+                    << "    memcpy(&a0, a.v, 16u);\n"
+                    << "    memcpy(&a1, (const uint8_t*)a.v + 16u, 16u);\n"
+                    << "    memcpy(&b0, b.v, 16u);\n"
+                    << "    memcpy(&b1, (const uint8_t*)b.v + 16u, 16u);\n"
+                    << "    return vmaxvq_u8(vorrq_u8(veorq_u8(a0, b0), veorq_u8(a1, b1))) == 0u;\n"
+                    << "#else\n"
+                    << "    return memcmp(a.v, b.v, 32u) == 0;\n"
+                    << "#endif\n"
+                    << "}\n";
+            }
+        } else {
+            m_out << "STRIA_MAYBE_UNUSED static inline bool " << vt << "_eq(" << vt << " a, " << vt << " b) {\n"
+                  << "    for (size_t i = 0; i < " << n << "u; ++i) { if (a.v[i] != b.v[i]) return false; }\n"
+                  << "    return true;\n"
+                  << "}\n";
+        }
         if (ek == TypeKind::Bool) {
             m_out << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_not(" << vt << " a) { " << vt
                   << " r; for (size_t i = 0; i < " << n << "u; ++i) r.v[i] = !a.v[i]; return r; }\n"
@@ -3821,16 +3869,40 @@ private:
                 }
                 if (hasSse2Sat) {
                     const char* sseFn = nullptr;
+                    const char* avx2Fn = nullptr;
+                    const char* neonTy = nullptr;
+                    const char* neonFn = nullptr;
                     if (bits == 8U) {
                         sseFn = isSigned ? (isSub ? "_mm_subs_epi8" : "_mm_adds_epi8")
                                          : (isSub ? "_mm_subs_epu8" : "_mm_adds_epu8");
+                        avx2Fn = isSigned ? (isSub ? "_mm256_subs_epi8" : "_mm256_adds_epi8")
+                                          : (isSub ? "_mm256_subs_epu8" : "_mm256_adds_epu8");
+                        neonTy = isSigned ? "int8x16_t" : "uint8x16_t";
+                        neonFn = isSigned ? (isSub ? "vqsubq_s8" : "vqaddq_s8") : (isSub ? "vqsubq_u8" : "vqaddq_u8");
                     } else {
                         sseFn = isSigned ? (isSub ? "_mm_subs_epi16" : "_mm_adds_epi16")
                                          : (isSub ? "_mm_subs_epu16" : "_mm_adds_epu16");
+                        avx2Fn = isSigned ? (isSub ? "_mm256_subs_epi16" : "_mm256_adds_epi16")
+                                          : (isSub ? "_mm256_subs_epu16" : "_mm256_adds_epu16");
+                        neonTy = isSigned ? "int16x8_t" : "uint16x8_t";
+                        neonFn =
+                            isSigned ? (isSub ? "vqsubq_s16" : "vqaddq_s16") : (isSub ? "vqsubq_u16" : "vqaddq_u16");
                     }
                     const uint32_t chunks = totalBytes / 16U;
                     const uint32_t elemsPerChunk = 16U / (bits / 8U);
-                    m_out << "#if defined(__SSE2__)\n";
+                    if (totalBytes == 32U) {
+                        m_out << "#if defined(__AVX2__)\n"
+                              << "    {\n"
+                              << "        __m256i va, vb, vr;\n"
+                              << "        memcpy(&va, a.v, 32u);\n"
+                              << "        memcpy(&vb, b.v, 32u);\n"
+                              << "        vr = " << avx2Fn << "(va, vb);\n"
+                              << "        memcpy(r.v, &vr, 32u);\n"
+                              << "    }\n"
+                              << "#elif defined(__SSE2__)\n";
+                    } else {
+                        m_out << "#if defined(__SSE2__)\n";
+                    }
                     for (uint32_t ci = 0; ci < chunks; ++ci) {
                         const uint32_t off = ci * elemsPerChunk;
                         m_out << "    {\n"
@@ -3838,6 +3910,17 @@ private:
                               << "        memcpy(&va, a.v + " << off << "u, 16u);\n"
                               << "        memcpy(&vb, b.v + " << off << "u, 16u);\n"
                               << "        vr = " << sseFn << "(va, vb);\n"
+                              << "        memcpy(r.v + " << off << "u, &vr, 16u);\n"
+                              << "    }\n";
+                    }
+                    m_out << "#elif defined(__ARM_NEON)\n";
+                    for (uint32_t ci = 0; ci < chunks; ++ci) {
+                        const uint32_t off = ci * elemsPerChunk;
+                        m_out << "    {\n"
+                              << "        " << neonTy << " va, vb, vr;\n"
+                              << "        memcpy(&va, a.v + " << off << "u, 16u);\n"
+                              << "        memcpy(&vb, b.v + " << off << "u, 16u);\n"
+                              << "        vr = " << neonFn << "(va, vb);\n"
                               << "        memcpy(r.v + " << off << "u, &vr, 16u);\n"
                               << "    }\n";
                     }
@@ -3914,11 +3997,176 @@ private:
                   << "u; ++i) r.v[i] = (a.v[i] > b.v[i]) ? a.v[i] : b.v[i]; return r; }\n"
                   << "STRIA_MAYBE_UNUSED static inline " << et << " " << vt << "_sum(" << vt << " a) { " << et
                   << " acc = 0; for (size_t i = 0; i < " << n << "u; ++i) acc = stria_wadd_" << tag
-                  << "(acc, a.v[i]); return acc; }\n"
-                  << "STRIA_MAYBE_UNUSED static inline uint32_t " << vt << "_bitmask(" << vt
-                  << " a) { uint32_t m = 0u; for (size_t i = 0; i < " << n << "u; ++i) { " << uty << " u = 0; "
-                  << "memcpy(&u, &a.v[i], sizeof(u)); m |= ((uint32_t)((u >> " << (bits - 1U)
-                  << "u) & 1u)) << i; } return m; }\n"
+                  << "(acc, a.v[i]); return acc; }\n";
+            // Emit hardware-accelerated bitmask extraction for 128-bit and 256-bit integer SIMD vectors.
+            m_out << "STRIA_MAYBE_UNUSED static inline uint32_t " << vt << "_bitmask(" << vt << " a) {\n";
+            if (bits == 8U && n == 16U) {
+                m_out << "#if defined(__SSE2__)\n"
+                      << "    __m128i v;\n"
+                      << "    memcpy(&v, a.v, 16u);\n"
+                      << "    return (uint32_t)_mm_movemask_epi8(v);\n"
+                      << "#elif defined(__aarch64__) && defined(__ARM_NEON)\n"
+                      << "    static const uint8_t w[16] = {1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u, 1u, 2u, 4u, 8u, "
+                         "16u, 32u, 64u, 128u};\n"
+                      << "    uint8x16_t raw;\n"
+                      << "    memcpy(&raw, a.v, 16u);\n"
+                      << "    uint8x16_t msb = vreinterpretq_u8_s8(vshrq_n_s8(vreinterpretq_s8_u8(raw), 7));\n"
+                      << "    uint8x16_t b = vandq_u8(msb, vld1q_u8(w));\n"
+                      << "    return (uint32_t)vaddv_u8(vget_low_u8(b)) | ((uint32_t)vaddv_u8(vget_high_u8(b)) << "
+                         "8u);\n"
+                      << "#else\n"
+                      << "    uint32_t m = 0u;\n"
+                      << "    for (size_t i = 0u; i < 16u; ++i) { m |= ((uint32_t)((((uint8_t)a.v[i]) >> 7u) & 1u)) "
+                         "<< i; }\n"
+                      << "    return m;\n"
+                      << "#endif\n";
+            } else if (bits == 8U && n == 32U) {
+                m_out << "#if defined(__AVX2__)\n"
+                      << "    __m256i v;\n"
+                      << "    memcpy(&v, a.v, 32u);\n"
+                      << "    return (uint32_t)_mm256_movemask_epi8(v);\n"
+                      << "#elif defined(__SSE2__)\n"
+                      << "    __m128i lo, hi;\n"
+                      << "    memcpy(&lo, a.v, 16u);\n"
+                      << "    memcpy(&hi, a.v + 16u, 16u);\n"
+                      << "    return (uint32_t)_mm_movemask_epi8(lo) | ((uint32_t)_mm_movemask_epi8(hi) << 16u);\n"
+                      << "#elif defined(__aarch64__) && defined(__ARM_NEON)\n"
+                      << "    static const uint8_t w[16] = {1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u, 1u, 2u, 4u, 8u, "
+                         "16u, 32u, 64u, 128u};\n"
+                      << "    uint8x16_t r0, r1;\n"
+                      << "    memcpy(&r0, a.v, 16u);\n"
+                      << "    memcpy(&r1, a.v + 16u, 16u);\n"
+                      << "    uint8x16_t wv = vld1q_u8(w);\n"
+                      << "    uint8x16_t b0 = vandq_u8(vreinterpretq_u8_s8(vshrq_n_s8(vreinterpretq_s8_u8(r0), 7)), "
+                         "wv);\n"
+                      << "    uint8x16_t b1 = vandq_u8(vreinterpretq_u8_s8(vshrq_n_s8(vreinterpretq_s8_u8(r1), 7)), "
+                         "wv);\n"
+                      << "    uint32_t lo = (uint32_t)vaddv_u8(vget_low_u8(b0)) | "
+                         "((uint32_t)vaddv_u8(vget_high_u8(b0)) << 8u);\n"
+                      << "    uint32_t hi = (uint32_t)vaddv_u8(vget_low_u8(b1)) | "
+                         "((uint32_t)vaddv_u8(vget_high_u8(b1)) << 8u);\n"
+                      << "    return lo | (hi << 16u);\n"
+                      << "#else\n"
+                      << "    uint32_t m = 0u;\n"
+                      << "    for (size_t i = 0u; i < 32u; ++i) { m |= ((uint32_t)((((uint8_t)a.v[i]) >> 7u) & 1u)) "
+                         "<< i; }\n"
+                      << "    return m;\n"
+                      << "#endif\n";
+            } else if (bits == 16U && n == 8U) {
+                m_out << "#if defined(__SSE2__)\n"
+                      << "    __m128i v;\n"
+                      << "    memcpy(&v, a.v, 16u);\n"
+                      << "    return (uint32_t)_mm_movemask_epi8(_mm_packs_epi16(v, _mm_setzero_si128()));\n"
+                      << "#elif defined(__aarch64__) && defined(__ARM_NEON)\n"
+                      << "    static const uint16_t w[8] = {1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u};\n"
+                      << "    uint16x8_t raw;\n"
+                      << "    memcpy(&raw, a.v, 16u);\n"
+                      << "    uint16x8_t msb = vreinterpretq_u16_s16(vshrq_n_s16(vreinterpretq_s16_u16(raw), 15));\n"
+                      << "    return (uint32_t)vaddvq_u16(vandq_u16(msb, vld1q_u16(w)));\n"
+                      << "#else\n"
+                      << "    uint32_t m = 0u;\n"
+                      << "    for (size_t i = 0u; i < 8u; ++i) { m |= ((uint32_t)((((uint16_t)a.v[i]) >> 15u) & 1u)) "
+                         "<< i; }\n"
+                      << "    return m;\n"
+                      << "#endif\n";
+            } else if (bits == 16U && n == 16U) {
+                m_out << "#if defined(__SSE2__)\n"
+                      << "    __m128i lo, hi;\n"
+                      << "    memcpy(&lo, a.v, 16u);\n"
+                      << "    memcpy(&hi, a.v + 8u, 16u);\n"
+                      << "    return (uint32_t)_mm_movemask_epi8(_mm_packs_epi16(lo, hi));\n"
+                      << "#elif defined(__aarch64__) && defined(__ARM_NEON)\n"
+                      << "    static const uint16_t w[8] = {1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u};\n"
+                      << "    uint16x8_t r0, r1;\n"
+                      << "    memcpy(&r0, a.v, 16u);\n"
+                      << "    memcpy(&r1, a.v + 8u, 16u);\n"
+                      << "    uint16x8_t wv = vld1q_u16(w);\n"
+                      << "    uint32_t lo = (uint32_t)vaddvq_u16(vandq_u16("
+                         "vreinterpretq_u16_s16(vshrq_n_s16(vreinterpretq_s16_u16(r0), 15)), wv));\n"
+                      << "    uint32_t hi = (uint32_t)vaddvq_u16(vandq_u16("
+                         "vreinterpretq_u16_s16(vshrq_n_s16(vreinterpretq_s16_u16(r1), 15)), wv));\n"
+                      << "    return lo | (hi << 8u);\n"
+                      << "#else\n"
+                      << "    uint32_t m = 0u;\n"
+                      << "    for (size_t i = 0u; i < 16u; ++i) { m |= ((uint32_t)((((uint16_t)a.v[i]) >> 15u) & 1u)) "
+                         "<< i; }\n"
+                      << "    return m;\n"
+                      << "#endif\n";
+            } else if (bits == 32U && n == 4U) {
+                m_out << "#if defined(__SSE2__)\n"
+                      << "    __m128 v;\n"
+                      << "    memcpy(&v, a.v, 16u);\n"
+                      << "    return (uint32_t)_mm_movemask_ps(v);\n"
+                      << "#elif defined(__aarch64__) && defined(__ARM_NEON)\n"
+                      << "    static const uint32_t w[4] = {1u, 2u, 4u, 8u};\n"
+                      << "    uint32x4_t raw;\n"
+                      << "    memcpy(&raw, a.v, 16u);\n"
+                      << "    uint32x4_t msb = vreinterpretq_u32_s32(vshrq_n_s32(vreinterpretq_s32_u32(raw), 31));\n"
+                      << "    return vaddvq_u32(vandq_u32(msb, vld1q_u32(w)));\n"
+                      << "#else\n"
+                      << "    uint32_t m = 0u;\n"
+                      << "    for (size_t i = 0u; i < 4u; ++i) { m |= ((uint32_t)((((uint32_t)a.v[i]) >> 31u) & 1u)) "
+                         "<< i; }\n"
+                      << "    return m;\n"
+                      << "#endif\n";
+            } else if (bits == 32U && n == 8U) {
+                m_out << "#if defined(__AVX__)\n"
+                      << "    __m256 v;\n"
+                      << "    memcpy(&v, a.v, 32u);\n"
+                      << "    return (uint32_t)_mm256_movemask_ps(v);\n"
+                      << "#elif defined(__SSE2__)\n"
+                      << "    __m128 lo, hi;\n"
+                      << "    memcpy(&lo, a.v, 16u);\n"
+                      << "    memcpy(&hi, a.v + 4u, 16u);\n"
+                      << "    return (uint32_t)_mm_movemask_ps(lo) | ((uint32_t)_mm_movemask_ps(hi) << 4u);\n"
+                      << "#elif defined(__aarch64__) && defined(__ARM_NEON)\n"
+                      << "    static const uint32_t w[4] = {1u, 2u, 4u, 8u};\n"
+                      << "    uint32x4_t r0, r1;\n"
+                      << "    memcpy(&r0, a.v, 16u);\n"
+                      << "    memcpy(&r1, a.v + 4u, 16u);\n"
+                      << "    uint32x4_t wv = vld1q_u32(w);\n"
+                      << "    uint32_t lo = vaddvq_u32(vandq_u32("
+                         "vreinterpretq_u32_s32(vshrq_n_s32(vreinterpretq_s32_u32(r0), 31)), wv));\n"
+                      << "    uint32_t hi = vaddvq_u32(vandq_u32("
+                         "vreinterpretq_u32_s32(vshrq_n_s32(vreinterpretq_s32_u32(r1), 31)), wv));\n"
+                      << "    return lo | (hi << 4u);\n"
+                      << "#else\n"
+                      << "    uint32_t m = 0u;\n"
+                      << "    for (size_t i = 0u; i < 8u; ++i) { m |= ((uint32_t)((((uint32_t)a.v[i]) >> 31u) & 1u)) "
+                         "<< i; }\n"
+                      << "    return m;\n"
+                      << "#endif\n";
+            } else if (bits == 64U && n == 2U) {
+                m_out << "#if defined(__SSE2__)\n"
+                      << "    __m128d v;\n"
+                      << "    memcpy(&v, a.v, 16u);\n"
+                      << "    return (uint32_t)_mm_movemask_pd(v);\n"
+                      << "#else\n"
+                      << "    return (uint32_t)(((uint64_t)a.v[0]) >> 63u) | ((uint32_t)(((uint64_t)a.v[1]) >> 63u) "
+                         "<< 1u);\n"
+                      << "#endif\n";
+            } else if (bits == 64U && n == 4U) {
+                m_out << "#if defined(__AVX__)\n"
+                      << "    __m256d v;\n"
+                      << "    memcpy(&v, a.v, 32u);\n"
+                      << "    return (uint32_t)_mm256_movemask_pd(v);\n"
+                      << "#elif defined(__SSE2__)\n"
+                      << "    __m128d lo, hi;\n"
+                      << "    memcpy(&lo, a.v, 16u);\n"
+                      << "    memcpy(&hi, a.v + 2u, 16u);\n"
+                      << "    return (uint32_t)_mm_movemask_pd(lo) | ((uint32_t)_mm_movemask_pd(hi) << 2u);\n"
+                      << "#else\n"
+                      << "    return (uint32_t)(((uint64_t)a.v[0]) >> 63u) | ((uint32_t)(((uint64_t)a.v[1]) >> 63u) "
+                         "<< 1u) | ((uint32_t)(((uint64_t)a.v[2]) >> 63u) << 2u) | ((uint32_t)(((uint64_t)a.v[3]) >> "
+                         "63u) << 3u);\n"
+                      << "#endif\n";
+            } else {
+                m_out << "    uint32_t m = 0u;\n"
+                      << "    for (size_t i = 0u; i < " << n << "u; ++i) { m |= ((uint32_t)(((" << uty << ")a.v[i] >> "
+                      << (bits - 1U) << "u) & 1u)) << i; }\n"
+                      << "    return m;\n";
+            }
+            m_out << "}\n"
                   << "STRIA_MAYBE_UNUSED static inline " << et << " " << vt << "_extract(" << vt
                   << " a, size_t lane) { if (STRIA_UNLIKELY(lane >= " << n
                   << "u)) { stria_trap(\"vec.extract lane out of bounds\"); } return a.v[lane]; }\n"
@@ -3930,11 +4178,106 @@ private:
                   << "u; ++i) { if (a.v[i] < acc) acc = a.v[i]; } return acc; }\n"
                   << "STRIA_MAYBE_UNUSED static inline " << et << " " << vt << "_reduce_max(" << vt << " a) { " << et
                   << " acc = a.v[0]; for (size_t i = 1u; i < " << n
-                  << "u; ++i) { if (a.v[i] > acc) acc = a.v[i]; } return acc; }\n"
-                  << "STRIA_MAYBE_UNUSED static inline bool " << vt << "_any(" << vt << " a) { for (size_t i = 0u; i < "
-                  << n << "u; ++i) { if (a.v[i] != 0) return true; } return false; }\n"
-                  << "STRIA_MAYBE_UNUSED static inline bool " << vt << "_all(" << vt << " a) { for (size_t i = 0u; i < "
-                  << n << "u; ++i) { if (a.v[i] == 0) return false; } return true; }\n";
+                  << "u; ++i) { if (a.v[i] > acc) acc = a.v[i]; } return acc; }\n";
+            // Emit branchless hardware reductions for _any and _all on 128-bit and 256-bit integer vectors.
+            m_out << "STRIA_MAYBE_UNUSED static inline bool " << vt << "_any(" << vt << " a) {\n";
+            if (totalBytes == 16U) {
+                m_out << "#if defined(__SSE2__)\n"
+                      << "    __m128i va;\n"
+                      << "    memcpy(&va, a.v, 16u);\n"
+                      << "    return _mm_movemask_epi8(_mm_cmpeq_epi8(va, _mm_setzero_si128())) != 0xFFFF;\n"
+                      << "#elif defined(__aarch64__) && defined(__ARM_NEON)\n"
+                      << "    uint8x16_t va;\n"
+                      << "    memcpy(&va, a.v, 16u);\n"
+                      << "    return vmaxvq_u8(va) != 0u;\n"
+                      << "#else\n"
+                      << "    for (size_t i = 0u; i < " << n << "u; ++i) { if (a.v[i] != 0) return true; }\n"
+                      << "    return false;\n"
+                      << "#endif\n";
+            } else if (totalBytes == 32U) {
+                m_out << "#if defined(__AVX2__)\n"
+                      << "    __m256i va;\n"
+                      << "    memcpy(&va, a.v, 32u);\n"
+                      << "    return (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(va, _mm256_setzero_si256())) != "
+                         "0xFFFFFFFFu;\n"
+                      << "#elif defined(__SSE2__)\n"
+                      << "    __m128i a0, a1;\n"
+                      << "    memcpy(&a0, a.v, 16u);\n"
+                      << "    memcpy(&a1, (const uint8_t*)a.v + 16u, 16u);\n"
+                      << "    return _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_or_si128(a0, a1), _mm_setzero_si128())) != "
+                         "0xFFFF;\n"
+                      << "#elif defined(__aarch64__) && defined(__ARM_NEON)\n"
+                      << "    uint8x16_t a0, a1;\n"
+                      << "    memcpy(&a0, a.v, 16u);\n"
+                      << "    memcpy(&a1, (const uint8_t*)a.v + 16u, 16u);\n"
+                      << "    return vmaxvq_u8(vorrq_u8(a0, a1)) != 0u;\n"
+                      << "#else\n"
+                      << "    for (size_t i = 0u; i < " << n << "u; ++i) { if (a.v[i] != 0) return true; }\n"
+                      << "    return false;\n"
+                      << "#endif\n";
+            } else {
+                m_out << "    for (size_t i = 0u; i < " << n << "u; ++i) { if (a.v[i] != 0) return true; }\n"
+                      << "    return false;\n";
+            }
+            m_out << "}\n";
+            m_out << "STRIA_MAYBE_UNUSED static inline bool " << vt << "_all(" << vt << " a) {\n";
+            if (totalBytes == 16U && (bits == 8U || bits == 16U || bits == 32U)) {
+                const char* cmp128 =
+                    (bits == 8U) ? "_mm_cmpeq_epi8" : ((bits == 16U) ? "_mm_cmpeq_epi16" : "_mm_cmpeq_epi32");
+                const char* neonTy = (bits == 8U) ? "uint8x16_t" : ((bits == 16U) ? "uint16x8_t" : "uint32x4_t");
+                const char* vminv = (bits == 8U) ? "vminvq_u8" : ((bits == 16U) ? "vminvq_u16" : "vminvq_u32");
+                m_out << "#if defined(__SSE2__)\n"
+                      << "    __m128i va;\n"
+                      << "    memcpy(&va, a.v, 16u);\n"
+                      << "    return _mm_movemask_epi8(" << cmp128 << "(va, _mm_setzero_si128())) == 0;\n"
+                      << "#elif defined(__aarch64__) && defined(__ARM_NEON)\n"
+                      << "    " << neonTy << " va;\n"
+                      << "    memcpy(&va, a.v, 16u);\n"
+                      << "    return " << vminv << "(va) != 0u;\n"
+                      << "#else\n"
+                      << "    for (size_t i = 0u; i < " << n << "u; ++i) { if (a.v[i] == 0) return false; }\n"
+                      << "    return true;\n"
+                      << "#endif\n";
+            } else if (totalBytes == 32U && (bits == 8U || bits == 16U || bits == 32U)) {
+                const char* cmp256 =
+                    (bits == 8U) ? "_mm256_cmpeq_epi8" : ((bits == 16U) ? "_mm256_cmpeq_epi16" : "_mm256_cmpeq_epi32");
+                const char* cmp128 =
+                    (bits == 8U) ? "_mm_cmpeq_epi8" : ((bits == 16U) ? "_mm_cmpeq_epi16" : "_mm_cmpeq_epi32");
+                const char* neonTy = (bits == 8U) ? "uint8x16_t" : ((bits == 16U) ? "uint16x8_t" : "uint32x4_t");
+                const char* vminq = (bits == 8U) ? "vminq_u8" : ((bits == 16U) ? "vminq_u16" : "vminq_u32");
+                const char* vminv = (bits == 8U) ? "vminvq_u8" : ((bits == 16U) ? "vminvq_u16" : "vminvq_u32");
+                m_out << "#if defined(__AVX2__)\n"
+                      << "    __m256i va;\n"
+                      << "    memcpy(&va, a.v, 32u);\n"
+                      << "    return _mm256_movemask_epi8(" << cmp256 << "(va, _mm256_setzero_si256())) == 0;\n"
+                      << "#elif defined(__SSE2__)\n"
+                      << "    __m128i a0, a1, z = _mm_setzero_si128();\n"
+                      << "    memcpy(&a0, a.v, 16u);\n"
+                      << "    memcpy(&a1, (const uint8_t*)a.v + 16u, 16u);\n"
+                      << "    return _mm_movemask_epi8(_mm_or_si128(" << cmp128 << "(a0, z), " << cmp128
+                      << "(a1, z))) == 0;\n"
+                      << "#elif defined(__aarch64__) && defined(__ARM_NEON)\n"
+                      << "    " << neonTy << " a0, a1;\n"
+                      << "    memcpy(&a0, a.v, 16u);\n"
+                      << "    memcpy(&a1, (const uint8_t*)a.v + 16u, 16u);\n"
+                      << "    return " << vminv << "(" << vminq << "(a0, a1)) != 0u;\n"
+                      << "#else\n"
+                      << "    for (size_t i = 0u; i < " << n << "u; ++i) { if (a.v[i] == 0) return false; }\n"
+                      << "    return true;\n"
+                      << "#endif\n";
+            } else if (totalBytes == 32U && bits == 64U) {
+                m_out << "#if defined(__AVX2__)\n"
+                      << "    __m256i va;\n"
+                      << "    memcpy(&va, a.v, 32u);\n"
+                      << "    return _mm256_movemask_epi8(_mm256_cmpeq_epi64(va, _mm256_setzero_si256())) == 0;\n"
+                      << "#else\n"
+                      << "    return a.v[0] != 0 && a.v[1] != 0 && a.v[2] != 0 && a.v[3] != 0;\n"
+                      << "#endif\n";
+            } else {
+                m_out << "    for (size_t i = 0u; i < " << n << "u; ++i) { if (a.v[i] == 0) return false; }\n"
+                      << "    return true;\n";
+            }
+            m_out << "}\n";
             if (isSigned) {
                 m_out << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_abs(" << vt << " a) { " << vt
                       << " r; for (size_t i = 0; i < " << n << "u; ++i) { if (a.v[i] == " << signedMinMacroForKind(ek)
