@@ -1837,4 +1837,263 @@ TEST(EffectsLinearTest, ScopedWithAllocEnforcesRegionEscapeExclusivityAndConcurr
     }
 }
 
+TEST(EffectsLinearTest, WithAllocCompoundExprAllocOriginParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_with_alloc_compound");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+#endif
+
+    // Verify fresh inner allocations pass through catch, if, match, block, struct, tuple, and diverging catch.
+    const auto posPath = guard.path() / "pos_compound_alloc.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(posPath, R"stria(module pos_compound_alloc
+
+import std/mem as mem
+import std/sync/arc as arc
+
+struct Holder {
+    tag: i64,
+    a: arc.Arc[i64],
+}
+
+fn make_arc(should_fail: bool) -> arc.Arc[i64] needs Alloc fails i32 {
+    if should_fail {
+        fail 1
+    }
+    arc.Arc.[i64].new(42i64)
+}
+
+fn make_arc_ok() -> arc.Arc[i64] needs Alloc {
+    arc.Arc.[i64].new(7i64)
+}
+
+fn make_opt_arc(some: bool) -> Option[arc.Arc[i64]] needs Alloc {
+    if some {
+        Option.[arc.Arc[i64]].Some(arc.Arc.[i64].new(9i64))
+    } else {
+        Option.[arc.Arc[i64]].None
+    }
+}
+
+fn test_all(cond: bool, k: i32, outer_tag: i64) -> usize needs Alloc {
+    let t = arc.Arc.[i64].new(100i64)
+    let _outer_check = arc.Arc.strong_count(in t)
+    var ta = mem.TestingAllocator.with_capacity(65536usize, 512usize)
+    var total: usize = 0usize
+    with Alloc = ta {
+        // 1. Verify catch produces a fresh inner Arc in both branches.
+        let a = make_arc(cond) catch |_| { arc.Arc.[i64].new(0i64) }
+        total = total + arc.Arc.strong_count(in a)
+
+        // 2. if / else producing fresh inner Arc in both branches.
+        let b = if cond { make_arc_ok() } else { arc.Arc.[i64].new(1i64) }
+        total = total + arc.Arc.strong_count(in b)
+
+        // 3. match producing fresh inner Arc in all arms.
+        let c = match k {
+            0 => make_arc_ok(),
+            _ => arc.Arc.[i64].new(2i64),
+        }
+        total = total + arc.Arc.strong_count(in c)
+
+        // 4. match unpacking inner Option[Arc[i64]].
+        let d = match make_opt_arc(cond) {
+            .Some(inner) => inner,
+            .None => arc.Arc.[i64].new(5i64),
+        }
+        total = total + arc.Arc.strong_count(in d)
+
+        // 5. Block expression and struct/tuple literals with outer scalar fields.
+        let e = {
+            let t = arc.Arc.[i64].new(3i64)
+            t
+        }
+        total = total + arc.Arc.strong_count(in e)
+
+        let h = Holder.{ tag: outer_tag, a: arc.Arc.[i64].new(4i64) }
+        total = total + arc.Arc.strong_count(in h.a)
+
+        let pair = (outer_tag, arc.Arc.[i64].new(6i64))
+        total = total + arc.Arc.strong_count(in pair.1)
+
+        // 6. Diverging Never catch handler.
+        let f = make_arc(false) catch |_| { return 0usize }
+        total = total + arc.Arc.strong_count(in f)
+
+        // 7. Verify a local lambda capturing an outer scalar still runs inside with Alloc.
+        let add_tag = |x: i64| -> i64 { x + outer_tag }
+        if add_tag(1i64) > 0i64 {
+            total = total + 1usize
+        }
+    }
+    total
+}
+
+pub fn main() -> i32 needs Alloc {
+    let n = test_all(true, 1, 99i64)
+    if n == 8usize { 0 } else { 1 }
+}
+)stria"));
+
+    const ProcResult posBoot = runCommand({STRIA_BIN_PATH, "check", posPath.string()});
+    EXPECT_EQ(posBoot.exitCode, 0) << "bootstrap pos:\n" << posBoot.stderrText;
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
+    {
+        const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
+        const ProcResult posSelf = runCommand({selfHost->native.string(), "check", posPath.string()});
+        EXPECT_EQ(posSelf.exitCode, 0) << "selfhost pos:\n" << posSelf.stderrText;
+    }
+#endif
+
+    // Verify sema rejects any outer Arc, outer closure branch, or outer block-created Arc.
+    struct NegCase
+    {
+        const char* name;
+        const char* src;
+    };
+    const NegCase negCases[] = {
+        {"catch_clones_outer_arc",
+         "module m\n"
+         "import std/mem as mem\n"
+         "import std/sync/arc as arc\n"
+         "fn make_arc() -> arc.Arc[i64] needs Alloc fails i32 { fail 1 }\n"
+         "fn bad() needs Alloc {\n"
+         "    let outer_arc = arc.Arc.[i64].new(1i64)\n"
+         "    var ta = mem.TestingAllocator.with_capacity(65536usize, 512usize)\n"
+         "    with Alloc = ta {\n"
+         "        let a = make_arc() catch |_| { arc.Arc.clone(in outer_arc) }\n"
+         "        let _ = arc.Arc.strong_count(in a)\n"
+         "    }\n"
+         "}\n"
+         "fn main() {}\n"},
+        {"if_mixes_inner_and_outer_closure",
+         "module m\n"
+         "import std/mem as mem\n"
+         "fn bad(cond: bool, outer_f: fn() needs Alloc) needs Alloc {\n"
+         "    var ta = mem.TestingAllocator.new()\n"
+         "    with Alloc = ta {\n"
+         "        let cb = if cond { || needs Alloc {} } else { outer_f }\n"
+         "        cb()\n"
+         "    }\n"
+         "}\n"
+         "fn main() {}\n"},
+        {"match_mixes_inner_and_outer_option_closure",
+         "module m\n"
+         "import std/mem as mem\n"
+         "fn bad(opt_outer: Option[fn() needs Alloc]) needs Alloc {\n"
+         "    var ta = mem.TestingAllocator.new()\n"
+         "    with Alloc = ta {\n"
+         "        let cb = match opt_outer {\n"
+         "            .Some(f) => f,\n"
+         "            .None => || needs Alloc {},\n"
+         "        }\n"
+         "        cb()\n"
+         "    }\n"
+         "}\n"
+         "fn main() {}\n"},
+        {"outer_block_arc_clamped_before_with_alloc",
+         "module m\n"
+         "import std/mem as mem\n"
+         "import std/sync/arc as arc\n"
+         "fn bad() needs Alloc {\n"
+         "    let outer_a = {\n"
+         "        let t = arc.Arc.[i64].new(1i64)\n"
+         "        t\n"
+         "    }\n"
+         "    var ta = mem.TestingAllocator.with_capacity(65536usize, 512usize)\n"
+         "    with Alloc = ta {\n"
+         "        let _ = arc.Arc.strong_count(in outer_a)\n"
+         "    }\n"
+         "}\n"
+         "fn main() {}\n"},
+        {"struct_wrapping_outer_closure_branch",
+         "module m\n"
+         "import std/mem as mem\n"
+         "view struct WrapFn { f: fn() needs Alloc }\n"
+         "fn bad(cond: bool, outer_f: fn() needs Alloc) needs Alloc {\n"
+         "    var ta = mem.TestingAllocator.new()\n"
+         "    with Alloc = ta {\n"
+         "        let w = WrapFn.{ f: if cond { outer_f } else { || needs Alloc {} } }\n"
+         "        w.f()\n"
+         "    }\n"
+         "}\n"
+         "fn main() {}\n"},
+        {"clone_first_from_outer_vec_of_arc",
+         "module m\n"
+         "import std/mem as mem\n"
+         "import std/sync/arc as arc\n"
+         "fn clone_first(in xs: Vec[arc.Arc[i64]]) -> arc.Arc[i64] needs Alloc {\n"
+         "    arc.Arc.clone(in xs[0usize])\n"
+         "}\n"
+         "fn bad() needs Alloc {\n"
+         "    var outer_xs = Vec.[arc.Arc[i64]].new()\n"
+         "    Vec.push(inout outer_xs, arc.Arc.[i64].new(1i64))\n"
+         "    var ta = mem.TestingAllocator.with_capacity(65536usize, 512usize)\n"
+         "    with Alloc = ta {\n"
+         "        let a = clone_first(in outer_xs)\n"
+         "        let _ = arc.Arc.strong_count(in a)\n"
+         "    }\n"
+         "}\n"
+         "fn main() {}\n"},
+        {"match_outer_option_view_of_arc",
+         "module m\n"
+         "import std/mem as mem\n"
+         "import std/sync/arc as arc\n"
+         "fn bad() needs Alloc {\n"
+         "    var outer_xs = Vec.[arc.Arc[i64]].new()\n"
+         "    Vec.push(inout outer_xs, arc.Arc.[i64].new(1i64))\n"
+         "    let opt_view = Option.[view [arc.Arc[i64]]].Some(Vec.as_slice(outer_xs))\n"
+         "    var ta = mem.TestingAllocator.with_capacity(65536usize, 512usize)\n"
+         "    with Alloc = ta {\n"
+         "        let a = match opt_view {\n"
+         "            .Some(s) => arc.Arc.clone(in s[0usize]),\n"
+         "            .None => arc.Arc.[i64].new(0i64),\n"
+         "        }\n"
+         "        let _ = arc.Arc.strong_count(in a)\n"
+         "    }\n"
+         "}\n"
+         "fn main() {}\n"},
+        {"lambda_capturing_local_and_outer_closure",
+         "module m\n"
+         "import std/mem as mem\n"
+         "fn bad(outer_f: fn() needs Alloc) needs Alloc {\n"
+         "    var ta = mem.TestingAllocator.new()\n"
+         "    with Alloc = ta {\n"
+         "        let local_x = 1i64\n"
+         "        let cb = || needs Alloc {\n"
+         "            let _ = local_x\n"
+         "            let _g = outer_f\n"
+         "        }\n"
+         "        cb()\n"
+         "    }\n"
+         "}\n"
+         "fn main() {}\n"},
+    };
+
+    for (const auto& nc : negCases) {
+        const auto casePath = guard.path() / (std::string(nc.name) + ".stria");
+        ASSERT_TRUE(StriaTest::writeTextFile(casePath, nc.src));
+
+        const ProcResult bootChk = runCommand({STRIA_BIN_PATH, "check", casePath.string()});
+        EXPECT_NE(bootChk.exitCode, 0) << "bootstrap case=" << nc.name;
+        EXPECT_NE(bootChk.stderrText.find("E_SEMA_ALLOC_ESCAPE"), std::string::npos)
+            << "bootstrap case=" << nc.name << "\n"
+            << bootChk.stderrText;
+
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
+        const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
+        const ProcResult selfChk = runCommand({selfHost->native.string(), "check", casePath.string()});
+        EXPECT_NE(selfChk.exitCode, 0) << "selfhost case=" << nc.name;
+        EXPECT_NE(selfChk.stderrText.find("E_SEMA_ALLOC_ESCAPE"), std::string::npos)
+            << "selfhost case=" << nc.name << "\n"
+            << selfChk.stderrText;
+#endif
+    }
+}
+
 } // namespace

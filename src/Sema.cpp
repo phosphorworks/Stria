@@ -4388,7 +4388,7 @@ private:
             st.scratchReg = nodeScratchRegion(expr);
             st.closureDepth = nodeClosureDepth(expr);
             collectClosureCapturesFromExpr(expr, st.closureCaps);
-            st.allocDepth = isStatelessOrLocalLambdaExpr(expr) ? m_scopes.size() : minAllocOriginDepthOfExpr(expr);
+            st.allocDepth = minAllocOriginDepthOfExpr(expr);
             if (const auto bit = m_nodeBorrowOrigins.find(expr); bit != m_nodeBorrowOrigins.end()) {
                 st.borrowOrigins = bit->second;
             }
@@ -4967,16 +4967,101 @@ private:
         return containsFnTypeImpl(tid, visited);
     }
 
-    bool isStatelessOrLocalLambdaExpr(NodeId expr) const
+    bool typeMayCarryAllocOriginImpl(TypeId tid, SemaSmallTypeSet& visited) const
+    {
+        if (tid == kErrorType || tid == kNeverType || !visited.insert(tid)) {
+            return false;
+        }
+        switch (m_out.types.kindOf(tid)) {
+        case TypeKind::FnType:
+        case TypeKind::CapHandler:
+        case TypeKind::ArcBox:
+        case TypeKind::WeakBox:
+        case TypeKind::JoinHandle:
+        case TypeKind::Task:
+        case TypeKind::CPtr:
+        case TypeKind::CFn:
+            return true;
+        case TypeKind::WeakLock: {
+            const TypeId inner = m_out.types.weakLockInfo(tid).inner;
+            return containsHeapAlloc(inner) || typeMayCarryAllocOriginImpl(inner, visited);
+        }
+        case TypeKind::ViewSlice: {
+            const auto& vs = m_out.types.viewSliceInfo(tid);
+            return (vs.isMut && containsHeapAlloc(vs.elem)) || typeMayCarryAllocOriginImpl(vs.elem, visited);
+        }
+        case TypeKind::Vec:
+            return typeMayCarryAllocOriginImpl(m_out.types.vecInfo(tid).elem, visited);
+        case TypeKind::TempVec:
+            return typeMayCarryAllocOriginImpl(m_out.types.tempVecInfo(tid).elem, visited);
+        case TypeKind::Array:
+            return typeMayCarryAllocOriginImpl(m_out.types.arrayInfo(tid).elem, visited);
+        case TypeKind::Option:
+            return typeMayCarryAllocOriginImpl(m_out.types.optionInfo(tid).inner, visited);
+        case TypeKind::Distinct:
+            return typeMayCarryAllocOriginImpl(m_out.types.distinctInfo(tid).underlying, visited);
+        case TypeKind::Tuple:
+            for (TypeId e : m_out.types.tupleInfo(tid).elems) {
+                if (typeMayCarryAllocOriginImpl(e, visited)) {
+                    return true;
+                }
+            }
+            return false;
+        case TypeKind::Struct:
+            for (const auto& f : m_out.types.structInfo(tid).fields) {
+                if (typeMayCarryAllocOriginImpl(f.type, visited)) {
+                    return true;
+                }
+            }
+            return false;
+        case TypeKind::Table:
+            for (const auto& c : m_out.types.tableInfo(tid).cols) {
+                if (typeMayCarryAllocOriginImpl(c.type, visited)) {
+                    return true;
+                }
+            }
+            return false;
+        case TypeKind::TableRow:
+            for (const auto& c : m_out.types.tableInfo(m_out.types.tableRowTarget(tid)).cols) {
+                if (typeMayCarryAllocOriginImpl(c.type, visited)) {
+                    return true;
+                }
+            }
+            return false;
+        case TypeKind::Enum:
+            for (const auto& v : m_out.types.enumInfo(tid).variants) {
+                for (TypeId pt : v.payloads) {
+                    if (typeMayCarryAllocOriginImpl(pt, visited)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        case TypeKind::ErrorUnion:
+            for (TypeId v : m_out.types.errorUnionInfo(tid).variants) {
+                if (typeMayCarryAllocOriginImpl(v, visited)) {
+                    return true;
+                }
+            }
+            return false;
+        default:
+            return false;
+        }
+    }
+
+    bool typeMayCarryAllocOrigin(TypeId tid) const
+    {
+        SemaSmallTypeSet visited;
+        return typeMayCarryAllocOriginImpl(tid, visited);
+    }
+
+    bool isStatelessFnExpr(NodeId expr) const
     {
         while (expr != kInvalidNode && expr < m_ast.kinds.size() && m_ast.kinds[expr] == NodeKind::MoveExpr) {
             expr = m_ast.a[expr];
         }
-        if (expr == kInvalidNode || expr >= m_ast.kinds.size()) {
+        if (expr == kInvalidNode || expr >= m_ast.kinds.size() || m_ast.kinds[expr] == NodeKind::CallExpr) {
             return false;
-        }
-        if (m_ast.kinds[expr] == NodeKind::LambdaExpr) {
-            return true;
         }
         if (expr < m_out.nodeTargetKinds.size()) {
             const TargetKind tk = m_out.nodeTargetKinds[expr];
@@ -4992,7 +5077,7 @@ private:
         if (m_allocScopeDepths.empty() || expr == kInvalidNode || ty == kErrorType || ty == kNeverType) {
             return;
         }
-        if (m_out.types.kindOf(ty) != TypeKind::FnType || isStatelessOrLocalLambdaExpr(expr)) {
+        if (m_out.types.kindOf(ty) != TypeKind::FnType) {
             return;
         }
         if (minAllocOriginDepthOfExpr(expr) < m_allocScopeDepths.back()) {
@@ -5014,7 +5099,7 @@ private:
                                   + m_out.types.format(argTy, m_strings) + "' into a call inside a 'with Alloc' block");
             }
         }
-        if (!isStatelessOrLocalLambdaExpr(argExpr) && (containsFnType(argTy) || containsFnType(paramTy))) {
+        if (containsFnType(argTy) || containsFnType(paramTy)) {
             if (minAllocOriginDepthOfExpr(argExpr) < allocDepth) {
                 m_diags.error("E_SEMA_ALLOC_ESCAPE", m_ast.spans[argExpr],
                               "cannot pass outer closure value into a call inside a 'with Alloc' block");
@@ -5082,6 +5167,7 @@ private:
         const bool hasExplicit = m_localAllocOriginDepth.find(lid) != m_localAllocOriginDepth.end();
         size_t best = effectiveAllocDepthOfLocal(lid);
         if (hasExplicit && containsFnType(lty) && !containsMutViewOfHeapAlloc(lty)) {
+            vis.erase(lid);
             return best;
         }
         const auto bit = m_localBorrowOrigins.find(lid);
@@ -5090,38 +5176,278 @@ private:
                 best = std::min(best, minAllocOriginDepthOfLocalRec(bo.ownerLocalId, vis));
             }
         } else if (!hasExplicit && (containsMutViewOfHeapAlloc(lty) || containsFnType(lty))) {
+            vis.erase(lid);
             return 0;
         }
+        vis.erase(lid);
         return best;
+    }
+
+    uint32_t resolvedRootLocalOf(NodeId place) const
+    {
+        NodeId cur = place;
+        for (uint32_t steps = 0; cur != kInvalidNode && cur < m_ast.kinds.size() && steps < 64U; ++steps) {
+            const NodeKind nk = m_ast.kinds[cur];
+            if (nk == NodeKind::IdentExpr) {
+                if (cur < m_out.nodeTargetKinds.size() && m_out.nodeTargetKinds[cur] == TargetKind::Local) {
+                    return m_out.nodeTargets[cur];
+                }
+                return lookupLocal(m_ast.names[cur]);
+            }
+            if (nk == NodeKind::MoveExpr || nk == NodeKind::FieldExpr || nk == NodeKind::TupleIndexExpr
+                || nk == NodeKind::IndexExpr) {
+                cur = m_ast.a[cur];
+                continue;
+            }
+            return 0;
+        }
+        return 0;
+    }
+
+    size_t minAllocOriginDepthOfExprRec(NodeId expr, size_t curDepth, std::unordered_set<uint32_t>& vis,
+                                        uint32_t recDepth) const
+    {
+        if (recDepth >= 64U) {
+            return 0;
+        }
+        const NodeId origExpr = expr;
+        while (expr != kInvalidNode && expr < m_ast.kinds.size() && m_ast.kinds[expr] == NodeKind::MoveExpr) {
+            expr = m_ast.a[expr];
+        }
+        if (expr == kInvalidNode || expr >= m_ast.kinds.size()) {
+            return 0;
+        }
+        const TypeId exprTy = (expr < m_out.nodeTypes.size()) ? m_out.nodeTypes[expr] : kErrorType;
+        if (exprTy == kNeverType) {
+            return curDepth;
+        }
+
+        bool hasOrigin = false;
+        size_t originBest = curDepth;
+        if (const auto bit = m_nodeBorrowOrigins.find(expr); bit != m_nodeBorrowOrigins.end()) {
+            for (const auto& bo : bit->second) {
+                originBest = std::min(originBest, minAllocOriginDepthOfLocalRec(bo.ownerLocalId, vis));
+                hasOrigin = true;
+            }
+        }
+        if (origExpr != expr) {
+            if (const auto bit = m_nodeBorrowOrigins.find(origExpr); bit != m_nodeBorrowOrigins.end()) {
+                for (const auto& bo : bit->second) {
+                    originBest = std::min(originBest, minAllocOriginDepthOfLocalRec(bo.ownerLocalId, vis));
+                    hasOrigin = true;
+                }
+            }
+        }
+
+        if (isStatelessFnExpr(expr)) {
+            return std::min(curDepth, originBest);
+        }
+
+        auto nodeTypeOf = [&](NodeId n) -> TypeId {
+            return (n != kInvalidNode && n < m_out.nodeTypes.size()) ? m_out.nodeTypes[n] : kErrorType;
+        };
+
+        const NodeKind nk = m_ast.kinds[expr];
+        if (nk == NodeKind::LambdaExpr) {
+            size_t best = curDepth;
+            if (expr < m_out.nodeTargetKinds.size() && m_out.nodeTargetKinds[expr] == TargetKind::Lambda) {
+                const uint32_t lamIdx = m_out.nodeTargets[expr];
+                if (lamIdx < m_out.lambdas.size()) {
+                    const auto& lam = m_out.lambdas[lamIdx];
+                    for (const auto& cap : lam.captures) {
+                        if (cap.localId == 0 || cap.localId >= m_out.locals.size()) {
+                            continue;
+                        }
+                        const TypeId capTy = m_out.locals[cap.localId].type;
+                        if (typeMayCarryAllocOrigin(capTy)
+                            || (cap.mode == CaptureMode::Inout && containsHeapAlloc(capTy))) {
+                            best = std::min(best, minAllocOriginDepthOfLocalRec(cap.localId, vis));
+                        }
+                    }
+                    for (CapId cid : lam.capturedCaps) {
+                        if (cid < m_out.caps.size() && !m_out.caps[cid].isBuiltin) {
+                            const auto dit = m_capScopeDepth.find(cid);
+                            const size_t capDepth = (dit != m_capScopeDepth.end()) ? dit->second : 0;
+                            best = std::min(best, capDepth);
+                        }
+                    }
+                }
+            }
+            return std::min(curDepth, best);
+        }
+        if (nk == NodeKind::IdentExpr || nk == NodeKind::FieldExpr || nk == NodeKind::TupleIndexExpr
+            || nk == NodeKind::IndexExpr) {
+            const uint32_t rl = resolvedRootLocalOf(expr);
+            if (rl != 0) {
+                if (rl < m_out.locals.size() && m_localAllocOriginDepth.find(rl) != m_localAllocOriginDepth.end()
+                    && containsFnType(m_out.locals[rl].type) && !containsMutViewOfHeapAlloc(m_out.locals[rl].type)) {
+                    return std::min(curDepth, effectiveAllocDepthOfLocal(rl));
+                }
+                return std::min(originBest, minAllocOriginDepthOfLocalRec(rl, vis));
+            }
+            if (nk != NodeKind::IdentExpr) {
+                return std::min(originBest, minAllocOriginDepthOfExprRec(m_ast.a[expr], curDepth, vis, recDepth + 1U));
+            }
+            return hasOrigin ? std::min(curDepth, originBest) : 0;
+        }
+        if (nk == NodeKind::TryExpr || nk == NodeKind::TrustExpr) {
+            return std::min(originBest, minAllocOriginDepthOfExprRec(m_ast.a[expr], curDepth, vis, recDepth + 1U));
+        }
+        if (nk == NodeKind::CatchExpr || nk == NodeKind::CoalesceExpr) {
+            size_t best = originBest;
+            const NodeId lhs = m_ast.a[expr];
+            const NodeId rhs = m_ast.b[expr];
+            if (lhs != kInvalidNode && nodeTypeOf(lhs) != kNeverType) {
+                best = std::min(best, minAllocOriginDepthOfExprRec(lhs, curDepth, vis, recDepth + 1U));
+            }
+            if (rhs != kInvalidNode && nodeTypeOf(rhs) != kNeverType) {
+                best = std::min(best, minAllocOriginDepthOfExprRec(rhs, curDepth, vis, recDepth + 1U));
+            }
+            return std::min(curDepth, best);
+        }
+        if (nk == NodeKind::IfExpr) {
+            const NodeId thenBlk = m_ast.b[expr];
+            const NodeId elseNode = m_ast.c[expr];
+            if (elseNode == kInvalidNode) {
+                return std::min(curDepth, originBest);
+            }
+            size_t best = originBest;
+            if (thenBlk != kInvalidNode && nodeTypeOf(thenBlk) != kNeverType) {
+                best = std::min(best, minAllocOriginDepthOfExprRec(thenBlk, curDepth, vis, recDepth + 1U));
+            }
+            if (nodeTypeOf(elseNode) != kNeverType) {
+                best = std::min(best, minAllocOriginDepthOfExprRec(elseNode, curDepth, vis, recDepth + 1U));
+            }
+            return std::min(curDepth, best);
+        }
+        if (nk == NodeKind::MatchExpr) {
+            size_t best = originBest;
+            const uint32_t s = m_ast.a[expr];
+            const uint32_t c = m_ast.b[expr];
+            for (uint32_t i = 0; i < c; ++i) {
+                const NodeId arm = listItem(s, i);
+                if (arm == kInvalidNode) {
+                    continue;
+                }
+                const NodeId body = m_ast.c[arm];
+                if (body != kInvalidNode && nodeTypeOf(body) != kNeverType) {
+                    best = std::min(best, minAllocOriginDepthOfExprRec(body, curDepth, vis, recDepth + 1U));
+                }
+            }
+            return std::min(curDepth, best);
+        }
+        if (nk == NodeKind::Block) {
+            const uint32_t s = m_ast.a[expr];
+            const uint32_t c = m_ast.b[expr];
+            if (c == 0) {
+                return std::min(curDepth, originBest);
+            }
+            const NodeId lastStmt = listItem(s, c - 1U);
+            if (lastStmt != kInvalidNode && m_ast.kinds[lastStmt] == NodeKind::ExprStmt) {
+                return std::min(originBest,
+                                minAllocOriginDepthOfExprRec(m_ast.a[lastStmt], curDepth, vis, recDepth + 1U));
+            }
+            if (lastStmt != kInvalidNode && m_ast.kinds[lastStmt] == NodeKind::WithStmt) {
+                size_t best = originBest;
+                const uint32_t bs = m_ast.a[lastStmt];
+                const uint32_t bc = m_ast.b[lastStmt];
+                for (uint32_t bi = 0; bi < bc; ++bi) {
+                    const NodeId bind = listItem(bs, bi);
+                    if (bind == kInvalidNode || bind >= m_out.nodeTargetKinds.size()) {
+                        continue;
+                    }
+                    if (m_out.nodeTargetKinds[bind] == TargetKind::WithAllocBind) {
+                        continue;
+                    }
+                    const CapId cid = m_out.nodeTargets[bind];
+                    if (cid < m_out.caps.size() && m_out.caps[cid].isBuiltin) {
+                        continue;
+                    }
+                    const NodeId valNode = m_ast.a[bind];
+                    if (valNode != kInvalidNode) {
+                        best = std::min(best, minAllocOriginDepthOfExprRec(valNode, curDepth, vis, recDepth + 1U));
+                    }
+                }
+                best = std::min(best, minAllocOriginDepthOfExprRec(m_ast.c[lastStmt], curDepth, vis, recDepth + 1U));
+                return std::min(curDepth, best);
+            }
+            return std::min(curDepth, originBest);
+        }
+        if (nk == NodeKind::StructLitExpr) {
+            size_t best = curDepth;
+            const uint32_t s = m_ast.a[expr];
+            const uint32_t c = m_ast.b[expr];
+            for (uint32_t i = 0; i < c; ++i) {
+                const NodeId fi = listItem(s, i);
+                if (fi == kInvalidNode || m_ast.kinds[fi] != NodeKind::FieldInit) {
+                    continue;
+                }
+                const NodeId val = m_ast.a[fi];
+                if (typeMayCarryAllocOrigin(nodeTypeOf(val))) {
+                    best = std::min(best, minAllocOriginDepthOfExprRec(val, curDepth, vis, recDepth + 1U));
+                }
+            }
+            return std::min(curDepth, best);
+        }
+        if (nk == NodeKind::TupleExpr || nk == NodeKind::ArrayExpr) {
+            size_t best = curDepth;
+            const uint32_t s = m_ast.a[expr];
+            const uint32_t c = m_ast.b[expr];
+            for (uint32_t i = 0; i < c; ++i) {
+                const NodeId elem = listItem(s, i);
+                if (typeMayCarryAllocOrigin(nodeTypeOf(elem))) {
+                    best = std::min(best, minAllocOriginDepthOfExprRec(elem, curDepth, vis, recDepth + 1U));
+                }
+            }
+            return std::min(curDepth, best);
+        }
+        if (nk == NodeKind::DotVariantExpr) {
+            return std::min(curDepth, originBest);
+        }
+        if (nk == NodeKind::CallExpr) {
+            if (expr < m_out.nodeTargetKinds.size()) {
+                const TargetKind tk = m_out.nodeTargetKinds[expr];
+                if (tk == TargetKind::CFnCall) {
+                    return 0;
+                }
+            }
+            size_t best = originBest;
+            if (expr < m_out.nodeTargetKinds.size() && m_out.nodeTargetKinds[expr] == TargetKind::CapCall) {
+                const uint32_t ccIdx = m_out.nodeTargets[expr];
+                if (ccIdx < m_out.capCalls.size()) {
+                    const CapId cid = m_out.capCalls[ccIdx].capId;
+                    if (cid < m_out.caps.size() && !m_out.caps[cid].isBuiltin) {
+                        const auto dit = m_capScopeDepth.find(cid);
+                        const size_t capDepth = (dit != m_capScopeDepth.end()) ? dit->second : 0;
+                        best = std::min(best, capDepth);
+                    }
+                }
+            }
+            const NodeId callee = m_ast.c[expr];
+            if (typeMayCarryAllocOrigin(nodeTypeOf(callee))) {
+                best = std::min(best, minAllocOriginDepthOfExprRec(callee, curDepth, vis, recDepth + 1U));
+            }
+            const uint32_t s = m_ast.a[expr];
+            const uint32_t c = m_ast.b[expr];
+            for (uint32_t i = 0; i < c; ++i) {
+                const NodeId argNode = listItem(s, i);
+                if (argNode == kInvalidNode) {
+                    continue;
+                }
+                const NodeId argVal = (m_ast.kinds[argNode] == NodeKind::CallArg) ? m_ast.a[argNode] : argNode;
+                if (typeMayCarryAllocOrigin(nodeTypeOf(argVal))) {
+                    best = std::min(best, minAllocOriginDepthOfExprRec(argVal, curDepth, vis, recDepth + 1U));
+                }
+            }
+            return std::min(curDepth, best);
+        }
+        return hasOrigin ? std::min(curDepth, originBest) : 0;
     }
 
     size_t minAllocOriginDepthOfExpr(NodeId expr) const
     {
-        while (expr != kInvalidNode && expr < m_ast.kinds.size() && m_ast.kinds[expr] == NodeKind::MoveExpr) {
-            expr = m_ast.a[expr];
-        }
-        if (expr == kInvalidNode) {
-            return 0;
-        }
-        bool found = false;
-        size_t best = std::numeric_limits<size_t>::max();
         std::unordered_set<uint32_t> vis;
-        const uint32_t rl = rootLocalOf(expr);
-        if (rl != 0) {
-            if (rl < m_out.locals.size() && m_localAllocOriginDepth.find(rl) != m_localAllocOriginDepth.end()
-                && containsFnType(m_out.locals[rl].type) && !containsMutViewOfHeapAlloc(m_out.locals[rl].type)) {
-                return effectiveAllocDepthOfLocal(rl);
-            }
-            best = std::min(best, minAllocOriginDepthOfLocalRec(rl, vis));
-            found = true;
-        }
-        if (const auto bit = m_nodeBorrowOrigins.find(expr); bit != m_nodeBorrowOrigins.end()) {
-            for (const auto& bo : bit->second) {
-                best = std::min(best, minAllocOriginDepthOfLocalRec(bo.ownerLocalId, vis));
-                found = true;
-            }
-        }
-        return found ? best : 0;
+        return minAllocOriginDepthOfExprRec(expr, m_scopes.size(), vis, 0U);
     }
 
     size_t minAllocOriginDepthOfPlace(NodeId place, uint32_t rootLocal, bool crossedViewSlice) const
@@ -18935,11 +19261,8 @@ private:
                     }
                 }
             }
-            if (bindTy != kErrorType && bindTy != kNeverType
-                && (containsFnType(bindTy) || containsMutViewOfHeapAlloc(bindTy))) {
-                const size_t initAllocDepth =
-                    isStatelessOrLocalLambdaExpr(init) ? m_scopes.size() : minAllocOriginDepthOfExpr(init);
-                propagatePatternAllocOriginDepth(pat, initAllocDepth);
+            if (typeMayCarryAllocOrigin(bindTy)) {
+                propagatePatternAllocOriginDepth(pat, minAllocOriginDepthOfExpr(init));
             }
             const TypeId stmtTy = (initTy == kNeverType) ? kNeverType : kUnitType;
             setNode(st, stmtTy);
@@ -19039,10 +19362,8 @@ private:
                     m_localClosureCaptures[lid] = std::move(caps);
                 }
             }
-            if (bindTy != kErrorType && bindTy != kNeverType
-                && (containsFnType(bindTy) || containsMutViewOfHeapAlloc(bindTy))) {
-                m_localAllocOriginDepth[lid] =
-                    isStatelessOrLocalLambdaExpr(init) ? m_scopes.size() : minAllocOriginDepthOfExpr(init);
+            if (typeMayCarryAllocOrigin(bindTy)) {
+                m_localAllocOriginDepth[lid] = minAllocOriginDepthOfExpr(init);
             }
             setNode(st, (initTy == kNeverType) ? kNeverType : bindTy, TargetKind::Local, lid);
             return (initTy == kNeverType) ? kNeverType : kUnitType;
@@ -19098,10 +19419,8 @@ private:
                 }
             }
 
-            if (rhsTy != kErrorType && rhsTy != kNeverType && rootLocal != 0
-                && (containsFnType(rhsTy) || containsMutViewOfHeapAlloc(rhsTy))) {
-                const size_t rhsAllocDepth =
-                    isStatelessOrLocalLambdaExpr(rhs) ? m_scopes.size() : minAllocOriginDepthOfExpr(rhs);
+            if (rootLocal != 0 && typeMayCarryAllocOrigin(rhsTy)) {
+                const size_t rhsAllocDepth = minAllocOriginDepthOfExpr(rhs);
                 const size_t curDepth = effectiveAllocDepthOfLocal(rootLocal);
                 m_localAllocOriginDepth[rootLocal] = std::min(curDepth, rhsAllocDepth);
             }
@@ -19295,6 +19614,7 @@ private:
             bool hasAllocBind = false;
             size_t pushedPins = 0;
             std::unordered_map<CapId, std::vector<BorrowOrigin>> boundCapOrigins;
+            std::unordered_map<CapId, size_t> boundCapDepth;
             for (uint32_t i = 0; i < bc; ++i) {
                 const NodeId bind = listItem(bs, i);
                 if (bind == kInvalidNode || m_ast.kinds[bind] != NodeKind::CapBind) {
@@ -19432,6 +19752,9 @@ private:
                                     const uint32_t tmpLid = addLocal(tmpSym, hp.type, argSp, false, false, false);
                                     setNode(patNode, hp.type, TargetKind::Local, tmpLid);
                                     setNode(letNode, (argTy == kNeverType) ? kNeverType : kUnitType);
+                                    if (typeMayCarryAllocOrigin(hp.type)) {
+                                        m_localAllocOriginDepth[tmpLid] = minAllocOriginDepthOfExpr(argExpr);
+                                    }
                                     appendNodeBorrowOrigins(patNode, argExpr);
                                     if (const auto bit = m_nodeBorrowOrigins.find(argExpr);
                                         bit != m_nodeBorrowOrigins.end()) {
@@ -19474,6 +19797,9 @@ private:
                                 const uint32_t tmpLid = addLocal(tmpSym, hp.type, argSp, false, false, false);
                                 setNode(patNode, hp.type, TargetKind::Local, tmpLid);
                                 setNode(letNode, (argTy == kNeverType) ? kNeverType : kUnitType);
+                                if (typeMayCarryAllocOrigin(hp.type)) {
+                                    m_localAllocOriginDepth[tmpLid] = minAllocOriginDepthOfExpr(argExpr);
+                                }
                                 if (const auto bit = m_nodeBorrowOrigins.find(argExpr);
                                     bit != m_nodeBorrowOrigins.end()) {
                                     m_localBorrowOrigins[tmpLid] = bit->second;
@@ -19645,6 +19971,9 @@ private:
                         }
                     }
                     setNode(bind, expectedHandler, TargetKind::CapHandlerLit, cid);
+                    if (cid < m_out.caps.size() && !m_out.caps[cid].isBuiltin) {
+                        boundCapDepth[cid] = minAllocOriginDepthOfExpr(handlerLit);
+                    }
                     boundCaps.push_back(cid);
                     continue;
                 }
@@ -19768,6 +20097,9 @@ private:
                     }
                 }
                 setNode(bind, expectedHandler, TargetKind::CapHandlerLit, cid);
+                if (cid < m_out.caps.size() && !m_out.caps[cid].isBuiltin) {
+                    boundCapDepth[cid] = minAllocOriginDepthOfExpr(valNode);
+                }
                 boundCaps.push_back(cid);
             }
             const auto savedCaps = m_activeCaps;
@@ -19778,10 +20110,15 @@ private:
             if (!m_lambdaStack.empty()) {
                 savedLocalCaps = m_lambdaStack.back().locallyProvidedCaps;
             }
-            const size_t withBlockDepth = m_scopes.size() + 1;
+            const size_t preDepth = m_scopes.size();
+            const size_t withBlockDepth = preDepth + 1;
             for (CapId cid : boundCaps) {
                 m_activeCaps.insert(cid);
-                m_capScopeDepth[cid] = withBlockDepth;
+                size_t capDepth = withBlockDepth;
+                if (const auto bdit = boundCapDepth.find(cid); bdit != boundCapDepth.end() && bdit->second < preDepth) {
+                    capDepth = std::min(capDepth, bdit->second);
+                }
+                m_capScopeDepth[cid] = capDepth;
                 if (const auto coit = boundCapOrigins.find(cid); coit != boundCapOrigins.end()) {
                     m_activeCapBorrowOrigins[cid] = coit->second;
                 } else {
@@ -21614,10 +21951,15 @@ private:
             const auto origAfterOk = m_localBorrowOrigins;
             const ScratchRegionMap sregAfterOk = m_localScratchRegion;
             const size_t outerLimit = m_out.locals.size();
+            const bool trackErrAllocOrigin = typeMayCarryAllocOrigin(errTy);
+            const size_t errAllocDepth = trackErrAllocOrigin ? minAllocOriginDepthOfExpr(lhs) : 0;
             pushScope();
             uint32_t errLid = 0;
             if (errSym != kInvalidSym && m_strings.view(errSym) != "_") {
                 errLid = addLocal(errSym, errTy, m_ast.spans[id], false, false, false);
+                if (errLid != 0 && trackErrAllocOrigin) {
+                    m_localAllocOriginDepth[errLid] = errAllocDepth;
+                }
             }
             uint32_t traceLid = 0;
             if (traceSym != kInvalidSym && m_strings.view(traceSym) != "_") {
@@ -34848,6 +35190,9 @@ private:
         auto mergedOrig = savedOrig;
         ScratchRegionMap mergedSreg = savedSreg;
 
+        const bool trackScrutAllocOrigin = typeMayCarryAllocOrigin(st);
+        const size_t scrutAllocDepth = trackScrutAllocOrigin ? minAllocOriginDepthOfExpr(scrut) : 0;
+
         for (uint32_t i = 0; i < c; ++i) {
             const NodeId arm = listItem(s, i);
             const NodeId pat = m_ast.a[arm];
@@ -34867,6 +35212,9 @@ private:
                 unguardedMatrix.push_back({pat});
             }
             propagatePatternClosureDepth(pat, nodeClosureDepth(scrut));
+            if (trackScrutAllocOrigin) {
+                propagatePatternAllocOriginDepth(pat, scrutAllocDepth);
+            }
             if (const auto bit = m_nodeBorrowOrigins.find(scrut); bit != m_nodeBorrowOrigins.end()) {
                 propagatePatternBorrowOrigins(pat, bit->second);
             }
