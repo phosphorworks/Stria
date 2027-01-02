@@ -2328,6 +2328,577 @@ fn emit_lir_simd_256_inst(
         store_xmm_dst(inout em, f, dst, false, out_y, saved_bytes)
         return
     }
+
+    if op == lir.LI_SIMD_SHIFT {
+        let ec = u32.trunc(imm & 0xFFu64)
+        let has_const = s1 == lir.INVALID_VREG
+        let const_s = u8.trunc((imm >> 8u64) & 0xFFu64)
+        let vy = load_xmm_operand(inout em, f, s0, false, x86_64.XMM14, saved_bytes)
+        if vy != x86_64.XMM14 { x86_64.vmovdqu_yy(inout em.cb, x86_64.XMM14, vy) }
+        emit_avx2_256_shift_y14(inout em, f, aux, ec, s1, const_s, has_const, saved_bytes, simd_tmp_slot)
+        let dr = f.vreg_phys[usize.from(dst)]
+        if dr != lir.PHYS_NONE {
+            x86_64.vmovdqu_yy(inout em.cb, dr, x86_64.XMM14)
+        } else {
+            store_xmm_dst(inout em, f, dst, false, x86_64.XMM14, saved_bytes)
+        }
+        return
+    }
+
+    if op == lir.LI_SIMD_SHUFFLE {
+        let ty = load_xmm_operand(inout em, f, s0, false, x86_64.XMM14, saved_bytes)
+        x86_64.vmovdqu_my(inout em.cb, x86_64.RBP, simd_tmp_slot, ty)
+        let iy = load_xmm_operand(inout em, f, s1, false, x86_64.XMM14, saved_bytes)
+        x86_64.vmovdqu_my(inout em.cb, x86_64.RBP, simd_tmp_slot + 32, iy)
+        // Low 16-byte table lookup for indices 0..15 (16..255 saturate to bit 7 = 1).
+        x86_64.mov_ri32(inout em.cb, x86_64.R10, 0x70u32)
+        x86_64.vmovd_xr(inout em.cb, x86_64.XMM15, x86_64.R10)
+        x86_64.vpbroadcastb_256(inout em.cb, x86_64.XMM15, x86_64.XMM15)
+        x86_64.vmovdqu_ym(inout em.cb, x86_64.XMM14, x86_64.RBP, simd_tmp_slot + 32)
+        x86_64.vpaddusb(inout em.cb, x86_64.XMM14, x86_64.XMM14, x86_64.XMM15)
+        x86_64.vmovdqu_ym(inout em.cb, x86_64.XMM15, x86_64.RBP, simd_tmp_slot)
+        x86_64.vperm2i128(inout em.cb, x86_64.XMM15, x86_64.XMM15, x86_64.XMM15, 0x00u8)
+        x86_64.vpshufb_256(inout em.cb, x86_64.XMM14, x86_64.XMM15, x86_64.XMM14)
+        x86_64.vmovdqu_my(inout em.cb, x86_64.RBP, simd_tmp_slot + 64, x86_64.XMM14)
+        // High 16-byte table lookup for indices 16..31 (0..15 and 32..255 saturate to bit 7 = 1).
+        x86_64.mov_ri32(inout em.cb, x86_64.R10, 16u32)
+        x86_64.vmovd_xr(inout em.cb, x86_64.XMM15, x86_64.R10)
+        x86_64.vpbroadcastb_256(inout em.cb, x86_64.XMM15, x86_64.XMM15)
+        x86_64.vmovdqu_ym(inout em.cb, x86_64.XMM14, x86_64.RBP, simd_tmp_slot + 32)
+        x86_64.vpsubb(inout em.cb, x86_64.XMM14, x86_64.XMM14, x86_64.XMM15)
+        x86_64.mov_ri32(inout em.cb, x86_64.R10, 0x70u32)
+        x86_64.vmovd_xr(inout em.cb, x86_64.XMM15, x86_64.R10)
+        x86_64.vpbroadcastb_256(inout em.cb, x86_64.XMM15, x86_64.XMM15)
+        x86_64.vpaddusb(inout em.cb, x86_64.XMM14, x86_64.XMM14, x86_64.XMM15)
+        x86_64.vmovdqu_ym(inout em.cb, x86_64.XMM15, x86_64.RBP, simd_tmp_slot)
+        x86_64.vperm2i128(inout em.cb, x86_64.XMM15, x86_64.XMM15, x86_64.XMM15, 0x11u8)
+        x86_64.vpshufb_256(inout em.cb, x86_64.XMM14, x86_64.XMM15, x86_64.XMM14)
+        x86_64.vmovdqu_ym(inout em.cb, x86_64.XMM15, x86_64.RBP, simd_tmp_slot + 64)
+        let dr = f.vreg_phys[usize.from(dst)]
+        let out_y = if dr != lir.PHYS_NONE { dr } else { x86_64.XMM14 }
+        x86_64.vpor(inout em.cb, out_y, x86_64.XMM14, x86_64.XMM15)
+        store_xmm_dst(inout em, f, dst, false, out_y, saved_bytes)
+        return
+    }
+}
+
+// Broadcasts the low byte of R10 across all 16 bytes of XMM15 using baseline SSE2 instructions.
+fn emit_sse2_broadcast_r10_byte_to_x15(inout cb: x86_64.CodeBuf) needs Alloc {
+    x86_64.movzx_r64_r8(inout cb, x86_64.R10, x86_64.R10)
+    x86_64.mov_rr32(inout cb, x86_64.R11, x86_64.R10)
+    x86_64.shl_ri32(inout cb, x86_64.R11, 8u8)
+    x86_64.or_rr32(inout cb, x86_64.R10, x86_64.R11)
+    x86_64.mov_rr32(inout cb, x86_64.R11, x86_64.R10)
+    x86_64.shl_ri32(inout cb, x86_64.R11, 16u8)
+    x86_64.or_rr32(inout cb, x86_64.R10, x86_64.R11)
+    x86_64.movd_xr(inout cb, x86_64.XMM15, x86_64.R10)
+    x86_64.pshufd(inout cb, x86_64.XMM15, x86_64.XMM15, 0u8)
+}
+
+// Performs an 8-bit lane shift (shl or unsigned shr) on XMM14 using a shift count in R10 (0..8).
+fn emit_sse2_u8_shift_x14_from_r10(inout cb: x86_64.CodeBuf, is_shr: bool, save_rcx_off: i32) needs Alloc {
+    x86_64.movd_xr(inout cb, x86_64.XMM15, x86_64.R10)
+    if is_shr {
+        x86_64.psrlw(inout cb, x86_64.XMM14, x86_64.XMM15)
+    } else {
+        x86_64.psllw(inout cb, x86_64.XMM14, x86_64.XMM15)
+    }
+    x86_64.mov_mr64(inout cb, x86_64.RBP, save_rcx_off, x86_64.RCX)
+    x86_64.mov_rr32(inout cb, x86_64.RCX, x86_64.R10)
+    x86_64.mov_ri32(inout cb, x86_64.R10, 0xFFu32)
+    if is_shr {
+        x86_64.shr_cl32(inout cb, x86_64.R10)
+    } else {
+        x86_64.shl_cl32(inout cb, x86_64.R10)
+    }
+    x86_64.mov_rm64(inout cb, x86_64.RCX, x86_64.RBP, save_rcx_off)
+    emit_sse2_broadcast_r10_byte_to_x15(inout cb)
+    x86_64.pand(inout cb, x86_64.XMM14, x86_64.XMM15)
+}
+
+// Emits a 128-bit SSE2 integer vector shift or rotate on XMM14, leaving the result in XMM14.
+fn emit_sse2_128_shift_x14(
+    inout em: emit_native_model.NativeEmitter,
+    in f: lir.LirFunc,
+    sub: u32,
+    ec: u32,
+    s1: u32,
+    const_s: u8,
+    has_const: bool,
+    saved_bytes: i32,
+    simd_tmp_slot: i32,
+) needs Alloc {
+    let bits = lir.simd_elem_bits(ec)
+    let is_signed = (ec == lir.SELEM_I8) or (ec == lir.SELEM_I16) or (ec == lir.SELEM_I32) or (ec == lir.SELEM_I64)
+    let save_rcx_off = simd_tmp_slot + 56
+
+    if has_const and (const_s == 0u8) {
+        return
+    }
+
+    // Signed i64 arithmetic right shift uses GP sar per lane.
+    if (ec == lir.SELEM_I64) and (sub == lir.SSHIFT_SHR) {
+        x86_64.movdqu_mx(inout em.cb, x86_64.RBP, simd_tmp_slot, x86_64.XMM14)
+        if has_const {
+            for li in 0..2 {
+                let off = simd_tmp_slot + (li * 8)
+                x86_64.mov_rm64(inout em.cb, x86_64.R10, x86_64.RBP, off)
+                x86_64.sar_ri64(inout em.cb, x86_64.R10, const_s)
+                x86_64.mov_mr64(inout em.cb, x86_64.RBP, off, x86_64.R10)
+            }
+        } else {
+            let cr = load_gp_operand(inout em, f, s1, x86_64.R10, saved_bytes)
+            if cr != x86_64.R10 { x86_64.mov_rr32(inout em.cb, x86_64.R10, cr) }
+            x86_64.and_ri32(inout em.cb, x86_64.R10, 63)
+            x86_64.mov_mr64(inout em.cb, x86_64.RBP, save_rcx_off, x86_64.RCX)
+            x86_64.mov_rr32(inout em.cb, x86_64.RCX, x86_64.R10)
+            for li in 0..2 {
+                let off = simd_tmp_slot + (li * 8)
+                x86_64.mov_rm64(inout em.cb, x86_64.R10, x86_64.RBP, off)
+                x86_64.sar_cl64(inout em.cb, x86_64.R10)
+                x86_64.mov_mr64(inout em.cb, x86_64.RBP, off, x86_64.R10)
+            }
+            x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RBP, save_rcx_off)
+        }
+        x86_64.movdqu_xm(inout em.cb, x86_64.XMM14, x86_64.RBP, simd_tmp_slot)
+        return
+    }
+
+    // 8-bit lanes (u8/i8) use 16-bit shifts plus byte masks or unpack/psraw/packsswb.
+    if (ec == lir.SELEM_U8) or (ec == lir.SELEM_I8) {
+        if (sub == lir.SSHIFT_SHL) or ((sub == lir.SSHIFT_SHR) and (!is_signed)) {
+            let is_shr = sub == lir.SSHIFT_SHR
+            if has_const {
+                if is_shr {
+                    x86_64.psrlw_i(inout em.cb, x86_64.XMM14, const_s)
+                    x86_64.mov_ri32(inout em.cb, x86_64.R10, (0xFFu32 >> u32.from(const_s)) & 0xFFu32)
+                } else {
+                    x86_64.psllw_i(inout em.cb, x86_64.XMM14, const_s)
+                    x86_64.mov_ri32(inout em.cb, x86_64.R10, (0xFFu32 << u32.from(const_s)) & 0xFFu32)
+                }
+                emit_sse2_broadcast_r10_byte_to_x15(inout em.cb)
+                x86_64.pand(inout em.cb, x86_64.XMM14, x86_64.XMM15)
+            } else {
+                let cr = load_gp_operand(inout em, f, s1, x86_64.R10, saved_bytes)
+                if cr != x86_64.R10 { x86_64.mov_rr32(inout em.cb, x86_64.R10, cr) }
+                x86_64.and_ri32(inout em.cb, x86_64.R10, 7)
+                emit_sse2_u8_shift_x14_from_r10(inout em.cb, is_shr, save_rcx_off)
+            }
+            return
+        }
+        if (sub == lir.SSHIFT_SHR) and is_signed {
+            x86_64.movaps_xx(inout em.cb, x86_64.XMM15, x86_64.XMM14)
+            x86_64.punpcklbw(inout em.cb, x86_64.XMM14, x86_64.XMM14)
+            x86_64.punpckhbw(inout em.cb, x86_64.XMM15, x86_64.XMM15)
+            if has_const {
+                x86_64.psraw_i(inout em.cb, x86_64.XMM14, const_s + 8u8)
+                x86_64.psraw_i(inout em.cb, x86_64.XMM15, const_s + 8u8)
+            } else {
+                x86_64.movdqu_mx(inout em.cb, x86_64.RBP, simd_tmp_slot, x86_64.XMM15)
+                let cr = load_gp_operand(inout em, f, s1, x86_64.R10, saved_bytes)
+                if cr != x86_64.R10 { x86_64.mov_rr32(inout em.cb, x86_64.R10, cr) }
+                x86_64.and_ri32(inout em.cb, x86_64.R10, 7)
+                x86_64.add_ri32(inout em.cb, x86_64.R10, 8)
+                x86_64.movd_xr(inout em.cb, x86_64.XMM15, x86_64.R10)
+                x86_64.psraw(inout em.cb, x86_64.XMM14, x86_64.XMM15)
+                x86_64.movdqu_mx(inout em.cb, x86_64.RBP, simd_tmp_slot + 16, x86_64.XMM14)
+                x86_64.movdqu_xm(inout em.cb, x86_64.XMM14, x86_64.RBP, simd_tmp_slot)
+                x86_64.psraw(inout em.cb, x86_64.XMM14, x86_64.XMM15)
+                x86_64.movaps_xx(inout em.cb, x86_64.XMM15, x86_64.XMM14)
+                x86_64.movdqu_xm(inout em.cb, x86_64.XMM14, x86_64.RBP, simd_tmp_slot + 16)
+            }
+            x86_64.packsswb(inout em.cb, x86_64.XMM14, x86_64.XMM15)
+            return
+        }
+        // 8-bit rotl/rotr
+        let is_rotr = sub == lir.SSHIFT_ROTR
+        x86_64.movdqu_mx(inout em.cb, x86_64.RBP, simd_tmp_slot + 32, x86_64.XMM14)
+        if has_const {
+            let sl: u8 = if is_rotr { 8u8 - const_s } else { const_s }
+            let sr: u8 = if is_rotr { const_s } else { 8u8 - const_s }
+            x86_64.psllw_i(inout em.cb, x86_64.XMM14, sl)
+            x86_64.mov_ri32(inout em.cb, x86_64.R10, (0xFFu32 << u32.from(sl)) & 0xFFu32)
+            emit_sse2_broadcast_r10_byte_to_x15(inout em.cb)
+            x86_64.pand(inout em.cb, x86_64.XMM14, x86_64.XMM15)
+            x86_64.movdqu_mx(inout em.cb, x86_64.RBP, simd_tmp_slot + 16, x86_64.XMM14)
+            x86_64.movdqu_xm(inout em.cb, x86_64.XMM14, x86_64.RBP, simd_tmp_slot + 32)
+            x86_64.psrlw_i(inout em.cb, x86_64.XMM14, sr)
+            x86_64.mov_ri32(inout em.cb, x86_64.R10, (0xFFu32 >> u32.from(sr)) & 0xFFu32)
+            emit_sse2_broadcast_r10_byte_to_x15(inout em.cb)
+            x86_64.pand(inout em.cb, x86_64.XMM14, x86_64.XMM15)
+            x86_64.movdqu_xm(inout em.cb, x86_64.XMM15, x86_64.RBP, simd_tmp_slot + 16)
+            x86_64.por(inout em.cb, x86_64.XMM14, x86_64.XMM15)
+        } else {
+            let cr = load_gp_operand(inout em, f, s1, x86_64.R10, saved_bytes)
+            if cr != x86_64.R10 { x86_64.mov_rr32(inout em.cb, x86_64.R10, cr) }
+            x86_64.and_ri32(inout em.cb, x86_64.R10, 7)
+            if is_rotr {
+                x86_64.mov_ri32(inout em.cb, x86_64.R11, 8u32)
+                x86_64.sub_rr32(inout em.cb, x86_64.R11, x86_64.R10)
+                x86_64.mov_rr32(inout em.cb, x86_64.R10, x86_64.R11)
+            }
+            emit_sse2_u8_shift_x14_from_r10(inout em.cb, false, save_rcx_off)
+            x86_64.movdqu_mx(inout em.cb, x86_64.RBP, simd_tmp_slot + 16, x86_64.XMM14)
+            x86_64.movdqu_xm(inout em.cb, x86_64.XMM14, x86_64.RBP, simd_tmp_slot + 32)
+            let cr2 = load_gp_operand(inout em, f, s1, x86_64.R10, saved_bytes)
+            if cr2 != x86_64.R10 { x86_64.mov_rr32(inout em.cb, x86_64.R10, cr2) }
+            x86_64.and_ri32(inout em.cb, x86_64.R10, 7)
+            if !is_rotr {
+                x86_64.mov_ri32(inout em.cb, x86_64.R11, 8u32)
+                x86_64.sub_rr32(inout em.cb, x86_64.R11, x86_64.R10)
+                x86_64.mov_rr32(inout em.cb, x86_64.R10, x86_64.R11)
+            }
+            emit_sse2_u8_shift_x14_from_r10(inout em.cb, true, save_rcx_off)
+            x86_64.movdqu_xm(inout em.cb, x86_64.XMM15, x86_64.RBP, simd_tmp_slot + 16)
+            x86_64.por(inout em.cb, x86_64.XMM14, x86_64.XMM15)
+        }
+        return
+    }
+
+    // 16-bit, 32-bit, and 64-bit native SSE2 shifts and rotates.
+    if (sub == lir.SSHIFT_SHL) or (sub == lir.SSHIFT_SHR) {
+        if has_const {
+            if sub == lir.SSHIFT_SHL {
+                if bits == 16u32 { x86_64.psllw_i(inout em.cb, x86_64.XMM14, const_s) }
+                else if bits == 32u32 { x86_64.pslld_i(inout em.cb, x86_64.XMM14, const_s) }
+                else { x86_64.psllq_i(inout em.cb, x86_64.XMM14, const_s) }
+            } else if is_signed {
+                if bits == 16u32 { x86_64.psraw_i(inout em.cb, x86_64.XMM14, const_s) }
+                else { x86_64.psrad_i(inout em.cb, x86_64.XMM14, const_s) }
+            } else {
+                if bits == 16u32 { x86_64.psrlw_i(inout em.cb, x86_64.XMM14, const_s) }
+                else if bits == 32u32 { x86_64.psrld_i(inout em.cb, x86_64.XMM14, const_s) }
+                else { x86_64.psrlq_i(inout em.cb, x86_64.XMM14, const_s) }
+            }
+        } else {
+            let cr = load_gp_operand(inout em, f, s1, x86_64.R10, saved_bytes)
+            if cr != x86_64.R10 { x86_64.mov_rr32(inout em.cb, x86_64.R10, cr) }
+            x86_64.and_ri32(inout em.cb, x86_64.R10, i32.trunc(bits - 1u32))
+            x86_64.movd_xr(inout em.cb, x86_64.XMM15, x86_64.R10)
+            if sub == lir.SSHIFT_SHL {
+                if bits == 16u32 { x86_64.psllw(inout em.cb, x86_64.XMM14, x86_64.XMM15) }
+                else if bits == 32u32 { x86_64.pslld(inout em.cb, x86_64.XMM14, x86_64.XMM15) }
+                else { x86_64.psllq(inout em.cb, x86_64.XMM14, x86_64.XMM15) }
+            } else if is_signed {
+                if bits == 16u32 { x86_64.psraw(inout em.cb, x86_64.XMM14, x86_64.XMM15) }
+                else { x86_64.psrad(inout em.cb, x86_64.XMM14, x86_64.XMM15) }
+            } else {
+                if bits == 16u32 { x86_64.psrlw(inout em.cb, x86_64.XMM14, x86_64.XMM15) }
+                else if bits == 32u32 { x86_64.psrld(inout em.cb, x86_64.XMM14, x86_64.XMM15) }
+                else { x86_64.psrlq(inout em.cb, x86_64.XMM14, x86_64.XMM15) }
+            }
+        }
+        return
+    }
+
+    // 16-bit, 32-bit, and 64-bit SSE2 rotl/rotr.
+    let is_rotr = sub == lir.SSHIFT_ROTR
+    if has_const {
+        let sl: u8 = if is_rotr { u8.trunc(bits) - const_s } else { const_s }
+        let sr: u8 = if is_rotr { const_s } else { u8.trunc(bits) - const_s }
+        x86_64.movaps_xx(inout em.cb, x86_64.XMM15, x86_64.XMM14)
+        if bits == 16u32 {
+            x86_64.psllw_i(inout em.cb, x86_64.XMM14, sl)
+            x86_64.psrlw_i(inout em.cb, x86_64.XMM15, sr)
+        } else if bits == 32u32 {
+            x86_64.pslld_i(inout em.cb, x86_64.XMM14, sl)
+            x86_64.psrld_i(inout em.cb, x86_64.XMM15, sr)
+        } else {
+            x86_64.psllq_i(inout em.cb, x86_64.XMM14, sl)
+            x86_64.psrlq_i(inout em.cb, x86_64.XMM15, sr)
+        }
+        x86_64.por(inout em.cb, x86_64.XMM14, x86_64.XMM15)
+        return
+    }
+    let cr = load_gp_operand(inout em, f, s1, x86_64.R10, saved_bytes)
+    if cr != x86_64.R10 { x86_64.mov_rr32(inout em.cb, x86_64.R10, cr) }
+    x86_64.and_ri32(inout em.cb, x86_64.R10, i32.trunc(bits - 1u32))
+    x86_64.mov_ri32(inout em.cb, x86_64.R11, bits)
+    x86_64.sub_rr32(inout em.cb, x86_64.R11, x86_64.R10)
+    x86_64.movdqu_mx(inout em.cb, x86_64.RBP, simd_tmp_slot, x86_64.XMM14)
+    x86_64.movd_xr(inout em.cb, x86_64.XMM15, if is_rotr { x86_64.R11 } else { x86_64.R10 })
+    if bits == 16u32 { x86_64.psllw(inout em.cb, x86_64.XMM14, x86_64.XMM15) }
+    else if bits == 32u32 { x86_64.pslld(inout em.cb, x86_64.XMM14, x86_64.XMM15) }
+    else { x86_64.psllq(inout em.cb, x86_64.XMM14, x86_64.XMM15) }
+    x86_64.movdqu_mx(inout em.cb, x86_64.RBP, simd_tmp_slot + 16, x86_64.XMM14)
+    x86_64.movdqu_xm(inout em.cb, x86_64.XMM14, x86_64.RBP, simd_tmp_slot)
+    x86_64.movd_xr(inout em.cb, x86_64.XMM15, if is_rotr { x86_64.R10 } else { x86_64.R11 })
+    if bits == 16u32 { x86_64.psrlw(inout em.cb, x86_64.XMM14, x86_64.XMM15) }
+    else if bits == 32u32 { x86_64.psrld(inout em.cb, x86_64.XMM14, x86_64.XMM15) }
+    else { x86_64.psrlq(inout em.cb, x86_64.XMM14, x86_64.XMM15) }
+    x86_64.movdqu_xm(inout em.cb, x86_64.XMM15, x86_64.RBP, simd_tmp_slot + 16)
+    x86_64.por(inout em.cb, x86_64.XMM14, x86_64.XMM15)
+}
+
+// Emits a 256-bit AVX2 integer vector shift or rotate on YMM14, leaving the result in YMM14.
+fn emit_avx2_256_shift_y14(
+    inout em: emit_native_model.NativeEmitter,
+    in f: lir.LirFunc,
+    sub: u32,
+    ec: u32,
+    s1: u32,
+    const_s: u8,
+    has_const: bool,
+    saved_bytes: i32,
+    simd_tmp_slot: i32,
+) needs Alloc {
+    let bits = lir.simd_elem_bits(ec)
+    let is_signed = (ec == lir.SELEM_I8) or (ec == lir.SELEM_I16) or (ec == lir.SELEM_I32) or (ec == lir.SELEM_I64)
+    let save_rcx_off = simd_tmp_slot + 120
+
+    if has_const and (const_s == 0u8) {
+        return
+    }
+
+    if (ec == lir.SELEM_I64) and (sub == lir.SSHIFT_SHR) {
+        x86_64.vmovdqu_my(inout em.cb, x86_64.RBP, simd_tmp_slot, x86_64.XMM14)
+        if has_const {
+            for li in 0..4 {
+                let off = simd_tmp_slot + (li * 8)
+                x86_64.mov_rm64(inout em.cb, x86_64.R10, x86_64.RBP, off)
+                x86_64.sar_ri64(inout em.cb, x86_64.R10, const_s)
+                x86_64.mov_mr64(inout em.cb, x86_64.RBP, off, x86_64.R10)
+            }
+        } else {
+            let cr = load_gp_operand(inout em, f, s1, x86_64.R10, saved_bytes)
+            if cr != x86_64.R10 { x86_64.mov_rr32(inout em.cb, x86_64.R10, cr) }
+            x86_64.and_ri32(inout em.cb, x86_64.R10, 63)
+            x86_64.mov_mr64(inout em.cb, x86_64.RBP, save_rcx_off, x86_64.RCX)
+            x86_64.mov_rr32(inout em.cb, x86_64.RCX, x86_64.R10)
+            for li in 0..4 {
+                let off = simd_tmp_slot + (li * 8)
+                x86_64.mov_rm64(inout em.cb, x86_64.R10, x86_64.RBP, off)
+                x86_64.sar_cl64(inout em.cb, x86_64.R10)
+                x86_64.mov_mr64(inout em.cb, x86_64.RBP, off, x86_64.R10)
+            }
+            x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RBP, save_rcx_off)
+        }
+        x86_64.vmovdqu_ym(inout em.cb, x86_64.XMM14, x86_64.RBP, simd_tmp_slot)
+        return
+    }
+
+    if (ec == lir.SELEM_U8) or (ec == lir.SELEM_I8) {
+        if (sub == lir.SSHIFT_SHL) or ((sub == lir.SSHIFT_SHR) and (!is_signed)) {
+            let is_shr = sub == lir.SSHIFT_SHR
+            if has_const {
+                if is_shr {
+                    x86_64.vpsrlw_i(inout em.cb, x86_64.XMM14, x86_64.XMM14, const_s)
+                    x86_64.mov_ri32(inout em.cb, x86_64.R10, (0xFFu32 >> u32.from(const_s)) & 0xFFu32)
+                } else {
+                    x86_64.vpsllw_i(inout em.cb, x86_64.XMM14, x86_64.XMM14, const_s)
+                    x86_64.mov_ri32(inout em.cb, x86_64.R10, (0xFFu32 << u32.from(const_s)) & 0xFFu32)
+                }
+                x86_64.vmovd_xr(inout em.cb, x86_64.XMM15, x86_64.R10)
+                x86_64.vpbroadcastb_256(inout em.cb, x86_64.XMM15, x86_64.XMM15)
+                x86_64.vpand(inout em.cb, x86_64.XMM14, x86_64.XMM14, x86_64.XMM15)
+            } else {
+                let cr = load_gp_operand(inout em, f, s1, x86_64.R10, saved_bytes)
+                if cr != x86_64.R10 { x86_64.mov_rr32(inout em.cb, x86_64.R10, cr) }
+                x86_64.and_ri32(inout em.cb, x86_64.R10, 7)
+                x86_64.vmovd_xr(inout em.cb, x86_64.XMM15, x86_64.R10)
+                if is_shr {
+                    x86_64.vpsrlw(inout em.cb, x86_64.XMM14, x86_64.XMM14, x86_64.XMM15)
+                } else {
+                    x86_64.vpsllw(inout em.cb, x86_64.XMM14, x86_64.XMM14, x86_64.XMM15)
+                }
+                x86_64.mov_mr64(inout em.cb, x86_64.RBP, save_rcx_off, x86_64.RCX)
+                x86_64.mov_rr32(inout em.cb, x86_64.RCX, x86_64.R10)
+                x86_64.mov_ri32(inout em.cb, x86_64.R10, 0xFFu32)
+                if is_shr { x86_64.shr_cl32(inout em.cb, x86_64.R10) } else { x86_64.shl_cl32(inout em.cb, x86_64.R10) }
+                x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RBP, save_rcx_off)
+                x86_64.vmovd_xr(inout em.cb, x86_64.XMM15, x86_64.R10)
+                x86_64.vpbroadcastb_256(inout em.cb, x86_64.XMM15, x86_64.XMM15)
+                x86_64.vpand(inout em.cb, x86_64.XMM14, x86_64.XMM14, x86_64.XMM15)
+            }
+            return
+        }
+        if (sub == lir.SSHIFT_SHR) and is_signed {
+            x86_64.vpunpckhbw(inout em.cb, x86_64.XMM15, x86_64.XMM14, x86_64.XMM14)
+            x86_64.vpunpcklbw(inout em.cb, x86_64.XMM14, x86_64.XMM14, x86_64.XMM14)
+            if has_const {
+                x86_64.vpsraw_i(inout em.cb, x86_64.XMM14, x86_64.XMM14, const_s + 8u8)
+                x86_64.vpsraw_i(inout em.cb, x86_64.XMM15, x86_64.XMM15, const_s + 8u8)
+            } else {
+                x86_64.vmovdqu_my(inout em.cb, x86_64.RBP, simd_tmp_slot, x86_64.XMM15)
+                let cr = load_gp_operand(inout em, f, s1, x86_64.R10, saved_bytes)
+                if cr != x86_64.R10 { x86_64.mov_rr32(inout em.cb, x86_64.R10, cr) }
+                x86_64.and_ri32(inout em.cb, x86_64.R10, 7)
+                x86_64.add_ri32(inout em.cb, x86_64.R10, 8)
+                x86_64.vmovd_xr(inout em.cb, x86_64.XMM15, x86_64.R10)
+                x86_64.vpsraw(inout em.cb, x86_64.XMM14, x86_64.XMM14, x86_64.XMM15)
+                x86_64.vmovdqu_my(inout em.cb, x86_64.RBP, simd_tmp_slot + 32, x86_64.XMM14)
+                x86_64.vmovdqu_ym(inout em.cb, x86_64.XMM14, x86_64.RBP, simd_tmp_slot)
+                x86_64.vpsraw(inout em.cb, x86_64.XMM15, x86_64.XMM14, x86_64.XMM15)
+                x86_64.vmovdqu_ym(inout em.cb, x86_64.XMM14, x86_64.RBP, simd_tmp_slot + 32)
+            }
+            x86_64.vpacksswb(inout em.cb, x86_64.XMM14, x86_64.XMM14, x86_64.XMM15)
+            return
+        }
+        // 8-bit 256-bit rotl/rotr
+        let is_rotr = sub == lir.SSHIFT_ROTR
+        x86_64.vmovdqu_my(inout em.cb, x86_64.RBP, simd_tmp_slot + 64, x86_64.XMM14)
+        if has_const {
+            let sl: u8 = if is_rotr { 8u8 - const_s } else { const_s }
+            let sr: u8 = if is_rotr { const_s } else { 8u8 - const_s }
+            x86_64.vpsllw_i(inout em.cb, x86_64.XMM14, x86_64.XMM14, sl)
+            x86_64.mov_ri32(inout em.cb, x86_64.R10, (0xFFu32 << u32.from(sl)) & 0xFFu32)
+            x86_64.vmovd_xr(inout em.cb, x86_64.XMM15, x86_64.R10)
+            x86_64.vpbroadcastb_256(inout em.cb, x86_64.XMM15, x86_64.XMM15)
+            x86_64.vpand(inout em.cb, x86_64.XMM14, x86_64.XMM14, x86_64.XMM15)
+            x86_64.vmovdqu_my(inout em.cb, x86_64.RBP, simd_tmp_slot + 32, x86_64.XMM14)
+            x86_64.vmovdqu_ym(inout em.cb, x86_64.XMM14, x86_64.RBP, simd_tmp_slot + 64)
+            x86_64.vpsrlw_i(inout em.cb, x86_64.XMM14, x86_64.XMM14, sr)
+            x86_64.mov_ri32(inout em.cb, x86_64.R10, (0xFFu32 >> u32.from(sr)) & 0xFFu32)
+            x86_64.vmovd_xr(inout em.cb, x86_64.XMM15, x86_64.R10)
+            x86_64.vpbroadcastb_256(inout em.cb, x86_64.XMM15, x86_64.XMM15)
+            x86_64.vpand(inout em.cb, x86_64.XMM14, x86_64.XMM14, x86_64.XMM15)
+            x86_64.vmovdqu_ym(inout em.cb, x86_64.XMM15, x86_64.RBP, simd_tmp_slot + 32)
+            x86_64.vpor(inout em.cb, x86_64.XMM14, x86_64.XMM14, x86_64.XMM15)
+        } else {
+            // Compute shifted left lanes.
+            let cr = load_gp_operand(inout em, f, s1, x86_64.R10, saved_bytes)
+            if cr != x86_64.R10 { x86_64.mov_rr32(inout em.cb, x86_64.R10, cr) }
+            x86_64.and_ri32(inout em.cb, x86_64.R10, 7)
+            if is_rotr {
+                x86_64.mov_ri32(inout em.cb, x86_64.R11, 8u32)
+                x86_64.sub_rr32(inout em.cb, x86_64.R11, x86_64.R10)
+                x86_64.mov_rr32(inout em.cb, x86_64.R10, x86_64.R11)
+            }
+            x86_64.vmovd_xr(inout em.cb, x86_64.XMM15, x86_64.R10)
+            x86_64.vpsllw(inout em.cb, x86_64.XMM14, x86_64.XMM14, x86_64.XMM15)
+            x86_64.mov_mr64(inout em.cb, x86_64.RBP, save_rcx_off, x86_64.RCX)
+            x86_64.mov_rr32(inout em.cb, x86_64.RCX, x86_64.R10)
+            x86_64.mov_ri32(inout em.cb, x86_64.R10, 0xFFu32)
+            x86_64.shl_cl32(inout em.cb, x86_64.R10)
+            x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RBP, save_rcx_off)
+            x86_64.vmovd_xr(inout em.cb, x86_64.XMM15, x86_64.R10)
+            x86_64.vpbroadcastb_256(inout em.cb, x86_64.XMM15, x86_64.XMM15)
+            x86_64.vpand(inout em.cb, x86_64.XMM14, x86_64.XMM14, x86_64.XMM15)
+            x86_64.vmovdqu_my(inout em.cb, x86_64.RBP, simd_tmp_slot + 32, x86_64.XMM14)
+            // Compute shifted right lanes.
+            x86_64.vmovdqu_ym(inout em.cb, x86_64.XMM14, x86_64.RBP, simd_tmp_slot + 64)
+            let cr2 = load_gp_operand(inout em, f, s1, x86_64.R10, saved_bytes)
+            if cr2 != x86_64.R10 { x86_64.mov_rr32(inout em.cb, x86_64.R10, cr2) }
+            x86_64.and_ri32(inout em.cb, x86_64.R10, 7)
+            if !is_rotr {
+                x86_64.mov_ri32(inout em.cb, x86_64.R11, 8u32)
+                x86_64.sub_rr32(inout em.cb, x86_64.R11, x86_64.R10)
+                x86_64.mov_rr32(inout em.cb, x86_64.R10, x86_64.R11)
+            }
+            x86_64.vmovd_xr(inout em.cb, x86_64.XMM15, x86_64.R10)
+            x86_64.vpsrlw(inout em.cb, x86_64.XMM14, x86_64.XMM14, x86_64.XMM15)
+            x86_64.mov_mr64(inout em.cb, x86_64.RBP, save_rcx_off, x86_64.RCX)
+            x86_64.mov_rr32(inout em.cb, x86_64.RCX, x86_64.R10)
+            x86_64.mov_ri32(inout em.cb, x86_64.R10, 0xFFu32)
+            x86_64.shr_cl32(inout em.cb, x86_64.R10)
+            x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RBP, save_rcx_off)
+            x86_64.vmovd_xr(inout em.cb, x86_64.XMM15, x86_64.R10)
+            x86_64.vpbroadcastb_256(inout em.cb, x86_64.XMM15, x86_64.XMM15)
+            x86_64.vpand(inout em.cb, x86_64.XMM14, x86_64.XMM14, x86_64.XMM15)
+            x86_64.vmovdqu_ym(inout em.cb, x86_64.XMM15, x86_64.RBP, simd_tmp_slot + 32)
+            x86_64.vpor(inout em.cb, x86_64.XMM14, x86_64.XMM14, x86_64.XMM15)
+        }
+        return
+    }
+
+    // 16-bit, 32-bit, and 64-bit native AVX2 shifts and rotates.
+    if (sub == lir.SSHIFT_SHL) or (sub == lir.SSHIFT_SHR) {
+        if has_const {
+            if sub == lir.SSHIFT_SHL {
+                if bits == 16u32 { x86_64.vpsllw_i(inout em.cb, x86_64.XMM14, x86_64.XMM14, const_s) }
+                else if bits == 32u32 { x86_64.vpslld_i(inout em.cb, x86_64.XMM14, x86_64.XMM14, const_s) }
+                else { x86_64.vpsllq_i(inout em.cb, x86_64.XMM14, x86_64.XMM14, const_s) }
+            } else if is_signed {
+                if bits == 16u32 { x86_64.vpsraw_i(inout em.cb, x86_64.XMM14, x86_64.XMM14, const_s) }
+                else { x86_64.vpsrad_i(inout em.cb, x86_64.XMM14, x86_64.XMM14, const_s) }
+            } else {
+                if bits == 16u32 { x86_64.vpsrlw_i(inout em.cb, x86_64.XMM14, x86_64.XMM14, const_s) }
+                else if bits == 32u32 { x86_64.vpsrld_i(inout em.cb, x86_64.XMM14, x86_64.XMM14, const_s) }
+                else { x86_64.vpsrlq_i(inout em.cb, x86_64.XMM14, x86_64.XMM14, const_s) }
+            }
+        } else {
+            let cr = load_gp_operand(inout em, f, s1, x86_64.R10, saved_bytes)
+            if cr != x86_64.R10 { x86_64.mov_rr32(inout em.cb, x86_64.R10, cr) }
+            x86_64.and_ri32(inout em.cb, x86_64.R10, i32.trunc(bits - 1u32))
+            x86_64.vmovd_xr(inout em.cb, x86_64.XMM15, x86_64.R10)
+            if sub == lir.SSHIFT_SHL {
+                if bits == 16u32 { x86_64.vpsllw(inout em.cb, x86_64.XMM14, x86_64.XMM14, x86_64.XMM15) }
+                else if bits == 32u32 { x86_64.vpslld(inout em.cb, x86_64.XMM14, x86_64.XMM14, x86_64.XMM15) }
+                else { x86_64.vpsllq(inout em.cb, x86_64.XMM14, x86_64.XMM14, x86_64.XMM15) }
+            } else if is_signed {
+                if bits == 16u32 { x86_64.vpsraw(inout em.cb, x86_64.XMM14, x86_64.XMM14, x86_64.XMM15) }
+                else { x86_64.vpsrad(inout em.cb, x86_64.XMM14, x86_64.XMM14, x86_64.XMM15) }
+            } else {
+                if bits == 16u32 { x86_64.vpsrlw(inout em.cb, x86_64.XMM14, x86_64.XMM14, x86_64.XMM15) }
+                else if bits == 32u32 { x86_64.vpsrld(inout em.cb, x86_64.XMM14, x86_64.XMM14, x86_64.XMM15) }
+                else { x86_64.vpsrlq(inout em.cb, x86_64.XMM14, x86_64.XMM14, x86_64.XMM15) }
+            }
+        }
+        return
+    }
+
+    let is_rotr = sub == lir.SSHIFT_ROTR
+    if has_const {
+        let sl: u8 = if is_rotr { u8.trunc(bits) - const_s } else { const_s }
+        let sr: u8 = if is_rotr { const_s } else { u8.trunc(bits) - const_s }
+        if bits == 16u32 {
+            x86_64.vpsrlw_i(inout em.cb, x86_64.XMM15, x86_64.XMM14, sr)
+            x86_64.vpsllw_i(inout em.cb, x86_64.XMM14, x86_64.XMM14, sl)
+        } else if bits == 32u32 {
+            x86_64.vpsrld_i(inout em.cb, x86_64.XMM15, x86_64.XMM14, sr)
+            x86_64.vpslld_i(inout em.cb, x86_64.XMM14, x86_64.XMM14, sl)
+        } else {
+            x86_64.vpsrlq_i(inout em.cb, x86_64.XMM15, x86_64.XMM14, sr)
+            x86_64.vpsllq_i(inout em.cb, x86_64.XMM14, x86_64.XMM14, sl)
+        }
+        x86_64.vpor(inout em.cb, x86_64.XMM14, x86_64.XMM14, x86_64.XMM15)
+        return
+    }
+    let cr = load_gp_operand(inout em, f, s1, x86_64.R10, saved_bytes)
+    if cr != x86_64.R10 { x86_64.mov_rr32(inout em.cb, x86_64.R10, cr) }
+    x86_64.and_ri32(inout em.cb, x86_64.R10, i32.trunc(bits - 1u32))
+    x86_64.mov_ri32(inout em.cb, x86_64.R11, bits)
+    x86_64.sub_rr32(inout em.cb, x86_64.R11, x86_64.R10)
+    x86_64.vmovdqu_my(inout em.cb, x86_64.RBP, simd_tmp_slot, x86_64.XMM14)
+    x86_64.vmovd_xr(inout em.cb, x86_64.XMM15, if is_rotr { x86_64.R11 } else { x86_64.R10 })
+    if bits == 16u32 { x86_64.vpsllw(inout em.cb, x86_64.XMM14, x86_64.XMM14, x86_64.XMM15) }
+    else if bits == 32u32 { x86_64.vpslld(inout em.cb, x86_64.XMM14, x86_64.XMM14, x86_64.XMM15) }
+    else { x86_64.vpsllq(inout em.cb, x86_64.XMM14, x86_64.XMM14, x86_64.XMM15) }
+    x86_64.vmovdqu_my(inout em.cb, x86_64.RBP, simd_tmp_slot + 32, x86_64.XMM14)
+    x86_64.vmovdqu_ym(inout em.cb, x86_64.XMM14, x86_64.RBP, simd_tmp_slot)
+    x86_64.vmovd_xr(inout em.cb, x86_64.XMM15, if is_rotr { x86_64.R10 } else { x86_64.R11 })
+    if bits == 16u32 { x86_64.vpsrlw(inout em.cb, x86_64.XMM14, x86_64.XMM14, x86_64.XMM15) }
+    else if bits == 32u32 { x86_64.vpsrld(inout em.cb, x86_64.XMM14, x86_64.XMM14, x86_64.XMM15) }
+    else { x86_64.vpsrlq(inout em.cb, x86_64.XMM14, x86_64.XMM14, x86_64.XMM15) }
+    x86_64.vmovdqu_ym(inout em.cb, x86_64.XMM15, x86_64.RBP, simd_tmp_slot + 32)
+    x86_64.vpor(inout em.cb, x86_64.XMM14, x86_64.XMM14, x86_64.XMM15)
+}
+
+// Runs a portable SSE2 byte-table lookup from [RBP + tbl_off] using [RBP + idx_off] into [RBP + out_off].
+fn emit_sse2_shuffle_loop_slots(
+    inout cb: x86_64.CodeBuf,
+    n: i32,
+    tbl_off: i32,
+    idx_off: i32,
+    out_off: i32,
+    save_rax_off: i32,
+) needs Alloc {
+    x86_64.mov_mr64(inout cb, x86_64.RBP, save_rax_off, x86_64.RAX)
+    x86_64.xor_rr32(inout cb, x86_64.RAX, x86_64.RAX)
+    let loop_lbl = x86_64.new_label(inout cb)
+    let skip_lbl = x86_64.new_label(inout cb)
+    x86_64.bind_label(inout cb, loop_lbl)
+    x86_64.movzx_r64_m8_sib(inout cb, x86_64.R10, x86_64.RBP, x86_64.RAX, 1u8, idx_off)
+    x86_64.xor_rr32(inout cb, x86_64.R11, x86_64.R11)
+    x86_64.cmp_ri32(inout cb, x86_64.R10, n)
+    x86_64.jcc_label(inout cb, x86_64.CC_AE, skip_lbl)
+    x86_64.movzx_r64_m8_sib(inout cb, x86_64.R11, x86_64.RBP, x86_64.R10, 1u8, tbl_off)
+    x86_64.bind_label(inout cb, skip_lbl)
+    x86_64.mov_mr8_sib(inout cb, x86_64.RBP, x86_64.RAX, 1u8, out_off, x86_64.R11)
+    x86_64.add_ri64(inout cb, x86_64.RAX, 1)
+    x86_64.cmp_ri32(inout cb, x86_64.RAX, n)
+    x86_64.jcc_label(inout cb, x86_64.CC_B, loop_lbl)
+    x86_64.mov_rm64(inout cb, x86_64.RAX, x86_64.RBP, save_rax_off)
 }
 
 // Emits a 128-bit SSE2 binary vector operation on XMM14 (left) and XMM15 (right), leaving the result in XMM14.
@@ -3310,6 +3881,42 @@ fn emit_lir_simd_256_sse2_inst(
         emit_native_simd.emit_simd_round_from_slot(
             inout em, is_f32, lir.simd_lanes_for_width(ec, lir.VWIDTH_256), aux, s_sl, d_sl,
         )
+        return
+    }
+
+    if op == lir.LI_SIMD_SHIFT {
+        let ec = u32.trunc(imm & 0xFFu64)
+        let has_const = s1 == lir.INVALID_VREG
+        let const_s = u8.trunc((imm >> 8u64) & 0xFFu64)
+        let s_sl = vreg_slot(f, s0, saved_bytes)
+        let d_sl = vreg_slot(f, dst, saved_bytes)
+        x86_64.movdqu_xm(inout em.cb, x86_64.XMM14, x86_64.RBP, s_sl)
+        emit_sse2_128_shift_x14(inout em, f, aux, ec, s1, const_s, has_const, saved_bytes, simd_tmp_slot)
+        x86_64.movdqu_mx(inout em.cb, x86_64.RBP, d_sl, x86_64.XMM14)
+        x86_64.movdqu_xm(inout em.cb, x86_64.XMM14, x86_64.RBP, s_sl + 16)
+        emit_sse2_128_shift_x14(inout em, f, aux, ec, s1, const_s, has_const, saved_bytes, simd_tmp_slot)
+        x86_64.movdqu_mx(inout em.cb, x86_64.RBP, d_sl + 16, x86_64.XMM14)
+        return
+    }
+
+    if op == lir.LI_SIMD_SHUFFLE {
+        let t_sl = vreg_slot(f, s0, saved_bytes)
+        let i_sl = vreg_slot(f, s1, saved_bytes)
+        let d_sl = vreg_slot(f, dst, saved_bytes)
+        // Copy table and indices into simd_tmp_slot so overlapping dst slots cannot corrupt reads.
+        x86_64.movdqu_xm(inout em.cb, x86_64.XMM14, x86_64.RBP, t_sl)
+        x86_64.movdqu_mx(inout em.cb, x86_64.RBP, simd_tmp_slot, x86_64.XMM14)
+        x86_64.movdqu_xm(inout em.cb, x86_64.XMM14, x86_64.RBP, t_sl + 16)
+        x86_64.movdqu_mx(inout em.cb, x86_64.RBP, simd_tmp_slot + 16, x86_64.XMM14)
+        x86_64.movdqu_xm(inout em.cb, x86_64.XMM14, x86_64.RBP, i_sl)
+        x86_64.movdqu_mx(inout em.cb, x86_64.RBP, simd_tmp_slot + 32, x86_64.XMM14)
+        x86_64.movdqu_xm(inout em.cb, x86_64.XMM14, x86_64.RBP, i_sl + 16)
+        x86_64.movdqu_mx(inout em.cb, x86_64.RBP, simd_tmp_slot + 48, x86_64.XMM14)
+        emit_sse2_shuffle_loop_slots(inout em.cb, 32, simd_tmp_slot, simd_tmp_slot + 32, simd_tmp_slot + 64, simd_tmp_slot + 96)
+        x86_64.movdqu_xm(inout em.cb, x86_64.XMM14, x86_64.RBP, simd_tmp_slot + 64)
+        x86_64.movdqu_mx(inout em.cb, x86_64.RBP, d_sl, x86_64.XMM14)
+        x86_64.movdqu_xm(inout em.cb, x86_64.XMM14, x86_64.RBP, simd_tmp_slot + 80)
+        x86_64.movdqu_mx(inout em.cb, x86_64.RBP, d_sl + 16, x86_64.XMM14)
         return
     }
 }
@@ -4404,6 +5011,46 @@ fn emit_lir_simd_inst(
         emit_native_simd.emit_simd_round_from_slot(inout em, is_f32, lir.simd_elem_lanes(ec), aux, simd_tmp_slot, simd_tmp_slot)
         x86_64.movdqu_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, simd_tmp_slot)
         store_xmm_dst(inout em, f, dst, false, x86_64.XMM0, saved_bytes)
+        return
+    }
+
+    if op == lir.LI_SIMD_SHIFT {
+        let ec = u32.trunc(imm & 0xFFu64)
+        let has_const = s1 == lir.INVALID_VREG
+        let const_s = u8.trunc((imm >> 8u64) & 0xFFu64)
+        let vx = load_xmm_operand(inout em, f, s0, false, x86_64.XMM14, saved_bytes)
+        if vx != x86_64.XMM14 { x86_64.movaps_xx(inout em.cb, x86_64.XMM14, vx) }
+        emit_sse2_128_shift_x14(inout em, f, aux, ec, s1, const_s, has_const, saved_bytes, simd_tmp_slot)
+        let dr = f.vreg_phys[usize.from(dst)]
+        if dr != lir.PHYS_NONE {
+            x86_64.movaps_xx(inout em.cb, dr, x86_64.XMM14)
+        } else {
+            store_xmm_dst(inout em, f, dst, false, x86_64.XMM14, saved_bytes)
+        }
+        return
+    }
+
+    if op == lir.LI_SIMD_SHUFFLE {
+        let dr = f.vreg_phys[usize.from(dst)]
+        let out_x = if dr != lir.PHYS_NONE { dr } else { x86_64.XMM14 }
+        if use_avx2_fma {
+            x86_64.mov_ri32(inout em.cb, x86_64.R10, 0x70u32)
+            x86_64.vmovd_xr(inout em.cb, x86_64.XMM15, x86_64.R10)
+            x86_64.vpbroadcastb_128(inout em.cb, x86_64.XMM15, x86_64.XMM15)
+            let ix = load_xmm_operand(inout em, f, s1, false, x86_64.XMM14, saved_bytes)
+            x86_64.vpaddusb_128(inout em.cb, x86_64.XMM15, ix, x86_64.XMM15)
+            let tx = load_xmm_operand(inout em, f, s0, false, x86_64.XMM14, saved_bytes)
+            x86_64.vpshufb_128(inout em.cb, out_x, tx, x86_64.XMM15)
+            store_xmm_dst(inout em, f, dst, false, out_x, saved_bytes)
+            return
+        }
+        let tx = load_xmm_operand(inout em, f, s0, false, x86_64.XMM14, saved_bytes)
+        x86_64.movdqu_mx(inout em.cb, x86_64.RBP, simd_tmp_slot, tx)
+        let ix = load_xmm_operand(inout em, f, s1, false, x86_64.XMM14, saved_bytes)
+        x86_64.movdqu_mx(inout em.cb, x86_64.RBP, simd_tmp_slot + 16, ix)
+        emit_sse2_shuffle_loop_slots(inout em.cb, 16, simd_tmp_slot, simd_tmp_slot + 16, simd_tmp_slot + 32, simd_tmp_slot + 48)
+        x86_64.movdqu_xm(inout em.cb, out_x, x86_64.RBP, simd_tmp_slot + 32)
+        store_xmm_dst(inout em, f, dst, false, out_x, saved_bytes)
         return
     }
 }
@@ -6900,7 +7547,8 @@ fn emit_lir_inst(
     if (op == lir.LI_PARAM_GP) or (op == lir.LI_PARAM_XMM) or (op == lir.LI_CALL_RET2) or (op == lir.LI_CALL_RET3) {
         return
     }
-    if (op >= lir.LI_SIMD_SPLAT) and (op <= lir.LI_SIMD_ROUND) {
+    if ((op >= lir.LI_SIMD_SPLAT) and (op <= lir.LI_SIMD_ROUND)) or
+        (op == lir.LI_SIMD_SHIFT) or (op == lir.LI_SIMD_SHUFFLE) {
         emit_lir_simd_inst(
             inout em, f, ci, saved_bytes, simd_fma_a_slot, simd_fma_b_slot, simd_fma_soft_slot, simd_tmp_slot,
             has_simd256, use_avx2_fma,
@@ -11553,6 +12201,7 @@ fn emit_lir_function_impl(
                 }
             }
             if (op == lir.LI_SIMD_EXTRACT_DYN) or (op == lir.LI_SIMD_ROUND) or
+                (op == lir.LI_SIMD_SHIFT) or (op == lir.LI_SIMD_SHUFFLE) or
                 (has_v256 and ((op == lir.LI_SIMD_CONSTRUCT) or (op == lir.LI_SIMD_INSERT) or
                     (force_sse2 and ((op == lir.LI_SIMD_SWIZZLE) or (op == lir.LI_SIMD_SELECT))) or
                     ((op == lir.LI_SIMD_UNOP) and (f.inst_aux[ci] == lir.SUOP_ABS) and (u32.trunc(f.inst_imm[ci]) == lir.SELEM_I64)) or

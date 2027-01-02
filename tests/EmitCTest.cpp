@@ -3081,4 +3081,355 @@ fn main(args: view [Str]) -> i32 needs Alloc {
 #endif
 }
 
+TEST(EmitCTest, HardwareSimdShiftsRotatesAndShuffleParity)
+{
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty());
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_c11_simd_shifts_shuffle");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto srcPath = guard.path() / "simd_shifts_shuffle.stria";
+    const auto stdDir = (std::filesystem::path(STRIA_SOURCE_DIR) / "std").string();
+
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, R"stria(module simd_shifts_shuffle
+import std/io as io
+
+pub fn shl_u32x4_const(v: u32x4) -> u32x4 { vec.shl(v, 7u32) }
+pub fn shr_i32x4_const(v: i32x4) -> i32x4 { vec.shr(v, 5u32) }
+pub fn rotl_u32x4_const(v: u32x4) -> u32x4 { vec.rotl(v, 12u32) }
+pub fn shl_u32x8_const(v: vec[u32, 8]) -> vec[u32, 8] { vec.shl(v, 9u32) }
+pub fn shuffle_bgra_u8x16(px: u8x16, idx: u8x16) -> u8x16 { vec.shuffle(px, idx) }
+pub fn shuffle_u8x32(tbl: vec[u8, 32], idx: vec[u8, 32]) -> vec[u8, 32] { vec.shuffle(tbl, idx) }
+
+fn chacha_qround(a0: u32x4, b0: u32x4, c0: u32x4, d0: u32x4) -> (u32x4, u32x4, u32x4, u32x4) {
+    var a = a0 +% b0
+    var d = vec.rotl(d0 ^ a, 16u32)
+    var c = c0 +% d
+    var b = vec.rotl(b0 ^ c, 12u32)
+    a = a +% b
+    d = vec.rotl(d ^ a, 8u32)
+    c = c +% d
+    b = vec.rotl(b ^ c, 7u32)
+    (a, b, c, d)
+}
+
+fn main(args: view [Str]) -> i32 needs Alloc {
+    let rt0: u32 = if Slice.len(args) == 999999usize { 1u32 } else { 0u32 }
+    var acc: u64 = 0u64
+
+    // Verify u8x16 and i8x16 shifts and rotates for constant and runtime counts including 0 and >= 8.
+    let vu8 = u8x16.new(0x01u8, 0x80u8, 0xA5u8, 0xFFu8, 0x7Fu8, 0x5Au8, 0x12u8, 0x34u8,
+                        0x56u8, 0x78u8, 0x9Au8, 0xBCu8, 0xDEu8, 0xF0u8, 0x0Fu8, 0x00u8)
+    let vi8 = i8x16.new(-128i8, -1i8, 127i8, -64i8, 64i8, -33i8, 33i8, 0i8,
+                        -127i8, -2i8, 1i8, 2i8, -16i8, 16i8, -9i8, 9i8)
+    assert(vec.shl(vu8, 0u32) == vu8)
+    assert(vec.shl(vu8, 8u32) == vu8)
+    assert(vec.shr(vu8, 8u32) == vu8)
+    assert(vec.rotl(vu8, 0u32) == vu8)
+    assert(vec.rotr(vu8, 8u32) == vu8)
+    let sh8_c = vec.shl(vu8, 3u32)
+    let sh8_r = vec.shl(vu8, 3u32 +% rt0)
+    assert(sh8_c == sh8_r)
+    assert((sh8_c[0] == 0x08u8) and (sh8_c[1] == 0x00u8) and (sh8_c[2] == 0x28u8) and (sh8_c[3] == 0xF8u8))
+    let sr8_c = vec.shr(vu8, 3u32)
+    let sr8_r = vec.shr(vu8, 11u32 +% rt0)
+    assert(sr8_c == sr8_r)
+    assert((sr8_c[0] == 0x00u8) and (sr8_c[1] == 0x10u8) and (sr8_c[2] == 0x14u8) and (sr8_c[3] == 0x1Fu8))
+    let sra8_c = vec.shr(vi8, 3u32)
+    let sra8_r = vec.shr(vi8, 3u32 +% rt0)
+    assert(sra8_c == sra8_r)
+    assert((sra8_c[0] == -16i8) and (sra8_c[1] == -1i8) and (sra8_c[2] == 15i8) and (sra8_c[3] == -8i8))
+    assert(vec.shr(vi8, 7u32 +% rt0)[0] == -1i8)
+    assert(vec.shr(vi8, 0u32 +% rt0) == vi8)
+    let rl8_c = vec.rotl(vu8, 3u32)
+    let rl8_r = vec.rotl(vu8, 19u32 +% rt0)
+    assert(rl8_c == rl8_r)
+    assert((rl8_c[1] == 0x04u8) and (rl8_c[2] == 0x2Du8))
+    let rr8_c = vec.rotr(vu8, 3u32)
+    let rr8_r = vec.rotr(vu8, 3u32 +% rt0)
+    assert((rr8_c == rr8_r) and (vec.rotl(rr8_c, 3u32 +% rt0) == vu8))
+    assert(vec.rotl(vu8, 0u32 +% rt0) == vu8)
+    assert(vec.rotr(vu8, 0u32 +% rt0) == vu8)
+    acc = acc +% u64.from(rl8_r[2])
+
+    // Verify u16x8 and i16x8 shifts and rotates.
+    let vu16 = u16x8.new(0x0001u16, 0x8000u16, 0xA55Au16, 0xFFFFu16, 0x1234u16, 0x7FFFu16, 0x00FFu16, 0xFF00u16)
+    let vi16 = i16x8.new(-32768i16, -1i16, 32767i16, -1024i16, 1024i16, -7i16, 7i16, 0i16)
+    assert(vec.shl(vu16, 5u32) == vec.shl(vu16, 21u32 +% rt0))
+    assert(vec.shr(vu16, 5u32) == vec.shr(vu16, 5u32 +% rt0))
+    assert(vec.shr(vi16, 4u32) == vec.shr(vi16, 4u32 +% rt0))
+    assert((vec.shr(vi16, 4u32)[0] == -2048i16) and (vec.shr(vi16, 15u32)[0] == -1i16))
+    let rl16 = vec.rotl(vu16, 7u32 +% rt0)
+    assert((rl16 == vec.rotl(vu16, 7u32)) and (vec.rotr(rl16, 7u32 +% rt0) == vu16))
+    acc = acc +% u64.from(rl16[2])
+
+    // Verify u32x4, i32x4, and ChaCha20 quarter-round (RFC 8439 Section 2.1.1 test vector).
+    let vu32 = u32x4.new(0x1111_1111u32, 0x0102_0304u32, 0x9B8D_6F43u32, 0x0123_4567u32)
+    let vi32 = i32x4.new(-2147483648i32, -1i32, 2147483647i32, -64i32)
+    assert(shl_u32x4_const(vu32) == vec.shl(vu32, 39u32 +% rt0))
+    assert(shr_i32x4_const(vi32) == vec.shr(vi32, 5u32 +% rt0))
+    assert((shr_i32x4_const(vi32)[0] == -67108864i32) and (shr_i32x4_const(vi32)[1] == -1i32))
+    assert(rotl_u32x4_const(vu32) == vec.rotl(vu32, 12u32 +% rt0))
+    assert(vec.rotr(rotl_u32x4_const(vu32), 12u32 +% rt0) == vu32)
+    let (qa, qb, qc, qd) = chacha_qround(
+        u32x4.splat(0x1111_1111u32),
+        u32x4.splat(0x0102_0304u32),
+        u32x4.splat(0x9B8D_6F43u32),
+        u32x4.splat(0x0123_4567u32),
+    )
+    assert((qa[0] == 0xEA2A_92F4u32) and (qb[0] == 0xCB1C_F8CEu32) and (qc[0] == 0x4581_472Eu32) and (qd[0] == 0x5881_C4BBu32))
+    acc = acc +% u64.from(qa[0] ^ qb[1] ^ qc[2] ^ qd[3])
+
+    // Verify u64x2 and i64x2 shifts and rotates including i64 arithmetic right shift.
+    let vu64 = vec.[u64, 2].new(0x0123_4567_89AB_CDEFu64, 0x8000_0000_0000_0001u64)
+    let vi64 = vec.[i64, 2].new(-9223372036854775807i64 - 1i64, 0x7FFF_0000_0000_0000i64)
+    assert(vec.shl(vu64, 13u32) == vec.shl(vu64, 77u32 +% rt0))
+    assert(vec.shr(vu64, 13u32) == vec.shr(vu64, 13u32 +% rt0))
+    assert(vec.shr(vi64, 63u32) == vec.shr(vi64, 63u32 +% rt0))
+    assert((vec.shr(vi64, 63u32)[0] == -1i64) and (vec.shr(vi64, 63u32)[1] == 0i64))
+    assert((vec.shr(vi64, 1u32 +% rt0)[0] == -4611686018427387904i64))
+    let rl64 = vec.rotl(vu64, 19u32 +% rt0)
+    assert((rl64 == vec.rotl(vu64, 19u32)) and (vec.rotr(rl64, 19u32 +% rt0) == vu64))
+    acc = acc +% (rl64[0] & 0xFFFFu64)
+
+    // Verify 256-bit integer shifts and rotates (u8/i8/u16/i16/u32/i32/u64/i64).
+    let w32 = vec.[u32, 8].new(1u32, 2u32, 0x8000_0000u32, 0xDEAD_BEEFu32, 0xCAFE_BABEu32, 0x1234_5678u32, 0x9ABC_DEF0u32, 0xFFFF_FFFFu32)
+    assert(shl_u32x8_const(w32) == vec.shl(w32, 41u32 +% rt0))
+    assert(vec.rotr(vec.rotl(w32, 13u32 +% rt0), 13u32) == w32)
+    let w8 = vec.insert(vec.[u8, 32].splat(0xA5u8), 29usize, 0x81u8)
+    assert(vec.rotl(w8, 5u32) == vec.rotl(w8, 5u32 +% rt0))
+    assert(vec.rotr(vec.rotl(w8, 5u32 +% rt0), 5u32 +% rt0) == w8)
+    let wi8 = vec.insert(vec.[i8, 32].splat(-64i8), 20usize, 64i8)
+    assert(vec.shr(wi8, 2u32) == vec.shr(wi8, 2u32 +% rt0))
+    assert((vec.shr(wi8, 2u32)[0] == -16i8) and (vec.shr(wi8, 2u32)[20] == 16i8))
+    let wi64 = vec.[i64, 4].new(-16i64, 16i64, -9223372036854775807i64 - 1i64, 64i64)
+    assert(vec.shr(wi64, 3u32) == vec.shr(wi64, 3u32 +% rt0))
+    assert((vec.shr(wi64, 3u32)[0] == -2i64) and (vec.shr(wi64, 3u32)[2] == -1152921504606846976i64))
+    acc = acc +% u64.from(shl_u32x8_const(w32)[3])
+
+    // Verify sub-128-bit integer shifts and rotates with explicit intermediate lane checks.
+    let sm8 = vec.[u8, 4].new(0x01u8, 0x81u8, 0xA5u8, 0xF0u8)
+    assert((vec.shl(sm8, 2u32)[0] == 0x04u8) and (vec.shr(sm8, 4u32)[3] == 0x0Fu8))
+    let sm8_rl_c = vec.rotl(sm8, 3u32)
+    let sm8_rl_r = vec.rotl(sm8, 3u32 +% rt0)
+    let sm8_rr_c = vec.rotr(sm8, 3u32)
+    let sm8_rr_r = vec.rotr(sm8, 3u32 +% rt0)
+    assert((sm8_rl_c == sm8_rl_r) and (sm8_rr_c == sm8_rr_r))
+    assert((sm8_rl_r[0] == 0x08u8) and (sm8_rl_r[1] == 0x0Cu8) and (sm8_rl_r[2] == 0x2Du8) and (sm8_rl_r[3] == 0x87u8))
+    assert((sm8_rr_r[0] == 0x20u8) and (sm8_rr_r[1] == 0x30u8) and (sm8_rr_r[2] == 0xB4u8) and (sm8_rr_r[3] == 0x1Eu8))
+    assert(vec.rotr(sm8_rl_r, 3u32) == sm8)
+
+    let sm16 = vec.[u16, 4].new(0x8001u16, 0x1234u16, 0x0001u16, 0xABCDu16)
+    let sm16_rl = vec.rotl(sm16, 4u32 +% rt0)
+    let sm16_rr = vec.rotr(sm16, 4u32 +% rt0)
+    assert((sm16_rl == vec.rotl(sm16, 4u32)) and (sm16_rr == vec.rotr(sm16, 4u32)))
+    assert((sm16_rl[0] == 0x0018u16) and (sm16_rl[1] == 0x2341u16) and (sm16_rr[2] == 0x1000u16) and (sm16_rr[3] == 0xDABCu16))
+    assert(vec.rotr(sm16_rl, 4u32 +% rt0) == sm16)
+
+    let sm32 = vec.[u32, 2].new(0x8000_0001u32, 0x1234_5678u32)
+    let sm32_rl = vec.rotl(sm32, 4u32 +% rt0)
+    let sm32_rr = vec.rotr(sm32, 4u32 +% rt0)
+    assert((sm32_rl == vec.rotl(sm32, 4u32)) and (sm32_rr == vec.rotr(sm32, 4u32)))
+    assert((sm32_rl[0] == 0x0000_0018u32) and (sm32_rl[1] == 0x2345_6781u32) and (sm32_rr[0] == 0x1800_0000u32) and (sm32_rr[1] == 0x8123_4567u32))
+    assert(vec.rotr(sm32_rl, 4u32 +% rt0) == sm32)
+
+    // Verify vec.shuffle on u8x16 (BGRA->RGBA, reverse, and all 256 byte index values 0..255).
+    let bgra = u8x16.new(10u8, 20u8, 30u8, 255u8, 40u8, 50u8, 60u8, 254u8,
+                         70u8, 80u8, 90u8, 253u8, 100u8, 110u8, 120u8, 252u8)
+    let bgra_to_rgba = u8x16.new(2u8, 1u8, 0u8, 3u8, 6u8, 5u8, 4u8, 7u8,
+                                 10u8, 9u8, 8u8, 11u8, 14u8, 13u8, 12u8, 15u8)
+    let rgba = shuffle_bgra_u8x16(bgra, bgra_to_rgba)
+    assert((rgba[0] == 30u8) and (rgba[1] == 20u8) and (rgba[2] == 10u8) and (rgba[3] == 255u8))
+    assert((rgba[12] == 120u8) and (rgba[13] == 110u8) and (rgba[14] == 100u8) and (rgba[15] == 252u8))
+
+    // Sweep all 256 byte index values (0..15 select, 16..127 and 128..255 must zero).
+    let tbl16 = u8x16.new(11u8, 22u8, 33u8, 44u8, 55u8, 66u8, 77u8, 88u8,
+                          99u8, 110u8, 121u8, 132u8, 143u8, 154u8, 165u8, 176u8)
+    for blk in 0usize..16usize {
+        var idx = u8x16.splat(0u8)
+        for lane in 0usize..16usize {
+            idx = vec.insert(idx, lane, u8.trunc((blk * 16usize) + lane))
+        }
+        let res = shuffle_bgra_u8x16(tbl16, idx)
+        for lane in 0usize..16usize {
+            let k = (blk * 16usize) + lane
+            let want = if k < 16usize { vec.extract(tbl16, k) } else { 0u8 }
+            assert(vec.extract(res, lane) == want)
+        }
+    }
+
+    // Verify signed i8x16 shuffle and 32-byte cross-lane vec[u8, 32] / vec[i8, 32] shuffle over all 256 indices.
+    let stbl16 = i8x16.new(-10i8, -20i8, -30i8, -40i8, 1i8, 2i8, 3i8, 4i8, 5i8, 6i8, 7i8, 8i8, 9i8, 10i8, 11i8, -128i8)
+    let sres16 = vec.shuffle(stbl16, u8x16.new(15u8, 0u8, 16u8, 127u8, 128u8, 255u8, 3u8, 2u8, 1u8, 0u8, 17u8, 31u8, 64u8, 4u8, 5u8, 6u8))
+    assert((sres16[0] == -128i8) and (sres16[1] == -10i8) and (sres16[2] == 0i8) and (sres16[3] == 0i8) and (sres16[4] == 0i8) and (sres16[5] == 0i8))
+
+    var tbl32 = vec.[u8, 32].splat(0u8)
+    for i in 0usize..32usize {
+        tbl32 = vec.insert(tbl32, i, u8.trunc(200usize - (i * 5usize)))
+    }
+    for blk in 0usize..8usize {
+        var idx32 = vec.[u8, 32].splat(0u8)
+        for lane in 0usize..32usize {
+            idx32 = vec.insert(idx32, lane, u8.trunc((blk * 32usize) + lane))
+        }
+        let res32 = shuffle_u8x32(tbl32, idx32)
+        for lane in 0usize..32usize {
+            let k = (blk * 32usize) + lane
+            let want = if k < 32usize { vec.extract(tbl32, k) } else { 0u8 }
+            assert(vec.extract(res32, lane) == want)
+        }
+    }
+    let rev_idx32 = vec.insert(vec.insert(vec.[u8, 32].splat(16u8), 0usize, 31u8), 31usize, 0u8)
+    let rev_res32 = shuffle_u8x32(tbl32, rev_idx32)
+    assert((rev_res32[0] == tbl32[31]) and (rev_res32[1] == tbl32[16]) and (rev_res32[31] == tbl32[0]))
+
+    // Verify signed 32-byte cross-lane vec[i8, 32] shuffle with negative values and out-of-range indices.
+    var stbl32 = vec.[i8, 32].splat(-1i8)
+    for i in 0usize..32usize {
+        stbl32 = vec.insert(stbl32, i, i8.trunc(i32.trunc(i) * 7 - 120))
+    }
+    var sidx32 = vec.[u8, 32].splat(0u8)
+    sidx32 = vec.insert(sidx32, 0usize, 31u8)
+    sidx32 = vec.insert(sidx32, 1usize, 0u8)
+    sidx32 = vec.insert(sidx32, 2usize, 16u8)
+    sidx32 = vec.insert(sidx32, 3usize, 15u8)
+    sidx32 = vec.insert(sidx32, 4usize, 32u8)
+    sidx32 = vec.insert(sidx32, 5usize, 127u8)
+    sidx32 = vec.insert(sidx32, 6usize, 128u8)
+    sidx32 = vec.insert(sidx32, 7usize, 255u8)
+    let sres32 = vec.shuffle(stbl32, sidx32)
+    assert((sres32[0] == stbl32[31]) and (sres32[1] == stbl32[0]) and (sres32[2] == stbl32[16]) and (sres32[3] == stbl32[15]))
+    assert((sres32[4] == 0i8) and (sres32[5] == 0i8) and (sres32[6] == 0i8) and (sres32[7] == 0i8))
+    acc = acc +% u64.from(rev_res32[0]) +% u64.from(u8.trunc(sres32[0]))
+
+    let msg = String.fmt("simd_shift_shuf_ok {}", acc)
+    io.println(String.as_str(msg))
+    0
+}
+)stria"));
+
+    std::string expectedStdout;
+
+#if defined(__x86_64__)
+    const auto avx2ProbeC = guard.path() / "avx2_shuf_probe.c";
+    ASSERT_TRUE(StriaTest::writeTextFile(avx2ProbeC,
+                                         "#include <immintrin.h>\n"
+                                         "#include <signal.h>\n"
+                                         "#include <stdlib.h>\n"
+                                         "static void on_ill(int s) { (void)s; _Exit(2); }\n"
+                                         "int main(void) {\n"
+                                         "    signal(SIGILL, on_ill);\n"
+                                         "    volatile signed char x = 7;\n"
+                                         "    volatile signed char z = 0;\n"
+                                         "    __m256i v = _mm256_set1_epi8((char)x);\n"
+                                         "    __m256i idx = _mm256_set1_epi8((char)z);\n"
+                                         "    __m256i r = _mm256_shuffle_epi8(v, idx);\n"
+                                         "    return (_mm256_movemask_epi8(r) == 0) ? 0 : 1;\n"
+                                         "}\n"));
+#endif
+
+    auto verifyCompiler = [&](const std::string& striaBin, const std::string& tag) {
+        const auto cPath = guard.path() / (tag + ".c");
+        const ProcResult emitRes = StriaTest::runCommandWithEnv(
+            {striaBin, "emit-c", srcPath.string(), "-o", cPath.string()}, {{"STRIA_STD_DIR", stdDir}});
+        ASSERT_EQ(emitRes.exitCode, 0) << tag << " emit-c:\n" << emitRes.stderrText;
+        const std::string cText = readWholeTextFile(cPath);
+
+        EXPECT_NE(cText.find("_mm_sll_epi32"), std::string::npos) << tag;
+        EXPECT_NE(cText.find("_mm256_sll_epi32"), std::string::npos) << tag;
+        EXPECT_NE(cText.find("_mm_shuffle_epi8"), std::string::npos) << tag;
+        EXPECT_NE(cText.find("_mm256_shuffle_epi8"), std::string::npos) << tag;
+        EXPECT_NE(cText.find("vqtbl1q_u8"), std::string::npos) << tag;
+        EXPECT_NE(cText.find("vqtbl2q_u8"), std::string::npos) << tag;
+        EXPECT_NE(cText.find("vshlq_u32"), std::string::npos) << tag;
+
+        for (size_t ci = 0; ci < compilers.size(); ++ci) {
+            const std::string& cc = compilers[ci];
+            const auto sseBin = guard.path() / (tag + "_" + std::to_string(ci) + "_sse2.out");
+            const ProcResult sseCc =
+                runCommand({cc, "-std=c11", "-O3", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+                            "-Wno-overlength-strings", cPath.string(), "-o", sseBin.string(), "-lm", "-pthread"});
+            ASSERT_EQ(sseCc.exitCode, 0) << tag << " " << cc << " -O3:\n" << sseCc.stderrText;
+            const ProcResult sseRun = runCommand({sseBin.string()});
+            ASSERT_EQ(sseRun.exitCode, 0) << tag << " " << cc << " -O3 run:\n" << sseRun.stderrText;
+            ASSERT_EQ(sseRun.stdoutText.rfind("simd_shift_shuf_ok ", 0), 0U) << sseRun.stdoutText;
+            if (expectedStdout.empty()) {
+                expectedStdout = sseRun.stdoutText;
+            } else {
+                EXPECT_EQ(sseRun.stdoutText, expectedStdout) << tag << " " << cc;
+            }
+
+#if defined(__x86_64__)
+            // Verify SSE2/SSSE3 and AVX2 assembly emit hardware shift and shuffle instructions.
+            const auto ssse3AsmPath = guard.path() / (tag + "_" + std::to_string(ci) + "_ssse3.s");
+            const ProcResult ssse3AsmCc =
+                runCommand({cc, "-std=c11", "-O3", "-mssse3", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+                            "-Wno-overlength-strings", "-S", cPath.string(), "-o", ssse3AsmPath.string()});
+            ASSERT_EQ(ssse3AsmCc.exitCode, 0) << tag << " " << cc << " -mssse3 -S:\n" << ssse3AsmCc.stderrText;
+            const std::string ssse3Asm = readWholeTextFile(ssse3AsmPath);
+            EXPECT_NE(ssse3Asm.find("pslld"), std::string::npos) << tag << " " << cc;
+            EXPECT_NE(ssse3Asm.find("pshufb"), std::string::npos) << tag << " " << cc;
+
+            const auto avxAsmPath = guard.path() / (tag + "_" + std::to_string(ci) + "_avx2.s");
+            const ProcResult avxAsmCc =
+                runCommand({cc, "-std=c11", "-O3", "-mavx2", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+                            "-Wno-overlength-strings", "-S", cPath.string(), "-o", avxAsmPath.string()});
+            ASSERT_EQ(avxAsmCc.exitCode, 0) << tag << " " << cc << " -mavx2 -S:\n" << avxAsmCc.stderrText;
+            const std::string avxAsm = readWholeTextFile(avxAsmPath);
+            EXPECT_NE(avxAsm.find("vpslld"), std::string::npos) << tag << " " << cc;
+            EXPECT_NE(avxAsm.find("vpshufb"), std::string::npos) << tag << " " << cc;
+
+            const auto probeBin = guard.path() / (tag + "_" + std::to_string(ci) + "_avx2_probe");
+            const ProcResult probeCc =
+                runCommand({cc, "-std=c11", "-O2", "-mavx2", avx2ProbeC.string(), "-o", probeBin.string()});
+            if (probeCc.exitCode == 0 && runCommand({probeBin.string()}).exitCode == 0) {
+                const auto avxBin = guard.path() / (tag + "_" + std::to_string(ci) + "_avx2.out");
+                const ProcResult avxCc =
+                    runCommand({cc, "-std=c11", "-O3", "-mavx2", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+                                "-Wno-overlength-strings", cPath.string(), "-o", avxBin.string(), "-lm", "-pthread"});
+                ASSERT_EQ(avxCc.exitCode, 0) << tag << " " << cc << " -mavx2:\n" << avxCc.stderrText;
+                const ProcResult avxRun = runCommand({avxBin.string()});
+                ASSERT_EQ(avxRun.exitCode, 0) << tag << " " << cc << " -mavx2 run:\n" << avxRun.stderrText;
+                EXPECT_EQ(avxRun.stdoutText, expectedStdout) << tag << " " << cc << " -mavx2";
+            }
+#endif
+        }
+    };
+
+    ASSERT_NO_FATAL_FAILURE(verifyCompiler(STRIA_BIN_PATH, "bootstrap"));
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    ASSERT_NO_FATAL_FAILURE(verifyCompiler(selfHost->native.string(), "selfhost"));
+
+    // Verify RVSDG query parity between bootstrap and self-hosted compilers.
+    const ProcResult irBoot = StriaTest::runCommandWithEnv(
+        {STRIA_BIN_PATH, "query", "ir", srcPath.string(), "shuffle_bgra_u8x16", "--json"}, {{"STRIA_STD_DIR", stdDir}});
+    const ProcResult irSelf = StriaTest::runCommandWithEnv(
+        {selfHost->native.string(), "query", "ir", srcPath.string(), "shuffle_bgra_u8x16", "--json"},
+        {{"STRIA_STD_DIR", stdDir}});
+    ASSERT_EQ(irBoot.exitCode, 0) << irBoot.stderrText;
+    ASSERT_EQ(irSelf.exitCode, 0) << irSelf.stderrText;
+    EXPECT_NE(irBoot.stdoutText.find("\"SimdShuffle\""), std::string::npos) << irBoot.stdoutText;
+    EXPECT_EQ(irBoot.stdoutText, irSelf.stdoutText);
+
+    // Verify native ELF64 execution matches C11 output byte-for-byte.
+    const auto natBin = guard.path() / "simd_shifts_shuffle_nat";
+#if defined(__FreeBSD__)
+    const char* kHostTarget = "x86_64-freebsd-elf";
+#else
+    const char* kHostTarget = "x86_64-linux-elf";
+#endif
+    const ProcResult natBuild = StriaTest::runCommandWithEnv(
+        {selfHost->native.string(), "build-native", "--target", kHostTarget, srcPath.string(), "-o", natBin.string()},
+        {{"PATH", ""}, {"STRIA_STD_DIR", stdDir}});
+    ASSERT_EQ(natBuild.exitCode, 0) << "native build:\n" << natBuild.stderrText;
+    const ProcResult natRun = runCommand({natBin.string()});
+    ASSERT_EQ(natRun.exitCode, 0) << "native run:\n" << natRun.stderrText;
+    EXPECT_EQ(natRun.stdoutText, expectedStdout);
+#endif
+}
+
 } // namespace

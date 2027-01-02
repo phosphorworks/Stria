@@ -1976,6 +1976,31 @@ fn gate_check_region(
             cur = g.node_next_in_region[ci]
             continue
         }
+        if op == rvsdg.OP_SIMD_SHIFT {
+            if (ic != 2u32) or ((!is_lir_simd_vec(sr.types, ty)) and (!is_sub_simd(sr.types, ty))) or
+                lir.simd_elem_is_float(simd_elem_code(sr.types, ty)) or
+                (!is_lir_scalar_gp(sr.types, g.node_types[usize.from(g.input_pool[is_ + 1usize])])) {
+                gc.ok = false
+                return
+            }
+            cur = g.node_next_in_region[ci]
+            continue
+        }
+        if op == rvsdg.OP_SIMD_SHUFFLE {
+            if (ic != 2u32) or (!is_lir_simd_vec(sr.types, ty)) {
+                gc.ok = false
+                return
+            }
+            let ec = simd_elem_code(sr.types, ty)
+            let it = emit_native_model.unwrap_distinct(sr.types, g.node_types[usize.from(g.input_pool[is_ + 1usize])])
+            if ((ec != lir.SELEM_U8) and (ec != lir.SELEM_I8)) or (!is_lir_simd_vec(sr.types, it)) or
+                (is_lir_simd_128(sr.types, ty) != is_lir_simd_128(sr.types, it)) {
+                gc.ok = false
+                return
+            }
+            cur = g.node_next_in_region[ci]
+            continue
+        }
         if op == rvsdg.OP_SIMD_LOAD {
             if (ic != 3u32) or ((!is_lir_simd_vec(sr.types, ty)) and (!is_sub_simd(sr.types, ty))) {
                 gc.ok = false
@@ -11179,6 +11204,71 @@ fn lower_region(
             let vw = simd_vreg_width(sr.types, ty)
             let dst = lir.new_vreg(inout f, lir.VCLASS_XMM, vw, false)
             let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_SIMD_SELECT, dst, mv, av, bv, u64.from(mec), 0u32, 0u8)
+            set_node_val(inout lo, cur, VAL_SCALAR, dst, lir.INVALID_VREG)
+            cur = g.node_next_in_region[ci]
+            continue
+        }
+        if op == rvsdg.OP_SIMD_SHIFT {
+            let v_n = g.input_pool[is_]
+            let cnt_n = g.input_pool[is_ + 1usize]
+            let (vk, vv, _) = get_node_val(lo, v_n)
+            let (_, cnt_v, _) = get_node_val(lo, cnt_n)
+            let sub = g.node_aux[ci]
+            if !is_lir_simd_vec(sr.types, ty) {
+                let u_ty = emit_native_model.unwrap_distinct(sr.types, ty)
+                let sv = sr.types.simd_vecs[usize.from(types.payload_of(sr.types, u_ty))]
+                let (evc, ew, esgn) = scalar_type_meta(sr.types, sv.elem)
+                let esz = emit_native_model.type_size(sr.types, sv.elem)
+                var cnt_e = cnt_v
+                if (sub == lir.SSHIFT_SHL) or (sub == lir.SSHIFT_SHR) {
+                    if ew < 32u8 {
+                        cnt_e = lir.new_vreg(inout f, lir.VCLASS_GP, ew, false)
+                        let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_TRUNC, cnt_e, cnt_v, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+                    } else if ew > 32u8 {
+                        cnt_e = lir.new_vreg(inout f, lir.VCLASS_GP, ew, false)
+                        let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_EXTEND, cnt_e, cnt_v, lir.INVALID_VREG, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+                    }
+                }
+                let out_ptr = emit_alloc_simd_slot(inout f, lo.cur_blk, sr.types, u_ty)
+                for li in 0u32..sv.lanes {
+                    let al = emit_simd_lane_load(inout f, lo.cur_blk, sr.types, u_ty, vk, vv, li)
+                    let rv = lir.new_vreg(inout f, evc, ew, esgn)
+                    if sub == lir.SSHIFT_SHL {
+                        let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_SHL, rv, al, cnt_e, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+                    } else if sub == lir.SSHIFT_SHR {
+                        let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_SHR, rv, al, cnt_e, lir.INVALID_VREG, 0u64, 0u32, 0u8)
+                    } else {
+                        let bop = if sub == lir.SSHIFT_ROTR { lir.BITOP_ROTR } else { lir.BITOP_ROTL }
+                        let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_INT_BITOP, rv, al, cnt_v, lir.INVALID_VREG, u64.from(emit_native_model.unwrap_distinct(sr.types, sv.elem)), bop, 0u8)
+                    }
+                    let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_STORE, lir.INVALID_VREG, out_ptr, rv, lir.INVALID_VREG, u64.from(li) * esz, lir.vreg_byte_size(ew), 0u8)
+                }
+                let (fk, fv) = emit_finish_simd_from_slot(inout f, lo.cur_blk, sr.types, u_ty, out_ptr)
+                set_node_val(inout lo, cur, fk, fv, lir.INVALID_VREG)
+                cur = g.node_next_in_region[ci]
+                continue
+            }
+            let ec = simd_elem_code(sr.types, ty)
+            let vw = simd_vreg_width(sr.types, ty)
+            let dst = lir.new_vreg(inout f, lir.VCLASS_XMM, vw, false)
+            if g.node_ops[usize.from(cnt_n)] == rvsdg.OP_CONST_INT {
+                let bits = u64.from(lir.simd_elem_bits(ec))
+                let s_imm = g.node_imm_u64[usize.from(cnt_n)] & (bits - 1u64)
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_SIMD_SHIFT, dst, vv, lir.INVALID_VREG, lir.INVALID_VREG, u64.from(ec) | (s_imm << 8u64), sub, 0u8)
+            } else {
+                let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_SIMD_SHIFT, dst, vv, cnt_v, lir.INVALID_VREG, u64.from(ec), sub, 0u8)
+            }
+            set_node_val(inout lo, cur, VAL_SCALAR, dst, lir.INVALID_VREG)
+            cur = g.node_next_in_region[ci]
+            continue
+        }
+        if op == rvsdg.OP_SIMD_SHUFFLE {
+            let (_, tv, _) = get_node_val(lo, g.input_pool[is_])
+            let (_, iv, _) = get_node_val(lo, g.input_pool[is_ + 1usize])
+            let ec = simd_elem_code(sr.types, ty)
+            let vw = simd_vreg_width(sr.types, ty)
+            let dst = lir.new_vreg(inout f, lir.VCLASS_XMM, vw, false)
+            let _ = lir.append_inst(inout f, lo.cur_blk, lir.LI_SIMD_SHUFFLE, dst, tv, iv, lir.INVALID_VREG, u64.from(ec), 0u32, 0u8)
             set_node_val(inout lo, cur, VAL_SCALAR, dst, lir.INVALID_VREG)
             cur = g.node_next_in_region[ci]
             continue

@@ -8453,6 +8453,11 @@ private:
         case TargetKind::SimdDot:
         case TargetKind::SimdFma:
         case TargetKind::SimdSum:
+        case TargetKind::SimdShl:
+        case TargetKind::SimdShr:
+        case TargetKind::SimdRotl:
+        case TargetKind::SimdRotr:
+        case TargetKind::SimdShuffle:
         case TargetKind::BuiltinCastFrom:
         case TargetKind::BuiltinCastTrunc:
         case TargetKind::BuiltinCastSat:
@@ -32509,6 +32514,95 @@ private:
                         }
                         setNode(id, kBoolType, (mname == "any") ? TargetKind::SimdAny : TargetKind::SimdAll, at);
                         return kBoolType;
+                    }
+                    if (mname == "shl" || mname == "shr" || mname == "rotl" || mname == "rotr") {
+                        if (c != 2) {
+                            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                          "'vec." + std::string(mname) + "' takes 2 arguments: `vec."
+                                              + std::string(mname) + "(v, count)`");
+                            for (uint32_t i = 0; i < c; ++i) {
+                                (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                            }
+                            return kErrorType;
+                        }
+                        const NodeId vArg = listItem(s, 0);
+                        const NodeId cntArg = listItem(s, 1);
+                        rejectUnexpectedInout(vArg, "vec." + std::string(mname));
+                        rejectUnexpectedInout(cntArg, "vec." + std::string(mname));
+                        const NodeId vExpr = m_ast.a[vArg];
+                        const NodeId cntExpr = m_ast.a[cntArg];
+                        const TypeId vt = checkExpr(vExpr, expected);
+                        const TypeId ct = checkExpr(cntExpr, kU32Type);
+                        checkAssignable(kU32Type, ct, m_ast.spans[cntExpr], "'vec." + std::string(mname) + "' count");
+                        if (vt == kNeverType || ct == kNeverType) {
+                            setNode(id, kNeverType);
+                            return kNeverType;
+                        }
+                        if (vt == kErrorType) {
+                            return kErrorType;
+                        }
+                        if (!m_out.types.isSimdVec(vt) || !m_out.types.isInt(m_out.types.simdVecInfo(vt).elem)) {
+                            m_diags.error("E_SEMA_SIMD_INVALID", m_ast.spans[vExpr],
+                                          "'vec." + std::string(mname) + "' requires an integer SIMD vector, got '"
+                                              + m_out.types.format(vt, m_strings) + "'");
+                            return kErrorType;
+                        }
+                        const TargetKind tk = (mname == "shl") ? TargetKind::SimdShl
+                            : (mname == "shr")                 ? TargetKind::SimdShr
+                            : (mname == "rotl")                ? TargetKind::SimdRotl
+                                                               : TargetKind::SimdRotr;
+                        setNode(id, vt, tk, vt);
+                        return vt;
+                    }
+                    if (mname == "shuffle") {
+                        if (c != 2) {
+                            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                          "'vec.shuffle' takes 2 arguments: `vec.shuffle(table, indices)`");
+                            for (uint32_t i = 0; i < c; ++i) {
+                                (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                            }
+                            return kErrorType;
+                        }
+                        const NodeId tArg = listItem(s, 0);
+                        const NodeId iArg = listItem(s, 1);
+                        rejectUnexpectedInout(tArg, "vec.shuffle");
+                        rejectUnexpectedInout(iArg, "vec.shuffle");
+                        const NodeId tExpr = m_ast.a[tArg];
+                        const NodeId iExpr = m_ast.a[iArg];
+                        const TypeId tt = checkExpr(tExpr, expected);
+                        TypeId idxHint = kErrorType;
+                        if (tt != kErrorType && tt != kNeverType && m_out.types.isSimdVec(tt)) {
+                            const SimdVecInfo tsv = m_out.types.simdVecInfo(tt);
+                            if (tsv.lanes == 16U || tsv.lanes == 32U) {
+                                idxHint = m_out.types.internSimdVec(kU8Type, tsv.lanes);
+                            }
+                        }
+                        const TypeId it = checkExpr(iExpr, idxHint);
+                        if (tt == kNeverType || it == kNeverType) {
+                            setNode(id, kNeverType);
+                            return kNeverType;
+                        }
+                        if (tt == kErrorType) {
+                            return kErrorType;
+                        }
+                        if (!m_out.types.isSimdVec(tt)) {
+                            m_diags.error("E_SEMA_SIMD_INVALID", m_ast.spans[tExpr],
+                                          "'vec.shuffle' requires u8x16, i8x16, vec[u8, 32], or vec[i8, 32], got '"
+                                              + m_out.types.format(tt, m_strings) + "'");
+                            return kErrorType;
+                        }
+                        const SimdVecInfo tsv = m_out.types.simdVecInfo(tt);
+                        const TypeKind tek = m_out.types.kindOf(tsv.elem);
+                        if ((tek != TypeKind::U8 && tek != TypeKind::I8) || (tsv.lanes != 16U && tsv.lanes != 32U)) {
+                            m_diags.error("E_SEMA_SIMD_INVALID", m_ast.spans[tExpr],
+                                          "'vec.shuffle' requires u8x16, i8x16, vec[u8, 32], or vec[i8, 32], got '"
+                                              + m_out.types.format(tt, m_strings) + "'");
+                            return kErrorType;
+                        }
+                        const TypeId wantIdx = m_out.types.internSimdVec(kU8Type, tsv.lanes);
+                        checkAssignable(wantIdx, it, m_ast.spans[iExpr], "'vec.shuffle' indices");
+                        setNode(id, tt, TargetKind::SimdShuffle, tt);
+                        return tt;
                     }
                     if (mname == "sqrt" || mname == "floor" || mname == "ceil" || mname == "round"
                         || mname == "trunc") {

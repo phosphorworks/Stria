@@ -285,6 +285,179 @@ fn emit_simd_any_all_fns(inout out: String, vt: Str, n: u32, bits: u32) needs Al
     }
 }
 
+fn emit_simd_shift_shuffle_fns(inout out: String, vt: Str, tag: Str, n: u32, bits: u32, is_signed: bool) needs Alloc {
+    let total_bytes = n * (bits / 8u32)
+    let shift_mask = bits - 1u32
+    let neon_uty = if bits == 8u32 { "uint8x16_t" } else if bits == 16u32 { "uint16x8_t" } else if bits == 32u32 { "uint32x4_t" } else { "uint64x2_t" }
+    let neon_sty = if bits == 8u32 { "int8x16_t" } else if bits == 16u32 { "int16x8_t" } else if bits == 32u32 { "int32x4_t" } else { "int64x2_t" }
+    let neon_dup_s = if bits == 8u32 { "vdupq_n_s8" } else if bits == 16u32 { "vdupq_n_s16" } else if bits == 32u32 { "vdupq_n_s32" } else { "vdupq_n_s64" }
+    let neon_scast = if bits == 8u32 { "int8_t" } else if bits == 16u32 { "int16_t" } else if bits == 32u32 { "int32_t" } else { "int64_t" }
+    let neon_shl_u = if bits == 8u32 { "vshlq_u8" } else if bits == 16u32 { "vshlq_u16" } else if bits == 32u32 { "vshlq_u32" } else { "vshlq_u64" }
+    let neon_shl_s = if bits == 8u32 { "vshlq_s8" } else if bits == 16u32 { "vshlq_s16" } else if bits == 32u32 { "vshlq_s32" } else { "vshlq_s64" }
+    let neon_orr_u = if bits == 8u32 { "vorrq_u8" } else if bits == 16u32 { "vorrq_u16" } else if bits == 32u32 { "vorrq_u32" } else { "vorrq_u64" }
+    let sse_sll = if bits == 16u32 { "_mm_sll_epi16" } else if bits == 32u32 { "_mm_sll_epi32" } else { "_mm_sll_epi64" }
+    let sse_srl = if bits == 16u32 { "_mm_srl_epi16" } else if bits == 32u32 { "_mm_srl_epi32" } else { "_mm_srl_epi64" }
+    let sse_sra = if bits == 16u32 { "_mm_sra_epi16" } else { "_mm_sra_epi32" }
+    let avx_sll = if bits == 16u32 { "_mm256_sll_epi16" } else if bits == 32u32 { "_mm256_sll_epi32" } else { "_mm256_sll_epi64" }
+    let avx_srl = if bits == 16u32 { "_mm256_srl_epi16" } else if bits == 32u32 { "_mm256_srl_epi32" } else { "_mm256_srl_epi64" }
+    let avx_sra = if bits == 16u32 { "_mm256_sra_epi16" } else { "_mm256_sra_epi32" }
+    let chunks = total_bytes / 16u32
+    let elems_per_chunk = 16u32 / (bits / 8u32)
+
+    // _shl
+    emit_c_model.push_owned(inout out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_shl({} a, uint32_t count) {{\n    {} r;\n    uint32_t s = count & {}u;\n", vt, vt, vt, vt, shift_mask))
+    if (total_bytes == 16u32) or (total_bytes == 32u32) {
+        if total_bytes == 32u32 {
+            String.push_str(inout out, "#if defined(__AVX2__)\n    __m256i va, vr;\n    memcpy(&va, a.v, 32u);\n")
+            if bits == 8u32 {
+                String.push_str(inout out, "    __m256i m = _mm256_set1_epi8((char)(uint8_t)(0xFFu << s));\n    vr = _mm256_and_si256(_mm256_sll_epi16(va, _mm_cvtsi32_si128((int)s)), m);\n")
+            } else {
+                emit_c_model.push_owned(inout out, String.fmt("    vr = {}(va, _mm_cvtsi32_si128((int)s));\n", avx_sll))
+            }
+            String.push_str(inout out, "    memcpy(r.v, &vr, 32u);\n#elif defined(__SSE2__)\n")
+        } else {
+            String.push_str(inout out, "#if defined(__SSE2__)\n")
+        }
+        String.push_str(inout out, "    __m128i sc = _mm_cvtsi32_si128((int)s);\n")
+        if bits == 8u32 {
+            String.push_str(inout out, "    __m128i m = _mm_set1_epi8((char)(uint8_t)(0xFFu << s));\n")
+        }
+        for ci in 0u32..chunks {
+            let off = ci * elems_per_chunk
+            emit_c_model.push_owned(inout out, String.fmt("    {{\n        __m128i va, vr;\n        memcpy(&va, a.v + {}u, 16u);\n", off))
+            if bits == 8u32 {
+                String.push_str(inout out, "        vr = _mm_and_si128(_mm_sll_epi16(va, sc), m);\n")
+            } else {
+                emit_c_model.push_owned(inout out, String.fmt("        vr = {}(va, sc);\n", sse_sll))
+            }
+            emit_c_model.push_owned(inout out, String.fmt("        memcpy(r.v + {}u, &vr, 16u);\n    }}\n", off))
+        }
+        emit_c_model.push_owned(inout out, String.fmt("#elif defined(__ARM_NEON)\n    {} sc = {}(({})s);\n", neon_sty, neon_dup_s, neon_scast))
+        for ci in 0u32..chunks {
+            let off = ci * elems_per_chunk
+            emit_c_model.push_owned(inout out, String.fmt("    {{\n        {} va, vr;\n        memcpy(&va, a.v + {}u, 16u);\n        vr = {}(va, sc);\n        memcpy(r.v + {}u, &vr, 16u);\n    }}\n", neon_uty, off, neon_shl_u, off))
+        }
+        emit_c_model.push_owned(inout out, String.fmt("#else\n    for (size_t i = 0u; i < {}u; ++i) {{ r.v[i] = stria_shl_{}(a.v[i], (uint64_t)s); }}\n#endif\n", n, tag))
+    } else {
+        emit_c_model.push_owned(inout out, String.fmt("    for (size_t i = 0u; i < {}u; ++i) {{ r.v[i] = stria_shl_{}(a.v[i], (uint64_t)s); }}\n", n, tag))
+    }
+    String.push_str(inout out, "    return r;\n}\n")
+
+    // _shr
+    emit_c_model.push_owned(inout out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_shr({} a, uint32_t count) {{\n    {} r;\n    uint32_t s = count & {}u;\n", vt, vt, vt, vt, shift_mask))
+    if ((total_bytes == 16u32) or (total_bytes == 32u32)) and ((!is_signed) or (bits != 64u32)) {
+        if total_bytes == 32u32 {
+            String.push_str(inout out, "#if defined(__AVX2__)\n    __m256i va, vr;\n    memcpy(&va, a.v, 32u);\n")
+            if (bits == 8u32) and (!is_signed) {
+                String.push_str(inout out, "    __m256i m = _mm256_set1_epi8((char)(uint8_t)(0xFFu >> s));\n    vr = _mm256_and_si256(_mm256_srl_epi16(va, _mm_cvtsi32_si128((int)s)), m);\n")
+            } else if (bits == 8u32) and is_signed {
+                String.push_str(inout out, "    __m128i sc = _mm_cvtsi32_si128((int)(s + 8u));\n    __m256i lo = _mm256_sra_epi16(_mm256_unpacklo_epi8(va, va), sc);\n    __m256i hi = _mm256_sra_epi16(_mm256_unpackhi_epi8(va, va), sc);\n    vr = _mm256_packs_epi16(lo, hi);\n")
+            } else {
+                emit_c_model.push_owned(inout out, String.fmt("    vr = {}(va, _mm_cvtsi32_si128((int)s));\n", if is_signed { avx_sra } else { avx_srl }))
+            }
+            String.push_str(inout out, "    memcpy(r.v, &vr, 32u);\n#elif defined(__SSE2__)\n")
+        } else {
+            String.push_str(inout out, "#if defined(__SSE2__)\n")
+        }
+        if (bits == 8u32) and is_signed {
+            String.push_str(inout out, "    __m128i sc = _mm_cvtsi32_si128((int)(s + 8u));\n")
+        } else {
+            String.push_str(inout out, "    __m128i sc = _mm_cvtsi32_si128((int)s);\n")
+        }
+        if (bits == 8u32) and (!is_signed) {
+            String.push_str(inout out, "    __m128i m = _mm_set1_epi8((char)(uint8_t)(0xFFu >> s));\n")
+        }
+        for ci in 0u32..chunks {
+            let off = ci * elems_per_chunk
+            emit_c_model.push_owned(inout out, String.fmt("    {{\n        __m128i va, vr;\n        memcpy(&va, a.v + {}u, 16u);\n", off))
+            if (bits == 8u32) and (!is_signed) {
+                String.push_str(inout out, "        vr = _mm_and_si128(_mm_srl_epi16(va, sc), m);\n")
+            } else if (bits == 8u32) and is_signed {
+                String.push_str(inout out, "        __m128i lo = _mm_sra_epi16(_mm_unpacklo_epi8(va, va), sc);\n        __m128i hi = _mm_sra_epi16(_mm_unpackhi_epi8(va, va), sc);\n        vr = _mm_packs_epi16(lo, hi);\n")
+            } else {
+                emit_c_model.push_owned(inout out, String.fmt("        vr = {}(va, sc);\n", if is_signed { sse_sra } else { sse_srl }))
+            }
+            emit_c_model.push_owned(inout out, String.fmt("        memcpy(r.v + {}u, &vr, 16u);\n    }}\n", off))
+        }
+        emit_c_model.push_owned(inout out, String.fmt("#elif defined(__ARM_NEON)\n    {} sc = {}((({})(-(int)s)));\n", neon_sty, neon_dup_s, neon_scast))
+        let n_vty = if is_signed { neon_sty } else { neon_uty }
+        let n_sfn = if is_signed { neon_shl_s } else { neon_shl_u }
+        for ci in 0u32..chunks {
+            let off = ci * elems_per_chunk
+            emit_c_model.push_owned(inout out, String.fmt("    {{\n        {} va, vr;\n        memcpy(&va, a.v + {}u, 16u);\n        vr = {}(va, sc);\n        memcpy(r.v + {}u, &vr, 16u);\n    }}\n", n_vty, off, n_sfn, off))
+        }
+        emit_c_model.push_owned(inout out, String.fmt("#else\n    for (size_t i = 0u; i < {}u; ++i) {{ r.v[i] = stria_shr_{}(a.v[i], (uint64_t)s); }}\n#endif\n", n, tag))
+    } else if ((total_bytes == 16u32) or (total_bytes == 32u32)) and is_signed and (bits == 64u32) {
+        String.push_str(inout out, "#if defined(__ARM_NEON)\n    int64x2_t sc = vdupq_n_s64(-(int64_t)s);\n")
+        for ci in 0u32..chunks {
+            let off = ci * elems_per_chunk
+            emit_c_model.push_owned(inout out, String.fmt("    {{\n        int64x2_t va, vr;\n        memcpy(&va, a.v + {}u, 16u);\n        vr = vshlq_s64(va, sc);\n        memcpy(r.v + {}u, &vr, 16u);\n    }}\n", off, off))
+        }
+        emit_c_model.push_owned(inout out, String.fmt("#else\n    for (size_t i = 0u; i < {}u; ++i) {{ r.v[i] = stria_shr_{}(a.v[i], (uint64_t)s); }}\n#endif\n", n, tag))
+    } else {
+        emit_c_model.push_owned(inout out, String.fmt("    for (size_t i = 0u; i < {}u; ++i) {{ r.v[i] = stria_shr_{}(a.v[i], (uint64_t)s); }}\n", n, tag))
+    }
+    String.push_str(inout out, "    return r;\n}\n")
+
+    // _rotl and _rotr
+    for rdir in 0u32..2u32 {
+        let is_rotr = rdir == 1u32
+        let rname = if is_rotr { "_rotr" } else { "_rotl" }
+        let scalar_fn = if is_rotr { "stria_rotr_" } else { "stria_rotl_" }
+        emit_c_model.push_owned(inout out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}{}({} a, uint32_t count) {{\n    {} r;\n    uint32_t s = count & {}u;\n", vt, vt, rname, vt, vt, shift_mask))
+        if (total_bytes == 16u32) or (total_bytes == 32u32) {
+            emit_c_model.push_owned(inout out, String.fmt("    uint32_t inv = {}u - s;\n", bits))
+            let sh_l = if is_rotr { "inv" } else { "s" }
+            let sh_r = if is_rotr { "s" } else { "inv" }
+            if total_bytes == 32u32 {
+                String.push_str(inout out, "#if defined(__AVX2__)\n    __m256i va, vr;\n    memcpy(&va, a.v, 32u);\n")
+                if bits == 8u32 {
+                    emit_c_model.push_owned(inout out, String.fmt("    __m256i ml = _mm256_set1_epi8((char)(uint8_t)(0xFFu << {}));\n    __m256i mr = _mm256_set1_epi8((char)(uint8_t)(0xFFu >> {}));\n    __m256i vl = _mm256_and_si256(_mm256_sll_epi16(va, _mm_cvtsi32_si128((int){})), ml);\n    __m256i vh = _mm256_and_si256(_mm256_srl_epi16(va, _mm_cvtsi32_si128((int){})), mr);\n    vr = _mm256_or_si256(vl, vh);\n", sh_l, sh_r, sh_l, sh_r))
+                } else {
+                    emit_c_model.push_owned(inout out, String.fmt("    vr = _mm256_or_si256({}(va, _mm_cvtsi32_si128((int){})), {}(va, _mm_cvtsi32_si128((int){})));\n", avx_sll, sh_l, avx_srl, sh_r))
+                }
+                String.push_str(inout out, "    memcpy(r.v, &vr, 32u);\n#elif defined(__SSE2__)\n")
+            } else {
+                String.push_str(inout out, "#if defined(__SSE2__)\n")
+            }
+            emit_c_model.push_owned(inout out, String.fmt("    __m128i sl = _mm_cvtsi32_si128((int){});\n    __m128i sr = _mm_cvtsi32_si128((int){});\n", sh_l, sh_r))
+            if bits == 8u32 {
+                emit_c_model.push_owned(inout out, String.fmt("    __m128i ml = _mm_set1_epi8((char)(uint8_t)(0xFFu << {}));\n    __m128i mr = _mm_set1_epi8((char)(uint8_t)(0xFFu >> {}));\n", sh_l, sh_r))
+            }
+            for ci in 0u32..chunks {
+                let off = ci * elems_per_chunk
+                emit_c_model.push_owned(inout out, String.fmt("    {{\n        __m128i va, vr;\n        memcpy(&va, a.v + {}u, 16u);\n", off))
+                if bits == 8u32 {
+                    String.push_str(inout out, "        vr = _mm_or_si128(_mm_and_si128(_mm_sll_epi16(va, sl), ml), _mm_and_si128(_mm_srl_epi16(va, sr), mr));\n")
+                } else {
+                    emit_c_model.push_owned(inout out, String.fmt("        vr = _mm_or_si128({}(va, sl), {}(va, sr));\n", sse_sll, sse_srl))
+                }
+                emit_c_model.push_owned(inout out, String.fmt("        memcpy(r.v + {}u, &vr, 16u);\n    }}\n", off))
+            }
+            emit_c_model.push_owned(inout out, String.fmt("#elif defined(__ARM_NEON)\n    {} sl = {}(({}){});\n    {} sr = {}(({})(-(int){}));\n", neon_sty, neon_dup_s, neon_scast, sh_l, neon_sty, neon_dup_s, neon_scast, sh_r))
+            for ci in 0u32..chunks {
+                let off = ci * elems_per_chunk
+                emit_c_model.push_owned(inout out, String.fmt("    {{\n        {} va, vr;\n        memcpy(&va, a.v + {}u, 16u);\n        vr = {}({}(va, sl), {}(va, sr));\n        memcpy(r.v + {}u, &vr, 16u);\n    }}\n", neon_uty, off, neon_orr_u, neon_shl_u, neon_shl_u, off))
+            }
+            emit_c_model.push_owned(inout out, String.fmt("#else\n    (void)inv;\n    for (size_t i = 0u; i < {}u; ++i) {{ r.v[i] = {}{}(a.v[i], s); }}\n#endif\n", n, scalar_fn, tag))
+        } else {
+            emit_c_model.push_owned(inout out, String.fmt("    for (size_t i = 0u; i < {}u; ++i) {{ r.v[i] = {}{}(a.v[i], s); }}\n", n, scalar_fn, tag))
+        }
+        String.push_str(inout out, "    return r;\n}\n")
+    }
+
+    // _shuffle for 16-byte and 32-byte 8-bit integer vectors.
+    if (bits == 8u32) and ((n == 16u32) or (n == 32u32)) {
+        emit_c_model.push_owned(inout out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_shuffle({} tbl, const uint8_t* idx) {{\n    {} r;\n", vt, vt, vt, vt))
+        if n == 16u32 {
+            String.push_str(inout out, "#if defined(__AVX__) || defined(__SSSE3__)\n    __m128i vt, vi, vr;\n    memcpy(&vt, tbl.v, 16u);\n    memcpy(&vi, idx, 16u);\n    vr = _mm_shuffle_epi8(vt, _mm_adds_epu8(vi, _mm_set1_epi8(0x70)));\n    memcpy(r.v, &vr, 16u);\n#elif defined(__aarch64__) && defined(__ARM_NEON)\n    uint8x16_t vt, vi, vr;\n    memcpy(&vt, tbl.v, 16u);\n    memcpy(&vi, idx, 16u);\n    vr = vqtbl1q_u8(vt, vi);\n    memcpy(r.v, &vr, 16u);\n#else\n    for (size_t i = 0u; i < 16u; ++i) { uint8_t k = idx[i]; r.v[i] = (k < 16u) ? tbl.v[k] : 0; }\n#endif\n")
+        } else {
+            String.push_str(inout out, "#if defined(__AVX2__)\n    __m256i vt, vi, tlo, thi, ilo, ihi, vr;\n    memcpy(&vt, tbl.v, 32u);\n    memcpy(&vi, idx, 32u);\n    tlo = _mm256_permute2x128_si256(vt, vt, 0x00);\n    thi = _mm256_permute2x128_si256(vt, vt, 0x11);\n    ilo = _mm256_adds_epu8(vi, _mm256_set1_epi8(0x70));\n    ihi = _mm256_adds_epu8(_mm256_sub_epi8(vi, _mm256_set1_epi8(16)), _mm256_set1_epi8(0x70));\n    vr = _mm256_or_si256(_mm256_shuffle_epi8(tlo, ilo), _mm256_shuffle_epi8(thi, ihi));\n    memcpy(r.v, &vr, 32u);\n#elif defined(__AVX__) || defined(__SSSE3__)\n    __m128i t0, t1, i0, i1, c70 = _mm_set1_epi8(0x70), c16 = _mm_set1_epi8(16), r0, r1;\n    memcpy(&t0, tbl.v, 16u);\n    memcpy(&t1, (const uint8_t*)tbl.v + 16u, 16u);\n    memcpy(&i0, idx, 16u);\n    memcpy(&i1, idx + 16u, 16u);\n    r0 = _mm_or_si128(_mm_shuffle_epi8(t0, _mm_adds_epu8(i0, c70)), _mm_shuffle_epi8(t1, _mm_adds_epu8(_mm_sub_epi8(i0, c16), c70)));\n    r1 = _mm_or_si128(_mm_shuffle_epi8(t0, _mm_adds_epu8(i1, c70)), _mm_shuffle_epi8(t1, _mm_adds_epu8(_mm_sub_epi8(i1, c16), c70)));\n    memcpy(r.v, &r0, 16u);\n    memcpy((uint8_t*)r.v + 16u, &r1, 16u);\n#elif defined(__aarch64__) && defined(__ARM_NEON)\n    uint8x16x2_t vt;\n    uint8x16_t i0, i1, r0, r1;\n    memcpy(&vt.val[0], tbl.v, 16u);\n    memcpy(&vt.val[1], (const uint8_t*)tbl.v + 16u, 16u);\n    memcpy(&i0, idx, 16u);\n    memcpy(&i1, idx + 16u, 16u);\n    r0 = vqtbl2q_u8(vt, i0);\n    r1 = vqtbl2q_u8(vt, i1);\n    memcpy(r.v, &r0, 16u);\n    memcpy((uint8_t*)r.v + 16u, &r1, 16u);\n#else\n    for (size_t i = 0u; i < 32u; ++i) { uint8_t k = idx[i]; r.v[i] = (k < 32u) ? tbl.v[k] : 0; }\n#endif\n")
+        }
+        String.push_str(inout out, "    return r;\n}\n")
+    }
+}
+
 fn emit_simd_helpers(inout em: emit_c_model.Emitter, in tp: types.TypePool, in strings: intern.StringInterner, tid: u32) needs Alloc {
     let p = usize.from(types.payload_of(tp, tid))
     let elem = tp.simd_vecs[p].elem
@@ -449,6 +622,7 @@ fn emit_simd_helpers(inout em: emit_c_model.Emitter, in tp: types.TypePool, in s
         let smax = emit_c_model.signed_max_macro_for_kind(ek)
         emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_abs({} a) {{ {} r; for (size_t i = 0; i < {}u; ++i) {{ if (a.v[i] == {}) {{ r.v[i] = {}; }} else if (a.v[i] < 0) {{ r.v[i] = ({})(-a.v[i]); }} else {{ r.v[i] = a.v[i]; }} }} return r; }}\n", vt, vt, vt, vt, n, smin, smax, et))
     }
+    emit_simd_shift_shuffle_fns(inout em.out, vt, tag, n, bits, is_signed)
     String.push_str(inout em.out, "\n")
 }
 

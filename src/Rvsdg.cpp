@@ -539,6 +539,10 @@ const char* rvsdgOpName(RvsdgOp op)
         return "SimdReduceMinMax";
     case RvsdgOp::SimdRound:
         return "SimdRound";
+    case RvsdgOp::SimdShift:
+        return "SimdShift";
+    case RvsdgOp::SimdShuffle:
+        return "SimdShuffle";
     case RvsdgOp::AtomicOp:
         return "AtomicOp";
     case RvsdgOp::SysAtomicOp:
@@ -6668,6 +6672,23 @@ private:
             if (argVals.size() == 1U) {
                 return m_graph.addNode(region, RvsdgOp::SimdRound, ty, sp, id, argVals, 0,
                                        tk == TargetKind::SimdRound ? 3U : 0U, 0, kRvsdgFlagPure);
+            }
+            return kInvalidRvsdgNode;
+        case TargetKind::SimdShl:
+        case TargetKind::SimdShr:
+        case TargetKind::SimdRotl:
+        case TargetKind::SimdRotr:
+            if (argVals.size() == 2U) {
+                const uint32_t sub = (tk == TargetKind::SimdShl) ? 0U
+                    : (tk == TargetKind::SimdShr)                ? 1U
+                    : (tk == TargetKind::SimdRotl)               ? 2U
+                                                                 : 3U;
+                return m_graph.addNode(region, RvsdgOp::SimdShift, ty, sp, id, argVals, 0, sub, 0, kRvsdgFlagPure);
+            }
+            return kInvalidRvsdgNode;
+        case TargetKind::SimdShuffle:
+            if (argVals.size() == 2U) {
+                return m_graph.addNode(region, RvsdgOp::SimdShuffle, ty, sp, id, argVals, 0, 0, 0, kRvsdgFlagPure);
             }
             return kInvalidRvsdgNode;
         case TargetKind::GpuMath: {

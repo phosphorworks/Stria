@@ -11600,6 +11600,97 @@ pub fn main() -> i32 {
     EXPECT_NE(rGuard.exitCode, 0);
 }
 
+TEST(NativeLirBackendTest, LirSimdShiftsRotatesAndShuffleDisasmAndSse2Fallback)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto tmpDir = StriaTest::makeUniqueTempDir("stria_lir_simd_shift_shuf");
+    ASSERT_FALSE(tmpDir.empty());
+    const StriaTest::TempDirGuard guard(tmpDir);
+
+    const auto srcPath = guard.path() / "lir_shift_shuf.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, R"stria(module lir_shift_shuf
+import std/io as io
+
+fn probe_sse2_shift(v: u32x4, s: i32x4) -> u64 {
+    let a = vec.shl(v, 7u32)
+    let b = vec.shr(s, 5u32)
+    let c = vec.rotl(a, 12u32)
+    u64.from(c[0]) +% u64.from(u32.trunc(b[1]))
+}
+
+fn probe_avx2_shift_and_shuffle(w: vec[u32, 8], tbl: u8x16, idx: u8x16, tbl32: vec[u8, 32], idx32: vec[u8, 32], r: u32) -> u64 {
+    let sh = vec.shl(w, 9u32)
+    let rt = vec.rotr(vec.rotl(sh, r), r)
+    let s16 = vec.shuffle(tbl, idx)
+    let s32 = vec.shuffle(tbl32, idx32)
+    u64.from(rt[3]) +% u64.from(s16[0]) +% u64.from(s16[15]) +% u64.from(s32[0]) +% u64.from(s32[31])
+}
+
+fn main(args: view [Str]) -> i32 {
+    let r: u32 = 13u32 +% (if Slice.len(args) == 999999usize { 1u32 } else { 0u32 })
+    let v = u32x4.new(0x1234_5678u32, 0x9ABC_DEF0u32, 0xCAFE_BABEu32, 0xDEAD_BEEFu32)
+    let s = i32x4.new(-1024i32, -64i32, 1024i32, -1i32)
+    let w = vec.[u32, 8].new(1u32, 2u32, 3u32, 0x8000_0001u32, 5u32, 6u32, 7u32, 8u32)
+    let tbl = u8x16.new(10u8, 20u8, 30u8, 40u8, 50u8, 60u8, 70u8, 80u8,
+                        90u8, 100u8, 110u8, 120u8, 130u8, 140u8, 150u8, 160u8)
+    let idx = u8x16.new(15u8, 16u8, 17u8, 127u8, 128u8, 255u8, 2u8, 1u8,
+                        0u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 0u8)
+    var tbl32 = vec.[u8, 32].splat(0u8)
+    for i in 0usize..32usize { tbl32 = vec.insert(tbl32, i, u8.trunc(i + 100usize)) }
+    var idx32 = vec.[u8, 32].splat(32u8)
+    idx32 = vec.insert(idx32, 0usize, 31u8)
+    idx32 = vec.insert(idx32, 31usize, 0u8)
+    let x1 = probe_sse2_shift(v, s)
+    let x2 = probe_avx2_shift_and_shuffle(w, tbl, idx, tbl32, idx32, r)
+    io.println(x1 +% x2)
+    0
+}
+)stria"));
+
+    const auto stdDir = (std::filesystem::path(STRIA_SOURCE_DIR) / "std").string();
+    const auto natBin = guard.path() / "lir_shift_shuf";
+    const ProcResult natBuild = runCommandWithEnv(
+        {selfHost->native.string(), "build-native", "--no-cache", srcPath.string(), "-o", natBin.string()},
+        {{"STRIA_STD_DIR", stdDir}, {"PATH", std::string("")}});
+    ASSERT_EQ(natBuild.exitCode, 0) << natBuild.stderrText;
+
+    // Run default binary (uses AVX2 path on AVX2 hosts).
+    const ProcResult avxRun = runCommand({natBin.string()});
+    ASSERT_EQ(avxRun.exitCode, 0) << avxRun.stderrText;
+    ASSERT_FALSE(avxRun.stdoutText.empty());
+
+    // Patch the CPUID AVX2/FMA flag store in _start from 1 to 0 to execute the SSE2 fallback live.
+    std::string elfBytes;
+    ASSERT_TRUE(StriaSelfHost::readFileBytes(natBin, elfBytes));
+    const std::string kCpuidStore("\x41\xC6\x81\x80\x00\x00\x00\x01", 8U);
+    const size_t patchPos = elfBytes.find(kCpuidStore);
+    ASSERT_NE(patchPos, std::string::npos) << "expected CPUID AVX2/FMA flag store in _start";
+    elfBytes[patchPos + 7U] = '\x00';
+    const auto sse2Bin = guard.path() / "lir_shift_shuf_sse2";
+    {
+        std::ofstream outFile(sse2Bin, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(outFile.is_open());
+        outFile.write(elfBytes.data(), static_cast<std::streamsize>(elfBytes.size()));
+        ASSERT_TRUE(outFile.good());
+    }
+    std::filesystem::permissions(sse2Bin, std::filesystem::perms::owner_all);
+    const ProcResult sse2Run = runCommand({sse2Bin.string()});
+    ASSERT_EQ(sse2Run.exitCode, 0) << sse2Run.stderrText;
+    EXPECT_EQ(sse2Run.stdoutText, avxRun.stdoutText);
+
+    // Verify hardware shift and shuffle instructions appear in raw binary disassembly.
+    const std::string dis = disassembleNativeBinary(natBin);
+    if (!dis.empty()) {
+        EXPECT_NE(dis.find("\tpslld "), std::string::npos);
+        EXPECT_NE(dis.find("\tpsrad "), std::string::npos);
+        EXPECT_NE(dis.find("\tvpslld "), std::string::npos);
+        EXPECT_NE(dis.find("\tvpshufb "), std::string::npos);
+    }
+}
+
 #endif // defined(__linux__) && defined(__x86_64__)
 
 } // namespace NativeLirBackendDetail

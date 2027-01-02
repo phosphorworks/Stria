@@ -6735,6 +6735,119 @@ private:
             return true;
         }
 
+        if ((tk == TargetKind::SimdShl || tk == TargetKind::SimdShr || tk == TargetKind::SimdRotl
+             || tk == TargetKind::SimdRotr)
+            && (sv.lanes * elemSz <= 16U)) {
+            if (!emitExpr(m_ast.a[m_ast.listPool[argStart]], true)) {
+                return false;
+            }
+            const int32_t tmpSlot = allocSlot(16U, 16U);
+            m_cb.movupsStore(kRbp, tmpSlot, 0U);
+            if (!emitExpr(m_ast.a[m_ast.listPool[argStart + 1U]], true)) {
+                return false;
+            }
+            const uint32_t bits = elemSz * 8U;
+            const bool isSigned = m_sema.types.isSignedInt(sv.elem);
+            const int32_t cntSlot = allocSlot(8U, 8U);
+            m_cb.movRI64(kR10, bits - 1U);
+            m_cb.andRR(kRax, kR10, true);
+            m_cb.movMR64(kRbp, cntSlot, kRax);
+            for (uint32_t lane = 0U; lane < sv.lanes; ++lane) {
+                const int32_t off = tmpSlot + static_cast<int32_t>(lane * elemSz);
+                if (elemSz == 1U) {
+                    if (isSigned && tk == TargetKind::SimdShr) {
+                        m_cb.movsxRM8(kRax, kRbp, off);
+                    } else {
+                        m_cb.movzxRM8(kRax, kRbp, off);
+                    }
+                } else if (elemSz == 2U) {
+                    if (isSigned && tk == TargetKind::SimdShr) {
+                        m_cb.movsxRM16(kRax, kRbp, off);
+                    } else {
+                        m_cb.movzxRM16(kRax, kRbp, off);
+                    }
+                } else if (elemSz == 4U) {
+                    if (isSigned && tk == TargetKind::SimdShr) {
+                        m_cb.movsxdRM(kRax, kRbp, off);
+                    } else {
+                        m_cb.movRM32(kRax, kRbp, off);
+                    }
+                } else {
+                    m_cb.movRM64(kRax, kRbp, off);
+                }
+                m_cb.movRM64(kRcx, kRbp, cntSlot);
+                if (tk == TargetKind::SimdShl) {
+                    m_cb.shlCl(kRax, true);
+                } else if (tk == TargetKind::SimdShr) {
+                    if (isSigned) {
+                        m_cb.sarCl(kRax, true);
+                    } else {
+                        m_cb.shrCl(kRax, true);
+                    }
+                } else {
+                    const uint32_t doneLbl = m_cb.newLabel();
+                    m_cb.testRR(kRcx, kRcx, true);
+                    m_cb.jccLabel(kCcE, doneLbl);
+                    m_cb.movRR(kR10, kRax, true);
+                    if (tk == TargetKind::SimdRotl) {
+                        m_cb.shlCl(kRax, true);
+                        m_cb.movRI64(kR11, bits);
+                        m_cb.subRR(kR11, kRcx, true);
+                        m_cb.movRR(kRcx, kR11, true);
+                        m_cb.shrCl(kR10, true);
+                    } else {
+                        m_cb.shrCl(kRax, true);
+                        m_cb.movRI64(kR11, bits);
+                        m_cb.subRR(kR11, kRcx, true);
+                        m_cb.movRR(kRcx, kR11, true);
+                        m_cb.shlCl(kR10, true);
+                    }
+                    m_cb.orRR(kRax, kR10, true);
+                    m_cb.bindLabel(doneLbl);
+                }
+                if (elemSz == 1U) {
+                    m_cb.movMR8(kRbp, off, kRax);
+                } else if (elemSz == 2U) {
+                    m_cb.movMR16(kRbp, off, kRax);
+                } else if (elemSz == 4U) {
+                    m_cb.movMR32(kRbp, off, kRax);
+                } else {
+                    m_cb.movMR64(kRbp, off, kRax);
+                }
+            }
+            m_cb.movupsLoad(0U, kRbp, tmpSlot);
+            return true;
+        }
+
+        if (tk == TargetKind::SimdShuffle && sv.lanes == 16U) {
+            if (!emitExpr(m_ast.a[m_ast.listPool[argStart]], true)) {
+                return false;
+            }
+            const int32_t tblSlot = allocSlot(16U, 16U);
+            m_cb.movupsStore(kRbp, tblSlot, 0U);
+            if (!emitExpr(m_ast.a[m_ast.listPool[argStart + 1U]], true)) {
+                return false;
+            }
+            const int32_t idxSlot = allocSlot(16U, 16U);
+            const int32_t outSlot = allocSlot(16U, 16U);
+            m_cb.movupsStore(kRbp, idxSlot, 0U);
+            for (uint32_t lane = 0U; lane < 16U; ++lane) {
+                m_cb.movzxRM8(kR10, kRbp, idxSlot + static_cast<int32_t>(lane));
+                m_cb.xorRR(kRax, kRax, false);
+                m_cb.movRI64(kR11, 16U);
+                m_cb.cmpRR(kR10, kR11, true);
+                const uint32_t skipLbl = m_cb.newLabel();
+                m_cb.jccLabel(kCcAe, skipLbl);
+                m_cb.leaRM(kR11, kRbp, tblSlot);
+                m_cb.addRR(kR11, kR10, true);
+                m_cb.movzxRM8(kRax, kR11, 0);
+                m_cb.bindLabel(skipLbl);
+                m_cb.movMR8(kRbp, outSlot + static_cast<int32_t>(lane), kRax);
+            }
+            m_cb.movupsLoad(0U, kRbp, outSlot);
+            return true;
+        }
+
         fail(m_ast.spans[id], "unsupported SSE SIMD call in x86-64 lowering");
         return false;
     }
@@ -9824,7 +9937,9 @@ private:
             || tk == TargetKind::SimdExtract || tk == TargetKind::SimdInsert || tk == TargetKind::SimdReduceMin
             || tk == TargetKind::SimdReduceMax || tk == TargetKind::SimdAny || tk == TargetKind::SimdAll
             || tk == TargetKind::SimdSqrt || tk == TargetKind::SimdFloor || tk == TargetKind::SimdCeil
-            || tk == TargetKind::SimdRound || tk == TargetKind::SimdTrunc) {
+            || tk == TargetKind::SimdRound || tk == TargetKind::SimdTrunc || tk == TargetKind::SimdShl
+            || tk == TargetKind::SimdShr || tk == TargetKind::SimdRotl || tk == TargetKind::SimdRotr
+            || tk == TargetKind::SimdShuffle) {
             return emitSimdCall(id, tk, target, ty, argStart, argCount);
         }
 

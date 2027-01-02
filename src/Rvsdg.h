@@ -249,6 +249,8 @@ enum class RvsdgOp : uint16_t {
     ConcOp,
     TableEach,
     KernelDispatchCpu,
+    SimdShift,
+    SimdShuffle,
     Return,
     Break,
     Continue,
